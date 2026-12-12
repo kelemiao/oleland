@@ -69,6 +69,11 @@ public final class RemoteSession {
         return connection;
     }
 
+    /** The listener that speaks with the real server in play, or {@code null} while there is none. */
+    public ClientPacketListener playListener() {
+        return connection != null && connection.getPacketListener() instanceof ClientPacketListener play ? play : null;
+    }
+
     public LocalPlayer player() {
         return player;
     }

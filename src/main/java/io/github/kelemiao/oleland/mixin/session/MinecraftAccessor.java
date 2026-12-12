@@ -20,6 +20,13 @@ public interface MinecraftAccessor {
     void oleland$local(boolean local);
 
     /**
+     * The text vanilla puts over the window, see {@code Minecraft.createTitle}. It is private, and what
+     * is on the window is only to be had by asking for it again.
+     */
+    @Invoker("createTitle")
+    String oleland$title();
+
+    /**
      * One pass of the client's main loop that only draws. With {@code false} for the argument, vanilla
      * neither handles packets, nor runs queued tasks, nor lets game time pass; the caller does the first
      * two itself. This is what vanilla does while a world is loading.

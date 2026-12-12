@@ -1,5 +1,6 @@
 package io.github.kelemiao.oleland.selftest;
 
+import io.github.kelemiao.oleland.mixin.session.MinecraftAccessor;
 import io.github.kelemiao.oleland.sandbox.FrameHold;
 import io.github.kelemiao.oleland.sandbox.SandboxManager;
 import io.github.kelemiao.oleland.sandbox.SandboxServer;
@@ -148,6 +149,13 @@ final class SandboxTest implements Stage {
     private float shownPitch;
     /** Where the player stood when the key was pressed. */
     private Vec3 pressedAt = Vec3.ZERO;
+    /**
+     * What is written over the window in the real world. It says how the game is connected, and must not
+     * change because a sandbox is opened behind the picture: the window shows its title at once, whether
+     * or not the game hands it a new frame.
+     */
+    private String title = "";
+    private boolean titleAskedWhileOpening;
     /** The picture was kept on every tick between the sandbox being asked for and being on the screen. */
     private boolean pictureKept = true;
     private boolean exitSeen;
@@ -255,6 +263,7 @@ final class SandboxTest implements Stage {
                 boolean onGroundBefore = mc.player.onGround();
                 String whereBefore = String.valueOf(mc.player.position());
                 pressedAt = mc.player.position();
+                title = ((MinecraftAccessor) mc).oleland$title();
                 openStartedNanos = System.nanoTime();
                 boolean opened = SandboxManager.enter(SandboxManager.DEFAULT_RADIUS_CHUNKS);
                 if (SandboxSession.isActive()) {
@@ -282,6 +291,10 @@ final class SandboxTest implements Stage {
                 if (!SandboxSession.current().isShown()) {
                     // Not on the screen yet: the picture of the real world is still the one to be seen.
                     pictureKept &= FrameHold.holding() || FrameHold.gaveUp();
+                    if (!titleAskedWhileOpening) {
+                        titleAskedWhileOpening = true;
+                        checkTitle(mc, run, "title-while-opening");
+                    }
                     return this;
                 }
                 long millis = elapsedMillis(openStartedNanos);
@@ -371,6 +384,7 @@ final class SandboxTest implements Stage {
                             + FrameHold.withheldFrames() + " frames drawn in that time were not shown");
                 }
                 // Looked at once, now: from the next tick on the real player is ticked again.
+                checkTitle(mc, run, "title-after-return");
                 run.check("look-unchanged" + tag(), realPlayer.getYRot() == lookYaw && realPlayer.getXRot() == lookPitch,
                         "was looking " + lookYaw + "° / " + lookPitch + "°, is " + realPlayer.getYRot() + "° / " + realPlayer.getXRot() + "°");
                 if (iteration == iterations) {
@@ -429,11 +443,18 @@ final class SandboxTest implements Stage {
         return (System.nanoTime() - fromNanos) / 1_000_000L;
     }
 
+    /** The window must still say what it said in the real world, see {@link #title}. */
+    private void checkTitle(Minecraft mc, SelfTestRun run, String when) {
+        String now = ((MinecraftAccessor) mc).oleland$title();
+        run.check(when + tag(), title.equals(now), "the window said \"" + title + "\", it says \"" + now + "\"");
+    }
+
     private Stage advance(Part next) {
         part = next;
         partTicks = 0;
         if (next == Part.ENTERING) {
             jumpTicks = 0;
+            titleAskedWhileOpening = false;
         }
         if (next == Part.RETURNING) {
             exitSeen = false;
@@ -486,6 +507,7 @@ final class SandboxTest implements Stage {
         run.check("picture-kept" + tag(), kept, "kept on every tick=" + pictureKept + ", gave up=" + FrameHold.gaveUp()
                 + ", frames not shown=" + FrameHold.withheldFrames() + ", kept for " + FrameHold.heldMillis() + " ms");
         run.check("no-screen-when-shown" + tag(), mc.screen == null, "screen=" + mc.screen);
+        checkTitle(mc, run, "title-in-sandbox");
         float turned = Mth.wrapDegrees(mc.player.getViewYRot(1.0F) - shownYaw);
         float tilted = mc.player.getViewXRot(1.0F) - shownPitch;
         boolean looking = Math.abs(turned) < LOOK_TOLERANCE && Math.abs(tilted) < LOOK_TOLERANCE;

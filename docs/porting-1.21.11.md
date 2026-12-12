@@ -273,6 +273,7 @@ M2 另外新增的、参考里没有的东西：
 - `ClientConfigurationPacketListenerImpl.handleConfigurationFinished` 建好 `ClientPacketListener` 之后不摆任何界面。
 - `handleMovePlayer`：把包应用到 `mc.player`，然后回 `ServerboundAcceptTeleportationPacket` 和 `ServerboundMovePlayerPacket.PosRot`。
 - `Minecraft.setScreen(null)` 会 `grabMouse()` 并恢复按键的开关状态；`setScreen(screen)` 会 `releaseMouse()`、`KeyMapping.releaseAll()`；`setScreenAndShow` 是 `setScreen` 加一次不画世界的 `runTick(false)`。
+- **窗口标题**：`updateTitle()` 即 `window.setTitle(createTitle())`，而 `updateLevelInEngines` 每次换世界都调它。`createTitle()`（私有）在 `getConnection()` 不为空且连接着时加上连接方式：`singleplayerServer` 不为空且没有对局域网开放就是 `title.singleplayer`，否则是 `title.multiplayer.*`。`getConnection()` 就是 `player.connection`。所以沙盒一换上来，窗口立刻写上“单人游戏”，中间没有玩家的那一会儿干脆没有连接方式，这些都发生在定帧期间也看得见。Oleland 在 `createTitle` 里把 `getConnection()` 换成真实会话的监听器、把 `singleplayerServer` 读成空（`MinecraftMixin`）。
 - `GameRenderer.resetData()`：`screenEffectRenderer.resetItemActivation()`、`mapTextureManager.resetData()`、`mainCamera.reset()`、`hasWorldScreenshot = false`。`GameRenderer.setLevel(level)` 只按维度更新光照贴图的类型。
 
 ### 8.4 客户端的区块与光照

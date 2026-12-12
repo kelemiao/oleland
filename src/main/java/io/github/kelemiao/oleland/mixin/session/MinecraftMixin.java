@@ -1,14 +1,18 @@
 package io.github.kelemiao.oleland.mixin.session;
 
 import com.llamalad7.mixinextras.injector.WrapWithCondition;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.mojang.blaze3d.TracyFrameCapture;
 import com.mojang.blaze3d.platform.Window;
 import io.github.kelemiao.oleland.sandbox.FrameHold;
+import io.github.kelemiao.oleland.sandbox.RemoteSession;
 import io.github.kelemiao.oleland.sandbox.SandboxSession;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.multiplayer.ClientPacketListener;
+import net.minecraft.client.server.IntegratedServer;
 import net.minecraft.network.chat.Component;
 import net.minecraft.world.entity.Entity;
 import org.spongepowered.asm.mixin.Mixin;
@@ -47,6 +51,26 @@ public abstract class MinecraftMixin {
         if (((Minecraft) (Object) this).player == null && SandboxSession.current() != null) {
             ci.cancel();
         }
+    }
+
+    /**
+     * The title of the window says how the game is connected, and the sandbox's server counts as a
+     * singleplayer one. While a sandbox is on its way or on the screen the title is to go on saying what
+     * the real session is: the window shows its title at once, whether or not a new frame is handed to it.
+     * So the title asks the real session for its connection, and sees no local server.
+     */
+    @WrapOperation(method = "createTitle", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/client/Minecraft;getConnection()Lnet/minecraft/client/multiplayer/ClientPacketListener;"))
+    private ClientPacketListener oleland$titleOfTheRealSession(Minecraft mc, Operation<ClientPacketListener> original) {
+        RemoteSession remote = SandboxSession.remote();
+        ClientPacketListener real = remote == null ? null : remote.playListener();
+        return real != null ? real : original.call(mc);
+    }
+
+    @WrapOperation(method = "createTitle", at = @At(value = "FIELD",
+            target = "Lnet/minecraft/client/Minecraft;singleplayerServer:Lnet/minecraft/client/server/IntegratedServer;"))
+    private IntegratedServer oleland$titleSeesNoLocalServer(Minecraft mc, Operation<IntegratedServer> original) {
+        return SandboxSession.current() != null ? null : original.call(mc);
     }
 
     @Inject(method = "setLevel", at = @At("HEAD"), cancellable = true)
