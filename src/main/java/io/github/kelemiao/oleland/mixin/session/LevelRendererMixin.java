@@ -5,6 +5,7 @@ import io.github.kelemiao.oleland.sandbox.SandboxSession;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.LevelRenderer;
 import net.minecraft.core.BlockPos;
+import net.minecraft.world.level.ChunkPos;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
@@ -28,6 +29,18 @@ public abstract class LevelRendererMixin {
     @Inject(method = "allChanged", at = @At("HEAD"), cancellable = true)
     private void oleland$notWhileHandingOver(CallbackInfo ci) {
         if (LevelHandover.isAdopting()) {
+            ci.cancel();
+        }
+    }
+
+    /**
+     * A chunk that arrives has vanilla work out anew what can be seen from its neighbours. That brings
+     * sections into view that the camera does not see, only to have them drawn although nothing
+     * changed. The sandbox begins with every mesh of the real world, so its chunks bring nothing to see.
+     */
+    @Inject(method = "onChunkReadyToRender", at = @At("HEAD"), cancellable = true)
+    private void oleland$chunksBringNothingToSee(ChunkPos pos, CallbackInfo ci) {
+        if (LevelHandover.isArriving()) {
             ci.cancel();
         }
     }

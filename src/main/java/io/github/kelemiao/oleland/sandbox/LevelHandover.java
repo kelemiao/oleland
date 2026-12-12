@@ -2,6 +2,7 @@ package io.github.kelemiao.oleland.sandbox;
 
 import io.github.kelemiao.oleland.OlelandClient;
 import io.github.kelemiao.oleland.mixin.session.LevelRendererAccessor;
+import io.github.kelemiao.oleland.mixin.session.SectionOcclusionGraphAccessor;
 import io.github.kelemiao.oleland.mixin.session.ViewAreaAccessor;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import it.unimi.dsi.fastutil.longs.LongSet;
@@ -28,6 +29,16 @@ import java.util.function.LongPredicate;
  * screen makes: a change there is held until that world is back. A section drawn again while the sandbox
  * is on the screen shows the sandbox's blocks from then on, so it is held for the way back as well.
  *
+ * <p>Beyond the chunks of the snapshot the sandbox has no blocks. What was drawn of the real world
+ * there is the picture for as long as the sandbox is on the screen: a mark that comes for such a
+ * section is let go, since drawing it again would make it from nothing.
+ *
+ * <p>What can be seen from where the camera is stays as it was worked out for the world that was on the
+ * screen before. The sandbox shows the same blocks, so it comes to the same. Worked out anew while the
+ * sandbox's chunks are still arriving, it comes to nothing, and nothing brings the sections back into
+ * view once they are there. What is drawn beyond the snapshot's chunks stays as it is as well: the
+ * sandbox has no blocks there, and the picture is of what was there when the player came in.
+ *
  * <p>All of this is used on the client thread only.
  */
 public final class LevelHandover {
@@ -40,12 +51,21 @@ public final class LevelHandover {
     private static boolean adopting;
     /** The sandbox is on its way and its chunks are still arriving. What they bring was drawn before. */
     private static boolean arriving;
+    /** The real world is on its way back. */
+    private static boolean realWorldComing;
     /** Sections of the real world that changed while the sandbox was on the screen. */
     private static final LongSet changedInBackground = new LongOpenHashSet();
     /** Sections that were drawn again from the sandbox's blocks. */
     private static final LongSet changedInSandbox = new LongOpenHashSet();
     /** Sections that waited to be drawn again when their world went off the screen, see {@link #adopt}. */
     private static final LongSet waiting = new LongOpenHashSet();
+    /**
+     * Where the renderer last noted the camera when the real world went off the screen, which is where
+     * it is again once the sandbox is on the screen, see {@link #sandboxShown}.
+     */
+    private static double keptCamX;
+    private static double keptCamY;
+    private static double keptCamZ;
 
 
     private LevelHandover() {
@@ -60,6 +80,7 @@ public final class LevelHandover {
     /** The sandbox is about to go off the screen for the real world. Call before the first world is set. */
     static void toReal() {
         arriving = false;
+        realWorldComing = true;
     }
 
     /** The handover is over, however it went: the renderer is vanilla's again. */
@@ -67,6 +88,7 @@ public final class LevelHandover {
         underWay = false;
         adopting = false;
         arriving = false;
+        realWorldComing = false;
         changedInBackground.clear();
         changedInSandbox.clear();
         waiting.clear();
@@ -98,11 +120,22 @@ public final class LevelHandover {
         return adopting;
     }
 
+    /** Whether the sandbox is on its way and its chunks are still arriving. */
+    public static boolean isArriving() {
+        return underWay && arriving;
+    }
+
     private static void adopt(LevelRenderer renderer, ClientLevel level) {
         SandboxSession session = SandboxSession.current();
         if (session != null) {
             OlelandClient.LOGGER.info("Sandbox: the other world has taken the renderer's after {} ms",
                     (System.nanoTime() - session.openedNanos()) / 1_000_000L);
+        }
+        LevelRendererAccessor access = (LevelRendererAccessor) renderer;
+        if (arriving) {
+            keptCamX = access.oleland$prevCamX();
+            keptCamY = access.oleland$prevCamY();
+            keptCamZ = access.oleland$prevCamZ();
         }
         adopting = true;
         try {
@@ -113,14 +146,12 @@ public final class LevelHandover {
             adopting = false;
         }
         renderer.getSectionRenderDispatcher().setLevel(level);
-        ViewArea viewArea = ((LevelRendererAccessor) renderer).oleland$viewArea();
+        ViewArea viewArea = access.oleland$viewArea();
         if (viewArea == null) {
             return;
         }
         ((ViewAreaAccessor) viewArea).oleland$level(level);
-        // What can be seen through the sections is worked out anew. It comes out the same, but that is
-        // for the renderer to find out.
-        renderer.getSectionOcclusionGraph().invalidate();
+        // What can be seen through the sections is left as it is, see the class comment.
         waiting.clear();
         for (RenderSection section : viewArea.sections) {
             if (section != null && section.isDirty() && section.getSectionMesh() != CompiledSectionMesh.UNCOMPILED) {
@@ -131,6 +162,10 @@ public final class LevelHandover {
             }
         }
         if (!arriving) {
+            // The light that arrived for the real world meanwhile is applied first. The renderer did not go
+            // by it while the sandbox was on the screen; left to vanilla it would be applied a little per
+            // frame, marking sections one frame after the other, some only after the picture is let go.
+            SandboxSession.lightApplied(level);
             // The real world is there in full: what differs from the sandbox can be drawn again at once.
             drawAgain(viewArea, LevelHandover::differsFromReal, true);
         }
@@ -139,7 +174,16 @@ public final class LevelHandover {
     /** The sandbox is on the screen with all of its chunks: what waited can be drawn again now. */
     static void sandboxShown(LevelRenderer renderer) {
         arriving = false;
-        ViewArea viewArea = ((LevelRendererAccessor) renderer).oleland$viewArea();
+        // What can be seen is what was worked out for the real world, and the camera is back where it was
+        // when that was done, so nothing is left to work out. Where the camera was meanwhile, until the
+        // player was put where they had been, is to bring nothing about: neither working it out anew,
+        // which would only come to the same, nor the note that the camera moved.
+        ((SectionOcclusionGraphAccessor) renderer.getSectionOcclusionGraph()).oleland$needsFullUpdate(false);
+        LevelRendererAccessor access = (LevelRendererAccessor) renderer;
+        access.oleland$prevCamX(keptCamX);
+        access.oleland$prevCamY(keptCamY);
+        access.oleland$prevCamZ(keptCamZ);
+        ViewArea viewArea = access.oleland$viewArea();
         if (viewArea != null) {
             drawAgain(viewArea, waiting::contains, true);
         }
@@ -156,17 +200,25 @@ public final class LevelHandover {
      * @return whether the renderer is to be told
      */
     public static boolean sectionChanged(int x, int y, int z) {
-        if (!SandboxSession.isActive()) {
+        SandboxSession session = SandboxSession.current();
+        if (session == null || realWorldComing) {
+            // No sandbox, or the real world is coming back: whatever made the mark is the world that is
+            // about to be on the screen.
             return true;
         }
         if (SandboxSession.inRemoteScope()) {
-            // Changed in the real world, which is not on the screen. Drawing it again now would make the
-            // section from the sandbox's blocks, which is what it shows already.
+            // Changed in the real world. The renderer is told so once the real world is back: until then
+            // drawing the section again would make it from the sandbox's blocks, which is what it shows.
             holdApart(changedInBackground, x, y, z);
-            return false;
+            return !underWay;
         }
         if (arriving) {
             // The sandbox's chunks are arriving; what they bring is what was drawn before.
+            return false;
+        }
+        if (!session.snapshotCovers(x, z)) {
+            // Beyond the snapshot the sandbox has no blocks. The picture there is the real world's as it
+            // was when the player entered, and stays: drawing it again would make it from nothing.
             return false;
         }
         holdApart(changedInSandbox, x, y, z);
@@ -181,8 +233,17 @@ public final class LevelHandover {
 
     /** Whether a section's mesh shows something else than the real world has there now. */
     private static boolean differsFromReal(long section) {
+        return heldApart(section) || waiting.contains(section);
+    }
+
+    /**
+     * Whether the renderer knows that a section no longer shows the real world: the real world changed
+     * there while the sandbox was on the screen, or the section was drawn again from the sandbox's
+     * blocks.
+     */
+    public static boolean heldApart(long section) {
         return changedInBackground.size() >= MOST_HELD_APART || changedInSandbox.size() >= MOST_HELD_APART
-                || changedInBackground.contains(section) || changedInSandbox.contains(section) || waiting.contains(section);
+                || changedInBackground.contains(section) || changedInSandbox.contains(section);
     }
 
     /**

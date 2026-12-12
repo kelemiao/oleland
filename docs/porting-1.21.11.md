@@ -69,7 +69,7 @@ Simulatica 的 `mixin/workshop/` 共 57 个文件。“Oleland 的处理”一�
 | `WorkshopResourceRecoveryMixin` | `Minecraft.abortResourcePackRecovery` | ✔ | 原样 | M2 |
 | `WorkshopGuiMixin` | `Gui.setScreen` | ✖ 1.21.11 的 `Gui` 没有 `setScreen`、`screen()`、`setOverlay` | `Minecraft.setScreen` 并进了 `MinecraftMixin`（M1）；另外两个留到需要时 | M1 |
 | `WorkshopIntegratedServerUiMixin` | `IntegratedServer.updatePermissionAndChatAbilities` | ✖ 1.21.11 的 `IntegratedServer` 不碰 `LocalPlayer` | 删除 | — |
-| `WorkshopClientLevelMixin` | `ClientLevel` 的 `sendBlockUpdated`、`setBlocksDirty`、`setSectionDirtyWithNeighbors`、`setSectionRangeDirty`、`playSeededSound`、`playLocalSound`、`playPlayerSound`、`doAddParticle`、`createFireworks` | ✔ 全部都在（`doAddParticle` 是私有方法）。M0 的记录误写成没有 `setSectionRangeDirty`，M1 里已更正 | 原样（`ClientLevelMixin`），另加 `levelEvent`、`globalLevelEvent`、`destroyBlockProgress`、`addDestroyBlockEffect` | M1 |
+| `WorkshopClientLevelMixin` | `ClientLevel` 的 `sendBlockUpdated`、`setBlocksDirty`、`setSectionDirtyWithNeighbors`、`setSectionRangeDirty`、`playSeededSound`、`playLocalSound`、`playPlayerSound`、`doAddParticle`、`createFireworks` | ✔ 全部都在（`doAddParticle` 是私有方法）。M0 的记录误写成没有 `setSectionRangeDirty`，M1 里已更正 | 原样（`ClientLevelMixin`），另加 `levelEvent`、`globalLevelEvent`、`destroyBlockProgress`、`addDestroyBlockEffect`。无感切换第 3a 步起，`setBlocksDirty`、`setSectionDirtyWithNeighbors`、`setSectionRangeDirty` 不再取消：真实世界的“重画”标记要走到 `LevelRenderer`，由 `LevelHandover` 记下来（见 8.1） | M1 |
 | `WorkshopLevelExtractorMixin` | `LevelExtractor` 的 `setSectionDirty(IIIZ)`、`setSectionRangeDirty`、`setBlocksDirty`、`setSectionDirtyWithNeighbors`、`setBlockDirty(BlockPos, boolean)` | ✖ 没有 `LevelExtractor` | 改挂 `LevelRenderer`（`LevelRendererMixin`）。同名方法都在，其中 `setSectionDirty(IIIZ)` 和 `setBlockDirty(BlockPos, boolean)` 是私有的，按名字一并命中 | M1 |
 
 ### 3.2 注册表标签（`SessionMetadata`）
@@ -259,6 +259,25 @@ M2 另外新增的、参考里没有的东西：
 - **本地服务端每拍同步客户端的选项。** `IntegratedServer.tickServer` 在 `super.tickServer` 之后读 `minecraft.options.renderDistance().get()` 和 `simulationDistance().get()`，与 `PlayerList` 的视距、模拟距离不同就调 `setViewDistance`、`setSimulationDistance`（后者会广播包并更新各维度的 `ServerChunkCache`）。`PlayerList` 的两个字段只在 setter 里赋值；`IntegratedServer.initServer` 不设它们。
 - **客户端的有效视距一变，渲染器就清空重来。** `LevelRenderer.cullTerrain` 比较 `lastViewDistance` 与 `options.getEffectiveRenderDistance()`，不同就 `allChanged()`。有效视距是 `min(客户端选项, options里的serverRenderDistance)`，后者由 `ClientPacketListener.handleLogin` 用登录包的 `chunkRadius()` 设置。所以沙盒服务端必须声明与真实服务器相同的距离。模拟距离存在监听器的私有字段 `serverSimulationDistance` 里。
 
+做第 3a 步（退出不卡）时另外核对的几条：
+
+- **可见性图是增量的，全量更新在后台线程上做。** `SectionOcclusionGraph.update(smartCull, camera, frustum, output, …)` 在 `needsFullUpdate` 为真、而且没有进行中的任务时调 `scheduleFullUpdate`（`CompletableFuture.runAsync` 到 `Util.backgroundExecutor()`），然后每帧调 `runPartialUpdate`：从 `sectionsToPropagateFrom` 队列取出传播的来源，在当前的 `GraphState` 上做一遍遍历。全量任务跑完时发布新的 `GraphState` 并置 `needsFrustumUpdate`。`LevelRenderer.cullTerrain` 在摄像机的位置进了另一个方块时调 `invalidate()`（拿 `floor` 之后的坐标和 `prevCamX/Y/Z` 比），所以摄像机挪动之后的一两帧里，可见列表是不完整的。
+- **区块到达会让图从它的邻居扩散。** `LevelRenderer.onChunkReadyToRender(pos)` 只调 `sectionOcclusionGraph.onChunkReadyToRender(pos)`，后者是 `addNeighbors(…, pos)`（下一个和当前的图事件各一份）。沙盒的区块到达时，这会把摄像机其实看不见的 section 也带进可见列表，于是它们被第一次编译：49 次进入里量到一次，揭开画面时 9 个刚编完、9 个还在编。两个世界的网格一样，所以换世界期间 Oleland 拦掉这个调用，也不让图更新（见下面“可见列表只剩一个”那一条）。
+- **`compileSections` 的顺序。** 对可见、`isDirty()` 且 `hasAllNeighbors()` 的 section：近处的同步重编，然后 `uploadAllPendingUploads()`，然后远处的异步重编。所以一帧画完之后，“编译队列空、上传队列空、可见的 section 都有网格”就说明这一帧是完整的。Oleland 以此为准放开画面（`FrameHold`），不再数拍数。
+- **空 section 和没编过的 section 不是一回事。** 空的编译出来是 `CompiledSectionMesh.EMPTY`；`UNCOMPILED` 只在没编过或 `reset()` 之后出现。
+- **脏标记和清网格的调用方**（解析 class 文件常量池得到的完整清单）。调 `LevelRenderer` 的标记方法的有 `ClientChunkCache`、`ClientLevel`（`setSectionDirtyWithNeighbors`、`setBlockDirty`、`destroyBlockProgress`）、`ClientPacketListener`（`onChunkReadyToRender`、`setSectionDirty(III)`）和 `LevelRenderer` 自己。能清掉网格的只有 `ViewArea.allChanged()` 和 `repositionCamera`（经 `setSectionNode` 到 `reset()`），而调 `repositionCamera` 的只有 `LevelRenderer`（`allChanged`，以及 `cullTerrain` 里摄像机所在 section 变了的时候）。`repositionCamera` 只动节点变了的 section。
+
+第 3a 步做回归时查出三个问题，为此另外核对的几条（2026-12-12）：
+
+- **可见列表就是画出来的东西。** `LevelRenderer.visibleSections` 是 `prepareChunkRenders` 遍历的列表，F3 里的 `countRenderedSections()` 数的是其中网格 `hasRenderableLayers()` 的。列表由 `applyFrustum(frustum)` 填：先 `clearVisibleSections()`，再 `sectionOcclusionGraph.addSectionsInFrustum(frustum, visibleSections, nearbyVisibleSections)`，后者遍历当前 `GraphState` 的八叉树（`GraphStorage.sectionTree`），把视锥里的叶子放进去。`setupRender` 只在 `consumeFrustumUpdate()` 为真（全量任务刚跑完）或者摄像机转动了的时候调它。所以全量任务在一帧中途跑完时，这一帧画的还是旧列表，新列表要到下一帧才生效，脏的 section 也到那时才排进编译队列。
+- **新世界还没有区块时算可见性，只剩一个 section。** 沙盒的世界一换上来，摄像机在登录时放下的位置和画面里的不一样，`cullTerrain` 就让图失效，全量更新在一个还没有区块的世界上跑，结果实测是可见列表从 65 个变成 1 个。之后 `onChunkReadyToRender` 被拦掉，没有任何东西把 section 带回来，整个沙盒期间屏幕上只有脚下那一段（自测 `picture-drawn-in-sandbox` 在没修的代码上就是这样失败的）。网格留住了不等于画出来了。现在换世界期间 Oleland 把 `SectionOcclusionGraph.update` 整个拦掉（`SectionOcclusionGraphMixin`），揭开时把 `needsFullUpdate` 清掉，并把 `prevCamX/Y/Z` 放回进入前的值：画面里的摄像机和算可见性时的摄像机是同一个。
+- **在沙盒里重新算可见性，快照之外的画面还在。** `RenderSection.doesChunkExistAt(node)` 问的是分发器当前的世界里有没有这个区块（`getChunk(x, z, FULL, false)`）以及这一列的光开没开，不看网格。沙盒的客户端从沙盒服务端收到的是视距内其余地方的空区块，所以对图来说那些段存在，遍历时穿过它们带过来的网格。实测在沙盒里转过 180°、再挪一格：快照之外的 514 个段在离开时全部还是进入时的网格，转身后的视野里有 19 个远处的段照常画着。进入前没画过的远处地段这时才第一次编译，编出来是空的（同一处实测，视野里 1 段）。我先前按字节码推断“挪一下远处就不画了”，实测不成立，以实测为准。
+- **方块改动到不了承接层。** M1 的 `ClientLevelMixin` 在远程作用域里直接取消 `setBlocksDirty`、`setSectionDirtyWithNeighbors`、`setSectionRangeDirty`，标记根本进不了渲染器，`changedInBackground` 里一条方块改动也记不上（加跟踪看，沙盒期间 `bg` 一直是 false）。之前那项“退出后钻石那一段重画了”的检查能过，是别的路径碰巧把那一段标脏了。光照走 `ClientChunkCache.onLightUpdate`，不经过 `ClientLevel`。现在这三个方法放行，由 `LevelHandover.sectionChanged` 决定画不画。
+- **一个方块改动标记的是周围 3×3×3 个方块所在的 section。** `Level.setBlock` 在区块收下方块之后一定调 `setBlocksDirty(pos, old, new)`；`ClientLevel.setBlocksDirty` 就是 `levelRenderer.setBlockDirty(pos, old, new)`（`ClientLevel.levelRenderer` 是它自己的字段，指向同一个渲染器）；后者在 `requiresRender(old, new)` 为真时调私有的 `setBlockDirty(pos, true)`，按 `pos` 周围三个坐标各加减一循环。退出后重画的段数里要给它留余量。
+- **取消一个编译任务会把 section 标脏。** `CompileTask.cancel()` 在 `isCancelled` 从假变成真的那一次调 `section.setDirty(true)`；`createCompileTask` 一上来就 `cancelTasks()`。
+- **真实世界的光照在沙盒期间不应用。** `LevelRenderer.renderLevel` 每帧只对渲染器当前的 `level` 做 `pollLightUpdates()` 和 `runLightUpdates()`。真实世界积压的光照要到换回去之后才一帧一帧地应用，标记落在画面放行之后：实测退出后多重画了 10 段。现在 `LevelHandover.adopt` 在换回真实世界时先把它们一次做完（`SandboxSession.lightApplied`），退出后重画的只有钻石和金块所在的 2 段。
+- **跳起来进入时，画面在半空。** `bodyMayStandStill` 在落地那一拍的末尾放行，而画面是那一拍开头记下的摄像机，也就是上一帧插值到一半的位置，离地还有 0.18 格。沙盒玩家被放在画面里的位置，揭开后自然落完。自测读“第一帧的摄像机”要读画面放行那一帧的（`FrameHold.revealedEye()`）：两拍之后再去读，读到的已经低了 0.07。定住期间 `stayWithThePicture()` 在每拍末尾把玩家放回画面的位置，放行即使被编译拖后，第一帧也还是画面里的位置。
+
 ### 8.2 摄像机与上屏
 
 | 对象 | 核对到的内容 |
@@ -302,10 +321,19 @@ M2 另外新增的、参考里没有的东西：
 - **停服务端时做了什么。** `MinecraftServer.halt(wait)` 置 `running = false`，`wait` 为真就 `join` 服务端线程。线程在 `runServer` 的收尾里调 `stopServer()`，依次是：关包处理器 → `getConnection().stop()` → `playerList.saveAll()`、`removeAll()` → 每个维度 `deactivateTicketsOnClosing()`，然后只要 `chunkSource.tick(() -> true)` 还有活就 `waitUntilNextTick()` 再试 → `saveAllChunks(false, true, true)` → 每个维度 `level.close()` → `resources.close()`（私有字段）→ `storageSource.close()`。`IntegratedServer.stopServer` 只多一个 `lanServerPinger.interrupt()`。耗时的是存盘和那段一拍一拍的等待。
 - **崩溃路径不经过 `destroy()`。** `Minecraft.run` 捕获异常后走 `emergencySaveAndCrash` → `fillReport` → `emergencySave` → `crash`（保存报告、`soundManager.emergencyShutdown()`、`System.exit`）。挂在 `destroy` 上的清理（`MinecraftMixin.oleland$closing` → `SandboxSession.shutdown()`）在游戏崩溃时不执行，沙盒的临时世界目录会留下来。
 
+做第 3a 步（退出不卡）时另外核对的几条：
+
+- **“停了”有两种。** `isStopped()` 读 `stopped` 字段，服务端线程在离开主循环之后、调 `stopServer()` 之前就把它置真；`isShutdown()` 是 `!serverThread.isAlive()`，线程整个结束才算。所以退出时只等 `isStopped()`（最多一拍），就可以把真实服务器的标签换回去，让服务端在后台继续收尾；目录要等 `isShutdown()` 才能删。
+- **`IntegratedServer.halt(wait)` 会先在服务端线程上跑一个任务。** 它依次是 `executeBlocking(移除不是房主的玩家)`、`MinecraftServer.halt(wait)`（置 `running = false`，`wait` 为真就 `join` 线程）、中断 `lanPinger`。线程离开主循环之后不再取任务，这时的 `executeBlocking` 会永远等下去。沙盒里没有别的玩家，Oleland 的 `SandboxServer.halt` 直接置 `running` 再 `join`。
+- **关一个维度会存盘。** `ServerChunkCache.close()` 是 `save(true)`，再关 `dataStorage`、`lightEngine`（1.21.11 里 `ThreadedLevelLightEngine.close()` 是空操作）和 `chunkMap`。`save(flush)` 是 `runDistanceManagerUpdates()` 加 `ChunkMap.saveAllChunks(flush)`。`saveAllChunks(Z)V` 是 protected：`flush` 为真时反复地存、卸载、`synchronize(true).join()`，直到没有没存的区块。Oleland 用 `ChunkMapMixin` 让它在沙盒服务端上什么都不做，`SandboxServer.stopServer()` 则不再走那段一拍一拍的排空循环。
+- **关资源管理器不需要访问私有字段。** `MinecraftServer.resources` 是私有的，类型 `ReloadableResources` 是包私有的 record，但它的 `close()` 只是 `resourceManager.close()`。所以 `((CloseableResourceManager) server.getResourceManager()).close()` 是等价的，`CloseableResourceManager` 是公开接口，`close()` 不抛受检异常。
+- **出生区块的准备。** `PrepareSpawnTask$Preparing.tick()` 先等出生位置的 future，第一次调用时 `chunkLoadCounter.track(level, () -> method_72300(pos))`，之后等 `chunkLoadFuture` 完成。`method_72300` 调 `addTicketAndLoadWithRadius(PLAYER_SPAWN, pos, 3)`，它依次是 `addTicketWithRadius`、`runDistanceManagerUpdates()`、`chunkMap.getChunkRangeFuture(holder, radius, fn)`；半径为 0 时只等出生的那一个区块。半径 3 是写死的常量，要改只能包住这个调用（`PrepareSpawnTaskMixin`）。`TicketType` 在 1.21.11 里不是泛型。
+- **准备出生区块有一个约 0.4 秒的固定成本，和半径关系不大。** 实测半径 3（加载 48 个区块）要 0.4 到 0.8 秒，半径 1（加载 8 个）要 0.46 秒；其余区块在放下玩家之后约 0.2 秒内到齐。所以缩小半径对进入的时间几乎没有影响（1100 毫秒对 1147 毫秒）。每次进入约 1 秒的定住里，大头是加载世界数据、启动服务端（约 0.3 秒）和登录（约 0.45 秒），这两样只有让沙盒服务端常驻才能省掉。
+
 ### 8.6 还没有核对的
 
-第 3 步开工时先核对：`ServerGamePacketListenerImpl.handleMovePlayer` 的“等待传送确认”和“移动过快”规则；传送之后 `ChunkMap` 发区块中心包的行为。
+传送之后 `ChunkMap` 发区块中心包的行为。`ServerGamePacketListenerImpl.handleMovePlayer` 已经核对过：里面没有“区块没加载就拒绝移动”的规则，只有“移动过快”的检查（阈值是 300 和 100）。
 
 ### 8.7 实测：快照之外的地形在沙盒里是定格的
 
-2026-12-12 的 sandbox 自测里量到的：快照（9×9）之外已编译的区块段有 503 到 510 个，进入沙盒、快照的区块到齐、直到离开，它们全部还是进入时的网格对象，没有一个被重画（`far-picture-kept`）。这片地方沙盒的生成器给出的是空的区块；内存连接上区块不分批（见 8.5 的 `PlayerChunkSender`），按推断它们在画面揭开之前就到了，带来的“重画”标记被 `LevelHandover` 在 `arriving` 期间放掉。所以远处屏幕上是进入那一刻的画；真实世界在那里的改动记在 `changedInBackground` 里，退出时才画。
+2026-12-12 的 sandbox 自测里量到的：快照（9×9）之外已编译的区块段有 503 到 510 个，进入沙盒、快照的区块到齐、直到离开，它们全部还是进入时的网格对象，没有一个被重画（`far-picture-kept`）。这片地方沙盒的生成器给出的是空的区块；内存连接上区块不分批（见 8.5 的 `PlayerChunkSender`），按推断它们在画面揭开之前就到了，带来的“重画”标记被 `LevelHandover` 在 `arriving` 期间放掉。所以远处屏幕上是进入那一刻的画；真实世界在那里的改动记在 `changedInBackground` 里，退出时才画（第 3a 步之前这条记录实际上是空的，见 8.1）。

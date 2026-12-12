@@ -42,14 +42,16 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.level.dimension.BuiltinDimensionTypes;
 import net.minecraft.world.level.dimension.DimensionType;
+import net.minecraft.world.level.lighting.LevelLightEngine;
 import net.minecraft.world.level.storage.LevelData;
+import net.minecraft.world.phys.Vec3;
 
 import java.lang.ref.WeakReference;
 import java.net.SocketAddress;
-import net.minecraft.world.level.lighting.LevelLightEngine;
 import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.Collections;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -109,7 +111,12 @@ public final class SandboxSession {
      * is kept on the screen, see {@link FrameHold}.
      */
     private volatile boolean shown;
-    private int settledTicks;
+    /** Set once how long entering took, see {@link #reportEntry()}. */
+    private volatile boolean entryReported;
+    /** When the sandbox was complete: its player placed, every chunk of the snapshot in, the light applied. */
+    private volatile long completeNanos;
+    /** When the complete sandbox was put on the screen's way. */
+    private volatile long revealedNanos;
     private volatile long openedNanos;
 
     private SandboxSession(WorldSnapshot snapshot) {
@@ -417,9 +424,29 @@ public final class SandboxSession {
         return (System.nanoTime() - fromNanos) / 1_000_000L;
     }
 
+    private static long millisBetween(long fromNanos, long toNanos) {
+        return (toNanos - fromNanos) / 1_000_000L;
+    }
+
     /** When this sandbox was asked for. */
     public long openedNanos() {
         return openedNanos;
+    }
+
+    /**
+     * How long after the sandbox was asked for its world was complete, in milliseconds, or {@code -1}
+     * while it is not yet; for the self-test.
+     */
+    public long completeAfterMillis() {
+        return completeNanos == 0 ? -1L : (completeNanos - openedNanos) / 1_000_000L;
+    }
+
+    /**
+     * How long after the sandbox was complete it was put on the screen's way, in milliseconds, or
+     * {@code -1} until then; for the self-test.
+     */
+    public long revealedAfterCompleteMillis() {
+        return revealedNanos == 0 || completeNanos == 0 ? -1L : (revealedNanos - completeNanos) / 1_000_000L;
     }
 
     /**
@@ -453,23 +480,24 @@ public final class SandboxSession {
         placed = true;
     }
 
-    /** Ticks the world on screen has to be complete, with nothing left to compile, before the picture is let go. */
-    private static final int SETTLED_TICKS = 3;
     /** How often light is applied in one go before it is left to the ticks, see lightApplied. */
     private static final int MOST_LIGHT_ROUNDS = 10_000;
 
     /**
      * Puts the sandbox on the screen once it can take the place of the picture that is kept: its server
-     * has placed the player, every chunk of the snapshot has arrived, and the view has been drawn in
-     * full for a few ticks. Call once per client tick until it answers {@code true}.
+     * has placed the player and every chunk of the snapshot has arrived. The picture is let go with the
+     * next frame that is drawn in full, see {@link FrameHold#awaitView()}. Call once per client tick
+     * until it answers {@code true}.
      */
     boolean reveal(Minecraft mc) {
         if (shown || !sandboxShown || !placed || mc.level == null || mc.player == null) {
             return false;
         }
-        settledTicks = worldReady(mc) ? settledTicks + 1 : 0;
-        if (settledTicks < SETTLED_TICKS) {
+        if (!worldReady(mc)) {
             return false;
+        }
+        if (completeNanos == 0) {
+            completeNanos = System.nanoTime();
         }
         ViewPose pose = view;
         if (pose != null) {
@@ -481,9 +509,10 @@ public final class SandboxSession {
         }
         shown = true;
         LevelHandover.sandboxShown(mc.levelRenderer);
-        FrameHold.end();
-        OlelandClient.LOGGER.info("Sandbox shown after {} ms, the picture was kept for the last {} ms of that",
-                millisSince(openedNanos), FrameHold.heldMillis());
+        FrameHold.awaitView();
+        revealedNanos = System.nanoTime();
+        OlelandClient.LOGGER.info("Sandbox: complete and on the screen's way after {} ms; the picture of the real world is kept until a frame of the sandbox is drawn in full",
+                millisSince(openedNanos));
         return true;
     }
 
@@ -506,18 +535,19 @@ public final class SandboxSession {
     }
 
     /**
-     * Applies what the chunks that arrived bring in the way of light, all of it and now. Vanilla applies
-     * a little of it per tick; once the sandbox is on the screen a section that is marked on account of it
-     * counts as changed there, and would be drawn again on the way back.
+     * Applies what arrived for a world in the way of light, all of it and now. Vanilla applies a little
+     * of it per frame. For the sandbox's chunks that is once, before it is on the screen: a section that
+     * is marked on account of it afterwards counts as changed in the sandbox, and would be drawn again on
+     * the way back. For the real world it is on the way back, before the picture is let go.
      *
      * @return whether nothing of it is left
      */
-    private static boolean lightApplied(ClientLevel level) {
+    static boolean lightApplied(ClientLevel level) {
         Deque<Runnable> updates = ((ClientLevelAccessor) level).oleland$lightUpdates();
         LevelLightEngine light = level.getChunkSource().getLightEngine();
         for (int rounds = 0; !updates.isEmpty() || light.hasLightWork(); rounds++) {
             if (rounds >= MOST_LIGHT_ROUNDS) {
-                OlelandClient.LOGGER.warn("The light of the sandbox's chunks is not all applied after {} rounds", rounds);
+                OlelandClient.LOGGER.warn("The light that arrived for a world is not all applied after {} rounds", rounds);
                 return true;
             }
             level.pollLightUpdates();
@@ -535,6 +565,11 @@ public final class SandboxSession {
         return snapshot;
     }
 
+    /** Whether the snapshot has the chunk with these coordinates, so that the sandbox has the real world's blocks there. */
+    public boolean snapshotCovers(int chunkX, int chunkZ) {
+        return snapshot.chunk(chunkX, chunkZ) != null;
+    }
+
     /** The level of the sandbox server, or {@code null} while it is starting. */
     public ServerLevel level() {
         return server == null ? null : server.sandboxLevel();
@@ -544,11 +579,87 @@ public final class SandboxSession {
         return returning;
     }
 
-    /** Drives the real connection while the sandbox is open. Call once per client tick. */
+    /**
+     * Drives the real connection while the sandbox is open, and sees to the servers of sandboxes that
+     * were left and stop in the background. Call once per client tick.
+     */
     public static void tick() {
         SandboxSession session = current;
-        if (session != null && !session.returning) {
-            session.remote.tick();
+        if (session != null) {
+            if (!session.returning) {
+                session.remote.tick();
+            }
+            session.reportEntry();
+            session.stayWithThePicture();
+        }
+        finishStopping();
+    }
+
+    /**
+     * The sandbox is on the screen's way and the picture is still kept. The ticks go on behind the
+     * picture, and the frame that lets it go has to be drawn from where the picture was taken: so the
+     * player is put back there at the end of every tick for as long as the picture is kept. A player who
+     * is in the air on the picture would come down in those ticks, and stand lower once it is let go.
+     */
+    private void stayWithThePicture() {
+        Minecraft mc = Minecraft.getInstance();
+        if (shown && view != null && FrameHold.holding() && mc.player != null) {
+            view.apply(mc, mc.player);
+            mc.player.setDeltaMovement(Vec3.ZERO);
+        }
+    }
+
+    /** Says once how long entering took, in the first tick in which the picture is no longer kept. */
+    private void reportEntry() {
+        if (shown && !entryReported && !FrameHold.holding()) {
+            entryReported = true;
+            OlelandClient.LOGGER.info("Sandbox opened in {} ms: {} chunks within {} chunks of the player, {} not received; "
+                    + "the picture was kept for the last {} ms", millisSince(openedNanos), snapshot.chunkCount(),
+                    snapshot.radiusChunks(), snapshot.missingChunkCount(), FrameHold.heldMillis());
+        }
+    }
+
+    /** A sandbox whose player left it while its server was still stopping. */
+    private static final class Stopping {
+        final SandboxServer server;
+        /** When leaving it was asked for. */
+        final long leftNanos;
+        /** Whether the player was told that this server takes long. */
+        boolean warned;
+        /** Whether it was said how long the picture was kept when leaving. */
+        boolean reported;
+
+        Stopping(SandboxServer server, long leftNanos) {
+            this.server = server;
+            this.leftNanos = leftNanos;
+        }
+    }
+
+    /** The servers of sandboxes that were left, in the order of leaving. Used on the client thread only. */
+    private static final Deque<Stopping> stopping = new ArrayDeque<>();
+    /** How long a server that was told to stop may take to have its thread ended before it is said. */
+    private static final long STOPPING_WARN_NANOS = 10_000_000_000L;
+
+    /** Says and removes what is left of the sandboxes whose servers have ended by now. */
+    private static void finishStopping() {
+        Iterator<Stopping> left = stopping.iterator();
+        while (left.hasNext()) {
+            Stopping stoppingServer = left.next();
+            long since = System.nanoTime() - stoppingServer.leftNanos;
+            if (!stoppingServer.reported && !FrameHold.holding()) {
+                stoppingServer.reported = true;
+                OlelandClient.LOGGER.info("Sandbox closed: the picture of the sandbox was kept for {} ms when leaving",
+                        FrameHold.heldMillis());
+            }
+            if (stoppingServer.server.isShutdown()) {
+                // The directory exists only as long as the server does.
+                attempt(() -> SandboxServer.deleteDirectory(stoppingServer.server.directory()), "remove the sandbox world");
+                OlelandClient.LOGGER.info("Sandbox: the server stopped {} ms after leaving was asked for", since / 1_000_000L);
+                left.remove();
+            } else if (!stoppingServer.warned && since > STOPPING_WARN_NANOS) {
+                stoppingServer.warned = true;
+                OlelandClient.LOGGER.warn("The sandbox's server has not stopped {} s after the player left it", since / 1_000_000_000L);
+            }
         }
     }
 
@@ -562,7 +673,7 @@ public final class SandboxSession {
     /**
      * Blocks the client thread until {@code done} holds or the game is being closed. Meanwhile packets
      * are handled and queued work is done, as in the loop vanilla uses while a world loads; the window
-     * keeps being drawn and the real connection is served. Game time stands still.
+     * keeps being drawn without the world, and the real connection is served. Game time stands still.
      *
      * <p>To be called on the client thread, and only from a place where a client tick must not start
      * over: the game's own tasks are run here, and a tick would otherwise be started again from inside.
@@ -570,12 +681,17 @@ public final class SandboxSession {
     static void waitFor(BooleanSupplier done) {
         Minecraft mc = Minecraft.getInstance();
         MinecraftAccessor accessor = (MinecraftAccessor) mc;
-        while (!done.getAsBoolean() && mc.isRunning()) {
-            tickRemote();
-            mc.packetProcessor().processQueuedPackets();
-            while (mc.pollTask()) {
+        FrameHold.withoutTheWorld(true);
+        try {
+            while (!done.getAsBoolean() && mc.isRunning()) {
+                tickRemote();
+                mc.packetProcessor().processQueuedPackets();
+                while (mc.pollTask()) {
+                }
+                accessor.oleland$runFrame(false);
             }
-            accessor.oleland$runFrame(false);
+        } finally {
+            FrameHold.withoutTheWorld(false);
         }
     }
 
@@ -675,6 +791,16 @@ public final class SandboxSession {
     /** The game is closing: stop the sandbox without showing anything. */
     public static void shutdown() {
         FrameHold.end();
+        for (Stopping left : stopping) {
+            // Nobody is left to see to them afterwards.
+            attempt(() -> {
+                left.server.halt(true);
+                if (left.server.isShutdown()) {
+                    SandboxServer.deleteDirectory(left.server.directory());
+                }
+            }, "remove a sandbox world while the game closes");
+        }
+        stopping.clear();
         SandboxSession session = current;
         if (session == null) {
             return;
@@ -709,7 +835,14 @@ public final class SandboxSession {
         }
     }
 
-    /** Leaves the sandbox and shows the real world again. */
+    /** How long the sandbox's server is given to leave its tick loop before the real world is put back regardless. */
+    private static final long TICK_OUT_NANOS = 500_000_000L;
+
+    /**
+     * Leaves the sandbox and shows the real world again. The sandbox's server stops in the background:
+     * it is waited for to stop ticking, not to finish stopping, and its world is removed once it has,
+     * see {@link #finishStopping()}.
+     */
     public void returnToRemote() {
         Minecraft mc = Minecraft.getInstance();
         if (!mc.isSameThread()) {
@@ -726,18 +859,28 @@ public final class SandboxSession {
         }
         // From here on the picture of the sandbox stays on the screen until the real world can take its place.
         FrameHold.begin();
+        long exitStarted = System.nanoTime();
+        long realWorldReady = exitStarted;
+        long tickedOut = exitStarted;
+        long tagsBack = exitStarted;
+        long addonsBack = exitStarted;
+        long worldBack = exitStarted;
         SandboxServer server = this.server;
         boolean clean = true;
         boolean realWorldComing = false;
         try {
             waitUntilRealWorldIsReady();
+            realWorldReady = System.nanoTime();
             if (server != null) {
-                server.halt(true);
-                if (!server.isShutdown()) {
-                    // Nothing has been changed on the client yet, so the sandbox can simply stay.
-                    throw new IllegalStateException("The sandbox server has not stopped; the sandbox is kept");
-                }
+                // Once its thread has left its tick loop, the sandbox's server touches no registry, and
+                // the real server's tags can go back while it goes on stopping in the background. Its
+                // world is removed once it has, whatever comes of the rest.
+                stopping.add(new Stopping(server, exitStarted));
+                server.stopTicking();
+                long deadline = System.nanoTime() + TICK_OUT_NANOS;
+                waitFor(() -> server.isStopped() || System.nanoTime() >= deadline);
             }
+            tickedOut = System.nanoTime();
 
             returning = true;
             try {
@@ -760,7 +903,9 @@ public final class SandboxSession {
                 // With no world on screen nothing looks at the registries while they change.
                 sandboxShown = false;
                 clean &= attempt(SessionMetadata::restore, "put the tags of the real server back");
+                tagsBack = System.nanoTime();
                 clean &= attempt(FabricNetworking::restore, "give the network addons of Fabric API back to the real server");
+                addonsBack = System.nanoTime();
                 // The real player has not moved since the sandbox was entered, and is not to start behind
                 // the picture that is kept: what speed they had then would carry them on.
                 LocalPlayer real = remote.player();
@@ -772,6 +917,7 @@ public final class SandboxSession {
                 } else {
                     remote.restoreForShutdown();
                 }
+                worldBack = System.nanoTime();
             } catch (RuntimeException | Error failure) {
                 lastFailure = failure;
                 throw new IllegalStateException("Could not leave the sandbox", failure);
@@ -780,9 +926,14 @@ public final class SandboxSession {
                 SessionMetadata.clear();
                 LevelHandover.done();
             }
-            // The real world is set up; its chunks are drawn again before the picture is let go.
+            // The real world is set up; the picture is let go with the next frame of it that is drawn in full.
             FrameHold.awaitView();
             realWorldComing = true;
+            OlelandClient.LOGGER.info("Sandbox left after {} ms in all: waiting for the real server {}, the sandbox's server leaving its loop {}, "
+                    + "the real server's tags {}, its network addons {}, its world {}",
+                    millisBetween(exitStarted, System.nanoTime()), millisBetween(exitStarted, realWorldReady),
+                    millisBetween(realWorldReady, tickedOut), millisBetween(tickedOut, tagsBack),
+                    millisBetween(tagsBack, addonsBack), millisBetween(addonsBack, worldBack));
         } finally {
             if (!realWorldComing) {
                 // The sandbox stays as it is: there is nothing to wait for.
@@ -802,9 +953,6 @@ public final class SandboxSession {
         if (!clean) {
             // The world is back, but the server's data may not be as the server knows it. Joining again puts it right.
             notifyLocal(Component.translatable("oleland.message.server_data_not_restored"));
-        }
-        if (server != null && server.isShutdown()) {
-            attempt(() -> SandboxServer.deleteDirectory(server.directory()), "remove the sandbox world");
         }
         followTransfer(mc, realListener);
     }

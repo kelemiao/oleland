@@ -138,12 +138,9 @@ public final class SandboxManager {
         if (state == State.OPENING) {
             SandboxSession session = SandboxSession.current();
             if (session != null && session.reveal(Minecraft.getInstance())) {
+                // On the screen's way: the picture of the real world stays until a frame of the sandbox
+                // is drawn in full, see FrameHold.
                 state = State.ACTIVE;
-                long millis = (System.nanoTime() - session.openedNanos()) / 1_000_000L;
-                int radius = session.snapshot().radiusChunks();
-                OlelandClient.LOGGER.info("Sandbox opened in {} ms: {} chunks within {} chunks of the player, {} not received; "
-                        + "the picture was kept for the last {} ms", millis, session.snapshot().chunkCount(), radius,
-                        session.snapshot().missingChunkCount(), FrameHold.heldMillis());
             } else if (session != null && System.nanoTime() - session.openedNanos() > OPEN_TIMEOUT_NANOS) {
                 SandboxSession.fail(new IllegalStateException("The sandbox was not on the screen after "
                         + OPEN_TIMEOUT_NANOS / 1_000_000_000L + " s"));

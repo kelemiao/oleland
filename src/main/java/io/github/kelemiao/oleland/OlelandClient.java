@@ -63,7 +63,7 @@ public final class OlelandClient implements ClientModInitializer {
             SandboxSession.fail(failure);
             SandboxManager.requestReturn();
         }
-        // Last, so that a picture is not let go in the very tick it was begun to be kept.
-        FrameHold.tick(Minecraft.getInstance());
+        // Input is kept away from the player for as long as a picture is kept.
+        FrameHold.tick();
     }
 }

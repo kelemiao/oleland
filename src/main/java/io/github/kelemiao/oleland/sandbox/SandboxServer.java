@@ -2,6 +2,7 @@ package io.github.kelemiao.oleland.sandbox;
 
 import io.github.kelemiao.oleland.OlelandClient;
 import io.github.kelemiao.oleland.mixin.session.ClientPacketListenerAccessor;
+import io.github.kelemiao.oleland.mixin.session.MinecraftServerAccessor;
 import io.github.kelemiao.oleland.mixin.session.OptionsAccessor;
 import io.github.kelemiao.oleland.snapshot.SnapshotChunkGenerator;
 import io.github.kelemiao.oleland.snapshot.WorldSnapshot;
@@ -22,8 +23,10 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.progress.LoggingLevelLoadListener;
 import net.minecraft.server.packs.repository.PackRepository;
 import net.minecraft.server.packs.repository.ServerPacksSource;
+import net.minecraft.server.packs.resources.CloseableResourceManager;
 import net.minecraft.server.permissions.LevelBasedPermissionSet;
 import net.minecraft.server.players.NameAndId;
+import net.minecraft.server.players.PlayerList;
 import net.minecraft.util.Util;
 import net.minecraft.world.Difficulty;
 import net.minecraft.world.level.GameType;
@@ -59,7 +62,8 @@ import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * A normal integrated server whose world is disposable: it is created from a snapshot, lives in a
- * temporary directory and is deleted when the player leaves it.
+ * temporary directory, is never saved to, and is deleted when its thread has ended after the player
+ * left it.
  *
  * <p>Derived from Simulatica's {@code WorkshopServer} (MIT, Copyright (c) 2026 Ryan100C); see
  * {@code THIRD_PARTY_NOTICES.md}. The difference is where the content comes from: here the snapshot is
@@ -69,6 +73,11 @@ public final class SandboxServer extends IntegratedServer {
     private static final String WORLD_NAME = "Oleland sandbox";
     private static final String DIRECTORY_PREFIX = "sandbox-";
     private static final long LOAD_TIMEOUT_NANOS = 120_000_000_000L;
+    /**
+     * How far around the player, in chunks, this server loads before placing them; vanilla loads three.
+     * Everything else is generated once the player is placed and their chunks are asked for.
+     */
+    public static final int SPAWN_CHUNK_RADIUS = 1;
 
     private final LevelData.RespawnData respawn;
     private final Path directory;
@@ -248,15 +257,69 @@ public final class SandboxServer extends IntegratedServer {
     }
 
     /**
-     * Vanilla queues a task on the server thread here and waits for it to run. Once that thread is gone,
-     * for example after the server crashed, the wait would never end.
+     * Vanilla queues a task on the server thread first, and waits for it to run. Once that thread has
+     * left its loop, for example while it is stopping in the background, the wait would never end. The
+     * task only removes players who are not the host, which the sandbox never has, so it is left out.
      */
     @Override
     public void halt(boolean wait) {
         if (isShutdown()) {
             return;
         }
-        super.halt(wait);
+        stopTicking();
+        if (wait) {
+            try {
+                getRunningThread().join();
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                OlelandClient.LOGGER.error("Interrupted while waiting for the sandbox's server to stop", interrupted);
+            }
+        }
+    }
+
+    /**
+     * Tells the server thread to stop ticking. It stops the server on its own after that, see
+     * {@link #stopServer()}; the one who asked does not wait for that, only for {@link #isStopped()},
+     * which says the thread has left its loop and will not touch the world again.
+     */
+    void stopTicking() {
+        if (!isShutdown()) {
+            // The interface is added to the server by its mixin when the game starts.
+            ((MinecraftServerAccessor) (MinecraftServer) this).oleland$running(false);
+        }
+    }
+
+    /**
+     * Vanilla saves every chunk of the world here, after running the chunk pipeline out tick by tick.
+     * Nothing of this world is kept: it is deleted as soon as this server has stopped. Both are left
+     * out, which was nearly all of the time leaving the sandbox took.
+     */
+    @Override
+    public void stopServer() {
+        packetProcessor().close();
+        if (isRecordingMetrics()) {
+            cancelRecordingMetrics();
+        }
+        OlelandClient.LOGGER.info("Stopping the sandbox's server");
+        getConnection().stop();
+        PlayerList players = getPlayerList();
+        if (players != null) {
+            players.removeAll();
+        }
+        for (ServerLevel level : getAllLevels()) {
+            try {
+                level.close();
+            } catch (IOException failure) {
+                OlelandClient.LOGGER.error("Could not close the sandbox's level {}", level.dimension(), failure);
+            }
+        }
+        // What vanilla closes last is the resource manager the server's data packs were loaded through.
+        ((CloseableResourceManager) getResourceManager()).close();
+        try {
+            storageSource.close();
+        } catch (IOException failure) {
+            OlelandClient.LOGGER.error("Could not unlock the sandbox world at {}", directory, failure);
+        }
     }
 
     /** Everyone in the sandbox may use every command; nothing in it can reach the real server. */

@@ -4,6 +4,7 @@ import io.github.kelemiao.oleland.mixin.session.ClientLevelAccessor;
 import io.github.kelemiao.oleland.mixin.session.LevelRendererAccessor;
 import io.github.kelemiao.oleland.mixin.session.MinecraftAccessor;
 import io.github.kelemiao.oleland.sandbox.FrameHold;
+import io.github.kelemiao.oleland.sandbox.LevelHandover;
 import io.github.kelemiao.oleland.sandbox.SandboxManager;
 import io.github.kelemiao.oleland.sandbox.SandboxServer;
 import io.github.kelemiao.oleland.sandbox.SandboxSession;
@@ -34,9 +35,12 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
+import java.util.TreeSet;
 
 /**
  * Scenario "sandbox": open and close the sandbox a number of times while connected to the test
@@ -90,12 +94,33 @@ final class SandboxTest implements Stage {
     private static final int HOVER_TICKS = 100;
     private static final float LOOK_TOLERANCE = 1.0e-3f;
     private static final double POSITION_TOLERANCE = 1.0e-4;
-    /** Ticks the test waits for the picture on the screen to show where the player turned, see Part.ENTERING. */
-    private static final int LOOK_WAIT_TICKS = 100;
+/** Ticks the test waits for the picture on the screen to show where the player turned, see Part.ENTERING. */
+private static final int LOOK_WAIT_TICKS = 100;
+/**
+ * Ticks for which the sections on the screen have to stay the same before the key is pressed. The
+ * renderer brings sections into view a frame or two after it has drawn the ones they are seen through.
+ */
+private static final int PICTURE_SETTLE_TICKS = 5;
     /** How far apart, squared, the camera of two pictures may be that are to look the same. */
     private static final double VIEW_TOLERANCE_SQUARED = 1.0e-6;
     /** Ticks the picture of the sandbox may stay after leaving it, until the real world is drawn in full. */
     private static final int EXIT_HOLD_WAIT_TICKS = 200;
+    /** How long leaving the sandbox may keep the picture, in milliseconds. */
+    private static final long EXIT_HOLD_LIMIT_MILLIS = 300L;
+    /**
+     * How long entering the sandbox may keep the picture once the game has done it before, in
+     * milliseconds. A guard against waiting that comes back, not the goal: the first time, the classes
+     * of a world and a server still have to be loaded, and every time a server is started and logged
+     * into, which is where nearly all of it goes.
+     */
+    private static final long ENTRY_HOLD_LIMIT_MILLIS = 1400L;
+    /**
+     * How long the picture may be kept after the sandbox is complete, in milliseconds: one frame has to
+     * be drawn in full first.
+     */
+    private static final long LET_GO_LIMIT_MILLIS = 100L;
+    /** How long after the sandbox is complete it may be put on the screen's way: in the same tick. */
+    private static final long SAME_TICK_MILLIS = 10L;
     private static final long OPEN_TIMEOUT_MILLIS = 120_000L;
     private static final long CHUNK_TIMEOUT_MILLIS = 60_000L;
     private static final long COMMAND_TIMEOUT_MILLIS = 30_000L;
@@ -170,6 +195,23 @@ final class SandboxTest implements Stage {
      */
     private Map<Long, SectionMesh> meshesBefore = Map.of();
     private boolean carryChecked;
+    /**
+     * The sections that were on the screen when the key was pressed, by section: those in the renderer's
+     * list of what to draw whose mesh has something to draw. A mesh that is kept is not on the screen
+     * unless the renderer also goes on listing its section, so this is looked at apart from the meshes.
+     */
+    private Set<Long> drawnBefore = Set.of();
+    /** Whether the block the real server placed was seen to be held for the way back, in the first iteration. */
+    private boolean changeChecked;
+    /**
+     * Asked for in the air: the sandbox opens some ticks later, and goes on from the picture of that later
+     * moment. Until then the meshes and the sections on the screen are noted afresh at every tick, so
+     * that they are the ones of the tick in which the sandbox opens.
+     */
+    private boolean followsTheScreen;
+    /** The sections on the screen at the end of the last tick in which they had stopped changing, and for how many ticks. */
+    private Set<Long> settledScreen = Set.of();
+    private int settledTicks;
     /** Where a block the real server places lands while the sandbox is on the screen, in the first iteration. */
     private BlockPos serverChange;
     /**
@@ -240,6 +282,10 @@ final class SandboxTest implements Stage {
             shownEye = mc.gameRenderer.getMainCamera().position();
             shownYaw = mc.gameRenderer.getMainCamera().yRot();
             shownPitch = mc.gameRenderer.getMainCamera().xRot();
+            if (followsTheScreen) {
+                meshesBefore = meshesOf(mc);
+                drawnBefore = drawnSections(mc);
+            }
         }
     }
 
@@ -257,6 +303,8 @@ final class SandboxTest implements Stage {
             case ENTERING -> {
                 JoinWorld.requireInWorld(mc, run);
                 if (partTicks == 1) {
+                    settledScreen = Set.of();
+                    settledTicks = 0;
                     // The player looks somewhere else every time. The angle is not wrapped: it goes on past
                     // ±180° after enough turns, and the sandbox has to cope with that.
                     lookYaw = yawFor(iteration);
@@ -291,6 +339,26 @@ final class SandboxTest implements Stage {
                     }
                     return this;
                 }
+                // What is on the screen has to have stopped changing as well. The renderer works out what
+                // can be seen a little at a time: a section it has just drawn can bring others into view,
+                // and they are put into the list of what is drawn a frame or two later, with nothing left
+                // in any queue meanwhile. A key pressed in between opens the sandbox on a picture that was
+                // about to change, and the sandbox then shows sections that were not on the screen when
+                // the key was pressed.
+                Set<Long> onScreen = drawnSections(mc);
+                if (onScreen.equals(settledScreen)) {
+                    settledTicks++;
+                } else {
+                    settledScreen = onScreen;
+                    settledTicks = 1;
+                }
+                if (settledTicks < PICTURE_SETTLE_TICKS) {
+                    if (partTicks > LOOK_WAIT_TICKS) {
+                        run.check("picture-settles#" + iteration, false, "after " + partTicks + " ticks the sections on the screen are"
+                                + " still changing: " + onScreen.size() + " now");
+                    }
+                    return this;
+                }
                 if (iteration == JUMP_ITERATION) {
                     if (jumpTicks < AIRBORNE_TICKS) {
                         if (jumpTicks == 0) {
@@ -309,7 +377,10 @@ final class SandboxTest implements Stage {
                 pressedAt = mc.player.position();
                 title = ((MinecraftAccessor) mc).oleland$title();
                 meshesBefore = meshesOf(mc);
+                drawnBefore = drawnSections(mc);
+                followsTheScreen = iteration == JUMP_ITERATION;
                 carryChecked = false;
+                changeChecked = false;
                 if (iteration == 1) {
                     // Something changes in the real world while the sandbox is on the screen. A block falls from
                     // the sky and lands a second or so later, next to the player, and it is the real server
@@ -353,8 +424,11 @@ final class SandboxTest implements Stage {
                     return this;
                 }
                 requireInSandbox(mc, run);
-                if (!SandboxSession.current().isShown()) {
-                    // Not on the screen yet: the picture of the real world is still the one to be seen.
+                followsTheScreen = false;
+                if (!SandboxSession.current().isShown() || FrameHold.holding()) {
+                    // Not on the screen yet, or on its way with the picture still kept: it is let go once
+                    // a frame of the sandbox has been drawn in full. Until then the picture of the real
+                    // world is the one to be seen.
                     pictureKept &= FrameHold.holding() || FrameHold.gaveUp();
                     if (!titleAskedWhileOpening) {
                         titleAskedWhileOpening = true;
@@ -365,9 +439,25 @@ final class SandboxTest implements Stage {
                 long millis = elapsedMillis(openStartedNanos);
                 openMillisTotal += millis;
                 heldTotal += FrameHold.heldMillis();
+                if (iteration > 1) {
+                    run.check("entry-hold-bounded#" + iteration, FrameHold.heldMillis() <= ENTRY_HOLD_LIMIT_MILLIS,
+                            "the picture was kept for " + FrameHold.heldMillis() + " ms; the sandbox was on the screen " + millis
+                                    + " ms after the key was pressed");
+                }
+                // Nothing is waited for once the sandbox is complete: it is put on the screen's way in the
+                // very tick in which it became so, and not a number of ticks later.
+                SandboxSession session = SandboxSession.current();
+                long completeAfter = session.completeAfterMillis();
+                long afterComplete = session.revealedAfterCompleteMillis();
+                run.check("revealed-when-complete" + tag(), afterComplete >= 0 && afterComplete <= SAME_TICK_MILLIS,
+                        "the sandbox was complete " + completeAfter + " ms after the key was pressed, and put on the screen's way "
+                                + afterComplete + " ms after that");
+                long letGo = FrameHold.heldMillis() - completeAfter;
+                run.check("let-go-promptly" + tag(), letGo <= LET_GO_LIMIT_MILLIS, "the sandbox was complete " + completeAfter
+                        + " ms after the key was pressed, and the picture was let go " + letGo + " ms after that");
                 run.state("SANDBOX", "iteration", Integer.toString(iteration), "millis", Long.toString(millis));
-                run.note("entry " + iteration + ": sandbox on the screen after " + millis + " ms; the picture was kept for the last "
-                        + FrameHold.heldMillis() + " ms, " + FrameHold.withheldFrames() + " frames drawn in that time were not shown");
+                run.note("entry " + iteration + ": sandbox on the screen " + millis + " ms after the key; the picture was kept for "
+                        + FrameHold.heldMillis() + " ms of that, " + FrameHold.withheldFrames() + " frames drawn in that time were not shown");
                 checkEntry(mc, run);
                 if (iteration == JUMP_ITERATION) {
                     // The body the real server has is kept by the remote session; it must be standing.
@@ -382,9 +472,12 @@ final class SandboxTest implements Stage {
             case WAIT_SANDBOX_CHUNKS -> {
                 requireInSandbox(mc, run);
                 if (partTicks == 1) {
-                    // The first frame that was shown of the sandbox, and the camera it was drawn with.
-                    Vec3 camera = mc.gameRenderer.getMainCamera().position();
-                    run.check("first-frame-view" + tag(), camera.distanceToSqr(shownEye) < VIEW_TOLERANCE_SQUARED,
+                    // The first frame that was shown of the sandbox, and the camera it was drawn with: the
+                    // camera of the frame that let the picture go. The camera as it is now would do as well
+                    // for a player who stands still, but one who was in the air on the picture comes down
+                    // once the picture is let go, and two ticks later is lower.
+                    Vec3 camera = FrameHold.revealedEye();
+                    run.check("first-frame-view" + tag(), camera != null && camera.distanceToSqr(shownEye) < VIEW_TOLERANCE_SQUARED,
                             "the camera was at " + shownEye + ", the first frame of the sandbox was drawn from " + camera);
                 }
                 if (iteration == JUMP_ITERATION) {
@@ -406,6 +499,17 @@ final class SandboxTest implements Stage {
                                 + " is not there after " + partTicks + " ticks; the real world has " + realLevel.getBlockState(serverChange));
                     }
                     return this;
+                }
+                if (iteration == 1 && !changeChecked) {
+                    // The real server's block has landed in the real world, which is not on the screen. Its
+                    // section shows the real world from before, so the renderer has to know to draw it again
+                    // on the way back, and to leave it alone until then.
+                    changeChecked = true;
+                    long section = sectionOf(serverChange);
+                    run.check("server-change-held-apart#1", LevelHandover.heldApart(section), "the real server placed "
+                            + realLevel.getBlockState(serverChange) + " at " + serverChange + " while the sandbox is on the screen; "
+                            + (LevelHandover.heldApart(section) ? "its section is held for the way back"
+                                    : "nothing holds its section for the way back: the picture would go on without the block after the return"));
                 }
                 compareWorld(mc, run);
                 if (iteration == 1) {
@@ -456,6 +560,8 @@ final class SandboxTest implements Stage {
                             "still kept=" + FrameHold.holding() + ", gave up=" + FrameHold.gaveUp() + ", after " + exitHoldMillis + " ms");
                     run.note("exit " + iteration + ": the picture of the sandbox was kept for " + exitHoldMillis + " ms, "
                             + FrameHold.withheldFrames() + " frames drawn in that time were not shown");
+                    run.check("leaving-is-quick" + tag(), exitHoldMillis <= EXIT_HOLD_LIMIT_MILLIS,
+                            "the picture of the sandbox was kept for " + exitHoldMillis + " ms when leaving");
                 }
                 // Back in the real world: only what changed may have been drawn again. In the first iteration
                 // that is the section where the real server placed its block, and the one where the sandbox
@@ -465,6 +571,7 @@ final class SandboxTest implements Stage {
                 run.check("few-sections-redrawn-after-return" + tag(), redrawnAfter <= allowed,
                         "nothing changed in most of the world, yet " + redrawnAfter + " of " + meshesBefore.size()
                                 + " sections were drawn all over again to show the real world: " + redrawnWhich(meshesBefore, mc));
+                checkDrawn(mc, run, "after-return");
                 if (iteration == 1) {
                     boolean placed = realLevel.getBlockState(serverChange).is(Blocks.DIAMOND_BLOCK);
                     run.check("server-change-in-background#1", placed, "the real world has " + realLevel.getBlockState(serverChange) + " at " + serverChange);
@@ -481,13 +588,16 @@ final class SandboxTest implements Stage {
                     checkInputOut(mc, run, "after-the-sandboxes");
                 }
                 closeMillisTotal += elapsedMillis(returnStartedNanos);
-                returnRequested = false;
-                // Deleting the directory happens before the sandbox counts as closed; the file system
-                // may need a moment on Windows.
+                // The sandbox's server stops in the background; its world is removed once it has. The file
+                // system may need a moment on Windows on top of that.
                 if (!Files.notExists(serverDirectory) && partTicks < DELETE_WAIT_TICKS) {
                     return this;
                 }
+                run.note("after exit " + iteration + ": the sandbox's server had stopped and its world was gone " + elapsedMillis(returnStartedNanos)
+                        + " ms after leaving was asked for");
                 inspectReturned(mc, run);
+                // Only now: until the stage is left, the return is what was asked for last.
+                returnRequested = false;
                 if (iteration < iterations) {
                     iteration++;
                     return advance(Part.ENTERING);
@@ -609,6 +719,50 @@ final class SandboxTest implements Stage {
                 + kept + " of them still are when leaving");
     }
 
+    /** The sections the renderer draws: those in its list of what to draw whose mesh has something to draw. */
+    private static Set<Long> drawnSections(Minecraft mc) {
+        Set<Long> drawn = new HashSet<>();
+        for (RenderSection section : mc.levelRenderer.getVisibleSections()) {
+            if (section.getSectionMesh().hasRenderableLayers()) {
+                drawn.add(section.getSectionNode());
+            }
+        }
+        return drawn;
+    }
+
+    /**
+     * The sections on the screen are the ones that were when the key was pressed. The sandbox begins as
+     * the real world, seen from the same camera, and the real world is back after the return with the same
+     * camera, so working out what can be seen has to come to the same sections either time, far beyond
+     * the snapshot's chunks included.
+     */
+    private void checkDrawn(Minecraft mc, SelfTestRun run, String when) {
+        Set<Long> now = drawnSections(mc);
+        Set<Long> gone = new TreeSet<>(drawnBefore);
+        gone.removeAll(now);
+        Set<Long> added = new TreeSet<>(now);
+        added.removeAll(drawnBefore);
+        run.check("picture-drawn-" + when + tag(), gone.isEmpty() && added.isEmpty(),
+                drawnBefore.size() + " sections were on the screen when the key was pressed; " + now.size() + " are " + when
+                        + "; no longer: " + sections(gone) + "; new: " + sections(added));
+    }
+
+    /** Sections by coordinates, the first dozen of them, as text. */
+    private static String sections(Set<Long> sections) {
+        StringBuilder text = new StringBuilder("[");
+        for (long node : sections) {
+            if (text.length() > 200) {
+                text.append("...");
+                break;
+            }
+            if (text.length() > 1) {
+                text.append(", ");
+            }
+            text.append(SectionPos.x(node)).append(' ').append(SectionPos.y(node)).append(' ').append(SectionPos.z(node));
+        }
+        return text.append(']').toString();
+    }
+
     /** What counts as a few sections drawn again: a handful, or a twentieth, whichever is more. */
     private int fewRedrawn() {
         return Math.max(FEW_REDRAWN, meshesBefore.size() / TWENTIETH);
@@ -689,6 +843,7 @@ final class SandboxTest implements Stage {
         run.check("few-sections-redrawn" + tag(), redrawn <= fewRedrawn(),
                 "the sandbox began as what was drawn before, yet " + redrawn + " of " + meshesBefore.size()
                         + " sections were drawn all over again: " + redrawnWhich(meshesBefore, mc));
+        checkDrawn(mc, run, "in-sandbox");
         float turned = Mth.wrapDegrees(mc.player.getViewYRot(1.0F) - shownYaw);
         float tilted = mc.player.getViewXRot(1.0F) - shownPitch;
         boolean looking = Math.abs(turned) < LOOK_TOLERANCE && Math.abs(tilted) < LOOK_TOLERANCE;
