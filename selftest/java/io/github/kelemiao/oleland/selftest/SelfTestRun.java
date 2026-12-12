@@ -77,6 +77,10 @@ final class SelfTestRun {
                 SandboxTest scenario = new SandboxTest(properties.ackFile(), properties.iterations());
                 yield new JoinWorld(properties, scenario::markers, scenario);
             }
+            case "soak" -> {
+                SoakTest scenario = new SoakTest(properties, properties.soakSeconds() * 1000L);
+                yield new JoinWorld(properties, scenario::markers, scenario);
+            }
             default -> throw new IllegalArgumentException("unknown scenario: " + properties.scenario());
         };
 

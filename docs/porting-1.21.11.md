@@ -53,11 +53,11 @@ Simulatica 的 `mixin/workshop/` 共 57 个文件。“Oleland 的处理”一�
 | `WorkshopPacketMixin` | `PacketProcessor$ListenerAndPacket.handle` 里对 `Packet.handle` 的调用 | ✔ | 原样移植，这是数据包闸门的核心（`PacketMixin`） | M1 |
 | `WorkshopPacketDecoderMixin` | `PacketDecoder.decode` | ✔ `decode(ChannelHandlerContext, ByteBuf, List)` | 原样 | M2 |
 | `WorkshopPacketEncoderMixin` | `PacketEncoder.encode` | ✔ `encode(ChannelHandlerContext, Packet, ByteBuf)` | 原样 | M2 |
-| `WorkshopConnectionMetadataMixin` | `Connection.channelRead0`、`channelInactive`、`handleDisconnection` | ✔ | M1 只移植了 `handleDisconnection` 上的包装（`ConnectionStateMixin`），用来发现沙盒连接自己断开。另两个是给注册表标签副本划定范围的，留给 M2 | M1 / M2 |
+| `WorkshopConnectionMetadataMixin` | `Connection.channelRead0`、`channelInactive`、`handleDisconnection` | ✔ | 原样（`ConnectionStateMixin`），三个方法都给注册表标签划定范围；`handleDisconnection` 里另外发现沙盒连接自己断开 | M1 / M2 |
 | `WorkshopConnectionMixin` | `Connection.setupInboundProtocol` | ✔ `setupInboundProtocol(ProtocolInfo, PacketListener)` | 原样（`ConnectionMixin`） | M1 |
 | `WorkshopTaskMixin` | `BlockableEventLoop.execute`、`schedule` | ✔ `execute(Runnable)`、`schedule(R)` | 原样。注意 `schedule` 带泛型。没有转服，所以去掉了按“代数”判断任务归属的分支 | M1 |
 | `WorkshopServerDisconnectMixin` | `ServerCommonPacketListenerImpl.onDisconnect` 里对 `MinecraftServer.halt` 的调用 | ✔ | 原样。防止本地服务端退出时连累真实会话 | M1 |
-| `WorkshopCommonListenerMixin` | `ClientCommonPacketListenerImpl.onDisconnect`、`handleTransfer`，以及字段 `connection`、`serverCookies`、`seenPlayers`、`seenInsecureChatWarning`、`createDisconnectScreen` | ✔ 字段和方法都在。`createDisconnectScreen(DisconnectionDetails)` 在 1.21.11 是非抽象方法 | `@Shadow` 去掉 `abstract`。M1 的 `ClientCommonListenerMixin` 处理断开；转服先拒绝并提示（`transfer_refused`），带状态的转服从 M2 做 | M1 / M2 |
+| `WorkshopCommonListenerMixin` | `ClientCommonPacketListenerImpl.onDisconnect`、`handleTransfer`，以及字段 `connection`、`serverCookies`、`seenPlayers`、`seenInsecureChatWarning`、`createDisconnectScreen` | ✔ 字段和方法都在。`createDisconnectScreen(DisconnectionDetails)` 在 1.21.11 是非抽象方法 | `@Shadow` 去掉 `abstract`。M1 的 `ClientCommonListenerMixin` 处理断开；转服在沙盒期间只记下，离开沙盒后执行，见第 7 节 | M1 / M2 |
 | `WorkshopConfigurationDisconnectMixin` | `ClientConfigurationPacketListenerImpl.onDisconnect` | ✔ | 原样（`ClientConfigurationListenerMixin`） | M1 |
 | `WorkshopLoginListenerMixin` | `ClientHandshakePacketListenerImpl.onDisconnect`，字段 `connection` | ✔ | 原样（`ClientLoginListenerMixin`），另外处理沙盒连接登录失败 | M1 |
 | `WorkshopPlayListenerMixin` | `ClientPacketListener.handlePlayerChat` 里的两个 `ChatListener` 调用；`handleConfigurationStart` 里的 `flushQueue()`；`handleSystemChat`、`handleDisguisedChat`、`handleDeleteChat`；`handleRespawn` | ✔ 全部存在 | 原样 | M2 |
@@ -73,6 +73,8 @@ Simulatica 的 `mixin/workshop/` 共 57 个文件。“Oleland 的处理”一�
 | `WorkshopLevelExtractorMixin` | `LevelExtractor` 的 `setSectionDirty(IIIZ)`、`setSectionRangeDirty`、`setBlocksDirty`、`setSectionDirtyWithNeighbors`、`setBlockDirty(BlockPos, boolean)` | ✖ 没有 `LevelExtractor` | 改挂 `LevelRenderer`（`LevelRendererMixin`）。同名方法都在，其中 `setSectionDirty(IIIZ)` 和 `setBlockDirty(BlockPos, boolean)` 是私有的，按名字一并命中 | M1 |
 
 ### 3.2 注册表标签（`SessionMetadata`）
+
+这一节和 3.3、3.4 两节各项在 M2 的实际结果见第 7 节，与下表不一致时以那里为准。
 
 | Simulatica mixin | 26.2 的目标 | 1.21.11 | Oleland 的处理 | 里程碑 |
 |---|---|---|---|---|
@@ -174,12 +176,53 @@ Simulatica 的 `mixin/workshop/` 共 57 个文件。“Oleland 的处理”一�
 | `EntityType.loadEntityRecursive` 接收 `EntitySpawnRequest` 的重载 | ✖ | 直接传 `EntitySpawnReason` |
 | `ClientPacketListener.sendUnsignedCommand` | ✖ | `sendCommand(String)` |
 | `Registry$1` 的外部引用字段 `this$0` | ✖ | 字段名是 `field_40939` |
+| 注册表绑标签的顺序 | ✂ | 26.2 是先 `bindTags` 再 `freeze`。1.21.11 相反：`freeze()` 时不能已有标签（报 "Tags already present before freezing"），`prepareTagReload` 要求已冻结。所以副本是“注册 → `freeze()` → `prepareTagReload(LoadResult).apply()`” |
+| `MappedRegistry.bindTags(Map)` | ✖ | 用 `prepareTagReload(new TagLoader.LoadResult<>(key, tags)).apply()`，结果一样 |
+| 聊天记录的恢复点 | ✂ | 不在配置监听器里。`ClientConfigurationPacketListenerImpl.handleConfigurationFinished` 把 `chatState` 装进 `CommonListenerCookie`，由 `ClientPacketListener` 的构造器调用 `ChatComponent.restoreState`。Oleland 挂在构造器上（`ClientChatMixin`）。这是 `selftest/audit-mixins.py` 查出来的 |
+| `ChatComponent.storeState()` | ✂ | 只复制、不清空，所以沙盒期间不必拦它；要拦的是 `restoreState` 和 `handleResetChat` |
+| `ClientboundTransferPacket` 的处理 | ✂ | 1.21.11 的 `handleTransfer` 自己断开当前连接（`disconnect`、`setReadOnly`、`handleDisconnection`）再 `ConnectScreen.startConnecting`，单人时抛异常。Oleland 不在后台跟随转服，只把包记下，回到真实世界后把这个包原样交给真实监听器的 `handleTransfer`；测试服需要 `accepts-transfers=true` |
+| `Connection.send` | ✂ | 三个重载最终都走 `send(Packet, ChannelFutureListener, boolean)`，出站守卫挂在这一个上 |
+| 触碰 HUD 的数据包处理 | ✂ | 1.21.11 上是：`handleSystemChat`、`handlePlayerChat`、`handleDisguisedChat`（经 `ChatListener`）；`handleDeleteChat`、标题与行动栏五个、`handleTabListCustomisation`、`handleBossUpdate`、`handleGameEvent`、`startWaitingForNewLevel`（直接调 `Minecraft.gui` 或 `ChatComponent`）。`Gui` 没有公开的标题访问器，字段是 `title`、`subtitle`、`overlayMessageString` |
+| 数据包的元数据 | ✂ | 1.21.11 的数据包版本是 `[94, 1]`。自称比 81 新的数据包不能再写 `pack_format`，要写 `min_format` 和 `max_format`；测试服的数据包写 94 和 94 |
+| `/setblock` 在未加载的位置 | ✂ | 1.21.11 回答 "That position is not loaded"。靠命令验证世界里的东西必须等玩家在线、附近区块已加载，和放标记方块是同一个时机 |
+| 服务端 `/reload` 对在线玩家的影响 | ✂ | 1.21.11 的 `PlayerList.reloadResources` 广播一份新的标签（`ClientboundUpdateTagsPacket`），再给每人发配方和配方书；玩家不重新登录，世界也不重发。所以 `/reload` 之后真实世界、玩家、游戏模式都还是原来的对象，要跟上的只有标签：这个包在远程作用域里处理，`prepareTagReload` 被重定向到副本，退出沙盒时再从副本恢复 |
+| 窗口失去焦点 | ✂ | `GameRenderer.render` 在窗口失焦半秒后调用 `pauseGame(false)`（`pauseOnLostFocus`，默认开），沙盒里也一样，游戏会被置为暂停。这是原版单人式的行为，Oleland 不拦；自测入口把这个选项关掉，免得结果取决于测试窗口有没有在前台 |
 
 ## 6. 尚未核对的事项
 
 以下各项属于后面的里程碑，到时再核对并补进这份记录。
 
 - 快照里目前只有方块、群系和客户端已知的方块实体。计划刻、其余世界状态和实体在 M3 另行处理；高度图和光照交给原版管线，不经过快照（M1 的做法）。
-- `SessionMetadata` 里注册表标签副本在 1.21.11 上的具体数据流（M2）。
+- 服务器资源包的七个 mixin（3.3 节）没有移植，见第 7 节；真有服务器在玩家进沙盒期间推资源包时再验证这种“回到真实世界再处理”的做法。
+- 本体的死亡与重生（`handleRespawn`）只做了结构上的处理和一句提醒，没有自测覆盖：沙盒里不能用原版的死亡界面，自动测试里也没有让它出现的好办法。
 - 单人路线里原 `IntegratedServer` 与客户端的暂停、局域网广播之间的耦合（M4）。
 - 26.2 与 26.3 两个节点的差异（目前只有 1.21.11 节点是激活的）。
+
+## 7. M2 的处理结果
+
+M2 把 3.1 到 3.4 节里标着 M2 的各项做了一遍。下表是实际的结果，与前面各表“Oleland 的处理”一栏不一致时以这里为准。
+
+| Simulatica mixin | Oleland | 做了什么 |
+|---|---|---|
+| `WorkshopPacketDecoderMixin`、`WorkshopPacketEncoderMixin` | `PacketDecoderMixin`、`PacketEncoderMixin` | 原样。读写真实服务器的数据包时，当前线程算作在为那条连接干活 |
+| `WorkshopConnectionMetadataMixin` | `ConnectionStateMixin` | 原样，三个方法都包了作用域；`handleDisconnection` 里另外发现沙盒连接自己断开（M1 已有） |
+| `WorkshopMappedRegistryMixin` | `MappedRegistryMixin` | 只留标签相关的 `get(TagKey)`、`getTags`、`prepareTagReload`，以及 `prepareTagReload` 返回时的镜像；组件相关的去掉 |
+| `WorkshopHolderMixin` | `HolderReferenceMixin` | 只留 `boundTags`、`canSerializeIn` |
+| `WorkshopNamedHolderSetMixin` | `NamedHolderSetMixin` | 参考实现的做法，另加一条：注册表每绑一次标签都会产生新的标签对象，旧对象的内容不再跟着变（真实服务器的在沙盒打开时被替换，沙盒的在退出后被替换）。还拿着旧对象的地方，比如进入沙盒前取到的 `#minecraft:dirt`，由 `contents()` 按注册表现在的内容回答。这是自测查出来的：没有这一条时，进入前取到的标签在沙盒里仍然带着服务器的钻石块 |
+| `WorkshopRegistryLayerMixin` | `ClientRegistryLayerMixin` | 原样 |
+| `WorkshopRegistryHolderIdMapMixin` | `RegistryIdMapMixin` | 原样，外部引用字段按 1.21.11 的名字 `field_40939` |
+| `WorkshopRegistryDataCollectorMixin` | 无 | 它只刷新组件查找，1.21.11 没有组件 |
+| `WorkshopPlayListenerMixin` | `ClientChatMixin` | 原样，另加标题、行动栏、Tab 列表、Boss 血条、`handleGameEvent` 里的消息、`startWaitingForNewLevel` 里保留聊天屏幕的调用，以及 `ClientPacketListener` 构造器里的 `restoreState` |
+| `WorkshopCommonListenerMixin` 的转服 | `ClientCommonListenerMixin`、`RemoteSession.deferTransfer` | **不照搬。** 参考实现在后台连接新服务器；Oleland 在沙盒期间只把转服包记下，玩家离开沙盒后把包交给原版的 `handleTransfer`。代价是转服要等到玩家离开沙盒才发生；好处是不用在沙盒期间处理一次完整的登录、配置和资源包提示。自测的 `soak` 场景从沙盒里面把转服包交给真实监听器来试这条路 |
+| `WorkshopFabricNetworkingMixin` | `FabricNetworkingMixin`、`FabricNetworking` | 基本原样，每条连接的 addon 存在 `FabricNetworking` 里。没有做 `getLoginConnection` 的重定向，因为没有后台登录 |
+| `WorkshopFabricAddonAccessor`、`WorkshopFabricContextMixin`、`WorkshopFabricScheduleMixin` | 同名的 `Fabric*Mixin` | 原样。连接用 Oleland 自己的 `SandboxSession.ConnectionOwner` 取，不用 Fabric 的访问器 |
+| `WorkshopLoadingMixin` | 无 | 暂不移植。真实会话重新登录后，加载是否完成由 `ClientPacketListener.hasClientLoaded()` 判断，它在 `handleLogin` 里就置位 |
+| `WorkshopResourceRecoveryMixin` 与 3.3 节的七个资源包 mixin | 无 | 暂不移植。资源包的确认界面在远程作用域里被记下，回到真实世界后才显示；界面里持有真实监听器，回答仍然发往真实服务器。沙盒的世界用服务端的包仓库，不碰客户端的 `DownloadedPackSource` |
+
+M2 另外新增的、参考里没有的东西：
+
+- **出站守卫**（`ConnectionMixin`、`SandboxSession.leaksToRealServer`）。沙盒显示期间，在真实会话的作用域之外发往真实连接的包，如果不是协议自身的应答，就丢掉并计数。保活、ping、tick 结束这三种应答放行，也不计数：测试服每 15 秒发一次保活，算进去的话停留期间这个数不可能是 0。计数给自测用，要求是 0。
+- **转服推迟**，见上表。
+- **`selftest/audit-mixins.py`**。把每个 mixin 的注入点对到字节码上，不启动游戏。
+
+以上各项由自测的 `soak` 场景把关，做法见 `selftest/README.md`：停留期间服务器的聊天、标题、方块改动和 `/reload` 都不惊动沙盒；转服和被踢各在单独一次沙盒里试。

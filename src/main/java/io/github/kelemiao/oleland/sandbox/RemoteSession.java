@@ -9,6 +9,8 @@ import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.network.Connection;
 import net.minecraft.network.DisconnectionDetails;
 import net.minecraft.network.PacketListener;
+import net.minecraft.network.chat.Component;
+import net.minecraft.network.protocol.common.ClientboundTransferPacket;
 import net.minecraft.network.protocol.game.ServerboundClientTickEndPacket;
 import net.minecraft.world.entity.Entity;
 
@@ -37,6 +39,8 @@ public final class RemoteSession {
     private volatile DisconnectionDetails disconnected;
     private volatile Screen disconnectScreen;
     private Screen pendingScreen;
+    /** The transfer the real server asked for while it was in the background, see deferTransfer. */
+    private volatile ClientboundTransferPacket transfer;
     private long nextTick;
 
     private ClientLevel level;
@@ -142,7 +146,7 @@ public final class RemoteSession {
             mc.execute(() -> run(action));
             return;
         }
-        if (SandboxSession.inRemoteScope()) {
+        if (SandboxSession.inWorldScope()) {
             action.run();
             return;
         }
@@ -217,5 +221,29 @@ public final class RemoteSession {
         disconnected = details;
         disconnectScreen = screen;
         SandboxSession.notifyRemoteDisconnected(details);
+    }
+
+    /**
+     * The real server wants the player on another server. Vanilla follows at once, which here would
+     * replace the connection the real world belongs to. It is followed when the player leaves the sandbox.
+     */
+    public void deferTransfer(ClientboundTransferPacket packet) {
+        Minecraft mc = Minecraft.getInstance();
+        if (!mc.isSameThread()) {
+            mc.execute(() -> deferTransfer(packet));
+            return;
+        }
+        if (SandboxSession.remote() != this || transfer != null) {
+            return;
+        }
+        transfer = packet;
+        SandboxSession.notifyLocal(Component.translatable("oleland.message.transfer_deferred"));
+    }
+
+    /** Hands over the transfer that was asked for, if any. */
+    public ClientboundTransferPacket takeTransfer() {
+        ClientboundTransferPacket packet = transfer;
+        transfer = null;
+        return packet;
     }
 }

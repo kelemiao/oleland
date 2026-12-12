@@ -12,5 +12,7 @@
   "oleland.message.remote_disconnected": "你在沙盒期间服务器断开了连接：%s",
   "oleland.message.remote_screen": "服务器想要显示：%s",
   "oleland.message.remote_reconfiguring": "服务器正在重载，真实世界正在重新加载",
-  "oleland.message.transfer_refused": "服务器要求转到另一台服务器，请先离开沙盒"
+  "oleland.message.remote_respawned": "你的本体在服务器上重生或切换了维度",
+  "oleland.message.transfer_deferred": "服务器要求转到另一台服务器，离开沙盒时自动转移",
+  "oleland.message.server_data_not_restored": "已回到真实世界，但服务器发来的数据没能全部恢复，重新进入服务器即可恢复正常"
 }

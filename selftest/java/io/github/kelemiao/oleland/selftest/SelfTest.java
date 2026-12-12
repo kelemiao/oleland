@@ -46,6 +46,10 @@ public final class SelfTest implements ClientModInitializer {
                 mc.stop();
                 return;
             }
+            // The window of the test client comes up on whoever's desktop, and it must not matter whether
+            // it is the one in front: vanilla opens the pause menu, and stops what can be stopped, as
+            // soon as its window has not got the focus for half a second.
+            mc.options.pauseOnLostFocus = false;
         }
 
         run.tick(mc);

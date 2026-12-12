@@ -12,5 +12,7 @@
   "oleland.message.remote_disconnected": "The server disconnected while you were in the sandbox: %s",
   "oleland.message.remote_screen": "The server wants to show: %s",
   "oleland.message.remote_reconfiguring": "The server is reloading. The real world is being loaded again.",
-  "oleland.message.transfer_refused": "The server asked to move you to another server. Leave the sandbox to follow."
+  "oleland.message.remote_respawned": "Your character respawned or changed dimension on the server.",
+  "oleland.message.transfer_deferred": "The server asked to move you to another server. That happens as soon as you leave the sandbox.",
+  "oleland.message.server_data_not_restored": "The real world is back, but not all of what the server sent could be put back. Rejoining fixes it."
 }

@@ -13,6 +13,8 @@ Oleland 用全自动自测代替手工试玩。每次运行一个“场景”，
 | `java/.../selftest/JoinWorld.java` | 每个场景共用的开头：连接测试服，等启动器放好标记方块 |
 | `java/.../selftest/SmokeTest.java` | 场景 `smoke` |
 | `java/.../selftest/SandboxTest.java` | 场景 `sandbox` |
+| `java/.../selftest/SoakTest.java` | 场景 `soak` |
+| `audit-mixins.py` | 不启动游戏，把每个 mixin 的注入点逐个对到游戏字节码上 |
 | `../build.gradle.kts` 里的自测接线 | 只在带 `-Poleland.selftest=<场景>` 时，把 `selftest/java` 编进开发用的模组并注入入口 |
 
 发布的 jar 里没有任何自测代码：不带上述属性时，这些源文件不参与编译。
@@ -27,9 +29,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File selftest\run-selftest.ps1
 
 | 参数 | 含义 |
 |---|---|
-| `-Scenario <名称>` | 要跑的场景：`smoke`（默认）或 `sandbox` |
+| `-Scenario <名称>` | 要跑的场景：`smoke`（默认）、`sandbox` 或 `soak` |
 | `-StaySeconds <秒>` | `smoke`：客户端进入世界后停留多久，默认 10 秒 |
 | `-Iterations <次数>` | `sandbox`：打开并关闭沙盒多少轮，默认 20 |
+| `-SoakSeconds <秒>` | `soak`：沙盒开多久，期间测试服照常运转，默认 600 |
 | `-TimeoutSeconds <秒>` | 启动客户端后最多等多久，默认 900 秒 |
 | `-StartupTimeoutSeconds <秒>` | Gradle 最多用多久把游戏进程启动起来，默认 300 秒。超过就判定启动失败，并显示 Gradle 到那一刻的输出 |
 | `-ServerOnly` | 只启动测试服并检查它能响应控制台命令，不启动客户端 |
@@ -40,6 +43,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File selftest\run-selftest.ps1
 ```bash
 ./gradlew :1.21.11:classes -Poleland.selftest=smoke
 ```
+
+启动游戏之前先核对 mixin。挂载点写错不是编译错误，要等游戏应用 mixin 时才崩溃；这个脚本半分钟内就能查出来：
+
+```bash
+python -I selftest/audit-mixins.py <游戏 jar> <解包后的 Fabric API 类目录> src/main/java/io/github/kelemiao/oleland/mixin/session <缓存目录>
+```
+
+游戏 jar 用 Loom 缓存里带 Mojang 名字的那一个（`~/.gradle/caches/fabric-loom/minecraftMaven/…/minecraft-merged-1.21.11-*.jar`）。`javap` 取自 `JAVA_HOME`，没有就取自 `PATH`。
 
 ## 测试服
 
@@ -80,6 +91,37 @@ powershell -NoProfile -ExecutionPolicy Bypass -File selftest\run-selftest.ps1
 
 测试服的世界在多次运行之间复用，所以 `smoke` 专门防“假通过”：标记点只放在当时不是金块的位置，否则上一轮留下的金块会让检查在服务器什么都没做的情况下通过。启动器在放金块之前先把整条候选位置清成空气，并等服务器确认已经改变了方块才继续。清理必须在玩家在线时做，因为玩家离开后服务器会卸载区块。
 
+## `soak` 场景
+
+这个场景是里程碑 M2 的验收：沙盒开着不动，测试服照常运转，看连接保不保得住、沙盒的画面是不是只有沙盒自己的东西、退出后客户端和服务器是否一致。服务器能对玩家做的两件事——要求转服、把人踢出去——也各试一次，都是在沙盒开着的时候发生。
+
+启动器在启动测试服之前往测试世界里放一个数据包，跑完删除：它加上 `oleland:soak_test` 标签（钻石块、绿宝石块），并把钻石块加进 `#minecraft:dirt`。测试服因此有了自己的标签，能和沙盒的标签（原版的）区分开。启动器确认数据包已启用；玩家上线后再在旁边放一块钻石块，用 `execute if block … #标签` 确认两个标签都生效，然后把它拆掉。
+
+时间表按停留时长的百分比排：
+
+| 时刻 | 测试服做什么 |
+|---|---|
+| 5%、20%、45%、70%、90% | `tellraw` 一句带固定标记的系统聊天 |
+| 10%、35%、55%、80% | 在玩家西侧和北侧放一个方块：先把那个位置清成空气，再 `setblock`，两步都等服务器确认 |
+| 25% | `title`：标题、副标题、行动栏 |
+| 60% | 改掉数据包里的 `oleland:soak_test`（去掉钻石块），然后 `/reload` |
+
+清空那一步是因为测试世界在多次运行之间复用：上一轮放下的方块还在的话，同样的 `setblock` 什么都不改，服务器回答的是 `Could not set the block`。
+
+每做一件事，启动器就往 `events.txt` 追加一行，客户端据此知道该去看什么。客户端这边分七步：
+
+1. **进入前**。两个标签都在（数据包生效了），Fabric API 的网络 addon 属于真实连接。
+2. **沙盒里**（快照的区块到齐后）。在沙盒里看不到服务器的标签，`#minecraft:dirt` 里没有钻石块；换成通过真实会话的作用域去看，两样都在：为真实服务器干活时用的是它的标签。addon 属于沙盒的内存连接。
+3. **停留期间**。每 5 秒确认真实连接还连着。收到聊天后，沙盒的聊天栏里没有服务器说的那句话；事先在沙盒里自己说一句作对照，证明看的确实是沙盒的聊天栏。标题、副标题、行动栏都是空的。服务器每改一个方块，后台的真实世界里就跟着变。出站计数一直是 0。
+4. **服务器 `/reload`**。1.21.11 的原版服务端在这时给在线玩家重发标签和配方，但不重发世界。所以要求：沙盒还在，真实连接没换，真实玩家的位置没变；服务器重发的标签（已经是改过的那个，只剩绿宝石块）在真实服务器那一侧看得到，沙盒的注册表里依然没有这个标签。
+5. **退出后**。停留时间到了，客户端报告 `STATE SOAK_DONE`，等启动器确认时间表都跑完了再离开沙盒。然后检查：还是同一条连接、位置不变、真实世界和玩家还是进入前的那些对象、服务器改过的方块客户端全都一致、恢复的是服务器最后发来的标签（改过的那个，而不是进入前的）、addon 回到真实连接、临时目录已删、真实服务器响应命令。启动器再让服务器说一句，这次必须出现在聊天栏里：同一条命令在沙盒里没出现、在这里出现了，前面才不是假通过。
+6. **转服**。再开一个沙盒。客户端在沙盒里把一个转服包交给真实服务器的监听器，和原版收到包时一样。沙盒里它只被记下，聊天栏里有一句说明，一秒后客户端还在沙盒里、真实连接还在。离开沙盒后应当自动执行：断开，以转服身份重新连上测试服，位置不变。客户端报告 `STATE TRANSFERRED`，启动器据此往确认文件里写 4。
+7. **被踢**。再开一个沙盒。客户端报告 `STATE KICK_ASKED`，启动器让测试服执行 `kick`。真实连接断开之后，沙盒应当完好：还在沙盒里，聊天栏里有一句“服务器断开了连接”，而且沙盒自己的服务端照常响应命令（向它要一个时间，时间要变），说明沙盒不依赖真实服务器。离开沙盒后应当看到断开界面，上面写着踢出的原因。场景到此结束，客户端停在断开界面上。
+
+转服需要测试服开 `accepts-transfers=true`，启动器会写进 `server.properties`。
+
+调试时用 `-SoakSeconds 60` 之类把停留缩短；验收用默认的 600 秒。
+
 ## 超时与收尾
 
 - 客户端里的测试入口比启动器早两分钟放弃，这样游戏还能自己正常关闭。
@@ -89,7 +131,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File selftest\run-selftest.ps1
 
 ## 判定
 
-判定为通过需要同时满足：结果文件第一行是 `PASS`、没有超时、运行期间没有生成崩溃报告、客户端日志里没有来自 Oleland 的 ERROR（也没有任何 FATAL）。`sandbox` 场景另外要求服务器那边玩家的坐标在进入前后一致。
+判定为通过需要同时满足：结果文件第一行是 `PASS`、没有超时、运行期间没有生成崩溃报告、客户端日志里没有来自 Oleland 的 ERROR（也没有任何 FATAL）。`sandbox` 和 `soak` 场景另外要求服务器那边玩家的坐标在进入前后一致；`soak` 还要求测试服的日志里玩家“加入游戏”至少出现两次，也就是转服确实被执行了。
 
 ## 产物
 
@@ -97,7 +139,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File selftest\run-selftest.ps1
 |---|---|
 | `build/selftest/result.txt` | 结果。第一行是 `PASS` 或 `FAIL`，后面是每项检查 |
 | `build/selftest/status.txt` | 运行期间的进度行，形如 `STATE STAGE name=…` |
-| `build/selftest/launcher-done.txt` | 启动器读完服务器那边玩家的坐标后创建；客户端看到它才收尾 |
+| `build/selftest/launcher-done.txt` | 启动器写的确认。`sandbox` 只看它在不在；`soak` 里是一个步数，客户端看到不小于自己等的那个数才往下走 |
+| `build/selftest/events.txt` | `soak`：启动器在测试服上做过的每件事，一行一件 |
 | `run-selftest/logs/gradle-client.log` | 启动客户端那次 Gradle 的输出 |
 | `run-selftest/client/logs/latest.log` | 客户端日志 |
 | `run-selftest/client/crash-reports/` | 运行期间若生成了崩溃报告，启动器会提示 |
@@ -108,7 +151,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File selftest\run-selftest.ps1
 
 1. 在 `selftest/java/.../selftest/` 里写一个实现 `SelfTestRun.Stage` 的类，在 `SelfTestRun.start` 里按名称登记。连接测试服和等标记方块用 `JoinWorld`，它接受“要哪些标记”和“标记到齐后交给谁”。
 2. 在 `run-selftest.ps1` 的 `$implementedScenarios` 里加上名称，需要启动器配合的步骤写进 `Invoke-Client` 的循环。客户端用 `run.state(...)` 写进度行，启动器按 `^STATE <名称>` 匹配后行动。
-3. 需要客户端**等启动器做完一件事**时，让启动器做完后创建确认文件（`properties.ackFile()`，运行开始时会被删掉），客户端每个 tick 用 `Files.exists` 查它。进度文件只有“客户端到启动器”这一个方向，反方向就用这个文件。
+3. 需要客户端**等启动器做完一件事**时，让启动器做完后往确认文件里写（`properties.ackFile()`，运行开始时会被删掉），客户端每个 tick 去看。`soak` 里写的是步数，`ackAtLeast(n)` 表示第 n 步已经完成。
+4. 需要客户端知道**启动器做过什么**时，让启动器每做一件事就往事件文件追加一行（`properties.eventsFile()`），客户端定期重读整个文件。进度文件只有“客户端到启动器”这一个方向，这两个文件是反方向。
 
 自测源码只针对当前激活的 Minecraft 版本（`stonecutter.gradle.kts` 里的 `stonecutter active`）编写，不经过 Stonecutter 的注释预处理。
 
@@ -121,3 +165,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File selftest\run-selftest.ps1
 - **启动 Gradle 时必须把它的标准输入接成管道并关闭。** 如果让它继承一个控制台的标准输入句柄，Gradle 会在启动时检测“标准输入是不是终端”（`WindowsConsoleFunctions.isConsole`）的地方卡住，连构建都不会开始。启动器把 Gradle 的三个标准流全部重定向，并且把输出实时写进日志。
 - **要有“启动看门狗”。** 游戏进程迟迟不出现时，不能一直等到总超时：启动器在 `-StartupTimeoutSeconds` 之后判定启动失败，显示 Gradle 的最后几行输出，并结束这次运行的 Gradle 进程。
 - **“丢失连接”未必是模组的问题，先看客户端是谁先关的。** 服务器日志里紧跟在测试结束后的 `lost connection: Disconnected` 是客户端自己关闭游戏造成的。判断顺序：先看结果文件里的 `REASON`，再看客户端日志的时间戳。
+- **原版 `/reload` 给在线玩家发什么。** 1.21.11 的 `PlayerList.reloadResources` 广播一份新的标签（`ClientboundUpdateTagsPacket`），再给每人发配方和配方书；它不让玩家重新登录，也不重发世界。所以 `/reload` 之后真实世界、玩家、游戏模式都还是原来的对象，变了的只有标签。要验证“恢复的是服务器重发的标签”，就得让 `/reload` 前后的标签不一样，否则新旧两份分不出来。
+- **测试客户端不能依赖窗口焦点。** 原版在窗口失焦半秒后打开暂停菜单（`pauseOnLostFocus`，默认开），在沙盒里也一样，而且会把游戏置为暂停。测试窗口弹在谁的桌面上、有没有被点到前面，都不该影响结果，所以自测入口把它关掉。
+- **客户端第一个 tick 时模组的语言还没加载。** 这时 `Component.translatable(...).getString()` 得到的是键名本身。自测对象正是在第一个 tick 里创建的，所以要和聊天栏里的文本比较时，得在检查的那一刻再取。
+- **由启动器的动作触发的检查要等一拍再下结论。** 启动器往事件文件里写一行，和客户端收到对应的数据包，不是同一刻。这类检查都等 20 tick 再看。
+- **“沙盒没受影响”不能写成“界面和之前一模一样”。** 沙盒自己的界面会正常地出现和消失（比如加载地形的界面）。该看的是有没有出现离开沙盒才会有的界面：断开界面、连接界面的实例。

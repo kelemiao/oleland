@@ -8,6 +8,7 @@ import io.github.kelemiao.oleland.snapshot.WorldSnapshot;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.GenericMessageScreen;
 import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.client.multiplayer.ClientCommonPacketListenerImpl;
 import net.minecraft.client.multiplayer.ClientHandshakePacketListenerImpl;
 import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.client.multiplayer.LevelLoadTracker;
@@ -19,6 +20,11 @@ import net.minecraft.network.Connection;
 import net.minecraft.network.DisconnectionDetails;
 import net.minecraft.network.PacketListener;
 import net.minecraft.network.chat.Component;
+import net.minecraft.network.protocol.Packet;
+import net.minecraft.network.protocol.common.ClientboundTransferPacket;
+import net.minecraft.network.protocol.common.ServerboundKeepAlivePacket;
+import net.minecraft.network.protocol.common.ServerboundPongPacket;
+import net.minecraft.network.protocol.game.ServerboundClientTickEndPacket;
 import net.minecraft.network.protocol.game.ServerboundPlayerCommandPacket;
 import net.minecraft.network.protocol.game.ServerboundPlayerInputPacket;
 import net.minecraft.network.protocol.login.ServerboundHelloPacket;
@@ -32,20 +38,23 @@ import net.minecraft.world.level.storage.LevelData;
 
 import java.lang.ref.WeakReference;
 import java.net.SocketAddress;
+import java.util.ArrayDeque;
+import java.util.Deque;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.WeakHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 
 /**
  * One open sandbox: a local server in the foreground and the real session in the background.
  *
  * <p>Derived from Simulatica's {@code WorkshopSession} (MIT, Copyright (c) 2026 Ryan100C). Left out here
- * are the per-connection copies of registry tags and resource packs, which are not needed as long as the
- * sandbox world runs the same data packs as the client, and the Litematica parts.
+ * are the parts about server resource packs, whose requests are kept until the player is back instead,
+ * and the Litematica parts.
  */
 public final class SandboxSession {
     /** Implemented onto the client's listener base class, to get at the connection a listener belongs to. */
@@ -60,6 +69,8 @@ public final class SandboxSession {
     private static volatile SandboxSession current;
     /** Set while an action runs with the client's fields pointing at the real session, see RemoteSession.run. */
     private static final ThreadLocal<RemoteSession> scope = new ThreadLocal<>();
+    /** The connections whose packets the current thread is working on, innermost last. Any thread. */
+    private static final ThreadLocal<Deque<Connection>> packetScope = ThreadLocal.withInitial(ArrayDeque::new);
     /** Connections whose late callbacks must be ignored, such as a sandbox connection after it was closed. */
     private static final Set<Connection> retiredConnections = Collections.synchronizedSet(
             Collections.newSetFromMap(new WeakHashMap<>()));
@@ -67,6 +78,10 @@ public final class SandboxSession {
             Collections.synchronizedMap(new WeakHashMap<>());
     /** Why the last attempt to open a sandbox, or to return from one, failed. */
     private static volatile Throwable lastFailure;
+    /** Packets that were on their way to the real server from the sandbox's side, see leaksToRealServer. */
+    private static final AtomicInteger outboundLeaks = new AtomicInteger();
+    /** The first of them since the last sandbox was opened, for the log and the self-test. */
+    private static volatile String firstOutboundLeak;
 
     private final RemoteSession remote;
     private final WorldSnapshot snapshot;
@@ -74,6 +89,8 @@ public final class SandboxSession {
     private volatile Connection localConnection;
     private volatile boolean returning;
     private volatile DisconnectionDetails localFailure;
+    /** Set while the client shows the sandbox, or nothing at all, in between the real world leaving the screen and coming back. */
+    private volatile boolean sandboxShown;
 
     private SandboxSession(WorldSnapshot snapshot) {
         this.remote = new RemoteSession(Minecraft.getInstance());
@@ -93,8 +110,50 @@ public final class SandboxSession {
         return current == null ? null : current.remote;
     }
 
-    public static boolean inRemoteScope() {
+    /** Whether an action of the real server runs with the real world in the foreground, see RemoteSession.run. */
+    public static boolean inWorldScope() {
         return scope.get() != null;
+    }
+
+    /**
+     * Whether the current thread is working for the real server: with its world in the foreground, or on
+     * one of its packets before that, on a network thread. The innermost scope decides.
+     */
+    public static boolean inRemoteScope() {
+        SandboxSession session = current;
+        if (session == null) {
+            return false;
+        }
+        Deque<Connection> packets = packetScope.get();
+        if (!packets.isEmpty()) {
+            return session.remote.owns(packets.peek());
+        }
+        return scope.get() != null;
+    }
+
+    /** The connection the current thread is working for, or {@code null}. */
+    public static Connection sourceConnection() {
+        Deque<Connection> packets = packetScope.get();
+        if (!packets.isEmpty()) {
+            return packets.peek();
+        }
+        RemoteSession owner = scope.get();
+        return owner == null ? null : owner.connection();
+    }
+
+    /** Marks the current thread as working on a packet of {@code connection}, until the matching leave. */
+    public static void enterPacketScope(Connection connection) {
+        packetScope.get().push(connection);
+    }
+
+    public static void leavePacketScope() {
+        Deque<Connection> packets = packetScope.get();
+        if (!packets.isEmpty()) {
+            packets.pop();
+        }
+        if (packets.isEmpty()) {
+            packetScope.remove();
+        }
     }
 
     static void enterRemoteScope(RemoteSession owner) {
@@ -116,6 +175,64 @@ public final class SandboxSession {
 
     static void clearFailure() {
         lastFailure = null;
+    }
+
+    /**
+     * Whether a packet must be held back: it is on its way to the real server although the sandbox is what
+     * the client shows, and it does not come from an action of the real server. Only code that got hold of
+     * the real connection from inside the sandbox can have sent it. Every such packet is counted, see
+     * {@link #outboundLeaks()}. The answers the protocol needs are another matter: the real server would
+     * kick the player without them, and it asks for one every few seconds, so they are let through.
+     */
+    public static boolean leaksToRealServer(Connection connection, Packet<?> packet) {
+        SandboxSession session = current;
+        if (session == null || !session.sandboxShown || scope.get() != null || session.remote.connection() != connection
+                || answersTheProtocol(packet)) {
+            return false;
+        }
+        if (outboundLeaks.incrementAndGet() == 1) {
+            firstOutboundLeak = packet.getClass().getName() + " was sent from\n" + whereFrom();
+            OlelandClient.LOGGER.warn("A packet of the sandbox's side was on its way to the real connection:\n{}", firstOutboundLeak);
+        }
+        return true;
+    }
+
+    /**
+     * A packet that only answers what the real server asked for on its own and carries nothing of what the
+     * player did: the keep-alive, a ping, and the end of a client tick.
+     */
+    private static boolean answersTheProtocol(Packet<?> packet) {
+        return packet instanceof ServerboundKeepAlivePacket || packet instanceof ServerboundPongPacket
+                || packet instanceof ServerboundClientTickEndPacket;
+    }
+
+    /**
+     * How many packets were on their way to the real server from the sandbox's side since the last sandbox
+     * was opened, the protocol's own answers left out.
+     */
+    public static int outboundLeaks() {
+        return outboundLeaks.get();
+    }
+
+    /** The first of them as text, or {@code null}. */
+    public static String firstOutboundLeak() {
+        return firstOutboundLeak;
+    }
+
+    /** Where the current thread comes from, as far as the game, Fabric API and this mod are concerned. */
+    private static String whereFrom() {
+        StringBuilder text = new StringBuilder();
+        for (StackTraceElement element : Thread.currentThread().getStackTrace()) {
+            String name = element.getClassName();
+            if (name.startsWith("io.github.kelemiao.oleland.") || name.startsWith("net.minecraft.")
+                    || name.startsWith("net.fabricmc.")) {
+                text.append("    at ").append(element).append('\n');
+                if (text.length() > 1500) {
+                    break;
+                }
+            }
+        }
+        return text.toString();
     }
 
     /**
@@ -143,7 +260,13 @@ public final class SandboxSession {
 
         SandboxSession session = new SandboxSession(snapshot);
         current = session;
+        outboundLeaks.set(0);
+        firstOutboundLeak = null;
         try {
+            // Before the sandbox's world is loaded, because loading it replaces the tags of the registries
+            // that the client and the sandbox share.
+            SessionMetadata.capture();
+
             // The body stays where it is on the real server, so nothing that is in progress may continue.
             player.closeContainer();
             mc.gameMode.stopDestroyBlock();
@@ -164,6 +287,7 @@ public final class SandboxSession {
             // From here on the client shows nothing until the sandbox has taken over. The real world is
             // kept by the remote session.
             SandboxServer server = session.server;
+            session.sandboxShown = true;
             mc.gameRenderer.resetData();
             mc.setLevel(null);
             mc.player = null;
@@ -385,7 +509,9 @@ public final class SandboxSession {
         accessor.oleland$server(null);
         accessor.oleland$pending(null);
         accessor.oleland$local(false);
+        session.sandboxShown = false;
         clean &= attempt(session.remote::restoreForShutdown, "put the real world back while the game closes");
+        SessionMetadata.clear();
         if (session.remote.connected()) {
             session.remote.connection().disconnect(Component.literal("Client closing"));
         }
@@ -424,6 +550,7 @@ public final class SandboxSession {
         }
 
         returning = true;
+        boolean clean = true;
         try {
             if (localConnection != null) {
                 localConnection.disconnect(Component.literal("Leaving the sandbox"));
@@ -439,6 +566,10 @@ public final class SandboxSession {
             mc.setLevel(null);
             mc.player = null;
             mc.gameMode = null;
+            // With no world on screen nothing looks at the registries while they change.
+            sandboxShown = false;
+            clean &= attempt(SessionMetadata::restore, "put the tags of the real server back");
+            clean &= attempt(FabricNetworking::restore, "give the network addons of Fabric API back to the real server");
             if (remote.connected()) {
                 remote.restore();
             } else {
@@ -449,16 +580,33 @@ public final class SandboxSession {
             throw new IllegalStateException("Could not leave the sandbox", failure);
         } finally {
             current = null;
+            SessionMetadata.clear();
         }
 
+        // Taken before anything else is taken apart: the real server may be gone already.
+        PacketListener realListener = remote.connection().getPacketListener();
         if (!remote.connected()) {
             // The real server is gone; show why, as vanilla would after a disconnect.
             mc.disconnect(remote.disconnectScreen(), false, false);
         } else if (localFailure != null) {
             notifyLocal(Component.translatable("oleland.message.local_connection_lost", localFailure.reason()));
         }
+        if (!clean) {
+            // The world is back, but the server's data may not be as the server knows it. Joining again puts it right.
+            notifyLocal(Component.translatable("oleland.message.server_data_not_restored"));
+        }
         if (server != null && server.isShutdown()) {
             attempt(() -> SandboxServer.deleteDirectory(server.directory()), "remove the sandbox world");
+        }
+        followTransfer(mc, realListener);
+    }
+
+    /** Carries out the transfer the real server asked for while it was in the background. */
+    private void followTransfer(Minecraft mc, PacketListener realListener) {
+        ClientboundTransferPacket transfer = remote.takeTransfer();
+        if (transfer != null && realListener instanceof ClientCommonPacketListenerImpl listener) {
+            // Outside the tick in which the sandbox was left.
+            mc.execute(() -> listener.handleTransfer(transfer));
         }
     }
 

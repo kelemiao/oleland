@@ -16,7 +16,7 @@ import org.spongepowered.asm.mixin.injection.ModifyVariable;
 public abstract class TaskMixin {
     @ModifyVariable(method = {"execute(Ljava/lang/Runnable;)V", "schedule(Ljava/lang/Runnable;)V"}, at = @At("HEAD"), argsOnly = true)
     private Runnable oleland$captureOwner(Runnable task) {
-        if ((Object) this != Minecraft.getInstance() || !SandboxSession.inRemoteScope()) {
+        if ((Object) this != Minecraft.getInstance() || !SandboxSession.inWorldScope()) {
             return task;
         }
         RemoteSession owner = SandboxSession.remote();

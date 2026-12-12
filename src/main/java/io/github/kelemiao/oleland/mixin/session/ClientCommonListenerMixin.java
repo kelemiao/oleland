@@ -7,7 +7,6 @@ import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.multiplayer.ClientCommonPacketListenerImpl;
 import net.minecraft.network.Connection;
 import net.minecraft.network.DisconnectionDetails;
-import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.common.ClientboundTransferPacket;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
@@ -58,14 +57,14 @@ public abstract class ClientCommonListenerMixin implements SandboxSession.Connec
     }
 
     @Inject(method = "handleTransfer", at = @At("HEAD"), cancellable = true)
-    private void oleland$refuseTransfer(ClientboundTransferPacket packet, CallbackInfo ci) {
+    private void oleland$keepTransferForLater(ClientboundTransferPacket packet, CallbackInfo ci) {
         RemoteSession remote = SandboxSession.remote();
         if (!Minecraft.getInstance().isSameThread() || remote == null || !remote.owns(connection)) {
             return;
         }
-        // Following the transfer would replace the connection the real world belongs to. The player can
-        // leave the sandbox and join the other server by hand.
+        // Following the transfer now would replace the connection the real world belongs to. It is
+        // followed as soon as the player leaves the sandbox.
         ci.cancel();
-        SandboxSession.notifyLocal(Component.translatable("oleland.message.transfer_refused"));
+        remote.deferTransfer(packet);
     }
 }

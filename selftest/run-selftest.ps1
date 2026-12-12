@@ -17,10 +17,15 @@ test server is a direct child of this script.
 .PARAMETER Scenario
 The scenario to run: "smoke" joins the test server and checks that the connection works in both
 directions; "sandbox" opens and closes the sandbox a number of times and checks the sandbox and the
-real world each time.
+real world each time; "soak" keeps the sandbox open for some minutes while the test server goes on,
+then tries a transfer and a kick from inside sandboxes.
 
 .PARAMETER Iterations
 "sandbox": how often the sandbox is opened and closed. 20 by default.
+
+.PARAMETER SoakSeconds
+"soak": how long the sandbox stays open while the test server goes on talking, changing blocks and
+reloading its data. 600 by default.
 
 .PARAMETER TimeoutSeconds
 How long to wait for the client after launching it. The harness in the client gives up by itself
@@ -49,6 +54,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File selftest\run-selftest.ps1
 
 .EXAMPLE
 powershell -NoProfile -ExecutionPolicy Bypass -File selftest\run-selftest.ps1 -ServerOnly
+
+.EXAMPLE
+powershell -NoProfile -ExecutionPolicy Bypass -File selftest\run-selftest.ps1 -Scenario soak
 #>
 [CmdletBinding()]
 param(
@@ -67,6 +75,9 @@ param(
     [ValidateRange(1, 1000)]
     [int]$Iterations = 20,
 
+    [ValidateRange(30, 7200)]
+    [int]$SoakSeconds = 600,
+
     [switch]$ServerOnly,
 
     [string]$ServerJar = '',
@@ -78,7 +89,7 @@ Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
 # The scenarios that exist so far. Later milestones extend this table.
-$implementedScenarios = @('smoke', 'sandbox')
+$implementedScenarios = @('smoke', 'sandbox', 'soak')
 if ($implementedScenarios -notcontains $Scenario) {
     throw "Scenario '$Scenario' does not exist yet. Available: $($implementedScenarios -join ', ')."
 }
@@ -283,6 +294,8 @@ class TestServer {
             'view-distance=6',
             'simulation-distance=6',
             'max-players=5',
+            # The "soak" scenario ends with a transfer, which the server must accept.
+            'accepts-transfers=true',
             'motd=Oleland self-test server'
         )
 
@@ -429,14 +442,104 @@ function Start-GradleClient {
     }
 }
 
+# The data pack of the "soak" scenario: two tags of its own on the test server. They are what tells the
+# real server's tags from the sandbox's, which are vanilla's. The server has to be started with it.
+function Install-SoakDataPack {
+    $pack = Join-Path $serverDir 'world\datapacks\oleland-self-test'
+    $own = Join-Path $pack 'data\oleland\tags\block'
+    $game = Join-Path $pack 'data\minecraft\tags\block'
+    New-Item -ItemType Directory -Force -Path $own, $game | Out-Null
+    # Each file on one line: PowerShell does not continue a line after a backslash.
+    # Since 1.21.11 a pack that says it is newer than format 81 gives a range instead of a single number.
+    Set-Content -LiteralPath (Join-Path $pack 'pack.mcmeta') -Encoding Ascii -Value '{"pack": {"description": "Tags for the Oleland self-test", "min_format": 94, "max_format": 94}}'
+    Set-Content -LiteralPath (Join-Path $own 'soak_test.json') -Encoding Ascii -Value '{"values": ["minecraft:diamond_block", "minecraft:emerald_block"]}'
+    # Adds to a tag of the game itself, which vanilla's data packs do not have either.
+    Set-Content -LiteralPath (Join-Path $game 'dirt.json') -Encoding Ascii -Value '{"replace": false, "values": ["minecraft:diamond_block"]}'
+}
+
+function Remove-SoakDataPack {
+    $pack = Join-Path $serverDir 'world\datapacks\oleland-self-test'
+    if (Test-Path -LiteralPath $pack) { Remove-Item -LiteralPath $pack -Recurse -Force }
+}
+
+# Before the test server reloads its data: the pack's own tag loses its diamond block. The server sends
+# its tags to everyone online when it reloads, so from then on they differ from those the client had when
+# the sandbox was opened. Once the client is back, its tags must be these and not the earlier ones.
+function Change-SoakTag {
+    $file = Join-Path $serverDir 'world\datapacks\oleland-self-test\data\oleland\tags\block\soak_test.json'
+    Set-Content -LiteralPath $file -Encoding Ascii -Value '{"values": ["minecraft:emerald_block"]}'
+}
+
+# What the test server does while the sandbox is open, at moments given as shares of the soak. The last
+# of them is well before the end, so that all of them are carried out whatever the server's pace.
+function New-SoakActions {
+    param([int]$Seconds)
+    $at = { param([int]$share) [int]($Seconds * $share / 100) }
+    $actions = @()
+    foreach ($share in @(5, 20, 45, 70, 90)) {
+        $actions += @{ At = (& $at $share); Kind = 'chat'; Number = $share; Done = $false }
+    }
+    $blocks = @('gold_block', 'iron_block', 'diamond_block', 'emerald_block')
+    $shares = @(10, 35, 55, 80)
+    for ($i = 0; $i -lt $blocks.Count; $i++) {
+        $actions += @{ At = (& $at $shares[$i]); Kind = 'block'; Number = $i; Block = $blocks[$i]; Done = $false }
+    }
+    $actions += @{ At = (& $at 25); Kind = 'title'; Number = 0; Done = $false }
+    $actions += @{ At = (& $at 60); Kind = 'reload'; Number = 0; Done = $false }
+    return @($actions | Sort-Object { $_.At })
+}
+
+# Carries out one of them and returns the line for the events file.
+function Invoke-SoakAction {
+    param($Action, $Server, $Origin)
+    $text = 'OLELAND-SOAK-SERVER'
+    switch ($Action.Kind) {
+        'chat' {
+            $Server.Send('tellraw @a {"text":"' + $text + ' ' + $Action.Number + '"}')
+            Start-Sleep -Milliseconds 300
+            return 'chat'
+        }
+        'block' {
+            # West and north of the player, at the height of their feet: where the other scenarios put
+            # no markers. The world is used again between runs, so the spot is cleared first: what the
+            # server answers is awaited, and the event stands for a change it made this time.
+            $offsets = @(@(-4, 0, 0), @(-4, 1, 0), @(0, 0, -4), @(-4, 0, -4))
+            $offset = $offsets[$Action.Number]
+            $x = $Origin.X + $offset[0]
+            $y = $Origin.Y + $offset[1]
+            $z = $Origin.Z + $offset[2]
+            $Server.Send("setblock $x $y $z minecraft:air")
+            [void]$Server.WaitForOutput('Changed the block at|Could not set the block|attempting to set that block', 30)
+            $Server.Send("setblock $x $y $z minecraft:$($Action.Block)")
+            [void]$Server.WaitForOutput('Changed the block at', 30)
+            return "block $x $y $z minecraft:$($Action.Block)"
+        }
+        'title' {
+            $Server.Send('title @a title {"text":"' + $text + ' title"}')
+            $Server.Send('title @a subtitle {"text":"' + $text + ' subtitle"}')
+            $Server.Send('title @a actionbar {"text":"' + $text + ' actionbar"}')
+            Start-Sleep -Milliseconds 300
+            return 'title'
+        }
+        'reload' {
+            Change-SoakTag
+            $Server.Send('reload')
+            # The last thing the server reports about a reload is what it loaded.
+            [void]$Server.WaitForOutput('recipes', 120)
+            return 'reload'
+        }
+    }
+}
+
 function Invoke-Client {
     param($Server)
     New-Item -ItemType Directory -Force -Path $clientDir, $artifactDir, $logDir | Out-Null
     $resultFile = Join-Path $artifactDir 'result.txt'
     $statusFile = Join-Path $artifactDir 'status.txt'
     $ackFile = Join-Path $artifactDir 'launcher-done.txt'
+    $eventsFile = Join-Path $artifactDir 'events.txt'
     $gradleLog = Join-Path $logDir 'gradle-client.log'
-    foreach ($stale in @($resultFile, $statusFile, $ackFile, $gradleLog)) {
+    foreach ($stale in @($resultFile, $statusFile, $ackFile, $eventsFile, $gradleLog)) {
         if (Test-Path -LiteralPath $stale) { Remove-Item -LiteralPath $stale }
     }
 
@@ -448,7 +551,9 @@ function Invoke-Client {
         "result=$resultFile",
         "status=$statusFile",
         "ack=$ackFile",
+        "events=$eventsFile",
         "iterations=$Iterations",
+        "soakSeconds=$SoakSeconds",
         "stayTicks=$($StaySeconds * 20)",
         "timeoutSeconds=$([Math]::Max(30, $TimeoutSeconds - 120))"
     )
@@ -473,6 +578,9 @@ function Invoke-Client {
     $markerSpots = $null
     $positionBefore = $null
     $positionAfter = $null
+    $soakActions = @()
+    $soakStart = $null
+    $soakOrigin = $null
     try {
         while ($job.State -eq 'Running') {
             $now = Get-Date
@@ -498,6 +606,18 @@ function Invoke-Client {
                 $nextProcessQuery = $now.AddSeconds(2)
             }
             $serverLines += $Server.ReadNewOutputLines()
+            if ($null -ne $soakStart) {
+                # Whatever is due now of what the test server does while the sandbox is open.
+                $soakElapsed = ((Get-Date) - $soakStart).TotalSeconds
+                foreach ($action in $soakActions) {
+                    if (-not $action.Done -and $soakElapsed -ge $action.At) {
+                        $action.Done = $true
+                        Write-Log ("The test server: {0} ({1} s into the soak)." -f $action.Kind, [int]$soakElapsed)
+                        $event = Invoke-SoakAction $action $Server $soakOrigin
+                        Add-Content -LiteralPath $eventsFile -Encoding Ascii -Value $event
+                    }
+                }
+            }
             foreach ($line in (Read-NewStatusLines $statusFile ([ref]$seenStatusLines))) {
                 Write-Host "  $line"
                 if ($line -match '^STATE IN_WORLD markerX=(-?\d+) markerY=(-?\d+) markerZ=(-?\d+)') {
@@ -537,7 +657,7 @@ function Invoke-Client {
                     foreach ($name in @('diamond', 'emerald')) {
                         if ($line -match (' {0}X=(-?\d+) {0}Y=(-?\d+) {0}Z=(-?\d+)' -f $name)) {
                             $Server.Send("setblock $($Matches[1]) $($Matches[2]) $($Matches[3]) minecraft:air")
-                            $serverLines += $Server.WaitForOutput('Changed the block at|attempting to set that block', 30)
+                            $serverLines += $Server.WaitForOutput('Changed the block at|Could not set the block|attempting to set that block', 30)
                             $Server.Send("setblock $($Matches[1]) $($Matches[2]) $($Matches[3]) minecraft:${name}_block")
                             $serverLines += $Server.WaitForOutput('Changed the block at', 30)
                         }
@@ -545,12 +665,40 @@ function Invoke-Client {
 
                     # Where the server has the player's body before any sandbox was opened. A sandbox
                     # must not move it: the body stays where it is on the server's side.
-                    if ($Scenario -eq 'sandbox') {
+                    if ($Scenario -eq 'sandbox' -or $Scenario -eq 'soak') {
                         $query = Get-ServerPlayerPosition $Server
                         $serverLines += $query.Lines
                         $positionBefore = $query.Position
                         Write-Log ("The server has the player at {0}, {1}, {2} before the first sandbox." -f `
                             $positionBefore.X, $positionBefore.Y, $positionBefore.Z)
+                        if ($Scenario -eq 'soak') {
+                            # Where the blocks are changed during the soak: next to the player, on the server's side.
+                            $soakOrigin = @{
+                                X = [int][Math]::Floor($positionBefore.X)
+                                Y = [int][Math]::Floor($positionBefore.Y)
+                                Z = [int][Math]::Floor($positionBefore.Z)
+                            }
+                            # The data pack's tags have to be in the world, which is what the client compares
+                            # against. A diamond block nearby stands in for that; only around an online
+                            # player is the world loaded, and setblock refuses the rest.
+                            $tagX = $soakOrigin.X - 5
+                            $tagY = $soakOrigin.Y
+                            $tagZ = $soakOrigin.Z - 5
+                            $Server.Send("setblock $tagX $tagY $tagZ minecraft:air")
+                            [void]$Server.WaitForOutput('Changed the block at|Could not set the block|attempting to set that block', 30)
+                            $Server.Send("setblock $tagX $tagY $tagZ minecraft:diamond_block")
+                            [void]$Server.WaitForOutput('Changed the block at', 30)
+                            $Server.Send("execute if block $tagX $tagY $tagZ #minecraft:dirt")
+                            [void]$Server.WaitForOutput('Tests? passed', 30)
+                            $Server.Send("execute if block $tagX $tagY $tagZ #oleland:soak_test")
+                            [void]$Server.WaitForOutput('Tests? passed', 30)
+                            $Server.Send("setblock $tagX $tagY $tagZ minecraft:air")
+                            [void]$Server.WaitForOutput('Changed the block at', 30)
+                            Write-Log 'Both tags of the data pack are in the test world.'
+                            # The client starts the soak only now: before, it went ahead while this was
+                            # still running, and left before the world could be checked around it.
+                            Set-Content -LiteralPath $ackFile -Encoding Ascii -Value '1'
+                        }
                     }
                 }
                 elseif ($Scenario -eq 'sandbox' -and $line -match '^STATE SANDBOX_DONE') {
@@ -562,6 +710,40 @@ function Invoke-Client {
                     Write-Log ("The server has the player at {0}, {1}, {2} after the last sandbox." -f `
                         $positionAfter.X, $positionAfter.Y, $positionAfter.Z)
                     Set-Content -LiteralPath $ackFile -Encoding Ascii -Value 'position read'
+                }
+                elseif ($Scenario -eq 'soak' -and $line -match '^STATE SOAK_ENTERED') {
+                    $soakActions = New-SoakActions $SoakSeconds
+                    $soakStart = Get-Date
+                    Write-Log "The sandbox is open. The test server goes on for $SoakSeconds s."
+                }
+                elseif ($Scenario -eq 'soak' -and $line -match '^STATE SOAK_DONE') {
+                    $pending = @($soakActions | Where-Object { -not $_.Done })
+                    Write-Log ("The soak is over: {0} of {1} things done on the test server." -f `
+                        ($soakActions.Count - $pending.Count), $soakActions.Count)
+                    Set-Content -LiteralPath $ackFile -Encoding Ascii -Value '2'
+                }
+                elseif ($Scenario -eq 'soak' -and $line -match '^STATE SOAK_RETURNED') {
+                    $query = Get-ServerPlayerPosition $Server
+                    $serverLines += $query.Lines
+                    $positionAfter = $query.Position
+                    Write-Log ("The server has the player at {0}, {1}, {2} after the sandbox." -f `
+                        $positionAfter.X, $positionAfter.Y, $positionAfter.Z)
+                    # Said once more, now that the real world is on screen: it must show up there, which
+                    # proves that the same words did reach the client while they did not show in the sandbox.
+                    $Server.Send('tellraw @a {"text":"OLELAND-SOAK-SERVER after"}')
+                    Start-Sleep -Milliseconds 300
+                    Add-Content -LiteralPath $eventsFile -Encoding Ascii -Value 'chat-after'
+                }
+                elseif ($Scenario -eq 'soak' -and $line -match '^STATE TRANSFERRED') {
+                    # The client joined the test server a second time, following the transfer.
+                    Set-Content -LiteralPath $ackFile -Encoding Ascii -Value '4'
+                }
+                elseif ($Scenario -eq 'soak' -and $line -match '^STATE KICK_ASKED') {
+                    # The client is in a sandbox again and waits for the real server to go away. The reason
+                    # is looked for on the disconnect screen once the client has left that sandbox.
+                    $Server.Send("kick $playerName OLELAND-SOAK-KICK")
+                    $serverLines += $Server.WaitForOutput('left the game|lost connection', 30)
+                    Write-Log 'The test server kicked the player while a sandbox was open.'
                 }
             }
             Start-Sleep -Milliseconds 250
@@ -625,7 +807,15 @@ $exitCode = 1
 $server = $null
 try {
     Write-Log "Oleland self-test: scenario '$Scenario', Minecraft $minecraftVersion"
+    if ($Scenario -eq 'soak') { Install-SoakDataPack }
     $server = Start-TestServer $ServerJar $javaPath
+
+    if ($Scenario -eq 'soak') {
+        # The pack has to be on: otherwise the soak would compare vanilla's tags with vanilla's.
+        $Server.Send('datapack list enabled')
+        [void]$Server.WaitForOutput('oleland-self-test', 30)
+        Write-Log "The test server has the data pack with the soak's tags on."
+    }
 
     if ($ServerOnly) {
         Write-Log 'The server side of the harness works (no client was launched).'
@@ -653,7 +843,7 @@ try {
         Write-Log "Server log:  $($server.LogPath)"
 
         $bodyMoved = $false
-        if ($Scenario -eq 'sandbox') {
+        if ($Scenario -eq 'sandbox' -or $Scenario -eq 'soak') {
             if ($null -eq $client.PositionBefore -or $null -eq $client.PositionAfter) {
                 $bodyMoved = $true
                 Write-Log 'The server-side position of the player was not read before and after the sandboxes.' Yellow
@@ -668,7 +858,14 @@ try {
             }
         }
 
-        if ($client.Outcome -eq 'PASS' -and -not $client.TimedOut -and -not $bodyMoved -and
+        $joinedTwice = $true
+        if ($Scenario -eq 'soak') {
+            # Following the transfer means leaving the test server and joining it again.
+            $joinedTwice = @($client.ServerLog | Where-Object { $_ -match "$playerName joined the game" }).Count -ge 2
+            if (-not $joinedTwice) { Write-Log 'The test server did not report the player as joined a second time.' Yellow }
+        }
+
+        if ($client.Outcome -eq 'PASS' -and -not $client.TimedOut -and -not $bodyMoved -and $joinedTwice -and
             $client.CrashReports.Count -eq 0 -and $client.LogErrors.Count -eq 0) {
             Write-Log 'SELF-TEST PASSED' Green
             $exitCode = 0
@@ -685,5 +882,7 @@ catch {
 }
 finally {
     if ($null -ne $server) { $server.Stop() }
+    # Every scenario uses the same test world, which is not to keep the soak's tags.
+    if ($Scenario -eq 'soak') { Remove-SoakDataPack }
 }
 exit $exitCode
