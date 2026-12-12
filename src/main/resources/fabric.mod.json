@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "id": "${id}",
+  "version": "${version}",
+  "name": "${name}",
+  "description": "Freezes the world around you into a local sandbox: build, test and blow things up in creative mode, then step back out as if nothing happened.",
+  "authors": [
+    "kelemiao"
+  ],
+  "contact": {
+    "sources": "https://github.com/kelemiao/oleland",
+    "issues": "https://github.com/kelemiao/oleland/issues"
+  },
+  "license": "MIT",
+  "icon": "assets/oleland/icon.png",
+  "environment": "client",
+  "entrypoints": {
+    "client": [
+      "io.github.kelemiao.oleland.OlelandClient"
+    ]
+  },
+  "mixins": [
+    "oleland.mixins.json"
+  ],
+  "depends": {
+    "fabricloader": ">=${loader}",
+    "minecraft": "${minecraft}",
+    "fabric-api": "*"
+  }
+}

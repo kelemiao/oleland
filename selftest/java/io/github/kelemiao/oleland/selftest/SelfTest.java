@@ -1,0 +1,53 @@
+package io.github.kelemiao.oleland.selftest;
+
+import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.minecraft.client.Minecraft;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+
+/**
+ * Client entrypoint of the self-test harness.
+ *
+ * <p>The harness exists only in self-test builds and arms itself only when the launcher has put
+ * {@value #PROPERTIES_FILE} into the game directory. Without that file this entrypoint does nothing.
+ * See {@code selftest/README.md}.
+ */
+public final class SelfTest implements ClientModInitializer {
+    /** Written by the launcher before the client starts; its absence means "not a self-test launch". */
+    public static final String PROPERTIES_FILE = "oleland-selftest.properties";
+
+    private static final Logger LOGGER = LoggerFactory.getLogger("OlelandSelfTest");
+
+    private SelfTestRun run;
+    private boolean lookedForProperties;
+
+    @Override
+    public void onInitializeClient() {
+        ClientTickEvents.END_CLIENT_TICK.register(this::onClientTick);
+    }
+
+    private void onClientTick(Minecraft mc) {
+        if (!lookedForProperties) {
+            lookedForProperties = true;
+            Path file = mc.gameDirectory.toPath().resolve(PROPERTIES_FILE);
+            if (!Files.isRegularFile(file)) {
+                return;
+            }
+            try {
+                run = SelfTestRun.start(SelfTestProperties.load(file));
+            } catch (IOException | IllegalArgumentException e) {
+                // The result file may be unknown at this point, so the launcher learns of this from the exit.
+                LOGGER.error("[selftest] cannot start: {}", e.toString());
+                mc.stop();
+                return;
+            }
+        }
+
+        run.tick(mc);
+    }
+}
