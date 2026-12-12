@@ -1,6 +1,7 @@
 package io.github.kelemiao.oleland.sandbox;
 
 import io.github.kelemiao.oleland.OlelandClient;
+import net.minecraft.client.Minecraft;
 import net.fabricmc.fabric.impl.networking.client.ClientNetworkingImpl;
 import net.fabricmc.fabric.impl.networking.client.ClientPlayNetworkAddon;
 import net.minecraft.client.multiplayer.ClientPacketListener;
@@ -38,14 +39,21 @@ public final class FabricNetworking {
      */
     public static ClientPlayNetworkAddon currentAddon() {
         SandboxSession session = SandboxSession.current();
+        ClientPacketListener listener = null;
         if (session == null || !session.inCharge()) {
-            return null;
+            // Nobody is in the sandbox, so the addon is the player's own listener's. Fabric API's is
+            // whichever play listener was made last, and a sandbox made ready in the background makes
+            // one: left alone, what mods have to say on the real server's connection would be handed
+            // to the sandbox's addon, and go missing.
+            Minecraft minecraft = Minecraft.getInstance();
+            listener = minecraft.getConnection();
+        } else {
+            listener = session.sandboxListener();
+            if (listener == null || !session.ownsLocal(listener.getConnection())) {
+                return null;
+            }
         }
-        ClientPacketListener listener = session.sandboxListener();
-        if (listener == null || !session.ownsLocal(listener.getConnection())) {
-            return null;
-        }
-        return ClientNetworkingImpl.getAddon(listener);
+        return listener == null ? null : ClientNetworkingImpl.getAddon(listener);
     }
 
     /**

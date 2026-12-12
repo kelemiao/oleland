@@ -402,3 +402,26 @@ M2 另外新增的、参考里没有的东西：
 ### 9.6 MixinExtras 的写法
 
 `@WrapOperation` 的处理方法参数依次是：被包住的调用的接收者、这个调用的参数、`Operation`、目标方法自己的参数。目标方法是静态的，处理方法就必须是静态的，反过来也一样。写反了编译能过，游戏应用 mixin 时才报 `has an invalid signature`；静态与否写反了同样到那时才报，而且会话每一拍重试、每拍报一次。`audit-mixins.py` 查后一条（STATIC MISMATCH），查不了参数顺序。
+
+### 9.7 沙盒常驻与安顿：把玩家接进来时核对过的位置
+
+第 24.9 节的第 2 阶段让沙盒的服务端在玩家按键之前就启动、登录好，玩家在一个“待命维度”里等；按键时只做两件事：把快照交给它，把它的玩家从待命维度搬进快照维度。下面是 2026-12-13 为此用 `javap` 核对过的位置。
+
+| 位置 | 1.21.11 的事实 | 用法 |
+|---|---|---|
+| `IntegratedServer.tickServer` | 调完 `MinecraftServer.tickServer` 之后，**每一拍**都把视距设成 `max(2, options.renderDistance())`、模拟距离设成 `max(2, options.simulationDistance())`，每次改动打一行 `Changing view distance to {}, from {}`。这是单人游戏“视距跟着设置走”的来处 | `IntegratedServerMixin` 包住里面两次 `OptionInstance.get()`，让沙盒的服务端报自己的距离：待命时是 `PARKED_DISTANCE`，玩家接进来之后才是真实服务器的。不这样做，待命的沙盒第一拍就被拉到真实服务器的距离（第 170 轮的 `sandbox-waits-small`：要 2，实际 6），玩家在服务器上待多久，它就白保留多大的一个世界 |
+| Fabric 的 `ServerTickEvents.END_SERVER_TICK` | 在 `MinecraftServer.tickServer` 的末尾调用，这时各维度都拍过、`tickChildren` 里区块也发过了；在服务端自己的线程上 | 沙盒的服务端每一拍末尾看它的玩家安顿了没有（`SandboxSession.serverTicked`），安顿了就说第二句话。原先的做法是客户端每一拍往服务端投一个任务去问，要多等一拍；`Util.getScheduledExecutor` 在 1.21.11 里也不存在 |
+| `ChunkMap.addEntity` → `updatePlayerStatus(ServerPlayer, boolean)` | 玩家被放进一个维度时（包级私有，由 `ServerChunkCache.addEntity` 调）就把他记进 `playerMap` 和 `DistanceManager`，再把 `ChunkTrackingView` 设成以他所在区块为中心的正方形，边长是视距。之后每一拍 `updateChunkTracking` 只对一遍中心和视距有没有变 | 传送本身就是登记。玩家一进快照维度，`getPlayers(pos, false)` 就能找到他 |
+| `ChunkMap.markChunkPendingToSend(ServerPlayer, ChunkPos)` | 私有，只有 `getChunkToSend(pos)` 非空的区块才进 `pendingChunks`；区块后来才变到“可发”时，`onChunkReadyToSend` 再补一次 | 两处都不入队（9.3）。所以沙盒的玩家一登记，`isChunkTracked` 就是真 |
+| `PlayerChunkSender` | 和旧版不一样：`sendNextChunks` 由 `MinecraftServer.tickChildren` 在各维度拍完之后调；每批取 `batchQuota` 个（初值 9，客户端每确认一批就按它报的速度调）**离玩家最近**的待发区块；上一批没等到客户端的 `ServerboundChunkBatchReceivedPacket` 就不发下一批。`dropChunk` 顺手发一个 `ClientboundForgetLevelChunkPacket` | 原版服务器给刚传送到的玩家发区块是按远近、九个一批，所以最坏情况不随视距变大。沙盒的服务端不入队，这些都不发生 |
+| `ChunkHolder.getChunkToSend`、`getTickingChunk` | 前者在 `sendSync` 完成之后才返回后者，否则为空。`tickingChunkFuture` 要等票据级别到 `FullChunkStatus.BLOCK_TICKING`（32）才完成，而这要周围 3×3 的区块先生成、照亮——传送时服务端只同步加载玩家脚下那一个区块，其余的走异步的队列 | “安顿”的条件：玩家脚下 3×3 的区块 `getChunkToSend` 都非空。实测从传送到安顿：常驻的沙盒 80 到 130 毫秒，现起的一个 285 毫秒；两个服务端同时启动的那个 650 毫秒 |
+| `ChunkHolder.blockChanged(BlockPos)` | `getTickingChunk()` 为空就直接返回 false，这处改动**不记**。记下的由 `ServerChunkCache.blockChanged` 放进 `chunkHoldersToBroadcast`，下一拍 `broadcastChanges` 发给 `getPlayers(pos, false)`；名单是空的，这一段记下的改动就清掉，以后也不会再发 | 玩家刚传送过去的第一两拍里，脚下的区块可能还没 ticking：这时服务端改的方块永远到不了客户端（第 164、167、168 轮的 `acts-at-once`）。所以接管要等服务端把玩家安顿好 |
+| `ServerPlayer.teleportTo(ServerLevel, x, y, z, …)` | 见 9.3：其中那一步位置包，坐标正是传进去的 `(x, y, z)`，相对标志为空 | 客户端认“第一句话”的标准是位置包里的坐标等于本体的位置；服务端在待命维度里发的位置包不算（`atTheBody`） |
+| `ClientPacketListener`、`Options` | 没有读取服务器视距、模拟距离的公开方法 | 用访问器：`OptionsAccessor.oleland$serverRenderDistance()`、`ClientPacketListenerAccessor.oleland$serverSimulationDistance()` |
+| `MinecraftServer.execute`、`shouldRun`、`waitUntilNextTick` | 客户端线程 `execute` 上去的任务带着当时的 `tickCount`，进 `pendingRunnables`。`pollTask` 只看队头，`shouldRun` 是 `task.getTick() + 3 < tickCount || haveTime()`。但 `waitUntilNextTick` 在等到下一拍之前一直在 `managedBlock` 里，这时 `blockingCount` 大于 0，什么任务都立刻执行；没事做就 `yield` 加 `parkNanos` 100 微秒 | 服务端只要在正常拍，客户端投过去的任务一拍之内必然执行（自测的读数 2 拍来回，含客户端自己那一拍）。**超过一两拍没执行，是服务端线程卡在某一拍里，不是队列慢**：这时该去看它的线程栈（`ThreadMXBean.getThreadInfo`，带在等哪把锁）。接人的那一步（`takeThePlayerIn`）走的也是这个队列 |
+| `MinecraftServer.synchronizeTime`、`ClientLevel.setTimeFromServer` | `tickChildren` 每逢 `tickCount % 20 == 0` 就给所有玩家发一个 `ClientboundSetTimePacket`（游戏时间、白天时间、`ADVANCE_TIME` 规则）；客户端在 `ClientPacketListener.handleSetTime` 里直接 `setTimeFromServer`，两个时间都设成服务器说的，不做平滑 | 多人游戏的客户端时间本来就每秒被服务器校正一次，差多少补多少。所以“一拍里时间不能跳”这条检查不能比 20 拍更严（第 180 轮 +6）。沙盒的服务端有自己的钟（世界时间从生成起算），它的时间包必须丢弃（`PacketRoutes`，自测 `sandbox-time-dropped`）。沙盒退出时交给客户端的是真实服务器**最后一个**时间包，照原样，最多旧 19 拍，下一次对时才补回来；第 4 阶段处理时间时改成按它等了多少拍折算 |
+
+三个只在自测里才暴露出来的坑，都记在这里：
+
+- **“安顿”要在对的维度上判断。** 换成拍末事件之后，`sayWhenSettled` 在服务端把玩家搬进快照之前就跑了一次：玩家还在待命维度的出生点上，那里当然一切都好，于是它提前说了第二句话，客户端把传送自己的那个位置包当成了第二句，立刻接管。那两拍里玩家脚下的区块还没 ticking，`setblock` 的更新就被原版丢掉了（第 167、168 轮）。现在只有身处快照维度的玩家才算数。
+- **测试按键的位置和真人不一样。** 真人按键在拍末的回调里，`SandboxManager.enter` 之后紧跟 `tick`，同一拍就开始接人；自测是在自己那一拍里直接调 `enter`，接人晚了一拍，量出来多 50 毫秒。现在 `open` 认领常驻的沙盒时当场就把人接进去，不依赖调用它的位置在拍的哪一头。- **两个读数互相错开。** 自测在按键之前向待命的服务端一次问两个问题（玩家在哪个维度、视距和模拟距离各是多少）。原先每个回答一到就被取走、下一拍重新问：两个回答只要错开一拍到达，往后就永远错开——每一拍各到一个、各被取走一个，同一拍里另一个总是刚问出去的。第 172、177 轮等了 128、77 拍碰巧对上，第 176 轮 120 秒都没对上，看上去和“服务端卡住”一模一样。按上一条结论去核对（线程活着、能停、没有一拍卡住）才想到去数：等了那么久，“一拍没回答就看线程”的诊断却一次都没触发，说明每一拍都有回答。现在回答到了先留着，凑齐再取。

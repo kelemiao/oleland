@@ -24,8 +24,8 @@ public abstract class ClientLoginListenerMixin {
 
     @Inject(method = "onDisconnect", at = @At("HEAD"), cancellable = true)
     private void oleland$loginFailed(DisconnectionDetails details, CallbackInfo ci) {
-        SandboxSession session = SandboxSession.current();
-        if (session != null && session.ownsLocal(connection)) {
+        SandboxSession session = SandboxSession.owning(connection);
+        if (session != null) {
             session.sandboxDisconnected(details);
             ci.cancel();
         } else if (SandboxSession.retired(connection)) {

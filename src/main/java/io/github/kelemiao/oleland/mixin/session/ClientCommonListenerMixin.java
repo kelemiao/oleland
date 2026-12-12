@@ -33,10 +33,11 @@ public abstract class ClientCommonListenerMixin implements SandboxSession.Connec
 
     @Inject(method = "onDisconnect", at = @At("HEAD"), cancellable = true)
     private void oleland$disconnectOnOurTerms(DisconnectionDetails details, CallbackInfo ci) {
-        SandboxSession session = SandboxSession.current();
-        if (session != null && session.ownsLocal(connection)) {
-            // Vanilla would disconnect the client, and with it the real server. The player is taken back
-            // to the real world instead, where the reason is told.
+        SandboxSession session = SandboxSession.owning(connection);
+        if (session != null) {
+            // Vanilla would disconnect the client, and with it the real server. If the sandbox is open
+            // the player is taken back to the real world, where the reason is told; if it was only made
+            // ready, it is given up and nobody notices.
             session.sandboxDisconnected(details);
             ci.cancel();
             return;
@@ -45,10 +46,11 @@ public abstract class ClientCommonListenerMixin implements SandboxSession.Connec
             ci.cancel();
             return;
         }
-        if (session != null && session.realListener().getConnection() == connection) {
+        SandboxSession open = SandboxSession.current();
+        if (open != null && open.realListener().getConnection() == connection) {
             // The real server is gone while the sandbox is open. The sandbox stays usable; its screen
             // is kept for when the player leaves it, and the player is told now, where they are.
-            session.remoteDisconnected(details, createDisconnectScreen(details));
+            open.remoteDisconnected(details, createDisconnectScreen(details));
             SandboxSession.notifyRemoteDisconnected(details);
             ci.cancel();
         }

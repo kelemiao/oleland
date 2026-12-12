@@ -545,6 +545,12 @@ function Invoke-SoakAction {
 function Invoke-Client {
     param($Server)
     New-Item -ItemType Directory -Force -Path $clientDir, $artifactDir, $logDir | Out-Null
+
+    # A world of a sandbox that an earlier run of the game left behind, as a crash or a kill does. The
+    # game removes such worlds when it starts; the client's test sees to it that this one is gone.
+    $leftover = Join-Path $clientDir 'oleland\sandboxes\sandbox-launchers-leftover'
+    New-Item -ItemType Directory -Force -Path $leftover | Out-Null
+    Set-Content -LiteralPath (Join-Path $leftover 'level.dat') -Encoding Ascii -Value 'left behind on purpose'
     $resultFile = Join-Path $artifactDir 'result.txt'
     $statusFile = Join-Path $artifactDir 'status.txt'
     $ackFile = Join-Path $artifactDir 'launcher-done.txt'

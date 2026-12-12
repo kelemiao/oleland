@@ -22,14 +22,15 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  * game mode from the server's first packet and put them in place of whatever is there; that is the one
  * thing the sandbox must not do, for its whole point is that the world on the screen stays. So the
  * login packet is kept from this listener, which is bound to the world that is already there,
- * see {@code SandboxSession.rememberListener}.
+ * see {@code SandboxSession.rememberListener}. It makes no difference whether the sandbox is the one
+ * asked for or the one made ready in the background: neither may make a world.
  */
 @Mixin(ClientPacketListener.class)
 public abstract class ClientPacketListenerMixin {
     @Inject(method = "handleLogin", at = @At("HEAD"), cancellable = true)
     private void oleland$keepTheWorld(ClientboundLoginPacket packet, CallbackInfo ci) {
-        SandboxSession session = SandboxSession.current();
-        if (session == null || !session.ownsLocal(((SandboxSession.ConnectionOwner) this).oleland$connection())) {
+        SandboxSession session = SandboxSession.owning(((SandboxSession.ConnectionOwner) this).oleland$connection());
+        if (session == null) {
             return;
         }
         // This runs where the packet arrives, which may be a network thread; vanilla's own first line
@@ -55,8 +56,8 @@ public abstract class ClientPacketListenerMixin {
     @WrapOperation(method = "<init>(Lnet/minecraft/client/Minecraft;Lnet/minecraft/network/Connection;Lnet/minecraft/client/multiplayer/CommonListenerCookie;)V", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/gui/components/ChatComponent;restoreState(Lnet/minecraft/client/gui/components/ChatComponent$State;)V"))
     private void oleland$chatGoesOn(ChatComponent chat, ChatComponent.State state, Operation<Void> original,
                                     Minecraft minecraft, Connection connection, CommonListenerCookie cookie) {
-        SandboxSession session = SandboxSession.current();
-        if (session == null || !session.ownsLocal(connection)) {
+        SandboxSession session = SandboxSession.owning(connection);
+        if (session == null) {
             original.call(chat, state);
         }
     }

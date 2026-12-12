@@ -1,10 +1,13 @@
 package io.github.kelemiao.oleland.selftest;
 
+import io.github.kelemiao.oleland.OlelandClient;
 import io.github.kelemiao.oleland.mixin.session.ChatComponentAccessor;
 import io.github.kelemiao.oleland.mixin.session.ClientLevelAccessor;
 import io.github.kelemiao.oleland.mixin.session.ClientPacketListenerAccessor;
+import io.github.kelemiao.oleland.mixin.session.FabricAddonAccessor;
 import io.github.kelemiao.oleland.mixin.session.LevelRendererAccessor;
 import io.github.kelemiao.oleland.mixin.session.MinecraftAccessor;
+import io.github.kelemiao.oleland.mixin.session.OptionsAccessor;
 import io.github.kelemiao.oleland.sandbox.FrameClock;
 import io.github.kelemiao.oleland.sandbox.PacketRoutes;
 import io.github.kelemiao.oleland.sandbox.RemoteTransient;
@@ -13,6 +16,8 @@ import io.github.kelemiao.oleland.sandbox.SandboxServer;
 import io.github.kelemiao.oleland.sandbox.SandboxSession;
 import io.github.kelemiao.oleland.selftest.JoinWorld.Marker;
 import io.github.kelemiao.oleland.selftest.SelfTestRun.Stage;
+import net.fabricmc.fabric.impl.networking.client.ClientNetworkingImpl;
+import net.fabricmc.fabric.impl.networking.client.ClientPlayNetworkAddon;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.multiplayer.ClientPacketListener;
@@ -26,8 +31,11 @@ import net.minecraft.core.Direction;
 import net.minecraft.core.HolderSet;
 import net.minecraft.core.SectionPos;
 import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.network.Connection;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.game.ClientboundLoginPacket;
+import net.minecraft.network.protocol.game.ClientboundSetTimePacket;
+import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.util.Mth;
@@ -35,6 +43,7 @@ import net.minecraft.world.InteractionHand;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.GameType;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
@@ -43,6 +52,8 @@ import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.Vec3;
 
 import java.io.IOException;
+import java.lang.management.ManagementFactory;
+import java.lang.management.ThreadInfo;
 import java.lang.reflect.Modifier;
 import java.net.URISyntaxException;
 import java.net.URL;
@@ -79,6 +90,13 @@ import java.util.zip.ZipInputStream;
  * ±180° after a few turns; in the second iteration the key is pressed while the player is up in the
  * air from a jump.
  *
+ * <p>A sandbox is made ready in the background while the player is on the server: from the second
+ * iteration on the key finds one waiting, and the sandbox is in charge within a tick or two. The first
+ * iteration is given none, so that the other way is seen too: asked for before one is ready, the
+ * sandbox is made from the key on. Before the key the test sees that the one made ready is of no
+ * account to the game: nothing is open, Fabric API's addon is the real server's, and the sandbox's
+ * player waits in a dimension of the sandbox's own.
+ *
  * <p>Nothing is held while the sandbox is prepared: the game goes on. The longest pause between two
  * frames is measured from the key to some ticks after the sandbox is in charge, and again around
  * leaving. At the end a command shows that the real server still answers, and the launcher, which reads
@@ -88,8 +106,20 @@ import java.util.zip.ZipInputStream;
  */
 final class SandboxTest implements Stage {
     private static final int SETTLE_TICKS = 20;
-    /** Ticks the test waits for the picture on the screen to show where the player turned. */
+    /**
+     * Ticks in a row the picture on the screen may take to show where the player turned and be still,
+     * after which the test says so. Counted in a row, and not from the turn: a sandbox made ready is
+     * waited for in between, for as long as it takes (run 178), and one tick in which something is
+     * drawn again after that is no "never still".
+     */
     private static final int LOOK_WAIT_TICKS = 100;
+    /**
+     * How often, in ticks, a server sets its clients' time to its own: {@code MinecraftServer.tickChildren}
+     * sends {@code ClientboundSetTimePacket} every 20th tick, and the client sets its day time and game
+     * time to what it says ({@code ClientLevel.setTimeFromServer}). The clock is looked at for what the
+     * sandbox does beyond that, see {@code time-does-not-jump}.
+     */
+    private static final int TIME_SYNC_TICKS = 20;
     /**
      * Ticks for which the sections on the screen have to stay the same before the key is pressed. The
      * renderer brings sections into view a frame or two after it has drawn the ones they are seen through.
@@ -111,12 +141,27 @@ final class SandboxTest implements Stage {
     private static final List<String> POOL_THREAD_PREFIXES = List.of(
             "Worker-Main-", "ForkJoinPool.commonPool-worker-", "IO-Worker-", "Netty Local IO #");
     private static final String LOCAL_IO_PREFIX = "Netty Local IO #";
-    /** The iteration in which the key is pressed while the body is up in the air. */
+    /** The iteration in which the key is pressed while the body is up in the air. The one after the last, QUICK, is never it. */
     private static final int JUMP_ITERATION = 2;
     /** Ticks after the jump at which the key is pressed: the body is well off the ground by then. */
     private static final int AIRBORNE_TICKS = 3;
     /** Ticks the sandbox may take to open once asked for in the air: a jump lasts about twelve. */
     private static final int LANDING_WAIT_TICKS = 100;
+    /**
+     * How long after the key the sandbox may take to be in charge when one was made ready. Nothing is seen
+     * of that time: the world on the screen goes on as it is. The sandbox's server moves its player in at
+     * once; then it has to end a tick, at the latest the one after, before the chunks around the player
+     * tick and are the player's, and a frame brings the word, see acts-at-once. Measured 89 to 140 ms; six
+     * ticks leave room for a machine that is busy with other things.
+     */
+    private static final long AT_ONCE_MILLIS = 300L;
+    /** Ticks the test waits for a sandbox to be made ready in the background before it says so. */
+    private static final int READY_WAIT_TICKS = 200;
+    /** Where the stone of {@code acts-at-once} is put: over the player's head, out of the way of everything else. */
+    private static final int AT_ONCE_ABOVE = 4;
+    private static final int AT_ONCE_WAIT_TICKS = 20;
+    /** What the launcher calls the world it leaves behind for {@code leftovers-swept}. */
+    private static final String LEFTOVER = "sandbox-launchers-leftover";
     /**
      * Ticks to be in the sandbox after entering from the air. The server kicks a body that hovers after
      * 80, and a body that sends nothing keeps hovering as far as the server can tell.
@@ -168,6 +213,8 @@ final class SandboxTest implements Stage {
         ACT,
         LEAVING,
         VERIFY_REAL,
+        /** Once, after the last sandbox: the key at once, while the next one is still being made ready. */
+        QUICK,
         WAIT_LAUNCHER
     }
 
@@ -207,11 +254,14 @@ final class SandboxTest implements Stage {
     /** The sections on the screen at the end of the last tick in which they had stopped changing, and for how many ticks. */
     private Set<Long> settledScreen = Set.of();
     private int settledTicks;
+    /** Ticks in a row in which the picture on the screen was not ready for the key; see {@link #LOOK_WAIT_TICKS}. */
+    private int pictureTicks;
     /** Where the player stood and looked at the end of the last tick before the sandbox took over. */
     private Vec3 lastPos = Vec3.ZERO;
     private float lastYaw;
     private float lastPitch;
     private long lastDayTime;
+    private long lastGameTime;
     /** Where the player stood when the key was pressed. */
     private Vec3 pressedAt = Vec3.ZERO;
     private long tookOverDayTime;
@@ -243,6 +293,7 @@ final class SandboxTest implements Stage {
     private boolean changeChecked;
     /** Whether the block above the emerald marker, where a stone is placed in the sandbox, was seen to be air. */
     private boolean roomChecked;
+    private boolean leftoverChecked;
     private boolean timeRequested;
     private long timeTarget;
     /** How far the player got with what they do in the sandbox, and from which tick the answer is waited for. */
@@ -250,6 +301,35 @@ final class SandboxTest implements Stage {
     private int actWaitFrom;
     /** Where the player was put when they walked off: two blocks away, where there is room to stand. */
     private Vec3 stepTo = Vec3.ZERO;
+    /** Whether the key was pressed with a sandbox made ready, as is so from the second iteration on. */
+    private boolean pressedWithOneReady;
+    /** Whether what has to be so before the key was seen to be, once per iteration; see {@link #readyForTheKey}. */
+    private boolean readyChecked;
+    /**
+     * How long the sandbox may take to be in charge when the key came while it was still being made ready.
+     * It is begun the moment the last one is left and takes half a second to be ready, a little more on
+     * a busy machine; a server started from the key on takes two.
+     */
+    private static final long WAIT_FOR_READY_MILLIS = 1500L;
+    /** Ticks QUICK waits for a sandbox to be being made, and for the picture to be still, before it presses anyway. */
+    private static final int QUICK_WAIT_TICKS = 40;
+    /** The sandbox that was being made ready when QUICK pressed the key. */
+    private SandboxSession beingMade;
+    private boolean beingMadeHadServer;
+    /** Whether the one entry that comes while the next sandbox is still being made ready has been made. */
+    private boolean quickAgain;
+    /** How far the server of the sandbox made ready lets its player see and simulates, read on its own thread. */
+    private ServerReading<int[]> waitingReach;
+    /** The same for the sandbox in charge. */
+    private ServerReading<int[]> reachInCharge;
+    /** Whether the server in charge has said how far it sees. */
+    private boolean reachAnswered;
+    /** What the sandbox's server says of where its player waits, asked on its own thread. */
+    private ServerReading<ResourceKey<Level>> waitingIn;
+    /** The stone put over the player's head by a command in the first tick of the sandbox, and whether it was seen. */
+    private BlockPos atOnce;
+    private boolean atOnceChecked;
+    private boolean threadsCountedAtTheEnd;
     /** Where the sandbox's server has its one player, asked of the server on its own thread; the client's thread does not wait for the answer. */
     private ServerReading<Vec3> playersPosition;
     /** Whether the server has said where it started its player. */
@@ -296,6 +376,16 @@ final class SandboxTest implements Stage {
         switch (part) {
             case BASELINE -> {
                 JoinWorld.requireInWorld(mc, run);
+                if (!leftoverChecked) {
+                    // The launcher left a world of a sandbox where the game keeps them, as an earlier run
+                    // of the game leaves one behind when it crashes or is killed. Nothing is left to do
+                    // that by hand: the game removes what it finds there when it starts.
+                    leftoverChecked = true;
+                    Path leftover = SandboxServer.root().resolve(LEFTOVER);
+                    boolean there = Files.exists(leftover);
+                    run.check("leftovers-swept", !there, "a world left behind where the game keeps those of sandboxes, "
+                            + leftover + ", " + (there ? "is still there" : "is gone"));
+                }
                 if (!roomChecked) {
                     // Above the emerald marker is where a stone is placed in the sandbox. The launcher clears
                     // it after placing the markers, for the soak leaves blocks around the player's spot and
@@ -335,6 +425,8 @@ final class SandboxTest implements Stage {
                 if (partTicks == 1) {
                     settledScreen = Set.of();
                     settledTicks = 0;
+                    pictureTicks = 0;
+                    readyChecked = false;
                     // The player looks somewhere else every time. The angle is not wrapped: it goes on past
                     // ±180° after enough turns, and the sandbox has to cope with that.
                     lookYaw = yawFor(iteration);
@@ -349,18 +441,19 @@ final class SandboxTest implements Stage {
                 boolean drawn = Math.abs(Mth.wrapDegrees(mc.gameRenderer.getMainCamera().yRot() - lookYaw)) < LOOK_TOLERANCE
                         && Math.abs(mc.gameRenderer.getMainCamera().xRot() - lookPitch) < LOOK_TOLERANCE;
                 if (!drawn) {
-                    if (partTicks > LOOK_WAIT_TICKS) {
+                    if (++pictureTicks > LOOK_WAIT_TICKS) {
                         run.check("picture-shows-the-look#" + iteration, false, "the player looks " + lookYaw + "° / " + lookPitch
                                 + "°; the last picture drawn shows " + mc.gameRenderer.getMainCamera().yRot() + "° / "
-                                + mc.gameRenderer.getMainCamera().xRot() + "° after " + partTicks + " ticks");
+                                + mc.gameRenderer.getMainCamera().xRot() + "° after " + pictureTicks + " ticks");
                     }
                     return this;
                 }
                 if (!worldIsStill(mc)) {
                     // The real world is still drawing something again, or still applying light it received.
-                    if (partTicks > LOOK_WAIT_TICKS) {
-                        run.check("world-becomes-still#" + iteration, false, "after " + partTicks + " ticks: left to compile="
-                                + mc.levelRenderer.getSectionRenderDispatcher().getCompileQueueSize() + ", light updates waiting="
+                    if (++pictureTicks > LOOK_WAIT_TICKS) {
+                        run.check("world-becomes-still#" + iteration, false, "after " + pictureTicks + " ticks in a row: left to compile="
+                                + mc.levelRenderer.getSectionRenderDispatcher().getCompileQueueSize() + ", waiting to be uploaded="
+                                + mc.levelRenderer.getSectionRenderDispatcher().getToUpload() + ", light updates waiting="
                                 + ((ClientLevelAccessor) mc.level).oleland$lightUpdates().size() + ", light work="
                                 + mc.level.getChunkSource().getLightEngine().hasLightWork());
                     }
@@ -376,11 +469,21 @@ final class SandboxTest implements Stage {
                     settledTicks = 1;
                 }
                 if (settledTicks < PICTURE_SETTLE_TICKS) {
-                    if (partTicks > LOOK_WAIT_TICKS) {
-                        run.check("picture-settles#" + iteration, false, "after " + partTicks + " ticks the sections on the screen are"
+                    if (++pictureTicks > LOOK_WAIT_TICKS) {
+                        run.check("picture-settles#" + iteration, false, "after " + pictureTicks + " ticks in a row the sections on the screen are"
                                 + " still changing: " + onScreen.size() + " now");
                     }
                     return this;
+                }
+                pictureTicks = 0;
+                if (!readyChecked) {
+                    if (!readyForTheKey(mc, run)) {
+                        // A sandbox is being made ready in the background since the last one was left.
+                        return this;
+                    }
+                    // Asked once. The player is in the air for a few ticks before the key, and the test
+                    // comes back here every tick of it.
+                    readyChecked = true;
                 }
                 if (iteration == JUMP_ITERATION) {
                     if (jumpTicks < AIRBORNE_TICKS) {
@@ -397,7 +500,7 @@ final class SandboxTest implements Stage {
                 JoinWorld.requireInWorld(mc, run);
                 if (!SandboxManager.isActive()) {
                     // Asked for in the air: the sandbox is opened once the body has something to stand on.
-                    if (iteration == JUMP_ITERATION && partTicks < LANDING_WAIT_TICKS) {
+                    if (iteration == JUMP_ITERATION && !quickAgain && partTicks < LANDING_WAIT_TICKS) {
                         return this;
                     }
                     run.check("sandbox-opens#" + iteration, false, "it was asked for " + partTicks + " ticks ago and nothing is on its way: "
@@ -414,6 +517,7 @@ final class SandboxTest implements Stage {
                     lastYaw = mc.player.getYRot();
                     lastPitch = mc.player.getXRot();
                     lastDayTime = mc.level.getDayTime();
+                    lastGameTime = mc.level.getGameTime();
                     rainBefore = mc.level.getRainLevel(1.0F);
                     chatBefore = ((ChatComponentAccessor) (Object) mc.gui.getChat()).oleland$allMessages().size();
                     return this;
@@ -436,6 +540,42 @@ final class SandboxTest implements Stage {
                                 + " ticks where its player is; it is " + (server == null ? "gone" : "up with " + server.getPlayerCount() + " player(s)"));
                     }
                 }
+                if (partTicks == 1) {
+                    // The first thing done in the sandbox is done in the first tick of it: a block is put
+                    // over the player's head by a command. The sandbox's server has had its player in the
+                    // snapshot for a tick at most, and the chunks around them are still being made.
+                    atOnce = mc.player.blockPosition().above(AT_ONCE_ABOVE);
+                    atOnceChecked = false;
+                    mc.player.connection.sendCommand("setblock " + atOnce.getX() + " " + atOnce.getY() + " " + atOnce.getZ() + " minecraft:stone");
+                }
+                if (!reachAnswered && server != null) {
+                    // In charge, the sandbox reaches as far as the real server let the player see and be simulated,
+                    // and not as far as this client's own settings would have its singleplayer worlds go.
+                    int[] reach = reachInCharge.take();
+                    if (reach != null) {
+                        reachAnswered = true;
+                        int sees = ((OptionsAccessor) mc.options).oleland$serverRenderDistance();
+                        int simulates = ((ClientPacketListenerAccessor) realListener).oleland$serverSimulationDistance();
+                        run.check("sandbox-sees-as-far#" + iteration, reach[0] == sees && (simulates <= 0 || reach[1] == simulates),
+                                "the real server lets the player see " + sees + " chunks far and simulates " + simulates
+                                        + "; the sandbox's server sees " + reach[0] + " and simulates " + reach[1]);
+                    } else if (partTicks > 100) {
+                        reachAnswered = true;
+                        run.check("sandbox-sees-as-far#" + iteration, false, "the sandbox's server did not say in " + partTicks + " ticks");
+                    }
+                }
+                if (atOnce != null && !atOnceChecked) {
+                    if (mc.level.getBlockState(atOnce).is(Blocks.STONE)) {
+                        atOnceChecked = true;
+                        run.check("acts-at-once" + tag(), true, "a stone put over the player's head by a command in the first tick of the"
+                                + " sandbox is on the screen in its tick " + partTicks);
+                        mc.player.connection.sendCommand("setblock " + atOnce.getX() + " " + atOnce.getY() + " " + atOnce.getZ() + " minecraft:air");
+                    } else if (partTicks > AT_ONCE_WAIT_TICKS) {
+                        atOnceChecked = true;
+                        run.check("acts-at-once" + tag(), false, "a stone was asked for over the player's head in the first tick; after "
+                                + partTicks + " ticks there is " + mc.level.getBlockState(atOnce) + " at " + atOnce);
+                    }
+                }
                 if (iteration == 1 && partTicks == 1) {
                     // Something changes in the real world now that the sandbox is open. A block falls from
                     // the sky and lands a second or so later, next to the player; it is the real server that
@@ -443,7 +583,7 @@ final class SandboxTest implements Stage {
                     run.state("SANDBOX_CHANGE", "x", Integer.toString(serverChange.getX()),
                             "y", Integer.toString(serverChange.getY() + SERVER_CHANGE_ABOVE), "z", Integer.toString(serverChange.getZ()));
                 }
-                if (iteration == JUMP_ITERATION && partTicks == HOVER_TICKS) {
+                if (iteration == JUMP_ITERATION && !quickAgain && partTicks == HOVER_TICKS) {
                     // Long enough for the real server to have kicked a hovering body.
                     boolean connected = realListener.getConnection().isConnected();
                     run.check("not-kicked-for-hovering#" + iteration, connected,
@@ -467,7 +607,11 @@ final class SandboxTest implements Stage {
                                     + " and the day time by " + (mc.level.getDayTime() - tookOverDayTime));
                     // A moment after the sandbox took over: the pause between two frames around it is known by now.
                     entryPause = FrameClock.longestPauseMillis();
-                    entryPauseTotal += entryPause;
+                    if (!quickAgain) {
+                        // The one asked for while it was being made ready waited for its server; it is not
+                        // one of the others.
+                        entryPauseTotal += entryPause;
+                    }
                     run.check("no-stutter-when-entering" + tag(), entryPause <= frameLimit(), "the longest the screen went without a new frame"
                             + " from the key to " + partTicks + " ticks after the sandbox took over: " + entryPause + " ms, ending "
                             + ((FrameClock.longestPauseEndedNanos() - SandboxSession.current().openedNanos()) / 1_000_000L)
@@ -477,7 +621,9 @@ final class SandboxTest implements Stage {
                     run.note("entry " + iteration + ": in charge " + session.inChargeAfterMillis() + " ms after the key, its server started after "
                             + session.serverUpAfterMillis() + " ms; " + partTicks + " ticks later the longest pause between frames was "
                             + entryPause + " ms; " + session.snapshot().chunkCount() + " chunks in the snapshot");
-                    openMillisTotal += session.inChargeAfterMillis();
+                    if (!quickAgain) {
+                        openMillisTotal += session.inChargeAfterMillis();
+                    }
                     run.state("SANDBOX", "iteration", Integer.toString(iteration), "millis", Long.toString(session.inChargeAfterMillis()));
                     if (iteration == 1) {
                         mc.player.connection.sendCommand(
@@ -527,7 +673,9 @@ final class SandboxTest implements Stage {
                 JoinWorld.requireInWorld(mc, run);
                 if (partTicks == 4) {
                     exitPause = FrameClock.longestPauseMillis();
-                    exitPauseTotal += exitPause;
+                    if (!quickAgain) {
+                        exitPauseTotal += exitPause;
+                    }
                     run.check("no-stutter-when-leaving" + tag(), exitPause <= frameLimit(), "the longest the screen went without a new frame"
                             + " from asking to leave to " + partTicks + " ticks after: " + exitPause + " ms; leaving itself took "
                             + SandboxSession.lastExitMillis() + " ms in the tick");
@@ -555,12 +703,45 @@ final class SandboxTest implements Stage {
                     iteration++;
                     return advance(Part.TURN);
                 }
-                run.note("opened " + iterations + " sandboxes; each was in charge " + openMillisTotal / iterations + " ms after the key on"
+                if (!quickAgain) {
+                    // A player who leaves and comes straight back finds the next sandbox still being made.
+                    // That is tried once, here, while it is: see QUICK.
+                    quickAgain = true;
+                    iteration++;
+                    return advance(Part.QUICK);
+                }
+                run.note("opened " + iterations + " sandboxes, and once more while the next was still being made ready; each of the "
+                        + iterations + " was in charge " + openMillisTotal / iterations + " ms after the key on"
                         + " average (the first " + firstOpenMillis + " ms), and leaving took " + exitMillisTotal / iterations + " ms in the tick"
                         + " on average; the longest the screen went without a new frame was at the most " + entryPauseTotal / iterations
                         + " ms around entering and " + exitPauseTotal / iterations + " ms around leaving, on average");
                 run.state("SANDBOX_DONE", "iterations", Integer.toString(iterations));
                 return advance(Part.WAIT_LAUNCHER);
+            }
+            case QUICK -> {
+                JoinWorld.requireInWorld(mc, run);
+                // The last sandbox was left a few ticks ago, and another has been being made ready since.
+                // The key is pressed at once, while that one is still being made: the player is not to
+                // wait for a second server to be started beside it.
+                if (partTicks == 1) {
+                    beingMade = SandboxSession.parked();
+                    pressedWithOneReady = false;
+                    return this;
+                }
+                if (beingMade == null && partTicks < QUICK_WAIT_TICKS) {
+                    return this;
+                }
+                if (!worldIsStill(mc) && partTicks < QUICK_WAIT_TICKS) {
+                    // What the sandbox finds on the screen is to be still, as before any other entry.
+                    return this;
+                }
+                boolean making = beingMade != null && beingMade == SandboxSession.parked() && !beingMade.isReady();
+                run.check("pressed-while-one-is-being-made" + tag(), making, beingMade == null ? "no sandbox is being made ready "
+                        + partTicks + " ticks after the last one was left" : "the sandbox made since the last one was left is "
+                        + (beingMade.isReady() ? "ready already" : "being made ready, its server "
+                        + (beingMade.server() == null ? "not started yet" : "started")) + ", " + partTicks + " ticks after leaving");
+                beingMadeHadServer = beingMade != null && beingMade.server() != null;
+                return press(mc, run);
             }
             case WAIT_LAUNCHER -> {
                 // The launcher asks the server where the player's body is and whether the markers are still
@@ -568,6 +749,13 @@ final class SandboxTest implements Stage {
                 JoinWorld.requireInWorld(mc, run);
                 if (!(ackFile == null || Files.exists(ackFile))) {
                     return this;
+                }
+                if (!threadsCountedAtTheEnd) {
+                    if (!anotherIsReady(mc, run)) {
+                        return this;
+                    }
+                    countThreads(mc, run, iteration);
+                    threadsCountedAtTheEnd = true;
                 }
                 if (!timeRequested) {
                     timeRequested = true;
@@ -582,13 +770,136 @@ final class SandboxTest implements Stage {
                         int localIo = countNamed(threadNames(), List.of(LOCAL_IO_PREFIX));
                         run.check("local-io-threads-bounded", localIo <= limit,
                                 localIo + " of at most " + limit + " threads of the memory channel's group are running after "
-                                        + iterations + " sandboxes");
+                                        + iteration + " sandboxes");
                         return null;
                     }
                 }
             }
         }
         return this;
+    }
+
+    /**
+     * What is to be so before the key is pressed. From the second iteration on, a sandbox has been made
+     * ready in the background since the last one was left, and the key takes that one. Nothing of it is
+     * to show: no sandbox is open, Fabric API's addon is still the real server's, and the sandbox's
+     * player waits in a dimension of the sandbox world's own, not in the snapshot. The threads are
+     * counted then too, when that one is up and logged into and no other is there. In the first
+     * iteration there is to be none: one is made from the key on, which is how it goes whenever the key
+     * comes before a sandbox is ready.
+     */
+    private boolean readyForTheKey(Minecraft mc, SelfTestRun run) {
+        SandboxSession ready = SandboxSession.parked();
+        if (iteration == 1) {
+            if (ready != null && SandboxSession.giveUpTheReadyOne()) {
+                run.note("a sandbox was already being made ready; it is given up, so that the first one is made from the key on");
+            }
+            pressedWithOneReady = false;
+            return true;
+        }
+        if (!readyNow(mc, run, ready, "sandbox-ready-before-the-key#" + iteration)) {
+            return false;
+        }
+        if (waitingIn == null) {
+            waitingIn = new ServerReading<>();
+        }
+        SandboxServer waiting = ready.server();
+        if (waitingReach == null) {
+            waitingReach = new ServerReading<>();
+        }
+        waitingIn.ask(waiting, () -> thePlayersDimension(waiting));
+        waitingReach.ask(waiting, () -> theServersReach(waiting));
+        ResourceKey<Level> in = waitingIn.peek();
+        int[] reach = waitingReach.peek();
+        if (in == null || reach == null) {
+            // Asked; an answer that has come waits for the other. They are not taken one at a time:
+            // taken, that one is asked anew and answered a tick after the other, every tick, and the
+            // two never come together (run 176 waited 120 s so, runs 172 and 177 128 and 77 ticks).
+            return false;
+        }
+        waitingIn.take();
+        waitingReach.take();
+        run.check("no-sandbox-open-before-the-key#" + iteration, SandboxSession.current() == null && !SandboxManager.isActive(),
+                "session=" + SandboxSession.current() + ", state=" + SandboxManager.state());
+        run.check("addon-stays-the-real-servers#" + iteration, addonConnection() == realListener.getConnection(), "connection="
+                + addonConnection() + ", the real server's=" + realListener.getConnection());
+        run.check("sandbox-waits-apart#" + iteration, in != mc.level.dimension(), "the player is in " + mc.level.dimension()
+                + "; the sandbox's server has its player in " + in);
+        // While it waits there is nothing around its player but the floor they stand on. A server that saw
+        // as far as the real one would have the machine make a world of that size, and keep it, for as long
+        // as the player is on the server and for nothing.
+        run.check("sandbox-waits-small#" + iteration, reach[0] == SandboxServer.PARKED_DISTANCE && reach[1] == SandboxServer.PARKED_DISTANCE,
+                "while it waits the sandbox's server lets its player see " + reach[0] + " chunks far and simulates " + reach[1]
+                        + "; it is made to " + SandboxServer.PARKED_DISTANCE);
+        countThreads(mc, run, iteration - 1);
+        pressedWithOneReady = true;
+        return true;
+    }
+
+    /** After the last sandbox: another is made ready, and with it the threads are as after the first. */
+    private boolean anotherIsReady(Minecraft mc, SelfTestRun run) {
+        if (!readyNow(mc, run, SandboxSession.parked(), "sandbox-ready-after-the-last#" + iterations)) {
+            return false;
+        }
+        run.check("back-to-no-sandbox", SandboxSession.current() == null && !SandboxManager.isActive(),
+                "session=" + SandboxSession.current() + ", state=" + SandboxManager.state());
+        return true;
+    }
+
+    /** Waits, up to {@link #READY_WAIT_TICKS}, for the sandbox made ready to be up and logged into; says so if it never is. */
+    private boolean readyNow(Minecraft mc, SelfTestRun run, SandboxSession ready, String name) {
+        if (ready == null || !ready.isReady()) {
+            if (partTicks > READY_WAIT_TICKS) {
+                run.check(name, false, "no sandbox was made ready in " + partTicks + " ticks: "
+                        + (ready == null ? "none is being made" : "one is, and its server is "
+                        + (ready.server() == null ? "not started yet" : "started with " + ready.server().getPlayerCount() + " player(s)")));
+            }
+            return false;
+        }
+        run.check(name, true, "one has been made ready: its server is up with " + ready.server().getPlayerCount()
+                + " player(s), the client is logged into it, and the game goes on in the real world");
+        return true;
+    }
+
+    /**
+     * The threads there are with one sandbox made ready and none open, after {@code sandboxes} of them
+     * were left. The first count is the measure for the others: the threads of the sandbox that was
+     * left are to be gone by then, and the one made ready has the same few as any other.
+     */
+    private void countThreads(Minecraft mc, SelfTestRun run, int sandboxes) {
+        Map<String, Integer> threads = threadNames();
+        if (threadsSettled == null) {
+            threadsSettled = threads;
+            run.note("threads: " + count(threadsBefore) + " before the first sandbox, " + count(threadsSettled)
+                    + " after leaving it with another made ready. New since the baseline: " + difference(threadsSettled, threadsBefore));
+            return;
+        }
+        run.note("threads after " + sandboxes + " sandboxes, with another made ready: " + difference(threads, threadsSettled));
+        // Threads of the shared pools are left out: the bounded check at the end covers them.
+        int own = count(threads) - countNamed(threads, POOL_THREAD_PREFIXES);
+        int settled = count(threadsSettled) - countNamed(threadsSettled, POOL_THREAD_PREFIXES);
+        run.check("threads-settled#" + sandboxes, own <= settled + THREAD_SLACK,
+                own + " threads after " + sandboxes + " sandboxes, " + settled + " after the first (threads of shared pools not counted)");
+    }
+
+    /** How far the server of the sandbox lets its player see, and how far it simulates: {view, simulation}. */
+    private static int[] theServersReach(SandboxServer server) {
+        return new int[]{server.getPlayerList().getViewDistance(), server.getPlayerList().getSimulationDistance()};
+    }
+
+    /** In which dimension the server of the sandbox has its one player; it has none, or is gone, when this throws. */
+    private static ResourceKey<Level> thePlayersDimension(SandboxServer server) {
+        List<ServerPlayer> players = server.getPlayerList().getPlayers();
+        if (players.size() != 1) {
+            throw new IllegalStateException("the sandbox's server has " + players.size() + " player(s)");
+        }
+        return players.get(0).level().dimension();
+    }
+
+    /** The connection of the addon Fabric API hands out for the client now. */
+    private static Connection addonConnection() {
+        ClientPlayNetworkAddon addon = ClientNetworkingImpl.getClientPlayAddon();
+        return addon == null ? null : ((FabricAddonAccessor) (Object) addon).oleland$connection();
     }
 
     /** The key is pressed. The game goes on; the sandbox is in charge from the end of some later tick. */
@@ -615,7 +926,7 @@ final class SandboxTest implements Stage {
         healthBefore = mc.player.getHealth();
         experienceBefore = mc.player.experienceLevel;
         boolean opened = SandboxManager.enter(SandboxManager.DEFAULT_RADIUS_CHUNKS);
-        if (iteration == JUMP_ITERATION) {
+        if (iteration == JUMP_ITERATION && !quickAgain) {
             // The body is in the air. A body that then sends nothing hovers, as far as the real server can
             // tell, and it is kicked for flying after four seconds.
             run.check("asked-for-in-the-air#" + iteration, !onGroundBefore, "on the ground=" + onGroundBefore + " at " + whereBefore);
@@ -662,6 +973,28 @@ final class SandboxTest implements Stage {
                 + (sandboxListener == null ? null : ((ClientPacketListenerAccessor) sandboxListener).oleland$level()));
         run.check("creative-mode" + tag(), mc.gameMode.getPlayerMode() == GameType.CREATIVE, "game mode=" + mc.gameMode.getPlayerMode());
         run.check("real-connection-kept" + tag(), realListener.getConnection().isConnected(), "connection=" + realListener.getConnection());
+        // From the second iteration on a sandbox was made ready before the key: the player is taken
+        // into it at the end of the tick of the key, and it is in charge a tick or two later. In the
+        // first there was none, and one was made from the key on.
+        long afterKey = session.inChargeAfterMillis();
+        run.check("made-ready-first" + tag(), session.wasReady() == pressedWithOneReady, "the sandbox was made ready before the key="
+                + session.wasReady() + ", the key was pressed with one made ready=" + pressedWithOneReady + "; it was in charge "
+                + afterKey + " ms after the key");
+        if (pressedWithOneReady) {
+            run.check("in-charge-at-once" + tag(), afterKey <= AT_ONCE_MILLIS, "the sandbox was in charge " + afterKey
+                    + " ms after the key, " + partTicks + " ticks after the end of the one in which it was pressed; at most "
+                    + AT_ONCE_MILLIS + " ms");
+        } else if (quickAgain) {
+            // Asked for while this very sandbox was still being made ready, see QUICK. It is the one in
+            // charge, and no other server was started beside it; what it took is the rest of its making ready.
+            run.check("took-the-one-being-made" + tag(), session == beingMade, "the sandbox in charge is the one that was being made"
+                    + " ready=" + (session == beingMade));
+            run.check("in-charge-after-the-wait" + tag(), afterKey <= WAIT_FOR_READY_MILLIS, "the sandbox was in charge " + afterKey
+                    + " ms after the key, pressed while it was being made ready, its server " + (beingMadeHadServer ? "started" : "not started yet")
+                    + "; at most " + WAIT_FOR_READY_MILLIS + " ms");
+        }
+        run.check("nothing-kept-back" + tag(), !session.isHolding(), "what the client sends is "
+                + (session.isHolding() ? "still kept back" + " from both servers" : "going to the sandbox"));
 
         SandboxSession.Stance body = session.body();
         boolean stayed = body != null && mc.player.position().distanceToSqr(lastPos) < STILL_TOLERANCE
@@ -685,7 +1018,10 @@ final class SandboxTest implements Stage {
         serverDirectory = server.directory();
         playersPosition = new ServerReading<>();
         playersPosition.ask(server, () -> thePlayersPosition(server));
+        reachInCharge = new ServerReading<>();
+        reachInCharge.ask(server, () -> theServersReach(server));
         stanceAnswered = false;
+        reachAnswered = false;
 
         // What is on the screen: the same sections, drawn from the same meshes.
         Set<Long> now = drawnSections(mc);
@@ -702,10 +1038,15 @@ final class SandboxTest implements Stage {
         run.check("title-unchanged" + tag(), title.equals(((MinecraftAccessor) mc).oleland$title()), "the window said \"" + title + "\", it says \""
                 + ((MinecraftAccessor) mc).oleland$title() + "\"");
 
-        // Time and weather go on as they did: neither server sets them while the sandbox is open.
+        // The sandbox's server does not set the time, see sandbox-time-dropped: the clock goes on as the
+        // client's own, a tick a tick. The real server does set it, to its own, every TIME_SYNC_TICKS: that
+        // goes on as it would without the sandbox, so one of its intervals is allowed. After a sandbox is
+        // left, the latest time packet of the real server is handed over as it was, up to 19 ticks old,
+        // and the server's next one makes up for it (run 180: 6 in one tick, in the tick of the key).
         long sinceLastTick = mc.level.getDayTime() - lastDayTime;
-        run.check("time-does-not-jump" + tag(), sinceLastTick >= 0L && sinceLastTick <= 1L, "day time was " + lastDayTime + " at the end of the"
-                + " last tick and is " + mc.level.getDayTime());
+        run.check("time-does-not-jump" + tag(), Math.abs(sinceLastTick) <= TIME_SYNC_TICKS, "day time was " + lastDayTime + " at the end of the"
+                + " last tick and is " + mc.level.getDayTime() + "; the real server may set it by up to " + TIME_SYNC_TICKS + " ticks in either way,"
+                + " the game time went from " + lastGameTime + " to " + mc.level.getGameTime());
         run.check("weather-unchanged" + tag(), mc.level.getRainLevel(1.0F) == rainBefore, "rain level was " + rainBefore + ", is "
                 + mc.level.getRainLevel(1.0F));
 
@@ -834,7 +1175,9 @@ final class SandboxTest implements Stage {
         run.check("health-and-experience-restored" + tag(), player.getHealth() == healthBefore && player.experienceLevel == experienceBefore,
                 "health " + player.getHealth() + " (before " + healthBefore + "), experience level " + player.experienceLevel + " (before "
                         + experienceBefore + ")");
-        exitMillisTotal += SandboxSession.lastExitMillis();
+        if (!quickAgain) {
+            exitMillisTotal += SandboxSession.lastExitMillis();
+        }
     }
 
     /** The packets that were on their way when the player came back are applied by now; the server of the sandbox is gone. */
@@ -855,19 +1198,8 @@ final class SandboxTest implements Stage {
                 + (BuiltInRegistries.BLOCK.getOrThrow(BlockTags.MINEABLE_WITH_PICKAXE) == tagBefore ? " is the same object as before" : " is another object now"));
         run.check("sandbox-server-stopped" + tag(), server.isShutdown(), "thread alive=" + !server.isShutdown());
         run.check("sandbox-world-deleted" + tag(), Files.notExists(serverDirectory), "the directory of its world " + (Files.notExists(serverDirectory) ? "is gone" : "is still there: " + serverDirectory));
-        Map<String, Integer> threads = threadNames();
-        if (threadsSettled == null) {
-            threadsSettled = threads;
-            run.note("threads: " + count(threadsBefore) + " before the first sandbox, " + count(threadsSettled)
-                    + " after leaving it. New since the baseline: " + difference(threadsSettled, threadsBefore));
-        } else {
-            run.note("threads after sandbox " + iteration + ": " + difference(threads, threadsSettled));
-        }
-        // Threads of the shared pools are left out: the bounded check at the end covers them.
-        int own = count(threads) - countNamed(threads, POOL_THREAD_PREFIXES);
-        int settled = count(threadsSettled) - countNamed(threadsSettled, POOL_THREAD_PREFIXES);
-        run.check("threads-settled" + tag(), own <= settled + THREAD_SLACK,
-                own + " threads, " + settled + " after the first sandbox (threads of shared pools not counted)");
+        // The threads are counted before the next key is pressed, see readyForTheKey: a sandbox is made
+        // ready as soon as this one is left, and the count is worth comparing once it is up.
         // The window must still say what it said in the real world.
         run.check("title-after-return" + tag(), title.equals(((MinecraftAccessor) mc).oleland$title()), "the window said \"" + title + "\", it says \""
                 + ((MinecraftAccessor) mc).oleland$title() + "\"");
@@ -901,6 +1233,11 @@ final class SandboxTest implements Stage {
             }
         }
         run.check("transient-classes-exist", transientNotPackets.isEmpty(), "named in both tables: " + transientNotPackets);
+        // The sandbox's server has a clock of its own, from the moment its world was made. The client is
+        // not to hear of it: the time on the screen goes on from the real server's, and is set by the
+        // real server only, every TIME_SYNC_TICKS.
+        run.check("sandbox-time-dropped", PacketRoutes.of(ClientboundSetTimePacket.class) == PacketRoutes.Handling.DROP,
+                "what becomes of the sandbox's time packet: " + PacketRoutes.of(ClientboundSetTimePacket.class));
     }
 
     /** Every concrete class of the game that is a clientbound packet. */
@@ -1032,37 +1369,77 @@ final class SandboxTest implements Stage {
      * not its own waiting.
      */
     private static final class ServerReading<T> {
+        /** Ticks after asking at which the server's thread is looked at when it has not answered yet. */
+        private static final int[] LOOK_AFTER = {3, 10, 30};
+
         private CompletableFuture<T> pending;
+        private SandboxServer asked;
+        private int askedAt;
+        private int waits;
 
         /** Asks, unless an answer is already on its way. */
         void ask(SandboxServer server, Supplier<T> read) {
-            if (pending == null) {
-                pending = new CompletableFuture<>();
-                server.execute(() -> {
-                    try {
-                        pending.complete(read.get());
-                    } catch (Throwable failure) {
-                        pending.completeExceptionally(failure);
-                    }
-                });
+            if (pending != null) {
+                return;
             }
+            // The server's thread completes this very future, and not whatever the field holds by then.
+            CompletableFuture<T> answer = new CompletableFuture<>();
+            pending = answer;
+            asked = server;
+            askedAt = server.getTickCount();
+            waits = 0;
+            server.execute(() -> {
+                try {
+                    answer.complete(read.get());
+                } catch (Throwable failure) {
+                    answer.completeExceptionally(failure);
+                }
+            });
         }
 
         /**
-         * The answer if it has come by now, else {@code null}. A reading is over once its answer is
-         * taken: the next one is asked for anew.
+         * The answer if it has come by now, else {@code null}. It stays until it is {@link #take taken},
+         * so that two readings asked together are looked at until both have come. A server that goes on
+         * ticking answers within a tick or two; one that does not is looked at, and what its thread
+         * does is written to the log.
          */
-        T take() {
+        T peek() {
             CompletableFuture<T> answer = pending;
-            if (answer == null || !answer.isDone()) {
+            if (answer == null) {
                 return null;
             }
-            pending = null;
+            if (!answer.isDone()) {
+                waits++;
+                for (int after : LOOK_AFTER) {
+                    if (waits == after) {
+                        OlelandClient.LOGGER.warn("A reading asked at tick " + askedAt + " of the sandbox's server has not been answered "
+                                + waits + " ticks later; the server is at tick " + asked.getTickCount() + ", its thread:\n"
+                                + whereItsThreadIs(asked));
+                    }
+                }
+                return null;
+            }
             if (answer.isCompletedExceptionally()) {
                 throw new IllegalStateException("the sandbox's server did not answer: " + answer.exceptionNow());
             }
             return answer.getNow(null);
         }
+
+        /** The answer, see {@link #peek}. Taking it ends the reading, be the answer {@code null} or not: the next is asked for anew. */
+        T take() {
+            CompletableFuture<T> answer = pending;
+            T value = peek();
+            if (answer != null && answer.isDone()) {
+                pending = null;
+            }
+            return value;
+        }
+    }
+
+    /** What the thread of the sandbox's server is doing, and what it waits for if it waits. */
+    private static String whereItsThreadIs(SandboxServer server) {
+        ThreadInfo info = ManagementFactory.getThreadMXBean().getThreadInfo(server.getRunningThread().threadId(), 40);
+        return info == null ? "gone" : info.toString();
     }
 
     /** What the renderer has drawn, by chunk section: the mesh objects themselves. */

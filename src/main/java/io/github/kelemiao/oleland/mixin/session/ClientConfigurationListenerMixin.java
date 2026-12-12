@@ -30,8 +30,8 @@ public abstract class ClientConfigurationListenerMixin {
     @Inject(method = "onDisconnect", at = @At("HEAD"), cancellable = true)
     private void oleland$sandboxDisconnect(DisconnectionDetails details, CallbackInfo ci) {
         Connection connection = ((SandboxSession.ConnectionOwner) this).oleland$connection();
-        SandboxSession session = SandboxSession.current();
-        if (session != null && session.ownsLocal(connection)) {
+        SandboxSession session = SandboxSession.owning(connection);
+        if (session != null) {
             // Vanilla would also forget the resource packs the real server downloaded.
             session.sandboxDisconnected(details);
             ci.cancel();
@@ -64,9 +64,9 @@ public abstract class ClientConfigurationListenerMixin {
         }
     }
 
+    /** Whether this is the sandbox's configuration listener: the sandbox asked for, or the one made ready. */
     private boolean isTheSandbox() {
-        SandboxSession session = SandboxSession.current();
-        return session != null && session.ownsLocal(((SandboxSession.ConnectionOwner) this).oleland$connection());
+        return SandboxSession.owning(((SandboxSession.ConnectionOwner) this).oleland$connection()) != null;
     }
 
     /**

@@ -2,9 +2,11 @@ package io.github.kelemiao.oleland;
 
 import com.mojang.blaze3d.platform.InputConstants;
 import io.github.kelemiao.oleland.sandbox.SandboxManager;
+import io.github.kelemiao.oleland.sandbox.SandboxServer;
 import io.github.kelemiao.oleland.sandbox.SandboxSession;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
@@ -27,6 +29,11 @@ public final class OlelandClient implements ClientModInitializer {
     @Override
     public void onInitializeClient() {
         LOGGER.info("Oleland {} for Minecraft {} initialising", VERSION, MINECRAFT_VERSION);
+        // Worlds of sandboxes that an earlier run of the game left behind, because it crashed or was killed.
+        int removed = SandboxServer.removeLeftovers();
+        if (removed > 0) {
+            LOGGER.info("Removed {} world(s) of sandboxes that an earlier run of the game left behind", removed);
+        }
 
         // Unbound by default. Pressing it opens the sandbox, or leaves it again while it is open.
         KeyMapping.Category category = KeyMapping.Category.register(Identifier.fromNamespaceAndPath(MOD_ID, "main"));
@@ -36,6 +43,8 @@ public final class OlelandClient implements ClientModInitializer {
             handleKeyPress();
             tick();
         });
+        // The sandbox's server says at the end of its tick when it has the player settled, see SandboxSession.
+        ServerTickEvents.END_SERVER_TICK.register(SandboxSession::serverTicked);
     }
 
     private static void handleKeyPress() {
