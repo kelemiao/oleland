@@ -1,0 +1,244 @@
+package io.github.kelemiao.oleland.selftest;
+
+import io.github.kelemiao.oleland.selftest.SelfTestRun.Stage;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.screens.ConnectScreen;
+import net.minecraft.client.gui.screens.DisconnectedScreen;
+import net.minecraft.client.multiplayer.ServerData;
+import net.minecraft.client.multiplayer.resolver.ServerAddress;
+import net.minecraft.core.BlockPos;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.status.ChunkStatus;
+
+import java.lang.reflect.Field;
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * Joins the local test server and waits for the markers the launcher places: the part every scenario
+ * starts with.
+ *
+ * <p>The launcher places the markers once it sees the {@code IN_WORLD} state and has made the player an
+ * operator; the client waits until they have arrived and then hands over to the scenario itself.
+ */
+final class JoinWorld implements Stage {
+    /** A block the launcher places once the client is in the world, and where. */
+    record Marker(String name, Block block, BlockPos pos) {
+    }
+
+    /** Chooses the markers once the chunks around the player are loaded. */
+    interface MarkerSpots {
+        List<Marker> markers(Minecraft mc, SelfTestRun run);
+    }
+
+    /** Blocks placed around the player that must be loaded before the session is inspected. */
+    private static final int SPAWN_CHUNK_RADIUS = 1;
+    /** Candidate spots for the gold marker, on one line east of the player. The launcher clears them first. */
+    private static final int GOLD_SPOTS = 8;
+    private static final MarkerSpots GOLD_ONLY = (mc, run) -> List.of(goldMarker(mc, run));
+    private static final int SETTLE_TICKS = 40;
+    private static final long JOIN_TIMEOUT_MILLIS = 60_000L;
+    private static final long DEFAULT_TIMEOUT_MILLIS = 120_000L;
+
+    private enum Part {
+        WAIT_FOR_CLIENT,
+        SETTLE,
+        CONNECT,
+        WAIT_FOR_WORLD,
+        WAIT_FOR_CHUNKS,
+        WAIT_FOR_MARKERS
+    }
+
+    private final String host;
+    private final int port;
+    private final MarkerSpots markers;
+    private final Stage next;
+
+    private Part part = Part.WAIT_FOR_CLIENT;
+    private int partTicks;
+    private List<Marker> placed = List.of();
+
+    JoinWorld(SelfTestProperties properties, MarkerSpots markers, Stage next) {
+        this.host = properties.host();
+        this.port = properties.port();
+        this.markers = markers;
+        this.next = next;
+    }
+
+    /** Joins the world and waits for the gold marker; the given scenario follows. */
+    static JoinWorld forGold(SelfTestProperties properties, Stage next) {
+        return new JoinWorld(properties, GOLD_ONLY, next);
+    }
+
+    /**
+     * The gold marker: at foot level, on the line that starts two blocks east of the player, at the first
+     * spot that is not gold yet.
+     *
+     * <p>The test world is reused between runs, so a marker left behind by an earlier run can still be
+     * there. Waiting for "gold" at a spot that is already gold would pass without the server doing
+     * anything. Only a spot that is not gold when it is reported qualifies.
+     */
+    static Marker goldMarker(Minecraft mc, SelfTestRun run) {
+        BlockPos pos = mc.player.blockPosition();
+        for (int dx = 2; dx < 2 + GOLD_SPOTS; dx++) {
+            BlockPos candidate = pos.east(dx);
+            if (!mc.level.getBlockState(candidate).is(Blocks.GOLD_BLOCK)) {
+                return new Marker("gold", Blocks.GOLD_BLOCK, candidate);
+            }
+        }
+        run.check("marker-spot-free", false, GOLD_SPOTS + " spots east of the player are all gold");
+        throw new IllegalStateException("unreachable: a failed check ends the scenario");
+    }
+
+    @Override
+    public String name() {
+        return "join/" + part.name();
+    }
+
+    @Override
+    public long timeoutMillis() {
+        return switch (part) {
+            case WAIT_FOR_WORLD, WAIT_FOR_CHUNKS, WAIT_FOR_MARKERS -> JOIN_TIMEOUT_MILLIS;
+            default -> DEFAULT_TIMEOUT_MILLIS;
+        };
+    }
+
+    @Override
+    public Stage tick(Minecraft mc, SelfTestRun run) {
+        partTicks++;
+        switch (part) {
+            case WAIT_FOR_CLIENT -> {
+                if (mc.getOverlay() == null && mc.screen != null) {
+                    return advance(Part.SETTLE);
+                }
+            }
+            case SETTLE -> {
+                if (partTicks >= SETTLE_TICKS) {
+                    return advance(Part.CONNECT);
+                }
+            }
+            case CONNECT -> {
+                connect(mc, run);
+                return advance(Part.WAIT_FOR_WORLD);
+            }
+            case WAIT_FOR_WORLD -> {
+                if (mc.player != null && mc.level != null) {
+                    return advance(Part.WAIT_FOR_CHUNKS);
+                }
+                if (mc.screen instanceof DisconnectedScreen screen) {
+                    run.check("connect", false, "disconnected: " + disconnectReason(screen));
+                }
+            }
+            case WAIT_FOR_CHUNKS -> {
+                requireInWorld(mc, run);
+                if (chunksLoaded(mc)) {
+                    inspectSession(mc, run);
+                    return advance(Part.WAIT_FOR_MARKERS);
+                }
+            }
+            case WAIT_FOR_MARKERS -> {
+                requireInWorld(mc, run);
+                boolean allArrived = true;
+                for (Marker marker : placed) {
+                    if (mc.level.getBlockState(marker.pos()).is(marker.block())) {
+                        continue;
+                    }
+                    allArrived = false;
+                    break;
+                }
+                if (allArrived) {
+                    for (Marker marker : placed) {
+                        run.check("server-to-client-block-" + marker.name(), true,
+                                marker.block() + " arrived at " + marker.pos());
+                    }
+                    return next;
+                }
+            }
+        }
+        return this;
+    }
+
+    private Stage advance(Part nextPart) {
+        part = nextPart;
+        partTicks = 0;
+        return this;
+    }
+
+    private void connect(Minecraft mc, SelfTestRun run) {
+        String address = host + ":" + port;
+        run.note("connecting to " + address);
+        ServerData server = new ServerData("Oleland self-test", address, ServerData.Type.OTHER);
+        ConnectScreen.startConnecting(mc.screen, mc, ServerAddress.parseString(address), server, false, null);
+    }
+
+    private boolean chunksLoaded(Minecraft mc) {
+        BlockPos pos = mc.player.blockPosition();
+        int chunkX = pos.getX() >> 4;
+        int chunkZ = pos.getZ() >> 4;
+        for (int dx = -SPAWN_CHUNK_RADIUS; dx <= SPAWN_CHUNK_RADIUS; dx++) {
+            for (int dz = -SPAWN_CHUNK_RADIUS; dz <= SPAWN_CHUNK_RADIUS; dz++) {
+                LevelChunk chunk = mc.level.getChunkSource().getChunk(chunkX + dx, chunkZ + dz, ChunkStatus.FULL, false);
+                if (chunk == null) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private void inspectSession(Minecraft mc, SelfTestRun run) {
+        run.check("has-session", mc.getConnection() != null, "listener=" + mc.getConnection());
+        boolean connected = mc.getConnection() != null && mc.getConnection().getConnection().isConnected();
+        run.check("connection-open", connected, "connected=" + connected);
+        boolean remote = mc.getSingleplayerServer() == null && !mc.getConnection().getConnection().isMemoryConnection();
+        run.check("session-is-remote", remote,
+                "singleplayerServer=" + mc.getSingleplayerServer() + ", memoryConnection="
+                        + mc.getConnection().getConnection().isMemoryConnection());
+        run.check("dimension-is-overworld", mc.level.dimension() == Level.OVERWORLD, "dimension=" + mc.level.dimension());
+        run.check("spawn-chunks-loaded", true, "radius " + SPAWN_CHUNK_RADIUS);
+
+        placed = List.copyOf(markers.markers(mc, run));
+        BlockPos pos = mc.player.blockPosition();
+        run.note("game mode " + mc.gameMode.getPlayerMode() + ", position " + pos + ", markers " + placed);
+
+        // The launcher makes the player an operator here, because the scenario sends commands later.
+        // It also clears the candidate spots before placing the gold marker.
+        List<String> state = new ArrayList<>(List.of(
+                "markerX", Integer.toString(placed.get(0).pos().getX()),
+                "markerY", Integer.toString(placed.get(0).pos().getY()),
+                "markerZ", Integer.toString(placed.get(0).pos().getZ()),
+                "clearMinX", Integer.toString(pos.getX() + 2),
+                "clearMaxX", Integer.toString(pos.getX() + 1 + GOLD_SPOTS),
+                "gameMode", String.valueOf(mc.gameMode.getPlayerMode())));
+        for (Marker marker : placed.subList(1, placed.size())) {
+            state.addAll(List.of(
+                    marker.name() + "X", Integer.toString(marker.pos().getX()),
+                    marker.name() + "Y", Integer.toString(marker.pos().getY()),
+                    marker.name() + "Z", Integer.toString(marker.pos().getZ())));
+        }
+        run.state("IN_WORLD", state.toArray(String[]::new));
+    }
+
+    /** Ends the scenario if the client has left the world. */
+    static void requireInWorld(Minecraft mc, SelfTestRun run) {
+        if (mc.player == null || mc.level == null) {
+            String screen = mc.screen instanceof DisconnectedScreen disconnected
+                    ? "disconnected: " + disconnectReason(disconnected)
+                    : "screen=" + mc.screen;
+            run.check("stays-in-world", false, "left the world: " + screen);
+        }
+    }
+
+    static String disconnectReason(DisconnectedScreen screen) {
+        try {
+            Field details = DisconnectedScreen.class.getDeclaredField("details");
+            details.setAccessible(true);
+            return String.valueOf(details.get(screen));
+        } catch (ReflectiveOperationException e) {
+            return "reason unavailable (" + e + "), title=" + screen.getTitle();
+        }
+    }
+}

@@ -1,4 +1,16 @@
 {
-  "key.categories.oleland": "Oleland",
-  "key.oleland.enter_sandbox": "Enter sandbox"
+  "key.category.oleland.main": "Oleland",
+  "key.oleland.enter_sandbox": "Enter or leave the sandbox",
+  "oleland.message.loading": "Opening the sandbox...",
+  "oleland.message.waiting_for_server": "Waiting for the real world before leaving the sandbox...",
+  "oleland.message.enter_failed": "The sandbox could not be opened: %s",
+  "oleland.message.return_failed": "The real world could not be shown again: %s",
+  "oleland.message.already_open": "The sandbox is already open",
+  "oleland.message.not_in_world": "There is no world to take a snapshot of",
+  "oleland.message.needs_remote_server": "The sandbox needs a connection to a server. Singleplayer is not supported yet.",
+  "oleland.message.local_connection_lost": "The sandbox was closed: %s",
+  "oleland.message.remote_disconnected": "The server disconnected while you were in the sandbox: %s",
+  "oleland.message.remote_screen": "The server wants to show: %s",
+  "oleland.message.remote_reconfiguring": "The server is reloading. The real world is being loaded again.",
+  "oleland.message.transfer_refused": "The server asked to move you to another server. Leave the sandbox to follow."
 }

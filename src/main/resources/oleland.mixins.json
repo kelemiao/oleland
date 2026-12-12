@@ -5,7 +5,21 @@
   "compatibilityLevel": "${java}",
   "environment": "client",
   "mixins": [],
-  "client": [],
+  "client": [
+    "session.ClientCommonListenerMixin",
+    "session.ClientConfigurationListenerMixin",
+    "session.ClientLevelMixin",
+    "session.ClientLoginListenerMixin",
+    "session.ConnectionMixin",
+    "session.ConnectionStateMixin",
+    "session.LevelRendererMixin",
+    "session.LocalPlayerInputAccessor",
+    "session.MinecraftAccessor",
+    "session.MinecraftMixin",
+    "session.PacketMixin",
+    "session.ServerDisconnectMixin",
+    "session.TaskMixin"
+  ],
   "injectors": {
     "defaultRequire": 1
   }

@@ -1,0 +1,544 @@
+package io.github.kelemiao.oleland.sandbox;
+
+import com.mojang.serialization.JsonOps;
+import io.github.kelemiao.oleland.OlelandClient;
+import io.github.kelemiao.oleland.mixin.session.LocalPlayerInputAccessor;
+import io.github.kelemiao.oleland.mixin.session.MinecraftAccessor;
+import io.github.kelemiao.oleland.snapshot.WorldSnapshot;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.screens.GenericMessageScreen;
+import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.client.multiplayer.ClientHandshakePacketListenerImpl;
+import net.minecraft.client.multiplayer.ClientPacketListener;
+import net.minecraft.client.multiplayer.LevelLoadTracker;
+import net.minecraft.client.player.LocalPlayer;
+import net.minecraft.core.GlobalPos;
+import net.minecraft.core.Holder;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.network.Connection;
+import net.minecraft.network.DisconnectionDetails;
+import net.minecraft.network.PacketListener;
+import net.minecraft.network.chat.Component;
+import net.minecraft.network.protocol.game.ServerboundPlayerCommandPacket;
+import net.minecraft.network.protocol.game.ServerboundPlayerInputPacket;
+import net.minecraft.network.protocol.login.ServerboundHelloPacket;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.entity.player.Input;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.dimension.BuiltinDimensionTypes;
+import net.minecraft.world.level.dimension.DimensionType;
+import net.minecraft.world.level.storage.LevelData;
+
+import java.lang.ref.WeakReference;
+import java.net.SocketAddress;
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.WeakHashMap;
+import java.util.function.BooleanSupplier;
+
+/**
+ * One open sandbox: a local server in the foreground and the real session in the background.
+ *
+ * <p>Derived from Simulatica's {@code WorkshopSession} (MIT, Copyright (c) 2026 Ryan100C). Left out here
+ * are the per-connection copies of registry tags and resource packs, which are not needed as long as the
+ * sandbox world runs the same data packs as the client, and the Litematica parts.
+ */
+public final class SandboxSession {
+    /** Implemented onto the client's listener base class, to get at the connection a listener belongs to. */
+    public interface ConnectionOwner {
+        Connection oleland$connection();
+    }
+
+    private static final List<ResourceKey<Level>> VANILLA_DIMENSIONS = List.of(Level.OVERWORLD, Level.NETHER, Level.END);
+    /** How long to wait for the sandbox server, or for the real world, to become ready. */
+    private static final long WAIT_TIMEOUT_NANOS = 120_000_000_000L;
+
+    private static volatile SandboxSession current;
+    /** Set while an action runs with the client's fields pointing at the real session, see RemoteSession.run. */
+    private static final ThreadLocal<RemoteSession> scope = new ThreadLocal<>();
+    /** Connections whose late callbacks must be ignored, such as a sandbox connection after it was closed. */
+    private static final Set<Connection> retiredConnections = Collections.synchronizedSet(
+            Collections.newSetFromMap(new WeakHashMap<>()));
+    private static final Map<PacketListener, WeakReference<Connection>> listenerOwners =
+            Collections.synchronizedMap(new WeakHashMap<>());
+    /** Why the last attempt to open a sandbox, or to return from one, failed. */
+    private static volatile Throwable lastFailure;
+
+    private final RemoteSession remote;
+    private final WorldSnapshot snapshot;
+    private volatile SandboxServer server;
+    private volatile Connection localConnection;
+    private volatile boolean returning;
+    private volatile DisconnectionDetails localFailure;
+
+    private SandboxSession(WorldSnapshot snapshot) {
+        this.remote = new RemoteSession(Minecraft.getInstance());
+        this.snapshot = snapshot;
+    }
+
+    public static SandboxSession current() {
+        return current;
+    }
+
+    public static boolean isActive() {
+        return current != null;
+    }
+
+    /** The real session of the open sandbox, or {@code null} when none is open. */
+    public static RemoteSession remote() {
+        return current == null ? null : current.remote;
+    }
+
+    public static boolean inRemoteScope() {
+        return scope.get() != null;
+    }
+
+    static void enterRemoteScope(RemoteSession owner) {
+        scope.set(owner);
+    }
+
+    static void leaveRemoteScope() {
+        scope.remove();
+    }
+
+    /** The last error that kept a sandbox from opening, or the player from returning from one. */
+    public static Throwable lastFailure() {
+        return lastFailure;
+    }
+
+    public static void fail(Throwable failure) {
+        lastFailure = failure;
+    }
+
+    static void clearFailure() {
+        lastFailure = null;
+    }
+
+    /**
+     * Opens the sandbox for a snapshot taken around the player. On failure the real world is left as it
+     * was, {@link #isActive()} stays {@code false} and {@link #lastFailure()} says why.
+     *
+     * @throws IllegalArgumentException if the snapshot cannot be used here
+     */
+    public static void open(WorldSnapshot snapshot) {
+        Minecraft mc = Minecraft.getInstance();
+        if (!mc.isSameThread()) {
+            throw new IllegalStateException("The sandbox must be opened on the client thread");
+        }
+        if (current != null) {
+            throw new IllegalStateException("A sandbox is already open");
+        }
+        LocalPlayer player = mc.player;
+        if (player == null || mc.level == null || mc.getConnection() == null || mc.hasSingleplayerServer()) {
+            throw new IllegalStateException("The sandbox needs a connection to a remote server");
+        }
+        if (!snapshot.dimension().equals(mc.level.dimension())) {
+            throw new IllegalArgumentException("The snapshot must be of the current dimension");
+        }
+        checkDimensionIsVanilla();
+
+        SandboxSession session = new SandboxSession(snapshot);
+        current = session;
+        try {
+            // The body stays where it is on the real server, so nothing that is in progress may continue.
+            player.closeContainer();
+            mc.gameMode.stopDestroyBlock();
+            if (player.isUsingItem()) {
+                mc.gameMode.releaseUsingItem(player);
+            }
+            player.setSprinting(false);
+            session.remote.connection().send(new ServerboundPlayerCommandPacket(
+                    player, ServerboundPlayerCommandPacket.Action.STOP_SPRINTING));
+            session.remote.connection().send(new ServerboundPlayerInputPacket(Input.EMPTY));
+            LocalPlayerInputAccessor input = (LocalPlayerInputAccessor) player;
+            input.oleland$lastInput(Input.EMPTY);
+            input.oleland$wasSprinting(false);
+
+            session.server = SandboxServer.start(snapshot, new LevelData.RespawnData(
+                    GlobalPos.of(snapshot.dimension(), player.blockPosition()), player.getYRot(), player.getXRot()));
+
+            // From here on the client shows nothing until the sandbox has taken over. The real world is
+            // kept by the remote session.
+            SandboxServer server = session.server;
+            mc.gameRenderer.resetData();
+            mc.setLevel(null);
+            mc.player = null;
+            mc.gameMode = null;
+            mc.setScreen(new GenericMessageScreen(Component.translatable("oleland.message.loading")));
+            MinecraftAccessor accessor = (MinecraftAccessor) mc;
+            accessor.oleland$server(server);
+            accessor.oleland$local(true);
+            long deadline = System.nanoTime() + WAIT_TIMEOUT_NANOS;
+            waitFor(() -> server.isReady() || server.isShutdown() || System.nanoTime() >= deadline);
+            if (!server.isReady()) {
+                throw new IllegalStateException("The sandbox server did not start");
+            }
+
+            // Logs into the sandbox the way singleplayer logs into its server: over a memory channel.
+            SocketAddress address = server.getConnection().startMemoryChannel();
+            Connection connection = Connection.connectToLocalServer(address);
+            session.localConnection = connection;
+            retiredConnections.add(connection);
+            connection.initiateServerboundPlayConnection(address.toString(), 0,
+                    new ClientHandshakePacketListenerImpl(connection, mc, null, null, true, null, message -> {
+                    }, new LevelLoadTracker(), null));
+            connection.send(new ServerboundHelloPacket(mc.getUser().getName(), mc.getUser().getProfileId()));
+            accessor.oleland$pending(connection);
+        } catch (Throwable error) {
+            OlelandClient.LOGGER.error("Could not open the sandbox", error);
+            lastFailure = error;
+            try {
+                session.returnToRemote();
+            } catch (RuntimeException | Error returnFailure) {
+                // Nothing else can be done; the sandbox stays so that leaving it can be tried again.
+                error.addSuppressed(returnFailure);
+                OlelandClient.LOGGER.error("Could not put the real world back after the sandbox failed to open",
+                        returnFailure);
+            }
+        }
+    }
+
+    /**
+     * The snapshot fits the section layout of the vanilla dimension types. A server that uses a dimension
+     * type of its own may have another layout, which would place the blocks at the wrong heights.
+     */
+    private static void checkDimensionIsVanilla() {
+        Minecraft mc = Minecraft.getInstance();
+        ResourceKey<Level> dimension = mc.level.dimension();
+        ResourceKey<DimensionType> expected = dimension.equals(Level.NETHER) ? BuiltinDimensionTypes.NETHER
+                : dimension.equals(Level.END) ? BuiltinDimensionTypes.END : BuiltinDimensionTypes.OVERWORLD;
+        var ops = mc.level.registryAccess().createSerializationContext(JsonOps.INSTANCE);
+        Holder<DimensionType> builtin = mc.level.registryAccess().lookupOrThrow(Registries.DIMENSION_TYPE).getOrThrow(expected);
+        if (!Objects.equals(DimensionType.NETWORK_CODEC.encodeStart(ops, builtin.value()).getOrThrow(),
+                DimensionType.NETWORK_CODEC.encodeStart(ops, mc.level.dimensionType()).getOrThrow())) {
+            throw new UnsupportedOperationException("The sandbox supports the vanilla dimension types only");
+        }
+    }
+
+    public SandboxServer server() {
+        return server;
+    }
+
+    /** The snapshot the sandbox was made from. */
+    public WorldSnapshot snapshot() {
+        return snapshot;
+    }
+
+    /** The level of the sandbox server, or {@code null} while it is starting. */
+    public ServerLevel level() {
+        return server == null ? null : server.sandboxLevel();
+    }
+
+    public boolean isReturning() {
+        return returning;
+    }
+
+    /** Drives the real connection while the sandbox is open. Call once per client tick. */
+    public static void tick() {
+        SandboxSession session = current;
+        if (session != null && !session.returning) {
+            session.remote.tick();
+        }
+    }
+
+    static void tickRemote() {
+        SandboxSession session = current;
+        if (session != null) {
+            session.remote.tick();
+        }
+    }
+
+    /**
+     * Blocks the client thread until {@code done} holds or the game is being closed. Meanwhile packets
+     * are handled and queued work is done, as in the loop vanilla uses while a world loads; the window
+     * keeps being drawn and the real connection is served. Game time stands still.
+     *
+     * <p>To be called on the client thread, and only from a place where a client tick must not start
+     * over: the game's own tasks are run here, and a tick would otherwise be started again from inside.
+     */
+    static void waitFor(BooleanSupplier done) {
+        Minecraft mc = Minecraft.getInstance();
+        MinecraftAccessor accessor = (MinecraftAccessor) mc;
+        while (!done.getAsBoolean() && mc.isRunning()) {
+            tickRemote();
+            mc.packetProcessor().processQueuedPackets();
+            while (mc.pollTask()) {
+            }
+            accessor.oleland$runFrame(false);
+        }
+    }
+
+    public static boolean retired(Connection connection) {
+        return retiredConnections.contains(connection);
+    }
+
+    public static void rememberListener(Connection connection, PacketListener listener) {
+        listenerOwners.put(listener, new WeakReference<>(connection));
+    }
+
+    /**
+     * Runs an action the real server caused with the real session in the foreground, when the sandbox is
+     * open; otherwise runs it as it is. Late callbacks of retired connections are dropped.
+     */
+    public static void runFor(Connection connection, Runnable action) {
+        SandboxSession session = current;
+        if (retired(connection) && !(session != null && session.localConnection == connection && !session.returning)) {
+            return;
+        }
+        if (session != null && session.remote.owns(connection)) {
+            if (session.remote.active(connection)) {
+                session.remote.run(action);
+            }
+        } else {
+            action.run();
+        }
+    }
+
+    /** The same for a listener, which is how packet handling is dispatched. */
+    public static void runFor(PacketListener listener, Runnable action) {
+        SandboxSession session = current;
+        WeakReference<Connection> reference = listenerOwners.get(listener);
+        Connection owner = reference == null ? null : reference.get();
+        if (owner != null && retired(owner) && !(session != null && session.localConnection == owner && !session.returning)) {
+            return;
+        }
+        if (session != null && session.remote.owns(listener)) {
+            if (session.remote.accepts(listener)) {
+                session.remote.run(action);
+            }
+        } else {
+            action.run();
+        }
+    }
+
+    /**
+     * The connection to the sandbox closed on its own, for example because its server crashed. Going
+     * back to the real world is the only thing left to do; the reason is told there.
+     */
+    public static void localConnectionFailed(Connection connection) {
+        SandboxSession session = current;
+        if (session == null || session.returning || session.localConnection != connection
+                || connection.isConnected() || connection.isConnecting()) {
+            return;
+        }
+        Minecraft mc = Minecraft.getInstance();
+        mc.execute(() -> {
+            if (current != session || session.returning) {
+                return;
+            }
+            DisconnectionDetails details = connection.getDisconnectionDetails();
+            session.noteLocalFailure(details != null ? details : new DisconnectionDetails(Component.literal("closed")));
+            SandboxManager.requestReturn();
+        });
+    }
+
+    /** Whether the connection to the sandbox is this session's. */
+    public boolean ownsLocal(Connection connection) {
+        return connection == localConnection;
+    }
+
+    /**
+     * The sandbox dropped its player, or could not be entered. They go back to the real world, where
+     * the reason is told.
+     *
+     * @param details why; {@code null} to ask the connection to the sandbox
+     */
+    public void sandboxDisconnected(DisconnectionDetails details) {
+        if (returning) {
+            return;
+        }
+        Connection local = localConnection;
+        if (details == null && local != null) {
+            details = local.getDisconnectionDetails();
+        }
+        if (details != null) {
+            noteLocalFailure(details);
+        }
+        SandboxManager.requestReturn();
+    }
+
+    private void noteLocalFailure(DisconnectionDetails details) {
+        localFailure = details;
+    }
+
+    /** The game is closing: stop the sandbox without showing anything. */
+    public static void shutdown() {
+        SandboxSession session = current;
+        if (session == null) {
+            return;
+        }
+        session.returning = true;
+        SandboxServer server = session.server;
+        boolean clean = attempt(() -> {
+            if (session.localConnection != null) {
+                session.localConnection.disconnect(Component.literal("Client closing"));
+            }
+            if (server != null) {
+                server.halt(true);
+            }
+        }, "stop the sandbox while the game closes");
+        MinecraftAccessor accessor = (MinecraftAccessor) Minecraft.getInstance();
+        accessor.oleland$server(null);
+        accessor.oleland$pending(null);
+        accessor.oleland$local(false);
+        clean &= attempt(session.remote::restoreForShutdown, "put the real world back while the game closes");
+        if (session.remote.connected()) {
+            session.remote.connection().disconnect(Component.literal("Client closing"));
+        }
+        current = null;
+        if (server != null && server.isShutdown()) {
+            clean &= attempt(() -> SandboxServer.deleteDirectory(server.directory()), "remove the sandbox world while the game closes");
+        }
+        if (!clean) {
+            OlelandClient.LOGGER.error("The sandbox was not closed cleanly; a world may be left in {}", SandboxServer.root());
+        }
+    }
+
+    /** Leaves the sandbox and shows the real world again. */
+    public void returnToRemote() {
+        Minecraft mc = Minecraft.getInstance();
+        if (!mc.isSameThread()) {
+            mc.execute(this::returnToRemote);
+            return;
+        }
+        if (returning) {
+            return;
+        }
+        if (!mc.isRunning()) {
+            // Closing the window must not wait for anything.
+            shutdown();
+            return;
+        }
+        waitUntilRealWorldIsReady();
+        SandboxServer server = this.server;
+        if (server != null) {
+            server.halt(true);
+            if (!server.isShutdown()) {
+                // Nothing has been changed on the client yet, so the sandbox can simply stay.
+                throw new IllegalStateException("The sandbox server has not stopped; the sandbox is kept");
+            }
+        }
+
+        returning = true;
+        try {
+            if (localConnection != null) {
+                localConnection.disconnect(Component.literal("Leaving the sandbox"));
+                if (localConnection.getPacketListener() instanceof ClientPacketListener play) {
+                    play.close();
+                }
+            }
+            MinecraftAccessor accessor = (MinecraftAccessor) mc;
+            accessor.oleland$server(null);
+            accessor.oleland$local(false);
+            accessor.oleland$pending(null);
+            mc.gameRenderer.resetData();
+            mc.setLevel(null);
+            mc.player = null;
+            mc.gameMode = null;
+            if (remote.connected()) {
+                remote.restore();
+            } else {
+                remote.restoreForShutdown();
+            }
+        } catch (RuntimeException | Error failure) {
+            lastFailure = failure;
+            throw new IllegalStateException("Could not leave the sandbox", failure);
+        } finally {
+            current = null;
+        }
+
+        if (!remote.connected()) {
+            // The real server is gone; show why, as vanilla would after a disconnect.
+            mc.disconnect(remote.disconnectScreen(), false, false);
+        } else if (localFailure != null) {
+            notifyLocal(Component.translatable("oleland.message.local_connection_lost", localFailure.reason()));
+        }
+        if (server != null && server.isShutdown()) {
+            attempt(() -> SandboxServer.deleteDirectory(server.directory()), "remove the sandbox world");
+        }
+    }
+
+    /**
+     * Waits until the real world can be shown again. When the real server has not finished sending it,
+     * the sandbox stays and the player can try again.
+     */
+    private void waitUntilRealWorldIsReady() {
+        if (!remote.connected() || remote.foregroundReady()) {
+            return;
+        }
+        notifyLocal(Component.translatable("oleland.message.waiting_for_server"));
+        long deadline = System.nanoTime() + WAIT_TIMEOUT_NANOS;
+        waitFor(() -> !remote.connected() || remote.foregroundReady() || System.nanoTime() >= deadline);
+        if (remote.connected() && !remote.foregroundReady()) {
+            throw new IllegalStateException("The real server is still loading; the sandbox is kept");
+        }
+    }
+
+    /** Tells the player something, in the sandbox or in the real world, whichever is shown. */
+    public static void notifyLocal(Component message) {
+        Minecraft mc = Minecraft.getInstance();
+        scheduleLocal(() -> {
+            if (mc.player != null) {
+                mc.player.displayClientMessage(message, false);
+            } else {
+                OlelandClient.LOGGER.info("{}", message.getString());
+            }
+        });
+    }
+
+    /** The real server disconnected while it was in the background. */
+    static void notifyRemoteDisconnected(DisconnectionDetails details) {
+        notifyLocal(Component.translatable("oleland.message.remote_disconnected", details.reason()));
+    }
+
+    /** Queues a task for the client thread that runs without the real session in the foreground. */
+    public static void scheduleLocal(Runnable task) {
+        RemoteSession previous = scope.get();
+        scope.remove();
+        try {
+            Minecraft.getInstance().schedule(task);
+        } finally {
+            if (previous != null) {
+                scope.set(previous);
+            }
+        }
+    }
+
+    /**
+     * The real server wants to show a screen. While the sandbox is shown, the screen is kept and shown
+     * on return instead.
+     */
+    public static void queueRemoteScreen(Screen screen) {
+        RemoteSession remote = remote();
+        if (screen == null || screen.getClass().getName().contains("ReceivingLevel")) {
+            // The real world was replaced and is on its way; showing its loading screen later would only
+            // hide the world.
+            if (remote != null) {
+                remote.recordScreen(null);
+            }
+            return;
+        }
+        String name = screen.getClass().getName();
+        if (name.contains("LevelLoading") || name.contains("ServerReconfig")) {
+            return;
+        }
+        if (remote != null) {
+            remote.recordScreen(screen);
+        }
+        notifyLocal(Component.translatable("oleland.message.remote_screen", screen.getTitle()));
+    }
+
+    private static boolean attempt(Runnable action, String what) {
+        try {
+            action.run();
+            return true;
+        } catch (RuntimeException | Error failure) {
+            OlelandClient.LOGGER.error("Could not {}", what, failure);
+            return false;
+        }
+    }
+}

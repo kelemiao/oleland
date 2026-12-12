@@ -1,4 +1,16 @@
 {
-  "key.categories.oleland": "Oleland",
-  "key.oleland.enter_sandbox": "进入沙盒"
+  "key.category.oleland.main": "Oleland",
+  "key.oleland.enter_sandbox": "进入或离开沙盒",
+  "oleland.message.loading": "正在打开沙盒…",
+  "oleland.message.waiting_for_server": "正在等待真实世界加载完成，随后离开沙盒…",
+  "oleland.message.enter_failed": "无法打开沙盒：%s",
+  "oleland.message.return_failed": "无法回到真实世界：%s",
+  "oleland.message.already_open": "沙盒已经打开",
+  "oleland.message.not_in_world": "当前没有可以截取快照的世界",
+  "oleland.message.needs_remote_server": "沙盒需要连接到服务器，暂不支持单人世界",
+  "oleland.message.local_connection_lost": "沙盒已关闭：%s",
+  "oleland.message.remote_disconnected": "你在沙盒期间服务器断开了连接：%s",
+  "oleland.message.remote_screen": "服务器想要显示：%s",
+  "oleland.message.remote_reconfiguring": "服务器正在重载，真实世界正在重新加载",
+  "oleland.message.transfer_refused": "服务器要求转到另一台服务器，请先离开沙盒"
 }

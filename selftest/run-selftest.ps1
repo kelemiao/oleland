@@ -15,7 +15,12 @@ process of a run are recognised by a random id that this script puts on their co
 test server is a direct child of this script.
 
 .PARAMETER Scenario
-The scenario to run. Only "smoke" exists so far.
+The scenario to run: "smoke" joins the test server and checks that the connection works in both
+directions; "sandbox" opens and closes the sandbox a number of times and checks the sandbox and the
+real world each time.
+
+.PARAMETER Iterations
+"sandbox": how often the sandbox is opened and closed. 20 by default.
 
 .PARAMETER TimeoutSeconds
 How long to wait for the client after launching it. The harness in the client gives up by itself
@@ -47,7 +52,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File selftest\run-selftest.ps1 -S
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('smoke', 'soak', 'singleplayer', 'export', 'litematica')]
+    [ValidateSet('smoke', 'sandbox', 'soak', 'singleplayer', 'export', 'litematica')]
     [string]$Scenario = 'smoke',
 
     [ValidateRange(60, 7200)]
@@ -58,6 +63,9 @@ param(
 
     [ValidateRange(0, 3600)]
     [int]$StaySeconds = 10,
+
+    [ValidateRange(1, 1000)]
+    [int]$Iterations = 20,
 
     [switch]$ServerOnly,
 
@@ -70,7 +78,7 @@ Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
 # The scenarios that exist so far. Later milestones extend this table.
-$implementedScenarios = @('smoke')
+$implementedScenarios = @('smoke', 'sandbox')
 if ($implementedScenarios -notcontains $Scenario) {
     throw "Scenario '$Scenario' does not exist yet. Available: $($implementedScenarios -join ', ')."
 }
@@ -360,6 +368,25 @@ function Start-TestServer {
     return $server
 }
 
+# Asks the test server where it has the test player, through the console. The answer is why console
+# commands are trusted here at all: the output of a command comes back on the console. The server prints
+# doubles with a suffix, as in "[-5.5d, -60.0d, -9.5d]".
+function Get-ServerPlayerPosition {
+    param($Server)
+    $Server.Send("data get entity $playerName Pos")
+    $lines = $Server.WaitForOutput('has the following entity data: \[', 30)
+    $position = $null
+    foreach ($line in $lines) {
+        if ($line -match 'has the following entity data: \[(-?[0-9.]+)[df]?, (-?[0-9.]+)[df]?, (-?[0-9.]+)[df]?\]') {
+            $position = @{ X = [double]$Matches[1]; Y = [double]$Matches[2]; Z = [double]$Matches[3] }
+        }
+    }
+    if ($null -eq $position) {
+        throw "The server's answer did not contain the player's position: $($lines -join ' | ')"
+    }
+    return @{ Position = $position; Lines = $lines }
+}
+
 function Start-GradleClient {
     param([string]$RunId, [string[]]$Arguments, [string]$LogPath)
 
@@ -407,8 +434,9 @@ function Invoke-Client {
     New-Item -ItemType Directory -Force -Path $clientDir, $artifactDir, $logDir | Out-Null
     $resultFile = Join-Path $artifactDir 'result.txt'
     $statusFile = Join-Path $artifactDir 'status.txt'
+    $ackFile = Join-Path $artifactDir 'launcher-done.txt'
     $gradleLog = Join-Path $logDir 'gradle-client.log'
-    foreach ($stale in @($resultFile, $statusFile, $gradleLog)) {
+    foreach ($stale in @($resultFile, $statusFile, $ackFile, $gradleLog)) {
         if (Test-Path -LiteralPath $stale) { Remove-Item -LiteralPath $stale }
     }
 
@@ -419,6 +447,8 @@ function Invoke-Client {
         "port=$($Server.Port)",
         "result=$resultFile",
         "status=$statusFile",
+        "ack=$ackFile",
+        "iterations=$Iterations",
         "stayTicks=$($StaySeconds * 20)",
         "timeoutSeconds=$([Math]::Max(30, $TimeoutSeconds - 120))"
     )
@@ -441,6 +471,8 @@ function Invoke-Client {
     $gameProcessKnown = $false
     $nextProcessQuery = Get-Date
     $markerSpots = $null
+    $positionBefore = $null
+    $positionAfter = $null
     try {
         while ($job.State -eq 'Running') {
             $now = Get-Date
@@ -497,6 +529,39 @@ function Invoke-Client {
                     }
                     $Server.Send("setblock $($marker.X) $($marker.Y) $($marker.Z) minecraft:gold_block")
                     $serverLines += $Server.WaitForOutput('Changed the block at', 30)
+
+                    # The sandbox scenario asks for two more markers, in other directions. A marker left
+                    # behind by an earlier run is removed first. The server's answer to the removal is
+                    # awaited: it either changes the block or refuses, because the spot is already air.
+                    # Otherwise that answer could pass for the confirmation of the command that follows.
+                    foreach ($name in @('diamond', 'emerald')) {
+                        if ($line -match (' {0}X=(-?\d+) {0}Y=(-?\d+) {0}Z=(-?\d+)' -f $name)) {
+                            $Server.Send("setblock $($Matches[1]) $($Matches[2]) $($Matches[3]) minecraft:air")
+                            $serverLines += $Server.WaitForOutput('Changed the block at|attempting to set that block', 30)
+                            $Server.Send("setblock $($Matches[1]) $($Matches[2]) $($Matches[3]) minecraft:${name}_block")
+                            $serverLines += $Server.WaitForOutput('Changed the block at', 30)
+                        }
+                    }
+
+                    # Where the server has the player's body before any sandbox was opened. A sandbox
+                    # must not move it: the body stays where it is on the server's side.
+                    if ($Scenario -eq 'sandbox') {
+                        $query = Get-ServerPlayerPosition $Server
+                        $serverLines += $query.Lines
+                        $positionBefore = $query.Position
+                        Write-Log ("The server has the player at {0}, {1}, {2} before the first sandbox." -f `
+                            $positionBefore.X, $positionBefore.Y, $positionBefore.Z)
+                    }
+                }
+                elseif ($Scenario -eq 'sandbox' -and $line -match '^STATE SANDBOX_DONE') {
+                    # The player has to be in the server for this: the client waits for the acknowledgement
+                    # file instead of closing the game as soon as the last sandbox is gone.
+                    $query = Get-ServerPlayerPosition $Server
+                    $serverLines += $query.Lines
+                    $positionAfter = $query.Position
+                    Write-Log ("The server has the player at {0}, {1}, {2} after the last sandbox." -f `
+                        $positionAfter.X, $positionAfter.Y, $positionAfter.Z)
+                    Set-Content -LiteralPath $ackFile -Encoding Ascii -Value 'position read'
                 }
             }
             Start-Sleep -Milliseconds 250
@@ -540,6 +605,8 @@ function Invoke-Client {
         CrashReports = $crashReports
         LogErrors = $logErrors
         ServerLog = $serverLines
+        PositionBefore = $positionBefore
+        PositionAfter = $positionAfter
         GradleLog = $gradleLog
         ClientLog = $clientLog
         ResultFile = $resultFile
@@ -585,7 +652,23 @@ try {
         Write-Log "Gradle log:  $($client.GradleLog)"
         Write-Log "Server log:  $($server.LogPath)"
 
-        if ($client.Outcome -eq 'PASS' -and -not $client.TimedOut -and
+        $bodyMoved = $false
+        if ($Scenario -eq 'sandbox') {
+            if ($null -eq $client.PositionBefore -or $null -eq $client.PositionAfter) {
+                $bodyMoved = $true
+                Write-Log 'The server-side position of the player was not read before and after the sandboxes.' Yellow
+            }
+            else {
+                $before = $client.PositionBefore
+                $after = $client.PositionAfter
+                $distance = [Math]::Abs($before.X - $after.X) + [Math]::Abs($before.Y - $after.Y) +
+                    [Math]::Abs($before.Z - $after.Z)
+                $bodyMoved = $distance -gt 0.001
+                Write-Log ("Server-side position of the player's body: unchanged = {0} (moved {1:N4} in total)." -f (-not $bodyMoved), $distance)
+            }
+        }
+
+        if ($client.Outcome -eq 'PASS' -and -not $client.TimedOut -and -not $bodyMoved -and
             $client.CrashReports.Count -eq 0 -and $client.LogErrors.Count -eq 0) {
             Write-Log 'SELF-TEST PASSED' Green
             $exitCode = 0

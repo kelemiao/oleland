@@ -1,0 +1,248 @@
+package io.github.kelemiao.oleland.sandbox;
+
+import io.github.kelemiao.oleland.OlelandClient;
+import io.github.kelemiao.oleland.snapshot.SnapshotChunkGenerator;
+import io.github.kelemiao.oleland.snapshot.WorldSnapshot;
+import net.minecraft.CrashReport;
+import net.minecraft.ReportType;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.server.IntegratedServer;
+import net.minecraft.commands.Commands;
+import net.minecraft.core.Holder;
+import net.minecraft.core.HolderGetter;
+import net.minecraft.core.HolderSet;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.WorldLoader;
+import net.minecraft.server.WorldStem;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.progress.LoggingLevelLoadListener;
+import net.minecraft.server.packs.repository.PackRepository;
+import net.minecraft.server.packs.repository.ServerPacksSource;
+import net.minecraft.server.permissions.LevelBasedPermissionSet;
+import net.minecraft.server.players.NameAndId;
+import net.minecraft.util.Util;
+import net.minecraft.world.Difficulty;
+import net.minecraft.world.level.GameType;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.LevelSettings;
+import net.minecraft.world.level.WorldDataConfiguration;
+import net.minecraft.world.level.biome.Biome;
+import net.minecraft.world.level.biome.Biomes;
+import net.minecraft.world.level.chunk.ChunkGenerator;
+import net.minecraft.world.level.dimension.BuiltinDimensionTypes;
+import net.minecraft.world.level.dimension.DimensionType;
+import net.minecraft.world.level.dimension.LevelStem;
+import net.minecraft.world.level.gamerules.GameRules;
+import net.minecraft.world.level.levelgen.FlatLevelSource;
+import net.minecraft.world.level.levelgen.WorldDimensions;
+import net.minecraft.world.level.levelgen.WorldOptions;
+import net.minecraft.world.level.levelgen.flat.FlatLevelGeneratorSettings;
+import net.minecraft.world.level.storage.LevelData;
+import net.minecraft.world.level.storage.LevelStorageSource;
+import net.minecraft.world.level.storage.PrimaryLevelData;
+
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicReference;
+
+/**
+ * A normal integrated server whose world is disposable: it is created from a snapshot, lives in a
+ * temporary directory and is deleted when the player leaves it.
+ *
+ * <p>Derived from Simulatica's {@code WorkshopServer} (MIT, Copyright (c) 2026 Ryan100C); see
+ * {@code THIRD_PARTY_NOTICES.md}. The difference is where the content comes from: here the snapshot is
+ * placed by the chunk generator, so heightmaps and lighting are the vanilla pipeline's work.
+ */
+public final class SandboxServer extends IntegratedServer {
+    private static final String WORLD_NAME = "Oleland sandbox";
+    private static final String DIRECTORY_PREFIX = "sandbox-";
+    private static final long LOAD_TIMEOUT_NANOS = 120_000_000_000L;
+
+    private final LevelData.RespawnData respawn;
+    private final Path directory;
+
+    private SandboxServer(Thread thread, LevelStorageSource.LevelStorageAccess storage, PackRepository packs,
+                          WorldStem stem, LevelData.RespawnData respawn, Path directory) {
+        super(thread, Minecraft.getInstance(), storage, packs, stem, Minecraft.getInstance().services(),
+                LoggingLevelLoadListener.forSingleplayer());
+        this.respawn = respawn;
+        this.directory = directory;
+    }
+
+    /** The directory all sandbox worlds are created in: {@code <game directory>/oleland/sandboxes}. */
+    public static Path root() {
+        return Minecraft.getInstance().gameDirectory.toPath().toAbsolutePath().normalize()
+                .resolve("oleland").resolve("sandboxes");
+    }
+
+    /**
+     * Creates a world from the snapshot and starts a server on it. Blocks the client thread until the
+     * world data is loaded; the server itself keeps starting in the background.
+     *
+     * @param respawn where the player wakes up in the sandbox
+     * @return the server, which is starting; wait for {@link #isReady()}
+     * @throws Exception if the world could not be created; nothing is left behind then
+     */
+    static SandboxServer start(WorldSnapshot snapshot, LevelData.RespawnData respawn) throws Exception {
+        Path root = root();
+        Files.createDirectories(root);
+        Path directory = Files.createTempDirectory(root, DIRECTORY_PREFIX);
+        LevelStorageSource.LevelStorageAccess storage = LevelStorageSource.createDefault(root)
+                .createAccess(directory.getFileName().toString());
+        WorldStem stem = null;
+        try {
+            PackRepository packs = ServerPacksSource.createPackRepository(storage);
+            WorldLoader.InitConfig initConfig = new WorldLoader.InitConfig(
+                    new WorldLoader.PackConfig(packs, WorldDataConfiguration.DEFAULT, false, false),
+                    Commands.CommandSelection.INTEGRATED, LevelBasedPermissionSet.OWNER);
+
+            // Three dimensions, each flat without layers, which is void. The snapshot's dimension gets
+            // the generator that places the snapshot.
+            ResourceKey<LevelStem> sourceStem = stemOf(respawn.dimension());
+            AtomicReference<SnapshotChunkGenerator> snapshotGenerator = new AtomicReference<>();
+            Minecraft mc = Minecraft.getInstance();
+            CompletableFuture<WorldStem> loading = WorldLoader.load(initConfig, context -> {
+                HolderGetter<DimensionType> types = context.datapackWorldgen().lookupOrThrow(Registries.DIMENSION_TYPE);
+                Holder<Biome> voidBiome = context.datapackWorldgen().lookupOrThrow(Registries.BIOME)
+                        .getOrThrow(Biomes.THE_VOID);
+
+                Map<ResourceKey<LevelStem>, LevelStem> stems = new LinkedHashMap<>();
+                for (ResourceKey<LevelStem> key : List.of(LevelStem.OVERWORLD, LevelStem.NETHER, LevelStem.END)) {
+                    ResourceKey<DimensionType> type = key == LevelStem.NETHER ? BuiltinDimensionTypes.NETHER
+                            : key == LevelStem.END ? BuiltinDimensionTypes.END : BuiltinDimensionTypes.OVERWORLD;
+                    FlatLevelGeneratorSettings layers = new FlatLevelGeneratorSettings(
+                            Optional.of(HolderSet.direct()), voidBiome, List.of());
+                    layers.updateLayers();
+                    ChunkGenerator generator = new FlatLevelSource(layers);
+                    if (key == sourceStem) {
+                        generator = new SnapshotChunkGenerator(snapshot, layers);
+                        snapshotGenerator.set((SnapshotChunkGenerator) generator);
+                    }
+                    stems.put(key, new LevelStem(types.getOrThrow(type), generator));
+                }
+                WorldDimensions.Complete dimensions = new WorldDimensions(stems)
+                        .bake(context.datapackDimensions().lookupOrThrow(Registries.LEVEL_STEM));
+
+                // The player wakes up exactly at the given position, not somewhere near it.
+                GameRules rules = new GameRules(context.dataConfiguration().enabledFeatures());
+                rules.set(GameRules.RESPAWN_RADIUS, 0, null);
+                LevelSettings settings = new LevelSettings(WORLD_NAME, GameType.CREATIVE, false,
+                        Difficulty.PEACEFUL, true, rules, context.dataConfiguration());
+                PrimaryLevelData data = new PrimaryLevelData(settings, new WorldOptions(0, false, false),
+                        dimensions.specialWorldProperty(), dimensions.lifecycle());
+                // Marked as initialized so that vanilla keeps this spawn point instead of searching for one
+                // of its own. A player without saved data starts at the world's spawn point.
+                data.setSpawn(respawn);
+                data.setInitialized(true);
+                return new WorldLoader.DataLoadOutput<>(data, dimensions.dimensionsRegistryAccess());
+            }, WorldStem::new, Util.backgroundExecutor(), mc);
+
+            // Blocks the client thread: the window keeps being drawn and the real connection served.
+            long deadline = System.nanoTime() + LOAD_TIMEOUT_NANOS;
+            SandboxSession.waitFor(() -> loading.isDone() || System.nanoTime() >= deadline);
+            if (!loading.isDone()) {
+                // Without this the sandbox would never open, and nothing would say why.
+                throw new IllegalStateException("The sandbox world's data did not load within "
+                        + LOAD_TIMEOUT_NANOS / 1_000_000_000L + " s (" + mc.getPendingTasksCount() + " tasks waiting)");
+            }
+            WorldStem loaded = loading.get();
+            stem = loaded;
+            SnapshotChunkGenerator generator = snapshotGenerator.get();
+            if (generator != null) {
+                generator.bind(loaded.registries().compositeAccess());
+            }
+            storage.saveDataTag(loaded.registries().compositeAccess(), loaded.worldData());
+            return MinecraftServer.spin(thread -> new SandboxServer(thread, storage, packs, loaded, respawn, directory));
+        } catch (Throwable failure) {
+            if (stem != null) {
+                try {
+                    stem.close();
+                } catch (Throwable cleanupFailure) {
+                    failure.addSuppressed(cleanupFailure);
+                }
+            }
+            try {
+                storage.close();
+                deleteDirectory(directory);
+            } catch (Throwable cleanupFailure) {
+                failure.addSuppressed(cleanupFailure);
+                OlelandClient.LOGGER.error("Could not remove the sandbox world at {}", directory, cleanupFailure);
+            }
+            throw failure;
+        }
+    }
+
+    /** The vanilla stem of one of the three vanilla dimensions. */
+    static ResourceKey<LevelStem> stemOf(ResourceKey<Level> dimension) {
+        if (dimension == Level.NETHER) {
+            return LevelStem.NETHER;
+        }
+        if (dimension == Level.END) {
+            return LevelStem.END;
+        }
+        return LevelStem.OVERWORLD;
+    }
+
+    /** Deletes a sandbox world directory, and nothing else. */
+    static void deleteDirectory(Path directory) {
+        Path normalized = directory.toAbsolutePath().normalize();
+        if (!normalized.startsWith(root()) || !normalized.getFileName().toString().startsWith(DIRECTORY_PREFIX)) {
+            throw new IllegalArgumentException("refusing to delete a directory that is not a sandbox world: " + directory);
+        }
+        try (var paths = Files.walk(normalized)) {
+            for (Path path : paths.sorted(Comparator.reverseOrder()).toList()) {
+                Files.deleteIfExists(path);
+            }
+        } catch (IOException failure) {
+            throw new UncheckedIOException(failure);
+        }
+    }
+
+    /**
+     * Vanilla queues a task on the server thread here and waits for it to run. Once that thread is gone,
+     * for example after the server crashed, the wait would never end.
+     */
+    @Override
+    public void halt(boolean wait) {
+        if (isShutdown()) {
+            return;
+        }
+        super.halt(wait);
+    }
+
+    /** Everyone in the sandbox may use every command; nothing in it can reach the real server. */
+    @Override
+    public LevelBasedPermissionSet getProfilePermissions(NameAndId player) {
+        return LevelBasedPermissionSet.OWNER;
+    }
+
+    /**
+     * Vanilla hands the report to the client, which then crashes. A crash of the disposable world must
+     * not take the game and the connection to the real server down with it.
+     */
+    @Override
+    public void onServerCrash(CrashReport report) {
+        OlelandClient.LOGGER.error("The sandbox server crashed. The game goes on; leave the sandbox to continue.",
+                report.getFriendlyReport(ReportType.CRASH));
+    }
+
+    /** The directory of this server's world. It exists only as long as the server does. */
+    public Path directory() {
+        return directory;
+    }
+
+    /** The level the snapshot was placed in. */
+    public ServerLevel sandboxLevel() {
+        return getLevel(respawn.dimension());
+    }
+}

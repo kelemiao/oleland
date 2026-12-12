@@ -10,7 +10,9 @@ Oleland 用全自动自测代替手工试玩。每次运行一个“场景”，
 | `java/.../selftest/SelfTest.java` | 客户端入口。只有游戏目录里存在 `oleland-selftest.properties` 时才工作 |
 | `java/.../selftest/SelfTestProperties.java` | 启动器写在上述文件里的参数 |
 | `java/.../selftest/SelfTestRun.java` | 驱动一个场景：记录每项检查，写结果文件和进度文件 |
+| `java/.../selftest/JoinWorld.java` | 每个场景共用的开头：连接测试服，等启动器放好标记方块 |
 | `java/.../selftest/SmokeTest.java` | 场景 `smoke` |
+| `java/.../selftest/SandboxTest.java` | 场景 `sandbox` |
 | `../build.gradle.kts` 里的自测接线 | 只在带 `-Poleland.selftest=<场景>` 时，把 `selftest/java` 编进开发用的模组并注入入口 |
 
 发布的 jar 里没有任何自测代码：不带上述属性时，这些源文件不参与编译。
@@ -25,8 +27,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File selftest\run-selftest.ps1
 
 | 参数 | 含义 |
 |---|---|
-| `-Scenario <名称>` | 要跑的场景。目前只有 `smoke` |
+| `-Scenario <名称>` | 要跑的场景：`smoke`（默认）或 `sandbox` |
 | `-StaySeconds <秒>` | `smoke`：客户端进入世界后停留多久，默认 10 秒 |
+| `-Iterations <次数>` | `sandbox`：打开并关闭沙盒多少轮，默认 20 |
 | `-TimeoutSeconds <秒>` | 启动客户端后最多等多久，默认 900 秒 |
 | `-StartupTimeoutSeconds <秒>` | Gradle 最多用多久把游戏进程启动起来，默认 300 秒。超过就判定启动失败，并显示 Gradle 到那一刻的输出 |
 | `-ServerOnly` | 只启动测试服并检查它能响应控制台命令，不启动客户端 |
@@ -51,11 +54,29 @@ powershell -NoProfile -ExecutionPolicy Bypass -File selftest\run-selftest.ps1
 
 1. 等客户端加载完成，连接测试服，等玩家周围 3×3 的区块加载好。
 2. 检查会话：连接是打开的、是远程会话（不是单人、不是内存通道）、维度是主世界。
-3. **服务端到客户端**：客户端在玩家东侧的一条线上挑出第一个**当时还不是金块**的位置并报告给启动器，启动器在那里放一块金块，客户端等它出现在自己的世界里。
+3. **服务端到客户端**：`JoinWorld` 让客户端在玩家东侧的一条线上挑出第一个**当时还不是金块**的位置并报告给启动器，启动器在那里放一块金块，客户端等它出现在自己的世界里。
 4. **客户端到服务端**：客户端执行 `/time set`，等新的时间回传到自己这边。为此启动器会在玩家上线后用控制台把测试玩家设为 OP。
 5. 在世界里停留 `StaySeconds` 秒，期间不能掉线，然后结束。
 
-客户端连上以后每秒写一行进度，启动器据此知道该在什么时候做什么。以后每个里程碑都会增加自己的场景和检查项。
+客户端连上以后每秒写一行进度，启动器据此知道该在什么时候做什么。
+
+## `sandbox` 场景
+
+这个场景是里程碑 M1 的验收：在连接测试服的状态下，打开并关闭沙盒 20 次（`-Iterations` 可以改），每次都检查沙盒和真实世界。
+
+启动器在玩家上线后放三个标记方块：金块在东侧（同 `smoke`），钻石块在西侧两格，绿宝石块在北侧两格，并用控制台 `data get` 记下服务器那边玩家的坐标。客户端等三个标记都到达后，每一轮做这些事：
+
+1. **打开**。记下进入前的世界、玩家、游戏模式和坐标，然后调用进入沙盒。这个调用在沙盒的服务端启动后返回，而客户端通过内存通道登录进沙盒还要再过几个 tick，所以要等新的世界和玩家都出现后再检查：世界和玩家都是新的对象、连接是内存通道、模式是创造、本地服务端就是沙盒的服务端、维度不变、出生位置就是进入前所在的那一格、真实连接仍然打开。
+2. **比对**。等快照里的区块在沙盒中到达（最多等 10 秒，至少要有玩家周围 3×3），然后逐个位置比对快照和沙盒：x、z 每隔两格取一个位置，每一层高度都比。三个标记方块必须都在。另外比对玩家所在列和三个标记所在列的高度图，以及玩家位置的天空光和方块光，这两样不在快照里，要靠沙盒自己算对。
+3. **沙盒里的命令**（只有第一轮）。在沙盒里执行 `/setblock` 删掉金块，等它从沙盒消失。这条命令只能到达沙盒自己的服务端。
+4. **关闭**。请求离开沙盒，等它结束。检查：世界、玩家、游戏模式都是进入前的同一个对象，坐标没有变，连接还是原来那条，`singleplayerServer` 已经清空，沙盒服务端线程已结束，临时世界目录已删除，线程数回到第一轮结束后的水平。第一轮另外检查真实世界里金块还在。
+5. 最后一轮结束后，客户端写一行 `STATE SANDBOX_DONE` 并停在那里等。启动器看到这一行后，用控制台 `data get` 再读一次服务器那边玩家的坐标，读完创建确认文件 `launcher-done.txt`，客户端看到它才继续：向**真实服务器**执行一次 `/time set`，确认它仍然响应，然后关闭游戏。服务器那边的坐标进入前后必须一致，不一致时整次运行判为不通过。
+
+服务器只有在玩家在线时才能答出玩家的坐标，所以不能让客户端“固定等几秒就关”：等确认文件就没有这个时间上的赌注。
+
+线程数的基线取自第一轮结束之后：第一次打开沙盒会让 Netty 的本地事件循环线程出现，此后它是共享的，一直留着。每轮的比较还排除四种**共享线程池**的线程（`Worker-Main-`、`ForkJoinPool.commonPool-worker-`、`IO-Worker-`、`Netty Local IO #`）：它们的多寡取决于最近一分钟里的工作量或者到目前为止加载过多少个世界，而不是打开了多少个沙盒。其中 `Netty Local IO` 是内存通道用的事件循环组，每加载一个世界最多会再多启动三个线程，上限是处理器核数的两倍；所以场景最后单独检查它没有超过这个上限。默认的 20 轮在这台机器上还到不了上限（20 × 3 < 2 × 32），要把它真正跑出来用 `-Iterations 40`。进入之前的线程数会写进结果，供参考。
+
+比对区块时会数出不一致的位置并报告第一处。测试服是超平坦世界，没有会自己变化的方块，所以要求不一致数为 0。
 
 测试服的世界在多次运行之间复用，所以 `smoke` 专门防“假通过”：标记点只放在当时不是金块的位置，否则上一轮留下的金块会让检查在服务器什么都没做的情况下通过。启动器在放金块之前先把整条候选位置清成空气，并等服务器确认已经改变了方块才继续。清理必须在玩家在线时做，因为玩家离开后服务器会卸载区块。
 
@@ -68,7 +89,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File selftest\run-selftest.ps1
 
 ## 判定
 
-判定为通过需要同时满足：结果文件第一行是 `PASS`、没有超时、运行期间没有生成崩溃报告、客户端日志里没有来自 Oleland 的 ERROR（也没有任何 FATAL）。
+判定为通过需要同时满足：结果文件第一行是 `PASS`、没有超时、运行期间没有生成崩溃报告、客户端日志里没有来自 Oleland 的 ERROR（也没有任何 FATAL）。`sandbox` 场景另外要求服务器那边玩家的坐标在进入前后一致。
 
 ## 产物
 
@@ -76,6 +97,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File selftest\run-selftest.ps1
 |---|---|
 | `build/selftest/result.txt` | 结果。第一行是 `PASS` 或 `FAIL`，后面是每项检查 |
 | `build/selftest/status.txt` | 运行期间的进度行，形如 `STATE STAGE name=…` |
+| `build/selftest/launcher-done.txt` | 启动器读完服务器那边玩家的坐标后创建；客户端看到它才收尾 |
 | `run-selftest/logs/gradle-client.log` | 启动客户端那次 Gradle 的输出 |
 | `run-selftest/client/logs/latest.log` | 客户端日志 |
 | `run-selftest/client/crash-reports/` | 运行期间若生成了崩溃报告，启动器会提示 |
@@ -84,10 +106,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File selftest\run-selftest.ps1
 
 ## 增加场景
 
-1. 在 `selftest/java/.../selftest/` 里写一个实现 `SelfTestRun.Stage` 的类，在 `SelfTestRun.start` 里按名称登记。
-2. 在 `run-selftest.ps1` 的 `$implementedScenarios` 里加上名称，需要启动器配合的步骤写进 `Invoke-Client` 的循环。
+1. 在 `selftest/java/.../selftest/` 里写一个实现 `SelfTestRun.Stage` 的类，在 `SelfTestRun.start` 里按名称登记。连接测试服和等标记方块用 `JoinWorld`，它接受“要哪些标记”和“标记到齐后交给谁”。
+2. 在 `run-selftest.ps1` 的 `$implementedScenarios` 里加上名称，需要启动器配合的步骤写进 `Invoke-Client` 的循环。客户端用 `run.state(...)` 写进度行，启动器按 `^STATE <名称>` 匹配后行动。
+3. 需要客户端**等启动器做完一件事**时，让启动器做完后创建确认文件（`properties.ackFile()`，运行开始时会被删掉），客户端每个 tick 用 `Files.exists` 查它。进度文件只有“客户端到启动器”这一个方向，反方向就用这个文件。
 
 自测源码只针对当前激活的 Minecraft 版本（`stonecutter.gradle.kts` 里的 `stonecutter active`）编写，不经过 Stonecutter 的注释预处理。
+
+每个阶段的时限从**阶段名变化**的那一刻起算。一个场景可以在同一个对象里分成几段（`SandboxTest` 就是这样），只让 `name()` 变化，时限照样逐段重新计时。
 
 ## 实现时确认过的几件事
 
@@ -95,3 +120,4 @@ powershell -NoProfile -ExecutionPolicy Bypass -File selftest\run-selftest.ps1
 - **玩家上线之前不能给它设 OP。** 1.21.11 里对没进过服的名字执行 `op`，会去 Mojang 查询并把名字转成小写，得到的档案和玩家实际登录用的对不上；手写 `ops.json` 也会在加载时被丢弃。因此启动器等玩家上线以后再执行 `op`。
 - **启动 Gradle 时必须把它的标准输入接成管道并关闭。** 如果让它继承一个控制台的标准输入句柄，Gradle 会在启动时检测“标准输入是不是终端”（`WindowsConsoleFunctions.isConsole`）的地方卡住，连构建都不会开始。启动器把 Gradle 的三个标准流全部重定向，并且把输出实时写进日志。
 - **要有“启动看门狗”。** 游戏进程迟迟不出现时，不能一直等到总超时：启动器在 `-StartupTimeoutSeconds` 之后判定启动失败，显示 Gradle 的最后几行输出，并结束这次运行的 Gradle 进程。
+- **“丢失连接”未必是模组的问题，先看客户端是谁先关的。** 服务器日志里紧跟在测试结束后的 `lost connection: Disconnected` 是客户端自己关闭游戏造成的。判断顺序：先看结果文件里的 `REASON`，再看客户端日志的时间戳。

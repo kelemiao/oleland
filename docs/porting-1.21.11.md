@@ -50,16 +50,16 @@ Simulatica 的 `mixin/workshop/` 共 57 个文件。“Oleland 的处理”一�
 
 | Simulatica mixin | 26.2 的目标 | 1.21.11 | Oleland 的处理 | 里程碑 |
 |---|---|---|---|---|
-| `WorkshopPacketMixin` | `PacketProcessor$ListenerAndPacket.handle` 里对 `Packet.handle` 的调用 | ✔ | 原样移植，这是数据包闸门的核心 | M2 |
+| `WorkshopPacketMixin` | `PacketProcessor$ListenerAndPacket.handle` 里对 `Packet.handle` 的调用 | ✔ | 原样移植，这是数据包闸门的核心（`PacketMixin`） | M1 |
 | `WorkshopPacketDecoderMixin` | `PacketDecoder.decode` | ✔ `decode(ChannelHandlerContext, ByteBuf, List)` | 原样 | M2 |
 | `WorkshopPacketEncoderMixin` | `PacketEncoder.encode` | ✔ `encode(ChannelHandlerContext, Packet, ByteBuf)` | 原样 | M2 |
-| `WorkshopConnectionMetadataMixin` | `Connection.channelRead0`、`channelInactive`、`handleDisconnection` | ✔ | 原样 | M2 |
-| `WorkshopConnectionMixin` | `Connection.setupInboundProtocol` | ✔ `setupInboundProtocol(ProtocolInfo, PacketListener)` | 原样 | M2 |
-| `WorkshopTaskMixin` | `BlockableEventLoop.execute`、`schedule` | ✔ `execute(Runnable)`、`schedule(R)` | 原样。注意 `schedule` 带泛型 | M2 |
+| `WorkshopConnectionMetadataMixin` | `Connection.channelRead0`、`channelInactive`、`handleDisconnection` | ✔ | M1 只移植了 `handleDisconnection` 上的包装（`ConnectionStateMixin`），用来发现沙盒连接自己断开。另两个是给注册表标签副本划定范围的，留给 M2 | M1 / M2 |
+| `WorkshopConnectionMixin` | `Connection.setupInboundProtocol` | ✔ `setupInboundProtocol(ProtocolInfo, PacketListener)` | 原样（`ConnectionMixin`） | M1 |
+| `WorkshopTaskMixin` | `BlockableEventLoop.execute`、`schedule` | ✔ `execute(Runnable)`、`schedule(R)` | 原样。注意 `schedule` 带泛型。没有转服，所以去掉了按“代数”判断任务归属的分支 | M1 |
 | `WorkshopServerDisconnectMixin` | `ServerCommonPacketListenerImpl.onDisconnect` 里对 `MinecraftServer.halt` 的调用 | ✔ | 原样。防止本地服务端退出时连累真实会话 | M1 |
-| `WorkshopCommonListenerMixin` | `ClientCommonPacketListenerImpl.onDisconnect`、`handleTransfer`，以及字段 `connection`、`serverCookies`、`seenPlayers`、`seenInsecureChatWarning`、`createDisconnectScreen` | ✔ 字段和方法都在。`createDisconnectScreen(DisconnectionDetails)` 在 1.21.11 是非抽象方法 | `@Shadow` 去掉 `abstract` | M2 |
-| `WorkshopConfigurationDisconnectMixin` | `ClientConfigurationPacketListenerImpl.onDisconnect` | ✔ | 原样 | M2 |
-| `WorkshopLoginListenerMixin` | `ClientHandshakePacketListenerImpl.onDisconnect`，字段 `connection` | ✔ | 原样 | M2 |
+| `WorkshopCommonListenerMixin` | `ClientCommonPacketListenerImpl.onDisconnect`、`handleTransfer`，以及字段 `connection`、`serverCookies`、`seenPlayers`、`seenInsecureChatWarning`、`createDisconnectScreen` | ✔ 字段和方法都在。`createDisconnectScreen(DisconnectionDetails)` 在 1.21.11 是非抽象方法 | `@Shadow` 去掉 `abstract`。M1 的 `ClientCommonListenerMixin` 处理断开；转服先拒绝并提示（`transfer_refused`），带状态的转服从 M2 做 | M1 / M2 |
+| `WorkshopConfigurationDisconnectMixin` | `ClientConfigurationPacketListenerImpl.onDisconnect` | ✔ | 原样（`ClientConfigurationListenerMixin`） | M1 |
+| `WorkshopLoginListenerMixin` | `ClientHandshakePacketListenerImpl.onDisconnect`，字段 `connection` | ✔ | 原样（`ClientLoginListenerMixin`），另外处理沙盒连接登录失败 | M1 |
 | `WorkshopPlayListenerMixin` | `ClientPacketListener.handlePlayerChat` 里的两个 `ChatListener` 调用；`handleConfigurationStart` 里的 `flushQueue()`；`handleSystemChat`、`handleDisguisedChat`、`handleDeleteChat`；`handleRespawn` | ✔ 全部存在 | 原样 | M2 |
 | `WorkshopConfigurationMetadataMixin` | `handleConfigurationFinished` 里对 `Minecraft.getSingleplayerServer()` 的调用 | ✖ 1.21.11 的这个方法里没有该调用 | 删除 | — |
 | `WorkshopLoadingMixin` | `LevelLoadTracker$WaitingForPlayerChunk.isReady`，字段 `player`、`level`、`timeoutAfter` | ✔ 是一个 record，`isReady()` 为私有方法 | 原样 | M2 |
@@ -67,10 +67,10 @@ Simulatica 的 `mixin/workshop/` 共 57 个文件。“Oleland 的处理”一�
 | 同上 | `Minecraft.setLevel`、`clearClientLevel`、`setCameraEntity`、`setScreenAndShow`、`disconnect(Screen, boolean, boolean)` | ✔ | 原样 | M1 |
 | `WorkshopMinecraftAccessor` | `Minecraft.singleplayerServer`、`pendingConnection`、`isLocalServer` | ✔ | 原样 | M1 |
 | `WorkshopResourceRecoveryMixin` | `Minecraft.abortResourcePackRecovery` | ✔ | 原样 | M2 |
-| `WorkshopGuiMixin` | `Gui.setScreen` | ✖ 1.21.11 的 `Gui` 没有 `setScreen`、`screen()`、`setOverlay` | 改挂 `Minecraft.setScreen`、`Minecraft.screen` 字段、`Minecraft.setOverlay` | M2 |
+| `WorkshopGuiMixin` | `Gui.setScreen` | ✖ 1.21.11 的 `Gui` 没有 `setScreen`、`screen()`、`setOverlay` | `Minecraft.setScreen` 并进了 `MinecraftMixin`（M1）；另外两个留到需要时 | M1 |
 | `WorkshopIntegratedServerUiMixin` | `IntegratedServer.updatePermissionAndChatAbilities` | ✖ 1.21.11 的 `IntegratedServer` 不碰 `LocalPlayer` | 删除 | — |
-| `WorkshopClientLevelMixin` | `ClientLevel` 的 `sendBlockUpdated`、`setBlocksDirty`、`setSectionDirtyWithNeighbors`、`setSectionRangeDirty`、`playSeededSound`、`playLocalSound`、`playPlayerSound`、`doAddParticle`、`createFireworks` | ✔ 除 `setSectionRangeDirty` 外都在 | 方法列表去掉 `setSectionRangeDirty` | M2 |
-| `WorkshopLevelExtractorMixin` | `LevelExtractor` 的 `setSectionDirty(IIIZ)`、`setSectionRangeDirty`、`setBlocksDirty`、`setSectionDirtyWithNeighbors`、`setBlockDirty(BlockPos, boolean)` | ✖ 没有 `LevelExtractor` | 改挂 `LevelRenderer`，五个方法的名字和参数都一致 | M2 |
+| `WorkshopClientLevelMixin` | `ClientLevel` 的 `sendBlockUpdated`、`setBlocksDirty`、`setSectionDirtyWithNeighbors`、`setSectionRangeDirty`、`playSeededSound`、`playLocalSound`、`playPlayerSound`、`doAddParticle`、`createFireworks` | ✔ 全部都在（`doAddParticle` 是私有方法）。M0 的记录误写成没有 `setSectionRangeDirty`，M1 里已更正 | 原样（`ClientLevelMixin`），另加 `levelEvent`、`globalLevelEvent`、`destroyBlockProgress`、`addDestroyBlockEffect` | M1 |
+| `WorkshopLevelExtractorMixin` | `LevelExtractor` 的 `setSectionDirty(IIIZ)`、`setSectionRangeDirty`、`setBlocksDirty`、`setSectionDirtyWithNeighbors`、`setBlockDirty(BlockPos, boolean)` | ✖ 没有 `LevelExtractor` | 改挂 `LevelRenderer`（`LevelRendererMixin`）。同名方法都在，其中 `setSectionDirty(IIIZ)` 和 `setBlockDirty(BlockPos, boolean)` 是私有的，按名字一并命中 | M1 |
 
 ### 3.2 注册表标签（`SessionMetadata`）
 
@@ -138,6 +138,13 @@ Simulatica 的 `mixin/workshop/` 共 57 个文件。“Oleland 的处理”一�
 | 实体序列化 | `EntityType.loadEntityRecursive(...)`，第三个参数是 `EntitySpawnReason`；`Entity.save(ValueOutput)`、`restoreFrom` | ✔ |
 | 沙盒世界状态 | `ServerLevel.setWeatherParameters(int, int, boolean, boolean)`、`setDayTime(long)`、`tick(BooleanSupplier)`、`addFreshEntity`、`tryAddFreshEntityWithPassengers`、`setChunkForced`、`areEntitiesLoaded`、`getBlockTicks`、`getFluidTicks` | ✔ |
 | 沙盒区块推进 | `ServerChunkCache.pollTask()`、`isPositionTicking(long)`、`tick(BooleanSupplier, boolean)` | ✔ |
+| 快照取区块截面 | `LevelChunkSection.copy()`、`write(FriendlyByteBuf)`（依次写 `nonEmptyBlockCount`、方块、群系）、`read(FriendlyByteBuf)`、`recalcBlockCounts()`、`getNoiseBiome(int, int, int)`；构造器 `(PalettedContainer<BlockState>, PalettedContainer<Holder<Biome>>)` | ✔ |
+| 沙盒侧建群系容器 | `PalettedContainerFactory.create(RegistryAccess)`、`createForBlockStates()`、`createForBiomes()`。1.21.11 的 `PalettedContainer` 没有 `copyFrom`，截面靠 `write`/`read` 搬运 | ✔ |
+| 把快照放进世界 | `FlatLevelSource(FlatLevelGeneratorSettings)`，覆盖 `fillFromNoise(...)` 与 `spawnOriginalMobs(WorldGenRegion)`；`FlatLevelGeneratorSettings(Optional<HolderSet<StructureSet>>, Holder<Biome>, List<PlacedFeature>)`、`updateLayers()` | ✔ |
+| 世界维度与出生点 | `WorldDimensions(Map<ResourceKey<LevelStem>, LevelStem>)`、`bake(Registry<LevelStem>)`、`Complete.dimensionsRegistryAccess()`；`PrimaryLevelData.setSpawn`、`setInitialized(true)`；`LevelData.RespawnData(GlobalPos, yaw, pitch)`，取维度用 `dimension()`，`pos()` 返回 `BlockPos` | ✔ |
+| 游戏规则 | `GameRules(FeatureFlagSet)`、`rules.get(规则键)`、`rules.set(规则键, 值, null)`；`GameRules.RESPAWN_RADIUS`。1.21.11 没有 `SPAWN_CHUNK_RADIUS` 这条规则 | ✔ |
+| 出生点由谁决定 | `createLevels()` 只在关卡数据 `isInitialized()` 为假时调用 `setInitialSpawn` 重新找出生点；之后 `PrepareSpawnTask.start()` 用主世界关卡数据里的 `RespawnData` 给没有存档的玩家定出生位置 | ✔ |
+| 本地登录后的注册表 | `ClientRegistryLayer` 在 1.21.11 是只有 `STATIC`、`REMOTE` 两个值的枚举。内存连接不传注册表内容，客户端直接用内置的原版层；连接期间收到的标签会写进客户端全局注册表 | ✔ |
 
 ## 5. 1.21.11 上不存在、需要换做法的东西
 
@@ -149,9 +156,18 @@ Simulatica 的 `mixin/workshop/` 共 57 个文件。“Oleland 的处理”一�
 | `LocalPlayer.refreshChatAbilities()` | ✖ | 不需要 |
 | `LevelExtractor` | ✖ | `LevelRenderer` 上的同名方法 |
 | `ClientLevel.update()` | ✖ | 后台世界不要调用 `ClientLevel.tick(BooleanSupplier)`，因为它会读前台正在用的 `gameRenderer` 和 `screen`。只需要推进光照时，直接调 `getLightEngine().runLightUpdates()` |
-| `ClientLevel.setSectionRangeDirty` | ✖ | `LevelRenderer.setSectionRangeDirty` |
 | `Gui.setScreen`、`Gui.screen()`、`Gui.setOverlay` | ✖ | `Minecraft.setScreen`、`Minecraft.screen`、`Minecraft.setOverlay` |
-| `Minecraft.renderFrame`、`Minecraft.exitWorldAndClose` | ✖ | `runTick`、`destroy` |
+| `Minecraft.renderFrame`、`Minecraft.exitWorldAndClose` | ✖ | `runTick`、`destroy`。`runTick(boolean)` 是私有方法，用 `@Invoker` 调用；传 `false` 时这一帧只画画面：不处理数据包、不执行排队任务、不推进游戏时间。原版 `doWorldLoad` 的等待循环是 `runTick(false)` 之后紧接 `runAllTasks()`，自己写阻塞等待时必须照样推进数据包和任务，否则等待永远不会结束（见 `SandboxSession.waitFor`） |
+| `IntegratedServer.onServerCrash` 的无害版本 | ✂ | 1.21.11 的实现是 `Minecraft.delayCrashRaw(report)`，会把客户端一起带崩，必须覆盖成只记日志 |
+| `IntegratedServer.initServer()` | ✂ | 是 public 的，由服务端线程在 `runServer()` 开头调用，调用方不需要自己调 |
+| `IntegratedServer.halt(boolean)` | ✂ | 它先往服务端线程排一个任务并等待。服务端线程已经退出时这个等待不会结束，`SandboxServer.halt` 在线程已退出时直接返回 |
+| `ClientPacketListener.onDisconnect` | ✖ | 1.21.11 的 `ClientPacketListener` 没有覆盖 `onDisconnect`，只有基类 `ClientCommonPacketListenerImpl` 里有；不能在子类上注入 |
+| 连接断开时监听器的反应 | ✂ | `ClientCommonPacketListenerImpl.onDisconnect` 直接调 `Minecraft.disconnect(screen, false)`，所以拦截点在 `Minecraft.disconnect`；`ClientHandshakePacketListenerImpl.onDisconnect` 则自己 `setScreen(DisconnectedScreen)`，要单独处理 |
+| `LocalPlayer.sendSystemMessage(Component)` | ✖ | `Player.displayClientMessage(Component, boolean)` |
+| 快捷键分类 | ✂ | 分类是 `KeyMapping.Category` 记录而不是字符串：`KeyMapping.Category.register(Identifier)`，翻译键是 `key.category.<命名空间>.<路径>` |
+| 包名 | ✂ | `net.minecraft.world.Difficulty`、`net.minecraft.world.level.LevelSettings`、`net.minecraft.world.level.WorldDataConfiguration`、`net.minecraft.world.level.storage.LevelData`、`net.minecraft.ReportType`、`net.minecraft.util.Util` |
+| MixinExtras 的 `Operation` | ✂ | 0.5 版里只有 `com.llamalad7.mixinextras.injector.wrapoperation.Operation`，`wrapmethod` 包里没有 |
+| `HolderLookup.Provider.lookupOrThrow` | ✂ | 返回 `HolderGetter<T>` 而不是 `Registry<T>` |
 | 抽象方法 `createDisconnectScreen` | ✖ | 1.21.11 是普通方法 |
 | `IntegratedServer` 构造器里的 `Optional<GameRules>` 参数 | ✖ | 7 参数构造器 |
 | `LevelDataAndDimensions` 的其它构造器 | ✖ | `(WorldData, WorldDimensions$Complete)` |
@@ -163,7 +179,7 @@ Simulatica 的 `mixin/workshop/` 共 57 个文件。“Oleland 的处理”一�
 
 以下各项属于后面的里程碑，到时再核对并补进这份记录。
 
-- 快照写入临时存档时的细节：高度图、计划刻、生物群系调色板的序列化入口（M1、M3）。
+- 快照里目前只有方块、群系和客户端已知的方块实体。计划刻、其余世界状态和实体在 M3 另行处理；高度图和光照交给原版管线，不经过快照（M1 的做法）。
 - `SessionMetadata` 里注册表标签副本在 1.21.11 上的具体数据流（M2）。
 - 单人路线里原 `IntegratedServer` 与客户端的暂停、局域网广播之间的耦合（M4）。
 - 26.2 与 26.3 两个节点的差异（目前只有 1.21.11 节点是激活的）。

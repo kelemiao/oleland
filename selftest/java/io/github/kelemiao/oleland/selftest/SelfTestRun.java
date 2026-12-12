@@ -51,6 +51,7 @@ final class SelfTestRun {
     private final long startedNanos = System.nanoTime();
 
     private Stage stage;
+    private String stageName;
     private long stageStartedNanos = startedNanos;
     private int ticks;
     private int nextHeartbeat;
@@ -68,10 +69,18 @@ final class SelfTestRun {
     static SelfTestRun start(SelfTestProperties properties) {
         SelfTestRun run = new SelfTestRun(properties);
         run.stage = switch (properties.scenario()) {
-            case "smoke" -> new SmokeTest(properties);
+            case "smoke" -> {
+                SmokeTest scenario = new SmokeTest(properties);
+                yield JoinWorld.forGold(properties, scenario);
+            }
+            case "sandbox" -> {
+                SandboxTest scenario = new SandboxTest(properties.ackFile(), properties.iterations());
+                yield new JoinWorld(properties, scenario::markers, scenario);
+            }
             default -> throw new IllegalArgumentException("unknown scenario: " + properties.scenario());
         };
 
+        run.stageName = run.stage.name();
         LOGGER.info("[selftest] scenario {} starting", properties.scenario());
         run.state("STARTED",
                 "scenario", properties.scenario(),
@@ -111,8 +120,11 @@ final class SelfTestRun {
             pass(mc);
             return;
         }
-        if (next != stage) {
+        // A stage may run through parts of its own, each with its own time limit, and then only its name
+        // changes while the object stays the same.
+        if (next != stage || !next.name().equals(stageName)) {
             stage = next;
+            stageName = next.name();
             stageStartedNanos = System.nanoTime();
             state("STAGE", "name", next.name());
         }
