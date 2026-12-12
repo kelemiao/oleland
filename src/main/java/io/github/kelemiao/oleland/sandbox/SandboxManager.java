@@ -12,8 +12,9 @@ import net.minecraft.util.Mth;
  * <p>Closing is only requested here and carried out at the end of the client tick, because it may be
  * requested from inside packet handling, where the world must not be taken apart. The state is
  * IDLE → OPENING → ACTIVE → RETURNING → IDLE. Whatever goes wrong while opening ends in IDLE with the
- * real world as it was. Derived from Simulatica's {@code WorkshopManager} (MIT, Copyright (c) 2026
- * Ryan100C).
+ * real world as it was. An entry asked for while the body is in mid-air waits, outside of these states,
+ * until the body can be left to the server. Derived from Simulatica's {@code WorkshopManager} (MIT,
+ * Copyright (c) 2026 Ryan100C); the waiting entry is Oleland's own.
  */
 public final class SandboxManager {
     public enum State {
@@ -29,6 +30,9 @@ public final class SandboxManager {
 
     private static State state = State.IDLE;
     private static boolean returnRequested;
+    /** Asked for while the body could not be left standing where it was; opened once it can, see {@link #tick()}. */
+    private static boolean enterWanted;
+    private static int wantedRadius;
 
     private SandboxManager() {
     }
@@ -42,6 +46,21 @@ public final class SandboxManager {
         return state != State.IDLE;
     }
 
+    /** Whether an entry is waiting for the body to be somewhere the real server lets it stand. */
+    public static boolean isEntryWaiting() {
+        return enterWanted;
+    }
+
+    /** Gives up an entry that waits for that, and tells the player: whether there was one. */
+    public static boolean cancelEntry() {
+        if (!enterWanted) {
+            return false;
+        }
+        enterWanted = false;
+        feedback("oleland.message.entry_cancelled");
+        return true;
+    }
+
     /** The open session, or {@code null}. While opening, it exists although the player is not in it yet. */
     public static SandboxSession session() {
         return SandboxSession.current();
@@ -50,7 +69,9 @@ public final class SandboxManager {
     /**
      * Opens the sandbox around the player, with the given reach in chunks.
      *
-     * @return whether the sandbox is open; if not, the player has been told why
+     * @return whether the sandbox is open; if not, the player has been told why. A body in mid-air cannot
+     *         be left to the real server, see {@link SandboxSession#bodyMayStandStill}: then the sandbox is
+     *         opened by {@link #tick()} as soon as it can, unless {@link #cancelEntry()} is called first
      */
     public static boolean enter(int radiusChunks) {
         Minecraft mc = Minecraft.getInstance();
@@ -64,6 +85,14 @@ public final class SandboxManager {
         }
         if (mc.hasSingleplayerServer()) {
             feedback("oleland.message.needs_remote_server");
+            return false;
+        }
+        if (!SandboxSession.bodyMayStandStill(mc.player)) {
+            if (!enterWanted) {
+                feedback("oleland.message.wait_for_ground");
+            }
+            enterWanted = true;
+            wantedRadius = radiusChunks;
             return false;
         }
 
@@ -104,6 +133,17 @@ public final class SandboxManager {
     public static void tick() {
         // Must run whether or not a return is pending: it is what keeps the real connection alive.
         SandboxSession.tick();
+
+        if (enterWanted && state == State.IDLE) {
+            Minecraft mc = Minecraft.getInstance();
+            if (mc.player == null || mc.getConnection() == null || mc.hasSingleplayerServer()) {
+                enterWanted = false;
+            } else if (SandboxSession.bodyMayStandStill(mc.player)) {
+                // The body has come down; the player is taken into the sandbox from here.
+                enterWanted = false;
+                enter(wantedRadius);
+            }
+        }
 
         if (!returnRequested || state != State.ACTIVE) {
             return;

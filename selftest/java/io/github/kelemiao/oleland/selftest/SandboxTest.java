@@ -12,6 +12,7 @@ import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.client.multiplayer.MultiPlayerGameMode;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
+import net.minecraft.util.Mth;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.level.block.Blocks;
@@ -36,8 +37,13 @@ import java.util.TreeMap;
  * <p>{@link JoinWorld} joins and waits for three markers the launcher places around the player: gold to
  * the east, diamond to the west, emerald to the north. Each iteration opens the sandbox, compares its
  * blocks with the snapshot, and closes it again. In the first iteration a command is run in the sandbox
- * that removes the gold marker there; the real world must still have it afterwards. At the end a command
- * shows that the real server still answers.
+ * that removes the gold marker there; the real world must still have it afterwards. The player looks
+ * somewhere else each time, at angles that go past ±180° after a few turns; in the second iteration the
+ * sandbox is asked for while the player is up in the air from a jump. At the end a command shows that the
+ * real server still answers.
+ * <p>
+ * Both of those were found by hand, after every automated run had passed: the test player used to look
+ * straight ahead and never leave the ground.
  */
 final class SandboxTest implements Stage {
     /** At least the chunks next to and around the player's must have arrived for a comparison. */
@@ -62,6 +68,18 @@ final class SandboxTest implements Stage {
     private static final String LOCAL_IO_PREFIX = "Netty Local IO #";
     /** Where the player wakes up in the sandbox, as far from where they stood as a block allows. */
     private static final double SPAWN_TOLERANCE = 2.0;
+    /** The iteration in which the sandbox is asked for while the body is up in the air. */
+    private static final int JUMP_ITERATION = 2;
+    /** Ticks after the jump at which the sandbox is asked for: the body is well off the ground by then. */
+    private static final int AIRBORNE_TICKS = 3;
+    /** Ticks the sandbox may take to open once asked for in the air: a jump lasts about twelve. */
+    private static final int LANDING_WAIT_TICKS = 100;
+    /**
+     * Ticks to stay in the sandbox after entering from the air. The server kicks a body that hovers after
+     * 80, and a body that sends nothing keeps hovering as far as the server can tell.
+     */
+    private static final int HOVER_TICKS = 100;
+    private static final float LOOK_TOLERANCE = 1.0e-3f;
     private static final double POSITION_TOLERANCE = 1.0e-4;
     private static final long OPEN_TIMEOUT_MILLIS = 120_000L;
     private static final long CHUNK_TIMEOUT_MILLIS = 60_000L;
@@ -97,6 +115,11 @@ final class SandboxTest implements Stage {
     private ClientPacketListener realListener;
     private BlockPos realPos;
     private Vec3 realVector;
+    /** Where the player looks when the sandbox is asked for. */
+    private float lookYaw;
+    private float lookPitch;
+    /** Ticks gone by since the player was made to jump, in the iteration that asks for the sandbox in the air. */
+    private int jumpTicks;
     private Map<String, Integer> threadsBefore;
     /** Taken after the first return: the first sandbox starts threads that are shared from then on. */
     private Map<String, Integer> threadsSettled;
@@ -159,27 +182,71 @@ final class SandboxTest implements Stage {
             }
             case ENTERING -> {
                 JoinWorld.requireInWorld(mc, run);
+                if (iteration == JUMP_ITERATION && jumpTicks < AIRBORNE_TICKS) {
+                    if (jumpTicks == 0) {
+                        mc.player.jumpFromGround();
+                    }
+                    jumpTicks++;
+                    return this;
+                }
+                // The player looks somewhere else every time. The angle is not wrapped: it goes on past
+                // ±180° after enough turns, and the sandbox has to cope with that.
+                lookYaw = yawFor(iteration);
+                lookPitch = pitchFor(iteration);
+                mc.player.setYRot(lookYaw);
+                mc.player.setXRot(lookPitch);
                 // Blocks until the sandbox's server is up, or has failed to start. Logging into it over
                 // the memory channel takes a few more ticks, which is what the next part waits for.
+                // Read before: once the sandbox is on its way there is no player to ask.
+                boolean onGroundBefore = mc.player.onGround();
+                String whereBefore = String.valueOf(mc.player.position());
                 openStartedNanos = System.nanoTime();
                 boolean opened = SandboxManager.enter(SandboxManager.DEFAULT_RADIUS_CHUNKS);
-                run.check("sandbox-opens#" + iteration, opened,
-                        SandboxSession.lastFailure() == null ? "after " + elapsedMillis(openStartedNanos) + " ms"
-                                : SandboxSession.lastFailure().toString());
+                if (iteration == JUMP_ITERATION) {
+                    // The body is in the air. A body that then sends nothing hovers, as far as the real
+                    // server can tell, and it is kicked for flying after four seconds.
+                    run.check("asked-for-in-the-air#" + iteration, !onGroundBefore, "on the ground=" + onGroundBefore + " at " + whereBefore);
+                    run.check("waits-for-the-ground#" + iteration, !opened && !SandboxSession.isActive(),
+                            "open=" + opened + ", active=" + SandboxSession.isActive());
+                } else {
+                    run.check("sandbox-opens#" + iteration, opened,
+                            SandboxSession.lastFailure() == null ? "after " + elapsedMillis(openStartedNanos) + " ms"
+                                    : SandboxSession.lastFailure().toString());
+                }
                 return advance(Part.WAIT_FOR_SANDBOX);
             }
             case WAIT_FOR_SANDBOX -> {
+                if (!SandboxSession.isActive() && iteration == JUMP_ITERATION && partTicks < LANDING_WAIT_TICKS) {
+                    // Asked for in the air: the sandbox opens once the body has something to stand on.
+                    return this;
+                }
                 requireInSandbox(mc, run);
                 if (mc.level != null && mc.player != null && mc.getConnection() != null) {
                     long millis = elapsedMillis(openStartedNanos);
                     openMillisTotal += millis;
                     run.state("SANDBOX", "iteration", Integer.toString(iteration), "millis", Long.toString(millis));
+                    if (iteration == JUMP_ITERATION) {
+                        // The body the real server has is kept by the remote session; it must be standing.
+                        boolean standing = SandboxSession.remote().player().onGround();
+                        run.check("opens-on-the-ground#" + iteration, standing,
+                                "the body " + (standing ? "is" : "is not") + " on the ground at " + SandboxSession.remote().player().position()
+                                        + ", after " + millis + " ms");
+                    }
                     inspectSandbox(mc, run, millis);
                     return advance(Part.WAIT_SANDBOX_CHUNKS);
                 }
             }
             case WAIT_SANDBOX_CHUNKS -> {
                 requireInSandbox(mc, run);
+                if (iteration == JUMP_ITERATION) {
+                    // Long enough for the real server to have kicked a hovering body.
+                    if (partTicks < HOVER_TICKS) {
+                        return this;
+                    }
+                    boolean connected = realListener.getConnection().isConnected();
+                    run.check("not-kicked-for-hovering#" + iteration, connected,
+                            "the real server's connection after " + partTicks + " ticks in the sandbox: connected=" + connected);
+                }
                 if (!snapshotChunksLoaded(mc) && partTicks < CHUNK_WAIT_TICKS) {
                     return this;
                 }
@@ -214,6 +281,13 @@ final class SandboxTest implements Stage {
                 }
                 if (SandboxSession.isActive()) {
                     return this;
+                }
+                // Looked at once, now: from the next tick on the real player is ticked again.
+                run.check("look-unchanged" + tag(), realPlayer.getYRot() == lookYaw && realPlayer.getXRot() == lookPitch,
+                        "was looking " + lookYaw + "° / " + lookPitch + "°, is " + realPlayer.getYRot() + "° / " + realPlayer.getXRot() + "°");
+                if (iteration == iterations) {
+                    // Loading a world is where vanilla takes the mouse; it must not have kept it.
+                    checkInputOut(mc, run, "after-the-sandboxes");
                 }
                 closeMillisTotal += elapsedMillis(returnStartedNanos);
                 returnRequested = false;
@@ -269,7 +343,20 @@ final class SandboxTest implements Stage {
     private Stage advance(Part next) {
         part = next;
         partTicks = 0;
+        if (next == Part.ENTERING) {
+            jumpTicks = 0;
+        }
         return this;
+    }
+
+    /** The player's horizontal angle for an iteration: turned further each time, and not wrapped. */
+    private static float yawFor(int iteration) {
+        return -150.0f + iteration * 75.0f;
+    }
+
+    /** The player's vertical angle for an iteration, looking down and up in turn. */
+    private static float pitchFor(int iteration) {
+        return (iteration % 5 - 2) * 30.0f;
     }
 
     private String tag() {
@@ -286,6 +373,14 @@ final class SandboxTest implements Stage {
         threadsBefore = threadNames();
         run.note("baseline: position " + realVector + " in " + realPos + ", " + count(threadsBefore) + " threads, game mode "
                 + realMode.getPlayerMode());
+        checkInputOut(mc, run, "at the start");
+    }
+
+    /** Whoever is at the computer must have no hold on the player, see SelfTest.keepInputOut. */
+    private static void checkInputOut(Minecraft mc, SelfTestRun run, String when) {
+        boolean out = !mc.isWindowActive() && !mc.mouseHandler.isMouseGrabbed();
+        run.check("input-kept-out-" + when, out, "window counted as in front=" + mc.isWindowActive()
+                + ", mouse grabbed=" + mc.mouseHandler.isMouseGrabbed());
     }
 
     private void inspectSandbox(Minecraft mc, SelfTestRun run, long openMillis) {
@@ -314,6 +409,11 @@ final class SandboxTest implements Stage {
         boolean spawned = mc.player.blockPosition().equals(realPos) && distance <= SPAWN_TOLERANCE;
         run.check("spawn-position" + tag(), spawned,
                 "real=" + realVector + ", sandbox=" + mc.player.position());
+        // The world keeps the angle of the spawn point wrapped, so it cannot take one past ±180° as it is.
+        float turned = Mth.wrapDegrees(mc.player.getYRot() - lookYaw);
+        run.check("same-look" + tag(), Math.abs(turned) < LOOK_TOLERANCE,
+                "looking " + lookYaw + "° outside, " + mc.player.getYRot() + "° inside; pitch " + lookPitch + "° outside, "
+                        + mc.player.getXRot() + "° inside");
         run.check("real-connection-kept" + tag(), realListener.getConnection().isConnected(), "connection=" + realListener.getConnection());
     }
 
@@ -343,6 +443,13 @@ final class SandboxTest implements Stage {
         int minY = mc.level.getMinY();
         int maxY = mc.level.getMaxY();
         BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+        // The launcher's markers lie on the grass. Vanilla has grass under an opaque block turn to dirt
+        // now and then, a few ticks in: that is the sandbox being vanilla, not a wrong copy.
+        List<BlockPos> coveredGrass = new ArrayList<>();
+        for (Marker marker : markers) {
+            coveredGrass.add(marker.pos().below());
+        }
+        int settled = 0;
         for (int chunkX = snapshot.minChunkX(); chunkX <= snapshot.maxChunkX(); chunkX++) {
             for (int chunkZ = snapshot.minChunkZ(); chunkZ <= snapshot.maxChunkZ(); chunkZ++) {
                 if (snapshot.chunk(chunkX, chunkZ) == null) {
@@ -363,9 +470,13 @@ final class SandboxTest implements Stage {
                             BlockState actual = mc.level.getBlockState(pos);
                             compared++;
                             if (expected != actual) {
-                                mismatched++;
-                                if (firstMismatch == null) {
-                                    firstMismatch = pos + ": snapshot has " + expected + ", sandbox has " + actual;
+                                if (expected.is(Blocks.GRASS_BLOCK) && actual.is(Blocks.DIRT) && coveredGrass.contains(pos)) {
+                                    settled++;
+                                } else {
+                                    mismatched++;
+                                    if (firstMismatch == null) {
+                                        firstMismatch = pos + ": snapshot has " + expected + ", sandbox has " + actual;
+                                    }
                                 }
                             }
                         }
@@ -376,7 +487,8 @@ final class SandboxTest implements Stage {
         run.check("chunks-received" + tag(), loaded >= MIN_CHUNKS,
                 loaded + " of " + snapshotChunks + " snapshot chunks arrived after " + partTicks + " ticks");
         run.check("blocks-match" + tag(), mismatched == 0 && compared >= MIN_COMPARED,
-                compared + " positions compared, " + mismatched + " differ" + (firstMismatch == null ? "" : "; first at " + firstMismatch));
+                compared + " positions compared, " + mismatched + " differ" + (settled == 0 ? "" : ", " + settled
+                        + " turned from grass to dirt under a marker as vanilla does") + (firstMismatch == null ? "" : "; first at " + firstMismatch));
 
         for (Marker marker : markers) {
             boolean inSnapshot = snapshot.getBlockState(marker.pos()).is(marker.block());

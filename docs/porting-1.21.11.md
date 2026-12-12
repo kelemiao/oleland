@@ -187,6 +187,8 @@ Simulatica 的 `mixin/workshop/` 共 57 个文件。“Oleland 的处理”一�
 | `/setblock` 在未加载的位置 | ✂ | 1.21.11 回答 "That position is not loaded"。靠命令验证世界里的东西必须等玩家在线、附近区块已加载，和放标记方块是同一个时机 |
 | 服务端 `/reload` 对在线玩家的影响 | ✂ | 1.21.11 的 `PlayerList.reloadResources` 广播一份新的标签（`ClientboundUpdateTagsPacket`），再给每人发配方和配方书；玩家不重新登录，世界也不重发。所以 `/reload` 之后真实世界、玩家、游戏模式都还是原来的对象，要跟上的只有标签：这个包在远程作用域里处理，`prepareTagReload` 被重定向到副本，退出沙盒时再从副本恢复 |
 | 窗口失去焦点 | ✂ | `GameRenderer.render` 在窗口失焦半秒后调用 `pauseGame(false)`（`pauseOnLostFocus`，默认开），沙盒里也一样，游戏会被置为暂停。这是原版单人式的行为，Oleland 不拦；自测入口把这个选项关掉，免得结果取决于测试窗口有没有在前台 |
+| 出生点的朝向 | ✂ | `PrimaryLevelData.setTagData` 存 `SpawnAngle` 时要求它在 ±180° 内，而玩家的 `getYRot()` 不归一，转几圈就超出去。沙盒的出生点取玩家的朝向之前先 `Mth.wrapDegrees`（俯仰角夹到 ±90°）。这是真人试用查出来的：自动化测试里玩家从不转视角 |
+| 服务器判定悬空 | ✂ | 1.21.11 的 `ServerGamePacketListenerImpl` 每收到一个移动包就重算 `clientIsFloating`：这一拍竖直位移不小于 −0.03125、碰撞箱（各向外 0.0625、向下再伸 0.55）里全是空气，且不在豁免状态（旁观、允许飞行、飘浮、鞘翅、激流）里；连续 80 拍就踢（"Flying is not enabled on this server"）。玩家不再发包时标记原样保留，所以留在半空的本体会被踢。`SandboxSession.bodyMayStandStill` 照这个条件判断，人在下落中就等落地（`SandboxManager` 的等待进入），进入时再补发一个 `StatusOnly` 移动包让服务器按当前位置重算 |
 
 ## 6. 尚未核对的事项
 
@@ -223,6 +225,7 @@ M2 另外新增的、参考里没有的东西：
 
 - **出站守卫**（`ConnectionMixin`、`SandboxSession.leaksToRealServer`）。沙盒显示期间，在真实会话的作用域之外发往真实连接的包，如果不是协议自身的应答，就丢掉并计数。保活、ping、tick 结束这三种应答放行，也不计数：测试服每 15 秒发一次保活，算进去的话停留期间这个数不可能是 0。计数给自测用，要求是 0。
 - **转服推迟**，见上表。
+- **等待落地**（`SandboxManager.enterWanted`、`SandboxSession.bodyMayStandStill`）。本体在下落中时，进入沙盒的请求先记下，落地的下一拍再执行；再按一次键取消。原因见第 5 节“服务器判定悬空”。服务器自己容得下悬在半格以内的身体，Oleland 不用这个容差：本体会被留在真正站着的位置。
 - **`selftest/audit-mixins.py`**。把每个 mixin 的注入点对到字节码上，不启动游戏。
 
 以上各项由自测的 `soak` 场景把关，做法见 `selftest/README.md`：停留期间服务器的聊天、标题、方块改动和 `/reload` 都不惊动沙盒；转服和被踢各在单独一次沙盒里试。

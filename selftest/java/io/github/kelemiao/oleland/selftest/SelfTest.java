@@ -29,6 +29,25 @@ public final class SelfTest implements ClientModInitializer {
     @Override
     public void onInitializeClient() {
         ClientTickEvents.END_CLIENT_TICK.register(this::onClientTick);
+        ClientTickEvents.START_CLIENT_TICK.register(mc -> {
+            if (run != null) {
+                keepInputOut(mc);
+            }
+        });
+    }
+
+    /**
+     * The window of the test client takes the focus when it opens, and vanilla then hands it the mouse:
+     * whoever is at the computer could turn the player by only moving it. For the time of the test the
+     * game is told, once a tick, that its window is not the one in front, which is what vanilla goes by,
+     * and the mouse is given back. Vanilla pauses the game when its window is not in front unless told
+     * not to, see {@code pauseOnLostFocus} below.
+     */
+    private static void keepInputOut(Minecraft mc) {
+        mc.setWindowActive(false);
+        if (mc.mouseHandler.isMouseGrabbed()) {
+            mc.mouseHandler.releaseMouse();
+        }
     }
 
     private void onClientTick(Minecraft mc) {
@@ -48,7 +67,8 @@ public final class SelfTest implements ClientModInitializer {
             }
             // The window of the test client comes up on whoever's desktop, and it must not matter whether
             // it is the one in front: vanilla opens the pause menu, and stops what can be stopped, as
-            // soon as its window has not got the focus for half a second.
+            // soon as its window has not got the focus for half a second. It would do so once a tick here,
+            // see keepInputOut.
             mc.options.pauseOnLostFocus = false;
         }
 

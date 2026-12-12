@@ -25,13 +25,18 @@ import net.minecraft.network.protocol.common.ClientboundTransferPacket;
 import net.minecraft.network.protocol.common.ServerboundKeepAlivePacket;
 import net.minecraft.network.protocol.common.ServerboundPongPacket;
 import net.minecraft.network.protocol.game.ServerboundClientTickEndPacket;
+import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
 import net.minecraft.network.protocol.game.ServerboundPlayerCommandPacket;
 import net.minecraft.network.protocol.game.ServerboundPlayerInputPacket;
 import net.minecraft.network.protocol.login.ServerboundHelloPacket;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.util.Mth;
+import net.minecraft.world.effect.MobEffects;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.player.Input;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.dimension.BuiltinDimensionTypes;
 import net.minecraft.world.level.dimension.DimensionType;
 import net.minecraft.world.level.storage.LevelData;
@@ -236,6 +241,37 @@ public final class SandboxSession {
     }
 
     /**
+     * Whether the real server lets the body be where it is without hearing from it. Vanilla marks a player
+     * as flying who neither falls nor has anything but air around and under them, and kicks them once that
+     * has lasted four seconds. The mark is made on every movement the client reports and kept while none
+     * comes, so a body left in mid-air is kicked for doing no more than stand still. The sandbox is opened
+     * only from a place the server takes as standing, or in one of the states vanilla exempts.
+     *
+     * <p>The server puts up with a body hanging up to half a block over something. This does not: while the
+     * body is still on its way down, it is left to land first.
+     */
+    static boolean bodyMayStandStill(LocalPlayer player) {
+        if (player.isSpectator() || player.getAbilities().mayfly || player.hasEffect(MobEffects.LEVITATION)
+                || player.isFallFlying() || player.isAutoSpinAttack() || player.isPassenger() || player.isSleeping()) {
+            return true;
+        }
+        if (nothingButAirAround(player)) {
+            return false;
+        }
+        return player.onGround() || player.isInWater() || player.isInLava() || player.onClimbable()
+                || player.getDeltaMovement().y >= -0.03125;
+    }
+
+    /**
+     * The server's own test, {@code ServerGamePacketListenerImpl.noBlocksAround} of 1.21.11: nothing but
+     * air around the body and for a little more than half a block under it.
+     */
+    private static boolean nothingButAirAround(Entity entity) {
+        return entity.level().getBlockStates(entity.getBoundingBox().inflate(0.0625).expandTowards(0.0, -0.55, 0.0))
+                .allMatch(BlockState::isAir);
+    }
+
+    /**
      * Opens the sandbox for a snapshot taken around the player. On failure the real world is left as it
      * was, {@link #isActive()} stays {@code false} and {@link #lastFailure()} says why.
      *
@@ -280,9 +316,17 @@ public final class SandboxSession {
             LocalPlayerInputAccessor input = (LocalPlayerInputAccessor) player;
             input.oleland$lastInput(Input.EMPTY);
             input.oleland$wasSprinting(false);
+            if (!player.isPassenger()) {
+                // What the client sends when nothing moves. It has the server look at where the body is now
+                // and find it standing on something, instead of going by the body's last movement.
+                session.remote.connection().send(new ServerboundMovePlayerPacket.StatusOnly(
+                        player.onGround(), player.horizontalCollision));
+            }
 
             session.server = SandboxServer.start(snapshot, new LevelData.RespawnData(
-                    GlobalPos.of(snapshot.dimension(), player.blockPosition()), player.getYRot(), player.getXRot()));
+                    GlobalPos.of(snapshot.dimension(), player.blockPosition()),
+                    // The world keeps the angle of its spawn point within ±180°. Where the player looks is not.
+                    Mth.wrapDegrees(player.getYRot()), Mth.clamp(player.getXRot(), -90.0F, 90.0F)));
 
             // From here on the client shows nothing until the sandbox has taken over. The real world is
             // kept by the remote session.

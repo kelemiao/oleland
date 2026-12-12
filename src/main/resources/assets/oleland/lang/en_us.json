@@ -8,6 +8,8 @@
   "oleland.message.already_open": "The sandbox is already open",
   "oleland.message.not_in_world": "There is no world to take a snapshot of",
   "oleland.message.needs_remote_server": "The sandbox needs a connection to a server. Singleplayer is not supported yet.",
+  "oleland.message.wait_for_ground": "The sandbox opens as soon as you are standing on something. The server would take a body left in mid-air for flying.",
+  "oleland.message.entry_cancelled": "The sandbox is not opened.",
   "oleland.message.local_connection_lost": "The sandbox was closed: %s",
   "oleland.message.remote_disconnected": "The server disconnected while you were in the sandbox: %s",
   "oleland.message.remote_screen": "The server wants to show: %s",
