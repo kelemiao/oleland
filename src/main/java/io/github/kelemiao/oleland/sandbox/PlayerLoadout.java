@@ -1,0 +1,85 @@
+package io.github.kelemiao.oleland.sandbox;
+
+import net.minecraft.client.player.LocalPlayer;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.entity.player.Inventory;
+import net.minecraft.world.item.ItemStack;
+
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * What the player carries and how they are, as the client has them, for the sandbox's player to start
+ * the same way.
+ *
+ * <p>The client keeps its player when the sandbox takes over, and the sandbox's server tells the client
+ * about its own player as every server does to one who logs in: their inventory, the slot they have
+ * selected, their health, food and experience. The client would be shown that in the place of what it
+ * has: an empty hotbar, full health, no experience. So the sandbox's player is started with what the
+ * client's has, before the server says a word about them, and nothing on the screen changes.
+ *
+ * <p>Taken on the client's thread and read on the sandbox server's; in between it is only replaced as
+ * a whole. The items are copies that nobody else holds.
+ *
+ * @param items the player's slots as {@link Inventory} numbers them: 0 to 35 carried, 36 to 39 worn,
+ *              from the boots up, 40 in the off hand
+ */
+record PlayerLoadout(List<ItemStack> items, int selectedSlot, float health, float absorption, int food, float saturation,
+                     int air, int experienceLevel, float experienceProgress, int totalExperience) {
+    /** How many slots an inventory has: what is carried, what is worn, and the off hand. */
+    private static final int CARRIED = 36;
+    private static final int WORN = 4;
+
+    /** Takes the player down as they are now. */
+    static PlayerLoadout of(LocalPlayer player) {
+        Inventory inventory = player.getInventory();
+        List<ItemStack> items = new ArrayList<>();
+        for (int i = 0; i < inventory.getContainerSize(); i++) {
+            items.add(inventory.getItem(i).copy());
+        }
+        return new PlayerLoadout(List.copyOf(items), inventory.getSelectedSlot(), player.getHealth(), player.getAbsorptionAmount(),
+                player.getFoodData().getFoodLevel(), player.getFoodData().getSaturationLevel(), player.getAirSupply(),
+                player.experienceLevel, player.experienceProgress, player.totalExperience);
+    }
+
+    /** On the sandbox server's thread, before the server tells the client anything about the player. */
+    void applyTo(ServerPlayer player) {
+        Inventory inventory = player.getInventory();
+        for (int i = 0; i < items.size() && i < inventory.getContainerSize(); i++) {
+            inventory.setItem(i, items.get(i).copy());
+        }
+        inventory.setSelectedSlot(selectedSlot);
+        player.setHealth(health);
+        player.setAbsorptionAmount(absorption);
+        player.getFoodData().setFoodLevel(food);
+        player.getFoodData().setSaturation(saturation);
+        player.setAirSupply(air);
+        player.experienceLevel = experienceLevel;
+        player.experienceProgress = experienceProgress;
+        player.totalExperience = totalExperience;
+    }
+
+    /** Whether the player's slot {@code inventorySlot} still holds what it held when this was taken. */
+    boolean sameItem(int inventorySlot, ItemStack stack) {
+        ItemStack taken = items.get(inventorySlot);
+        return ItemStack.isSameItemSameComponents(taken, stack) && taken.getCount() == stack.getCount();
+    }
+
+    /**
+     * The number the game gives a slot of the player's own inventory menu when the creative inventory
+     * sets it: the hotbar comes last there, and what is worn comes before what is carried.
+     */
+    static int menuSlot(int inventorySlot) {
+        if (inventorySlot < 9) {
+            return 36 + inventorySlot;
+        }
+        if (inventorySlot < CARRIED) {
+            return inventorySlot;
+        }
+        if (inventorySlot < CARRIED + WORN) {
+            // Worn from the boots up; the menu numbers them from the helmet down.
+            return 8 - (inventorySlot - CARRIED);
+        }
+        return 45;
+    }
+}

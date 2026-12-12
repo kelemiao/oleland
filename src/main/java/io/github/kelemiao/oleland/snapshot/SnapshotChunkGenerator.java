@@ -36,18 +36,29 @@ import java.util.concurrent.CompletableFuture;
  *
  * <p>It encodes as the {@link FlatLevelSource} it extends, so the sandbox world needs no registry entry
  * of its own. Decoding gives a plain flat generator; the sandbox world is never loaded a second time.
+ *
+ * <p>The world is made before the snapshot exists, and no chunk of it is generated until a player is to
+ * be placed in it: the snapshot is given to the generator after the world's data is loaded, before the
+ * player logs in, see {@link #retarget}.
  */
 public final class SnapshotChunkGenerator extends FlatLevelSource {
     private static final int BIOME_CELLS = 4;
 
-    private final WorldSnapshot snapshot;
+    private volatile WorldSnapshot snapshot;
     // All three are set once the world's registries exist and before any chunk is generated.
     private volatile HolderLookup.Provider registries;
     private volatile Registry<Biome> biomes;
     private volatile PalettedContainerFactory containers;
 
-    public SnapshotChunkGenerator(WorldSnapshot snapshot, FlatLevelGeneratorSettings settings) {
+    public SnapshotChunkGenerator(FlatLevelGeneratorSettings settings) {
         super(settings);
+    }
+
+    /**
+     * Gives the generator the snapshot to place. Must be called before any chunk is generated, which is
+     * to say before a player is placed; a generation worker may read it from then on.
+     */
+    public void retarget(WorldSnapshot snapshot) {
         this.snapshot = snapshot;
     }
 
@@ -62,7 +73,8 @@ public final class SnapshotChunkGenerator extends FlatLevelSource {
     public CompletableFuture<ChunkAccess> fillFromNoise(Blender blender, RandomState randomState,
                                                         StructureManager structureManager, ChunkAccess chunk) {
         ChunkPos pos = chunk.getPos();
-        WorldSnapshot.Chunk data = snapshot.chunk(pos.x, pos.z);
+        WorldSnapshot taken = snapshot;
+        WorldSnapshot.Chunk data = taken == null ? null : taken.chunk(pos.x, pos.z);
         if (data == null) {
             return super.fillFromNoise(blender, randomState, structureManager, chunk);
         }
@@ -93,7 +105,7 @@ public final class SnapshotChunkGenerator extends FlatLevelSource {
             if (!state.hasBlockEntity()) {
                 continue;
             }
-            BlockEntity blockEntity = snapshot.loadBlockEntity(saved, state, registries);
+            BlockEntity blockEntity = taken.loadBlockEntity(saved, state, registries);
             if (blockEntity != null) {
                 chunk.setBlockEntity(blockEntity);
             }

@@ -1,7 +1,6 @@
 package io.github.kelemiao.oleland.sandbox;
 
 import io.github.kelemiao.oleland.OlelandClient;
-import io.github.kelemiao.oleland.snapshot.WorldSnapshot;
 import net.minecraft.client.Minecraft;
 import net.minecraft.network.chat.Component;
 import net.minecraft.util.Mth;
@@ -10,13 +9,12 @@ import net.minecraft.util.Mth;
  * What the rest of the mod talks to: opens the sandbox around the player and closes it again.
  *
  * <p>Closing is only requested here and carried out at the end of the client tick, because it may be
- * requested from inside packet handling, where the world must not be taken apart. The state is
- * IDLE → OPENING → ACTIVE → RETURNING → IDLE. While OPENING the last picture of the real world stays
- * on the screen; the sandbox becomes ACTIVE when it has taken the picture's place. Whatever goes wrong
- * while opening ends in IDLE with the real world as it was. An entry asked for while the body is in
- * mid-air waits, outside of these states, until the body can be left to the server. Derived from
- * Simulatica's {@code WorkshopManager} (MIT, Copyright (c) 2026 Ryan100C); the waiting entry and the
- * kept picture are Oleland's own.
+ * requested from inside packet handling, where the player must not be moved about. The state is
+ * IDLE → OPENING → ACTIVE → RETURNING → IDLE. While OPENING the game goes on: the player plays the real
+ * world until the sandbox is in charge. Whatever goes wrong while opening ends in IDLE with the real
+ * world as it was. An entry asked for while the body is in mid-air waits, outside of these states, until
+ * the body can be left to the server. Derived from Simulatica's {@code WorkshopManager} (MIT, Copyright
+ * (c) 2026 Ryan100C); the waiting entry is Oleland's own.
  */
 public final class SandboxManager {
     public enum State {
@@ -29,7 +27,10 @@ public final class SandboxManager {
     /** How far from the player, in chunks, the sandbox reaches when nothing else is asked for. */
     public static final int DEFAULT_RADIUS_CHUNKS = 4;
     private static final int MAX_RADIUS_CHUNKS = 16;
-    /** How long the sandbox may take from being asked for to being on the screen. */
+    /**
+     * How long the sandbox may take from being asked for to being in charge. The first time, the classes
+     * of a world and a server still have to be loaded.
+     */
     private static final long OPEN_TIMEOUT_NANOS = 60_000_000_000L;
 
     private static State state = State.IDLE;
@@ -65,7 +66,7 @@ public final class SandboxManager {
         return true;
     }
 
-    /** The open session, or {@code null}. While opening, it exists although the player is not in it yet. */
+    /** The open session, or {@code null}. While opening, it exists although the sandbox is not in charge yet. */
     public static SandboxSession session() {
         return SandboxSession.current();
     }
@@ -73,10 +74,11 @@ public final class SandboxManager {
     /**
      * Opens the sandbox around the player, with the given reach in chunks.
      *
-     * @return whether the sandbox is on its way in; if not, the player has been told why. It is on the
-     *         screen from the next tick on at the earliest, see {@link #tick()}. A body in mid-air cannot
-     *         be left to the real server, see {@link SandboxSession#bodyMayStandStill}: then the sandbox
-     *         is opened by {@link #tick()} as soon as it can, unless {@link #cancelEntry()} is called first
+     * @return whether the sandbox is on its way in; if not, the player has been told why. The game goes
+     *         on meanwhile, and the sandbox is in charge from the end of a tick on, see {@link #tick()}. A
+     *         body in mid-air cannot be left to the real server, see {@link SandboxSession#bodyMayStandStill}:
+     *         then the sandbox is opened by {@link #tick()} as soon as it can, unless {@link #cancelEntry()}
+     *         is called first
      */
     public static boolean enter(int radiusChunks) {
         Minecraft mc = Minecraft.getInstance();
@@ -104,26 +106,21 @@ public final class SandboxManager {
         SandboxSession.clearFailure();
         state = State.OPENING;
         try {
-            int radius = Mth.clamp(radiusChunks, 0, MAX_RADIUS_CHUNKS);
-            WorldSnapshot snapshot = WorldSnapshot.capture(mc.level, mc.player.blockPosition(), radius);
-            SandboxSession.open(snapshot);
+            SandboxSession.open(Mth.clamp(radiusChunks, 0, MAX_RADIUS_CHUNKS));
         } catch (RuntimeException | Error failure) {
             SandboxSession.fail(failure);
         }
-
         if (!SandboxSession.isActive()) {
             state = State.IDLE;
-            Throwable failure = SandboxSession.lastFailure();
-            OlelandClient.LOGGER.error("Could not open the sandbox", failure == null ? new IllegalStateException("unknown reason") : failure);
-            feedback("oleland.message.enter_failed", failure == null ? "unknown reason" : failure.getMessage());
+            entryFailed();
             return false;
         }
-        // On its way in. The picture of the real world stays on the screen until the sandbox is complete,
-        // which {@link #tick()} sees to.
+        // On its way in. The real world stays on the screen and goes on until the sandbox is in charge,
+        // which tick() sees to.
         return true;
     }
 
-    /** Closes the sandbox at the end of the current client tick and shows the real world again. */
+    /** Closes the sandbox at the end of the current client tick and puts the player back as the body. */
     public static void requestReturn() {
         if (state == State.ACTIVE || state == State.OPENING) {
             returnRequested = true;
@@ -132,17 +129,29 @@ public final class SandboxManager {
 
     /** Call once per client tick. */
     public static void tick() {
-        // Must run whether or not a return is pending: it is what keeps the real connection alive.
-        SandboxSession.tick();
+        // Must run whether or not a return is pending: it is what sees to servers stopping in the background.
+        // A failure in driving the entry is the entry's to end, and leaving is asked for here, so that it
+        // is carried out below in this same tick and not put off by what made it necessary.
+        SandboxSession session = SandboxSession.current();
+        try {
+            SandboxSession.tick();
+        } catch (RuntimeException | Error failure) {
+            if (session == null || session.isReturning()) {
+                throw failure;
+            }
+            fail("drive the sandbox", failure);
+            returnRequested = true;
+        }
 
         if (state == State.OPENING) {
-            SandboxSession session = SandboxSession.current();
-            if (session != null && session.reveal(Minecraft.getInstance())) {
-                // On the screen's way: the picture of the real world stays until a frame of the sandbox
-                // is drawn in full, see FrameHold.
+            session = SandboxSession.current();
+            if (session != null && session.inCharge()) {
                 state = State.ACTIVE;
-            } else if (session != null && System.nanoTime() - session.openedNanos() > OPEN_TIMEOUT_NANOS) {
-                SandboxSession.fail(new IllegalStateException("The sandbox was not on the screen after "
+            } else if (session == null) {
+                state = State.IDLE;
+                entryFailed();
+            } else if (session.openedNanos() != 0 && System.nanoTime() - session.openedNanos() > OPEN_TIMEOUT_NANOS) {
+                SandboxSession.fail(new IllegalStateException("The sandbox was not in charge after "
                         + OPEN_TIMEOUT_NANOS / 1_000_000_000L + " s"));
                 returnRequested = true;
             }
@@ -163,13 +172,15 @@ public final class SandboxManager {
             return;
         }
         returnRequested = false;
-        SandboxSession session = SandboxSession.current();
+        session = SandboxSession.current();
         if (session == null) {
             state = State.IDLE;
             return;
         }
 
-        SandboxSession.clearFailure();
+        // Why the entry came to nothing, if it did; leaving may put its own failure in its place.
+        Throwable entryFailure = SandboxSession.lastFailure();
+        boolean inCharge = session.inCharge();
         state = State.RETURNING;
         try {
             session.returnToRemote();
@@ -178,13 +189,32 @@ public final class SandboxManager {
         }
         if (SandboxSession.isActive()) {
             // Leaving failed and the sandbox is still there to be left later.
-            state = State.ACTIVE;
+            state = inCharge ? State.ACTIVE : State.OPENING;
             Throwable failure = SandboxSession.lastFailure();
             OlelandClient.LOGGER.error("Could not leave the sandbox", failure == null ? new IllegalStateException("unknown reason") : failure);
             feedback("oleland.message.return_failed", failure == null ? "unknown reason" : failure.getMessage());
         } else {
             state = State.IDLE;
+            if (!inCharge) {
+                // It was given up before it ever was in charge: the player has to know why nothing happened.
+                if (SandboxSession.lastFailure() == null) {
+                    SandboxSession.fail(entryFailure);
+                }
+                entryFailed();
+            }
         }
+    }
+
+    /** Says why the sandbox could not be opened, and tells the player. */
+    private static void entryFailed() {
+        Throwable failure = SandboxSession.lastFailure();
+        fail("open the sandbox", failure == null ? new IllegalStateException("unknown reason") : failure);
+        feedback("oleland.message.enter_failed", failure == null ? "unknown reason" : failure.getMessage());
+    }
+
+    private static void fail(String what, Throwable failure) {
+        SandboxSession.fail(failure);
+        OlelandClient.LOGGER.error("Could not {}", what, failure);
     }
 
     private static void feedback(String key, Object... args) {

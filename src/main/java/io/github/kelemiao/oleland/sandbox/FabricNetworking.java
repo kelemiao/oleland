@@ -1,69 +1,30 @@
 package io.github.kelemiao.oleland.sandbox;
 
-import net.fabricmc.fabric.impl.networking.client.ClientConfigurationNetworkAddon;
+import io.github.kelemiao.oleland.OlelandClient;
 import net.fabricmc.fabric.impl.networking.client.ClientNetworkingImpl;
 import net.fabricmc.fabric.impl.networking.client.ClientPlayNetworkAddon;
 import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.network.Connection;
 
-import java.util.Collections;
-import java.util.Map;
-import java.util.WeakHashMap;
-
 /**
- * Fabric API keeps, for the whole client, the network addon of the connection that joined last, in
- * {@code ClientNetworkingImpl}. While the sandbox is open that is the sandbox's connection.
+ * Fabric API's network addons are the client's to send and receive what mods have to say, and the
+ * one that counts is tied to the player's listener. The player is the same in the sandbox and out of
+ * it, and their listener stays the real server's, so the tie has to be made by hand.
  *
- * <p>So that mods' networking still works for the real server: while the current thread works for the
- * real server it gets the real server's addons instead, and the sandbox joining or leaving does not clear
- * them. When the player is back in the real world, its addon is the client's again.
+ * <p>While the sandbox is in charge the sandbox's own addon counts, see {@link FabricNetworkingMixin}:
+ * mods' payloads of the sandbox are theirs to handle, which is right. When the player is back in the
+ * real world the real server's addon counts again, as it does by itself; what has to be seen to is
+ * that the sandbox's connection ending does not clear it in its place, so the mixin has Fabric API
+ * clear an addon only when it is the addon of the connection that ends.
  *
  * <p>Derived from Simulatica's {@code WorkshopFabricNetworkingMixin} and its companions (MIT, Copyright
- * (c) 2026 Ryan100C). What is left out is a transfer to another server in the background: this mod follows
- * a transfer when the player leaves the sandbox.
+ * (c) 2026 Ryan100C).
  */
 public final class FabricNetworking {
-    /** The real server's addons, by connection, for as long as a sandbox's addon is the client's "current" one. */
-    private static final Map<Connection, ClientPlayNetworkAddon> playAddons =
-            Collections.synchronizedMap(new WeakHashMap<>());
-    private static final Map<Connection, ClientConfigurationNetworkAddon> configurationAddons =
-            Collections.synchronizedMap(new WeakHashMap<>());
     /** Fabric API's setters read and write a static field, and a network thread may call them. */
     private static final Object setters = new Object();
 
     private FabricNetworking() {
-    }
-
-    /**
-     * The connection to act for, when the current thread works for the real server; else {@code null},
-     * and Fabric API is left to itself.
-     */
-    public static Connection owner() {
-        return SandboxSession.inRemoteScope() && SandboxSession.remote() != null ? SandboxSession.sourceConnection() : null;
-    }
-
-    public static ClientPlayNetworkAddon playAddon(Connection owner) {
-        return playAddons.get(owner);
-    }
-
-    public static void playAddon(Connection owner, ClientPlayNetworkAddon addon) {
-        if (addon == null) {
-            playAddons.remove(owner);
-        } else {
-            playAddons.put(owner, addon);
-        }
-    }
-
-    public static ClientConfigurationNetworkAddon configurationAddon(Connection owner) {
-        return configurationAddons.get(owner);
-    }
-
-    public static void configurationAddon(Connection owner, ClientConfigurationNetworkAddon addon) {
-        if (addon == null) {
-            configurationAddons.remove(owner);
-        } else {
-            configurationAddons.put(owner, addon);
-        }
     }
 
     /** What Fabric API's setters are synchronized on. */
@@ -71,27 +32,52 @@ public final class FabricNetworking {
         return setters;
     }
 
-    /** A connection is gone, so its addons are not needed any more. */
-    public static void forget(Connection connection) {
-        playAddons.remove(connection);
-        configurationAddons.remove(connection);
+    /**
+     * The addon Fabric API is to hand out for the client now: the sandbox's own while the sandbox is
+     * in charge, and {@code null} otherwise, which leaves it to Fabric API.
+     */
+    public static ClientPlayNetworkAddon currentAddon() {
+        SandboxSession session = SandboxSession.current();
+        if (session == null || !session.inCharge()) {
+            return null;
+        }
+        ClientPacketListener listener = session.sandboxListener();
+        if (listener == null || !session.ownsLocal(listener.getConnection())) {
+            return null;
+        }
+        return ClientNetworkingImpl.getAddon(listener);
     }
 
     /**
-     * Makes the real server's addon the client's again. Call before the real world is shown and while the
-     * session still exists.
+     * The sandbox's connection has come to the game, as far as Fabric API's events are concerned.
+     * Fabric API says so when the play listener has handled the server's first packet; the sandbox's
+     * listener is kept from that packet, for it would make a world, so it is said here instead, once
+     * the sandbox is in charge.
+     *
+     * @param sandbox the sandbox's play listener
      */
-    public static void restore() {
-        // A configuration that did not come to an end may have left its addon behind.
-        ClientNetworkingImpl.setClientConfigurationAddon(null);
-        RemoteSession remote = SandboxSession.remote();
-        if (remote == null) {
-            return;
+    public static void joined(ClientPacketListener sandbox) {
+        try {
+            ClientNetworkingImpl.getAddon(sandbox).onServerReady();
+        } catch (RuntimeException failure) {
+            // Fabric API has a mod's handler throw here without the connection suffering for it.
+            OlelandClient.LOGGER.error("A mod's handler for joining the sandbox's server threw", failure);
         }
-        Connection connection = remote.connection();
-        boolean playing = remote.connected() && connection.isConnected()
-                && connection.getPacketListener() instanceof ClientPacketListener play;
-        ClientNetworkingImpl.setClientPlayAddon(playing
-                ? ClientNetworkingImpl.getAddon((ClientPacketListener) connection.getPacketListener()) : null);
+    }
+
+    /**
+     * Makes the real server's addon the client's again. Call once the sandbox's connection is closed,
+     * or on leaving a sandbox that never got that far.
+     *
+     * @param real the real server's play listener
+     */
+    public static void restore(ClientPacketListener real) {
+        // A configuration that did not come to an end may have left its addon behind.
+        synchronized (setters) {
+            ClientNetworkingImpl.setClientConfigurationAddon(null);
+            Connection connection = real.getConnection();
+            boolean playing = connection.isConnected() && connection.getPacketListener() == real;
+            ClientNetworkingImpl.setClientPlayAddon(playing ? ClientNetworkingImpl.getAddon(real) : null);
+        }
     }
 }

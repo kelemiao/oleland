@@ -673,10 +673,24 @@ function Invoke-Client {
                     # Otherwise that answer could pass for the confirmation of the command that follows.
                     foreach ($name in @('diamond', 'emerald')) {
                         if ($line -match (' {0}X=(-?\d+) {0}Y=(-?\d+) {0}Z=(-?\d+)' -f $name)) {
-                            $Server.Send("setblock $($Matches[1]) $($Matches[2]) $($Matches[3]) minecraft:air")
+                            if ($name -eq 'diamond') {
+                                # Looked at on the server again after the sandboxes, see SANDBOX_DONE.
+                                $diamondMarker = @{ X = [int]$Matches[1]; Y = [int]$Matches[2]; Z = [int]$Matches[3] }
+                            }
+                            $spotX = [int]$Matches[1]
+                            $spotY = [int]$Matches[2]
+                            $spotZ = [int]$Matches[3]
+                            $Server.Send("setblock $spotX $spotY $spotZ minecraft:air")
                             $serverLines += $Server.WaitForOutput('Changed the block at|Could not set the block|attempting to set that block', 30)
-                            $Server.Send("setblock $($Matches[1]) $($Matches[2]) $($Matches[3]) minecraft:${name}_block")
+                            $Server.Send("setblock $spotX $spotY $spotZ minecraft:${name}_block")
                             $serverLines += $Server.WaitForOutput('Changed the block at', 30)
+                            if ($name -eq 'emerald') {
+                                # Above the emerald marker is where the sandbox places a stone. The soak
+                                # leaves blocks around the player's spot, and the test world is kept between
+                                # runs. The client waits for this before it goes on.
+                                $Server.Send("setblock $spotX $($spotY + 1) $spotZ minecraft:air")
+                                $serverLines += $Server.WaitForOutput('Changed the block at|Could not set the block|attempting to set that block', 30)
+                            }
                         }
                     }
 
@@ -718,6 +732,14 @@ function Invoke-Client {
                         }
                     }
                 }
+                elseif ($Scenario -eq 'sandbox' -and $line -match '^STATE SANDBOX_CHANGE x=(-?\d+) y=(-?\d+) z=(-?\d+)') {
+                    # The sandbox is open. Something changes in the real world now: a block falls from the
+                    # sky next to the player. It must not show while the sandbox is open, and must show
+                    # once the player is back.
+                    $Server.Send("summon minecraft:falling_block $($Matches[1]) $($Matches[2]) $($Matches[3]) {BlockState:{Name:`"minecraft:diamond_block`"}}")
+                    $serverLines += $Server.WaitForOutput('Summoned new Falling', 30)
+                    Write-Log 'A diamond block is falling in the real world while the sandbox is open.'
+                }
                 elseif ($Scenario -eq 'sandbox' -and $line -match '^STATE SANDBOX_DONE') {
                     # The player has to be in the server for this: the client waits for the acknowledgement
                     # file instead of closing the game as soon as the last sandbox is gone.
@@ -726,6 +748,20 @@ function Invoke-Client {
                     $positionAfter = $query.Position
                     Write-Log ("The server has the player at {0}, {1}, {2} after the last sandbox." -f `
                         $positionAfter.X, $positionAfter.Y, $positionAfter.Z)
+                    # What was done in the sandboxes stayed in them. The gold marker was removed there by a
+                    # command and the diamond one broken by hand, every time: on the server both are still
+                    # there, or something of the sandbox reached it.
+                    foreach ($kept in @(@('gold', $marker), @('diamond', $diamondMarker))) {
+                        $name = $kept[0]
+                        $at = $kept[1]
+                        $Server.Send("execute if block $($at.X) $($at.Y) $($at.Z) minecraft:${name}_block")
+                        $answer = $Server.WaitForOutput('Tests? passed|Tests? failed', 30)
+                        $serverLines += $answer
+                        if (@($answer | Where-Object { $_ -match 'Tests? passed' }).Count -eq 0) {
+                            throw "The $name marker is gone from the test server after the sandboxes, at $($at.X) $($at.Y) $($at.Z): what was done in a sandbox reached the server."
+                        }
+                        Write-Log "The $name marker is still on the test server after $Iterations sandboxes."
+                    }
                     Set-Content -LiteralPath $ackFile -Encoding Ascii -Value 'position read'
                 }
                 elseif ($Scenario -eq 'soak' -and $line -match '^STATE SOAK_ENTERED') {
@@ -797,12 +833,18 @@ function Invoke-Client {
     $crashReports = @(Get-NewCrashReports $launchTime)
     $clientLog = Join-Path $clientDir 'logs\latest.log'
     $logErrors = @(Get-ClientLogErrors @($clientLog))
+    # Vanilla says this when a disconnect is handed to it a second time. It does so on every tick that
+    # the game goes on after the real server went away, which in the sandbox is as long as the player
+    # stays. One line is vanilla's own; more mean the sandbox does not keep that to itself.
+    $disconnectWarnings = @(Get-Content -LiteralPath $clientLog -Encoding UTF8 |
+        Where-Object { $_ -match 'handleDisconnection\(\) called twice' }).Count
     return @{
         Outcome = $outcome
         ResultLines = $resultLines
         TimedOut = $timedOut
         CrashReports = $crashReports
         LogErrors = $logErrors
+        DisconnectWarnings = $disconnectWarnings
         ServerLog = $serverLines
         PositionBefore = $positionBefore
         PositionAfter = $positionAfter
@@ -882,7 +924,12 @@ try {
             if (-not $joinedTwice) { Write-Log 'The test server did not report the player as joined a second time.' Yellow }
         }
 
-        if ($client.Outcome -eq 'PASS' -and -not $client.TimedOut -and -not $bodyMoved -and $joinedTwice -and
+        $disconnectSeenOnce = $client.DisconnectWarnings -le 1
+        if (-not $disconnectSeenOnce) {
+            Write-Log ("The client log says {0} times that a disconnect was handled twice; one is vanilla's own, the rest are one for every tick the player stayed in the sandbox after the real server went away." -f $client.DisconnectWarnings) Yellow
+        }
+
+        if ($client.Outcome -eq 'PASS' -and -not $client.TimedOut -and -not $bodyMoved -and $joinedTwice -and $disconnectSeenOnce -and
             $client.CrashReports.Count -eq 0 -and $client.LogErrors.Count -eq 0) {
             Write-Log 'SELF-TEST PASSED' Green
             $exitCode = 0

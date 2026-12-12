@@ -57,13 +57,13 @@ def members(text):
 
 
 def blocks(source, annotation):
-    """The argument text of every `@annotation(...)` in a source."""
+    """(end, argument text) of every `@annotation(...)` in a source; the end is where its handler begins."""
     for match in re.finditer(r"@" + annotation + r"\(", source):
         depth, index = 1, match.end()
         while index < len(source) and depth:
             depth += (source[index] == "(") - (source[index] == ")")
             index += 1
-        yield source[match.end():index - 1]
+        yield index, source[match.end():index - 1]
 
 
 def strings(value):
@@ -94,17 +94,24 @@ for file_name in files:
     if not listing:
         fail("NO TARGET", file_name, owner)
         continue
-    methods, fields = {}, {}
+    methods, fields, signatures = {}, {}, {}
     for signature, body in listing:
         if "(" not in signature:
             fields[signature.rstrip(";").split()[-1]] = body
-        elif signature.split("(")[0].split()[-1].split(".")[-1] == simple:
-            methods["<init>"] = body  # a constructor: javap names it after the class
+            continue
+        if signature.split("(")[0].split()[-1].split(".")[-1] == simple:
+            name = "<init>"  # a constructor: javap names it after the class
         else:
-            methods[signature.split("(")[0].split()[-1]] = body
+            name = signature.split("(")[0].split()[-1]
+        methods[name] = body
+        signatures[name] = signature
 
     for kind in INJECTING:
-        for block in blocks(source, kind):
+        for handler_at, block in blocks(source, kind):
+            # A handler has to be static as its target is, or not, as Mixin rejects the other way round.
+            handler = re.match(r"\s*(?:@[\w.]+(?:\([^()]*\))?\s*)*(?:public |private |protected )?(static )?[\w<>, .?\[\]]+ \w+\$?\w*\(",
+                               source[handler_at:handler_at + 400])
+            handler_is_static = bool(handler and handler.group(1))
             specs = re.search(r"method\s*=\s*(\{[^}]*\}|\"[^\"]*\")", block, re.S)
             target = re.search(r"target\s*=\s*\"([^\"]*)\"", block)
             for spec in strings(specs.group(1)) if specs else []:
@@ -113,6 +120,9 @@ for file_name in files:
                 if method not in methods:
                     fail("NO METHOD", file_name, "%s.%s" % (simple, spec))
                     continue
+                if ("static" in signatures[method].split("(")[0]) != handler_is_static:
+                    fail("STATIC MISMATCH", file_name, "the handler of %s.%s is %sstatic, the target is %sstatic"
+                         % (simple, spec, "" if handler_is_static else "not ", "" if "static" in signatures[method] else "not "))
                 if not target:
                     continue
                 member, descriptor = target.group(1)[1:].split(";", 1)
@@ -130,7 +140,7 @@ for file_name in files:
                 if not found:
                     fail("NO INSTRUCTION", file_name, "in %s.%s: %s" % (simple, method, target.group(1)[:130]))
 
-    for block in blocks(source, "Accessor"):
+    for _, block in blocks(source, "Accessor"):
         for field in strings(block):
             checked += 1
             if field not in fields:

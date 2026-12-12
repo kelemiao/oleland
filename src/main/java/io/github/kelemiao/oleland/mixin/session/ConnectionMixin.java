@@ -12,23 +12,20 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
- * Remembers which connection a listener belongs to, which is how packets find their owner, and holds back
- * what the sandbox's side tries to send to the real server.
+ * Remembers which connection a listener belongs to, which is how packets find their owner, and hands
+ * what the client sends on the real connection to the sandbox while the sandbox is in charge.
  */
 @Mixin(Connection.class)
 public abstract class ConnectionMixin {
     @Inject(method = "setupInboundProtocol", at = @At("RETURN"))
     private void oleland$listener(ProtocolInfo<?> protocol, PacketListener listener, CallbackInfo ci) {
         SandboxSession.rememberListener((Connection) (Object) this, listener);
-        if (SandboxSession.remote() != null) {
-            SandboxSession.remote().listenerChanged((Connection) (Object) this, listener);
-        }
     }
 
     /** Every way of sending a packet goes through this one in the end. */
     @Inject(method = "send(Lnet/minecraft/network/protocol/Packet;Lio/netty/channel/ChannelFutureListener;Z)V", at = @At("HEAD"), cancellable = true)
     private void oleland$outbound(Packet<?> packet, ChannelFutureListener listener, boolean flush, CallbackInfo ci) {
-        if (SandboxSession.leaksToRealServer((Connection) (Object) this, packet)) {
+        if (SandboxSession.toTheSandbox((Connection) (Object) this, packet)) {
             ci.cancel();
         }
     }

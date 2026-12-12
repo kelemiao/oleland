@@ -337,3 +337,68 @@ M2 另外新增的、参考里没有的东西：
 ### 8.7 实测：快照之外的地形在沙盒里是定格的
 
 2026-12-12 的 sandbox 自测里量到的：快照（9×9）之外已编译的区块段有 503 到 510 个，进入沙盒、快照的区块到齐、直到离开，它们全部还是进入时的网格对象，没有一个被重画（`far-picture-kept`）。这片地方沙盒的生成器给出的是空的区块；内存连接上区块不分批（见 8.5 的 `PlayerChunkSender`），按推断它们在画面揭开之前就到了，带来的“重画”标记被 `LevelHandover` 在 `arriving` 期间放掉。所以远处屏幕上是进入那一刻的画；真实世界在那里的改动记在 `changedInBackground` 里，退出时才画（第 3a 步之前这条记录实际上是空的，见 8.1）。
+
+## 9. 数据包层面接管：核对过的挂载点
+
+第 24.9 节的方向变更之后，内核不再切换客户端的世界。下面是 2026-12-13 用 `javap` 在 1.21.11 上逐个核对过的位置，按包的流向排列。第 3 节的对照表里有几行已经随旧内核退役（`SessionMetadata`、资源包归属、世界切换），以这一节为准。
+
+### 9.1 客户端收发包的两处总口
+
+| 位置 | 1.21.11 的事实 | 用法 |
+|---|---|---|
+| `PacketProcessor$ListenerAndPacket.handle` | 监听器在别的线程上时，`PacketUtils.ensureRunningOnSameThread` 把 `ListenerAndPacket` 排进客户端的包处理器；它在客户端线程上调 `Packet.handle(listener)`。`handle` 先问 `shouldHandleMessage`，出异常交给 `onPacketError` | `PacketMixin` 包住这一处调用，每个包先过 `SandboxSession.dispatch` |
+| `ClientPacketListener.handleBundlePacket` | bundle 的成员由监听器自己逐个交给 `handle`，不经过包处理器 | 另包一处，成员同样过 `dispatch` |
+| `Connection.send(Packet, ChannelFutureListener, boolean)` | 客户端所有发送方式最后都到这里 | `ConnectionMixin` 在开头改道去沙盒 |
+| `Connection.setupInboundProtocol` | 每换一次监听器都调用 | 返回处记下监听器属于哪条连接，`dispatch` 靠它找主人 |
+| `Connection.handleDisconnection` | 连接自己关上时最先知道 | 包一层，通知会话 |
+| `ClientCommonPacketListenerImpl.onDisconnect` | 断开的收尾：清世界、留断开界面 | 沙盒期间两边都不能照原版办 |
+| `MultiPlayerGameMode.tick` | 真实连接已断开时每拍调一次 `Connection.handleDisconnection()`；第二次起只打一行 `handleDisconnection() called twice` | 沙盒扣着真实服务器的断开时，第一拍之后的不放行 |
+
+### 9.2 沙盒登录时不许动的东西
+
+| 位置 | 1.21.11 的事实 | 用法 |
+|---|---|---|
+| `ClientPacketListener.handleLogin` | 原版在这里造新世界、新玩家、新游戏模式；第一行就是换到客户端线程 | 沙盒连接的登录包在开头截下，只取其中的游戏模式 |
+| `ClientPacketListener.<init>` | 调 `ChatComponent.restoreState`，把聊天栏恢复成连接开始时的样子 | 沙盒的监听器不恢复 |
+| `ClientConfigurationPacketListenerImpl.handleRegistryData`、`handleUpdateTags`、`handleResetChat` | 配置阶段收注册表数据和标签 | 沙盒连接的一律跳过 |
+| `ClientConfigurationPacketListenerImpl.method_57043` | 调 `RegistryDataCollector.collectGameRegistries` 收集注册表 | 沙盒连接直接借用屏幕上那个世界的 |
+| `WorldLoader.load` | 开头调 `TagLoader.loadTagsForExistingRegistries`，结尾（私有静态的 `method_42097`）调 `updateStaticRegistryTags` | 沙盒世界的加载把前者换成空列表：一个标签都不读，配方用的是客户端已有的标签。只拦后者不够，沙盒的配方会拿到没绑定的标签 |
+| `FabricNetworkingImpl.getClientPlayAddon` | 有玩家时返回 `mc.player.connection` 的 addon | 接管期间返回沙盒连接的 addon |
+
+### 9.3 服务端那边
+
+| 位置 | 1.21.11 的事实 | 用法 |
+|---|---|---|
+| `PrepareSpawnTask$Ready.spawn` | 在这里造 `ServerPlayer`，然后 `PlayerList.placeNewPlayer` | 包住后者：玩家一造出来就给它客户端的编号和背包 |
+| `PlayerList.placeNewPlayer` | 依次发登录、难度、能力、选中的格子、配方、权限等级、配方书、记分板、聊天、**传送**、状态、玩家列表、关卡信息，然后 `addNewPlayer`、Boss 栏、效果、背包、`initInventoryMenu`；只有末尾才恢复 flush | 不能在里面阻塞：登录的 flush 会跟着等 |
+| `MinecraftServer.isReady` | 第一拍之后就为真，`prepareLevels` 还在等出生区块 | 会话等的是 `initServer` 返回 |
+| `ServerPlayer.teleportTo(ServerLevel, …)` | 经 `Player.teleportTo` 到 `Entity.teleport(TeleportTransition)`，再到 `ServerPlayer.teleport(TeleportTransition)`：同步完成。跨维度时依次发 `ClientboundRespawnPacket`、难度、权限等级，把玩家从旧维度摘掉放进新维度，发位置包，重置位置，再发能力、关卡信息、**全部玩家信息**（背包、选中的格子）、已有状态效果；并把上次发过的生命、饥饿、经验置为“没发过”，下一拍重发 | 第 2 阶段让待命的玩家从待命区进到站位要用它 |
+| `ServerGamePacketListenerImpl.handleMovePlayer` | 服务端每收到一个移动包：等传送确认期间只采纳转向，过了 20 拍没等到就再发一次位置包（`updateAwaitingTeleport`）；位移减去速度的平方超过 100 判“动得太快”，把玩家传回去（规则 `player_movement_check` 关掉后，不在下落的玩家不查这一条，下落的照查，见 `shouldCheckPlayerMovement`）；然后**自己带着碰撞把玩家挪一遍**，终点嵌进了原先没碰到的方块就把玩家传回原处，创造模式也不例外。悬空的判定在这里：没有东西可站又不在飞，记满 80 拍踢出 | 沙盒的服务端照这套规矩办，所以测试里“挪开两格”的地方得有地方站（第 159 轮）；本体冻结时发一个“什么都没动”的包，就是为了让真实服务器按这一套把本体记成站着的 |
+| `Entity.absSnapTo(double, double, double, float, float)`、`absSnapRotationTo` | 角度先对 360 取余再写进字段（`setYRot(yRot % 360f)`，俯仰角再夹到 ±90），然后把上一拍的角也设成这个值。`setYRot`、`setXRot` 本身不取余。原版客户端从不归一玩家的水平角，转了三圈的玩家看着 400° | 把玩家摆回原位时位置和朝向要分开恢复，否则水平角的数值会变（第 160 轮的 `back-at-the-body#7`：375° 回来成了 15°） |
+| `ChunkMap.markChunkPendingToSend(ServerPlayer, LevelChunk)` | 私有静态，只做一件事：把区块加进玩家的 `PlayerChunkSender.pendingChunks`。`pendingChunks` 只有这一处加 | 沙盒的服务端在这里放手：区块不进队列，`sendNextChunks` 就什么都不发 |
+| `ChunkHolder.broadcastChanges` | 问 `playerProvider.getPlayers` 要这个区块的玩家，方块改动和光照更新都发给这份名单。`ChunkMap` 给每个玩家的 `ChunkTrackingView` 把还在 `PlayerChunkSender.pendingChunks` 里的区块算作没有：还在等整块包的玩家收不到这个区块的改动，原版指望整块包把它带过去 | 取消“发送”而不取消“入队”会让沙盒的方块改动全都不上屏，第 153 轮自测就是这样失败的 |
+| `ChunkHolder.broadcastBlockEntity`、`broadcastBlockEntityIfNeeded` | 只在方块改动时调用；区块首次加载时的方块实体数据在整块包里 | 不发整块包，首次同步也就没有了 |
+| `ChunkMap.saveAllChunks(Z)` | 存盘 | 沙盒的世界不存 |
+| `PlayerList.reloadResources` | 广播新的标签，给每人发配方和配方书；不调 `switchToConfig`（1.21.11 里只有 `DebugConfigCommand` 调它）。独立服务器 `/reload` 不让玩家重新登录 | 沙盒穿过 `/reload` 不受影响；标签和配方扣到退出时再交 |
+| `ClientCommonPacketListenerImpl.handleTransfer` | 立刻断开旧连接（理由 `disconnect.transfer`）、设成只读、办断开（世界被清掉），再 `ConnectScreen.startConnecting`，带着 cookie 和已见过的玩家 | 转服包必须排在所有被扣的包之后、在那一拍之外交给原版 |
+| `GameRules` | 规则的常量按 Mojang 名字：刷怪是 `SPAWN_MOBS`，另有 `SPAWN_MONSTERS`、`SPAWN_PATROLS`、`SPAWN_PHANTOMS`、`SPAWN_WANDERING_TRADERS`；没有 `RULE_DOMOBSPAWNING` | 沙盒世界关掉刷怪 |
+
+### 9.4 客户端改方块的入口
+
+| 位置 | 1.21.11 的事实 |
+|---|---|
+| `ClientLevel.setBlock(BlockPos, BlockState, int, int)` | 玩家自己的预测走这里（预测期间先把旧状态记进 `BlockStatePredictionHandler`），两个分支都用 `invokespecial` 调父类的 `Level.setBlock` |
+| `ClientLevel.setServerVerifiedBlockState` | 服务器发包改方块的入口。先问预测处理器：这个位置客户端预测过，就只记下服务器的说法；否则同样用 `invokespecial` 直接调 `Level.setBlock`，**不经过 `ClientLevel.setBlock` 的重写** |
+| `ClientLevel.syncBlockState` | 预测被确认或纠正时调用；状态不同才调 `setBlock(pos, state, 19)`，这个是虚调用，经过 `ClientLevel.setBlock` |
+| `Level.setBlock(BlockPos, BlockState, int, int)` | 以上三条最后都到这里，再到 `LevelChunk.setBlockState`。客户端的类里没有谁直接调 `LevelChunk.setBlockState`（扫过 jar 的常量池） |
+| `ClientChunkCache.replaceWithPacketData` | 整块替换，只由 `ClientboundLevelChunkWithLightPacket` 和生物群系包触发 |
+
+所以“方块一变之前就记下它所在的区块”的钩子放在 `Level.setBlock` 的开头（`LevelMixin`）。只钩 `ClientLevel.setBlock` 会漏掉服务器发包的那条路。
+
+### 9.5 把玩家摆回原位
+
+`Entity.absSnapTo(x, y, z, yRot, xRot)` 看着是“连位置带朝向一次摆好”，其实朝向先对 360 取余（见 9.3）。要原样恢复就用 `absSnapTo(x, y, z)` 摆位置，再 `setYRot`、`setXRot` 写角度，并把 `yRotO`、`xRotO` 设成同样的值，这正是原版那个方法最后做的一步。`LivingEntity`、`Player`、`LocalPlayer` 都没有重写这几个方法，`setYHeadRot`、`setYBodyRot` 只是写字段。
+
+### 9.6 MixinExtras 的写法
+
+`@WrapOperation` 的处理方法参数依次是：被包住的调用的接收者、这个调用的参数、`Operation`、目标方法自己的参数。目标方法是静态的，处理方法就必须是静态的，反过来也一样。写反了编译能过，游戏应用 mixin 时才报 `has an invalid signature`；静态与否写反了同样到那时才报，而且会话每一拍重试、每拍报一次。`audit-mixins.py` 查后一条（STATIC MISMATCH），查不了参数顺序。

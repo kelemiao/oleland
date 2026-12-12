@@ -6,6 +6,7 @@ import net.minecraft.client.gui.screens.ConnectScreen;
 import net.minecraft.client.gui.screens.DisconnectedScreen;
 import net.minecraft.client.multiplayer.ServerData;
 import net.minecraft.client.multiplayer.resolver.ServerAddress;
+import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.Level;
@@ -13,6 +14,7 @@ import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
+import net.minecraft.world.phys.Vec3;
 
 import java.lang.reflect.Field;
 import java.util.ArrayList;
@@ -254,6 +256,22 @@ final class JoinWorld implements Stage {
             }
         }
         run.check(name, others.isEmpty(), String.join("; ", others));
+    }
+
+    /**
+     * Where the test player may be put two blocks off, the first of four ways where their box does not end
+     * inside a block. A server takes a move the way it takes any other: it walks its own copy of the player
+     * and sends back anyone whose way ends in a block, so the place has to have room. East is the cell of the
+     * {@code sandbox} scenario's gold marker, which is how this was found.
+     */
+    static Vec3 roomToStand(Minecraft mc, LocalPlayer player) {
+        Vec3 from = player.position();
+        for (int[] direction : new int[][] {{2, 0}, {0, 2}, {-2, 0}, {0, -2}}) {
+            if (mc.level.noCollision(player, player.getBoundingBox().move(direction[0], 0.0, direction[1]))) {
+                return from.add(direction[0], 0.0, direction[1]);
+            }
+        }
+        return from.add(2.0, 0.0, 0.0);
     }
 
     static String disconnectReason(DisconnectedScreen screen) {

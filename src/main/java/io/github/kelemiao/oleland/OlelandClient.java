@@ -1,7 +1,6 @@
 package io.github.kelemiao.oleland;
 
 import com.mojang.blaze3d.platform.InputConstants;
-import io.github.kelemiao.oleland.sandbox.FrameHold;
 import io.github.kelemiao.oleland.sandbox.SandboxManager;
 import io.github.kelemiao.oleland.sandbox.SandboxSession;
 import net.fabricmc.api.ClientModInitializer;
@@ -53,17 +52,15 @@ public final class OlelandClient implements ClientModInitializer {
 
     /**
      * Keeps the real connection served. An error here must not crash the game, because that would also
-     * drop the real server: it is logged, and the player is taken back to the real world.
+     * drop the real server: it is logged. What drives the sandbox deals with its own failures, see
+     * {@link SandboxManager#tick()}; nothing that a return could mend gets here.
      */
     private static void tick() {
         try {
             SandboxManager.tick();
         } catch (RuntimeException | Error failure) {
-            LOGGER.error("The sandbox failed while ticking; leaving it", failure);
+            LOGGER.error("The sandbox failed while ticking", failure);
             SandboxSession.fail(failure);
-            SandboxManager.requestReturn();
         }
-        // Input is kept away from the player for as long as a picture is kept.
-        FrameHold.tick();
     }
 }

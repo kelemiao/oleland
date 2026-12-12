@@ -1,71 +1,121 @@
 package io.github.kelemiao.oleland.sandbox;
 
-import com.mojang.serialization.JsonOps;
 import io.github.kelemiao.oleland.OlelandClient;
-import io.github.kelemiao.oleland.mixin.session.ClientLevelAccessor;
+import io.github.kelemiao.oleland.mixin.session.ClientPacketListenerAccessor;
+import io.github.kelemiao.oleland.mixin.session.EntityAccessor;
 import io.github.kelemiao.oleland.mixin.session.LocalPlayerInputAccessor;
-import io.github.kelemiao.oleland.mixin.session.MinecraftAccessor;
+import io.github.kelemiao.oleland.mixin.session.MoveEntityPacketAccessor;
+import io.github.kelemiao.oleland.mixin.session.RotateHeadPacketAccessor;
 import io.github.kelemiao.oleland.snapshot.WorldSnapshot;
+import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
+import it.unimi.dsi.fastutil.ints.IntSet;
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.gui.screens.LevelLoadingScreen;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.multiplayer.ClientCommonPacketListenerImpl;
 import net.minecraft.client.multiplayer.ClientHandshakePacketListenerImpl;
+import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.client.multiplayer.LevelLoadTracker;
-import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.player.LocalPlayer;
+import net.minecraft.core.BlockPos;
 import net.minecraft.core.GlobalPos;
-import net.minecraft.core.Holder;
-import net.minecraft.core.registries.Registries;
 import net.minecraft.network.Connection;
 import net.minecraft.network.DisconnectionDetails;
 import net.minecraft.network.PacketListener;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.Packet;
+import com.mojang.serialization.JsonOps;
+import net.minecraft.core.Holder;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.network.chat.LastSeenMessages;
+import net.minecraft.network.protocol.common.ClientboundKeepAlivePacket;
+import net.minecraft.network.protocol.common.ClientboundPingPacket;
 import net.minecraft.network.protocol.common.ClientboundTransferPacket;
+import net.minecraft.network.protocol.game.ClientGamePacketListener;
+import net.minecraft.network.protocol.game.ClientboundAddEntityPacket;
+import net.minecraft.network.protocol.game.ClientboundBlockEntityDataPacket;
+import net.minecraft.network.protocol.game.ClientboundEntityPositionSyncPacket;
+import net.minecraft.network.protocol.game.ClientboundForgetLevelChunkPacket;
+import net.minecraft.network.protocol.game.ClientboundGameEventPacket;
+import net.minecraft.network.protocol.game.ClientboundLightUpdatePacket;
+import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
+import net.minecraft.network.protocol.game.ClientboundLoginPacket;
+import net.minecraft.network.protocol.game.ClientboundPlayerPositionPacket;
+import net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket;
+import net.minecraft.network.protocol.game.ClientboundRespawnPacket;
+import net.minecraft.network.protocol.game.ClientboundRotateHeadPacket;
+import net.minecraft.network.protocol.game.ClientboundSetEntityDataPacket;
+import net.minecraft.network.protocol.game.ClientboundSetEntityLinkPacket;
+import net.minecraft.network.protocol.game.ClientboundSetEquipmentPacket;
+import net.minecraft.network.protocol.game.ClientboundSetPassengersPacket;
+import net.minecraft.network.protocol.game.ClientboundStartConfigurationPacket;
+import net.minecraft.network.protocol.game.ClientboundTeleportEntityPacket;
+import net.minecraft.network.protocol.game.ClientboundUpdateAttributesPacket;
+import net.minecraft.network.protocol.game.ClientboundUpdateMobEffectPacket;
 import net.minecraft.network.protocol.common.ServerboundKeepAlivePacket;
 import net.minecraft.network.protocol.common.ServerboundPongPacket;
+import net.minecraft.network.protocol.game.ServerboundAcceptTeleportationPacket;
+import net.minecraft.network.protocol.game.ServerboundChatCommandPacket;
+import net.minecraft.network.protocol.game.ServerboundChatPacket;
 import net.minecraft.network.protocol.game.ServerboundClientTickEndPacket;
 import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
 import net.minecraft.network.protocol.game.ServerboundPlayerCommandPacket;
 import net.minecraft.network.protocol.game.ServerboundPlayerInputPacket;
+import net.minecraft.network.protocol.game.ServerboundPlayerLoadedPacket;
+import net.minecraft.network.protocol.game.ServerboundSetCreativeModeSlotPacket;
+import net.minecraft.network.protocol.game.ServerboundSetCarriedItemPacket;
 import net.minecraft.network.protocol.login.ServerboundHelloPacket;
 import net.minecraft.resources.ResourceKey;
-import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.util.Mth;
 import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.PositionMoveRotation;
 import net.minecraft.world.entity.player.Input;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.GameType;
+import net.minecraft.world.level.storage.LevelData;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.state.BlockState;
-import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.level.dimension.BuiltinDimensionTypes;
 import net.minecraft.world.level.dimension.DimensionType;
-import net.minecraft.world.level.lighting.LevelLightEngine;
-import net.minecraft.world.level.storage.LevelData;
 import net.minecraft.world.phys.Vec3;
 
 import java.lang.ref.WeakReference;
 import java.net.SocketAddress;
 import java.util.ArrayDeque;
-import java.util.Deque;
+import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.WeakHashMap;
+import java.time.Instant;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.function.BooleanSupplier;
 
 /**
- * One open sandbox: a local server in the foreground and the real session in the background.
+ * One open sandbox: the local server takes the real one's place at the client's end of the connection.
  *
- * <p>Derived from Simulatica's {@code WorkshopSession} (MIT, Copyright (c) 2026 Ryan100C). Left out here
- * are the parts about server resource packs, whose requests are kept until the player is back instead,
- * and the Litematica parts.
+ * <p>Nothing of the client is swapped. The world, the player, the game mode's object and the renderer's
+ * work stay as they are; what changes is who the client talks to. A second listener is bound to the
+ * world that is already there, every packet the client sends is handed to the sandbox's connection
+ * instead of the real one, what the sandbox sends is shown to the player unless it speaks of the
+ * sandbox's own session, and what the real server sends in the meantime is kept and handed over when
+ * the player is back. Leaving undoes what the sandbox changed, sets the player up as the body again and
+ * hands over what was kept.
+ *
+ * <p>Entering does not stop the game. The sandbox's world is loaded on a background thread, the client
+ * logs into it while the player goes on playing, and the change of who is in charge falls between two
+ * ticks.
+ *
+ * <p>Derived from Simulatica's {@code WorkshopSession} (MIT, Copyright (c) 2026 Ryan100C), which keeps
+ * the connection to the real server alive behind a local one the same way; swapping the client's world,
+ * player and game mode is what is left out here.
  */
 public final class SandboxSession {
     /** Implemented onto the client's listener base class, to get at the connection a listener belongs to. */
@@ -73,55 +123,107 @@ public final class SandboxSession {
         Connection oleland$connection();
     }
 
-    private static final List<ResourceKey<Level>> VANILLA_DIMENSIONS = List.of(Level.OVERWORLD, Level.NETHER, Level.END);
-    /** How long to wait for the sandbox server, or for the real world, to become ready. */
-    private static final long WAIT_TIMEOUT_NANOS = 120_000_000_000L;
+    /**
+     * How the player stands when the sandbox takes over. The real server keeps the body there, so this
+     * is also where the player is put back on leaving.
+     */
+    public record Stance(int entityId, double x, double y, double z, float yRot, float xRot, float yHeadRot,
+                         float yBodyRot, boolean onGround) {
+        static Stance of(LocalPlayer player) {
+            return new Stance(player.getId(), player.getX(), player.getY(), player.getZ(), player.getYRot(), player.getXRot(),
+                    player.getYHeadRot(), player.yBodyRot, player.onGround());
+        }
 
+        /** The stance as text; for the self-test. */
+        @Override
+        public String toString() {
+            return "at " + x + " " + y + " " + z + ", looking " + yRot + "° / " + xRot + "°, on the ground=" + onGround;
+        }
+    }
+
+    /** How far above every id the real server has used the ids of the sandbox's entities start. */
+    private static final int ID_MARGIN = 10_000;
     private static volatile SandboxSession current;
-    /** Set while an action runs with the client's fields pointing at the real session, see RemoteSession.run. */
-    private static final ThreadLocal<RemoteSession> scope = new ThreadLocal<>();
-    /** The connections whose packets the current thread is working on, innermost last. Any thread. */
-    private static final ThreadLocal<Deque<Connection>> packetScope = ThreadLocal.withInitial(ArrayDeque::new);
-    /** Connections whose late callbacks must be ignored, such as a sandbox connection after it was closed. */
+    /** Why the last attempt to open a sandbox, or to leave one, failed. */
+    private static volatile Throwable lastFailure;
+    /** Connections Oleland closed, or whose session is over: what they still have to say counts for nothing. */
     private static final Set<Connection> retiredConnections = Collections.synchronizedSet(
             Collections.newSetFromMap(new WeakHashMap<>()));
     private static final Map<PacketListener, WeakReference<Connection>> listenerOwners =
             Collections.synchronizedMap(new WeakHashMap<>());
-    /** Why the last attempt to open a sandbox, or to return from one, failed. */
-    private static volatile Throwable lastFailure;
-    /** Packets that were on their way to the real server from the sandbox's side, see leaksToRealServer. */
-    private static final AtomicInteger outboundLeaks = new AtomicInteger();
-    /** The first of them since the last sandbox was opened, for the log and the self-test. */
-    private static volatile String firstOutboundLeak;
+    /** The largest id the real server has given an entity while the client listened. */
+    private static volatile int highestRealId;
+    /** Set while a packet of the sandbox's connection, from before it is in charge, is handled. */
+    private static int quietPackets;
 
-    private final RemoteSession remote;
-    private final WorldSnapshot snapshot;
+    /** The game events of the sandbox that are of its own session: the weather and the world's loading. */
+    private static final Set<ClientboundGameEventPacket.Type> SESSION_EVENTS = Set.of(
+            ClientboundGameEventPacket.LEVEL_CHUNKS_LOAD_START,
+            ClientboundGameEventPacket.START_RAINING,
+            ClientboundGameEventPacket.STOP_RAINING,
+            ClientboundGameEventPacket.RAIN_LEVEL_CHANGE,
+            ClientboundGameEventPacket.THUNDER_LEVEL_CHANGE,
+            ClientboundGameEventPacket.LIMITED_CRAFTING,
+            ClientboundGameEventPacket.IMMEDIATE_RESPAWN);
+
+    /** The real server's play listener. */
+    private final ClientPacketListener real;
+    private final Connection realConnection;
+    private final int radiusChunks;
+    /** The id the player has on the client, which the sandbox's player is given too, see {@code SpawnedPlayerMixin}. */
+    private final int playerId;
+    /** What the player carried and how they were when the client logged into the sandbox; what its player is started with. */
+    private volatile PlayerLoadout loadout;
+    private volatile SandboxServer.Pending pending;
     private volatile SandboxServer server;
     private volatile Connection localConnection;
+    private volatile ClientPacketListener sandbox;
+    private volatile WorldSnapshot snapshot;
+    private volatile ClientLevel levelAtSnapshot;
+    private volatile GameType sandboxMode;
+    private volatile boolean takenOver;
+    private volatile boolean active;
     private volatile boolean returning;
+    private volatile boolean awaitingFirstTeleport;
     private volatile DisconnectionDetails localFailure;
-    /** Set while the client shows the sandbox, or nothing at all, in between the real world leaving the screen and coming back. */
-    private volatile boolean sandboxShown;
-    /** What the player saw when the picture was kept, and has to go on seeing in the sandbox, see {@link ViewPose}. */
-    private volatile ViewPose view;
-    /** Set once the sandbox's server has said where its player is. */
-    private volatile boolean placed;
-    /**
-     * Set once the sandbox has taken the place of the picture of the real world. Until then that picture
-     * is kept on the screen, see {@link FrameHold}.
-     */
-    private volatile boolean shown;
-    /** Set once how long entering took, see {@link #reportEntry()}. */
-    private volatile boolean entryReported;
-    /** When the sandbox was complete: its player placed, every chunk of the snapshot in, the light applied. */
-    private volatile long completeNanos;
-    /** When the complete sandbox was put on the screen's way. */
-    private volatile long revealedNanos;
+    private volatile DisconnectionDetails remoteFailure;
+    private volatile Screen remoteDisconnectScreen;
+    /** What the real server asks for that replaces the world, to be done once the player is back. */
+    private volatile Runnable forcedExit;
+    /** The real server's request to have the client move to another server: followed once the player is back. */
+    private volatile Runnable keptTransfer;
+    /** How long the steps of the entry took on the client's thread; for the log. */
+    private volatile long launchNanos;
+    private volatile long snapshotNanos;
+    private volatile long loginNanos;
+    /** What the sandbox said before it was in charge, shown in its turn once it is. */
+    private final List<Early> early = new ArrayList<>();
+    /** How many whole chunks and light updates the sandbox's server sent while it was in charge; for the self-test. */
+    private int chunksFromSandbox;
+    private int lightsShown;
+    private DeferredPackets deferred;
+    private WorldUndo undo;
+    private PlayerState playerState;
+    private volatile Stance body;
+    /** Entities that were there when the sandbox took over, and are not the player. */
+    private volatile IntSet entitiesBefore;
+    private volatile int foreignTouches;
     private volatile long openedNanos;
+    private volatile long serverUpNanos;
+    private volatile long loggingInNanos;
+    private volatile long takenOverNanos;
+    private volatile long activeNanos;
+    private static volatile long lastExitNanos;
 
-    private SandboxSession(WorldSnapshot snapshot) {
-        this.remote = new RemoteSession(Minecraft.getInstance());
-        this.snapshot = snapshot;
+    /** One packet of the sandbox from before it was in charge, and what shows it. */
+    private record Early(Packet<?> packet, Runnable show) {
+    }
+
+    private SandboxSession(ClientPacketListener real, int radiusChunks, int playerId) {
+        this.real = real;
+        this.realConnection = real.getConnection();
+        this.radiusChunks = radiusChunks;
+        this.playerId = playerId;
     }
 
     public static SandboxSession current() {
@@ -132,66 +234,7 @@ public final class SandboxSession {
         return current != null;
     }
 
-    /** The real session of the open sandbox, or {@code null} when none is open. */
-    public static RemoteSession remote() {
-        return current == null ? null : current.remote;
-    }
-
-    /** Whether an action of the real server runs with the real world in the foreground, see RemoteSession.run. */
-    public static boolean inWorldScope() {
-        return scope.get() != null;
-    }
-
-    /**
-     * Whether the current thread is working for the real server: with its world in the foreground, or on
-     * one of its packets before that, on a network thread. The innermost scope decides.
-     */
-    public static boolean inRemoteScope() {
-        SandboxSession session = current;
-        if (session == null) {
-            return false;
-        }
-        Deque<Connection> packets = packetScope.get();
-        if (!packets.isEmpty()) {
-            return session.remote.owns(packets.peek());
-        }
-        return scope.get() != null;
-    }
-
-    /** The connection the current thread is working for, or {@code null}. */
-    public static Connection sourceConnection() {
-        Deque<Connection> packets = packetScope.get();
-        if (!packets.isEmpty()) {
-            return packets.peek();
-        }
-        RemoteSession owner = scope.get();
-        return owner == null ? null : owner.connection();
-    }
-
-    /** Marks the current thread as working on a packet of {@code connection}, until the matching leave. */
-    public static void enterPacketScope(Connection connection) {
-        packetScope.get().push(connection);
-    }
-
-    public static void leavePacketScope() {
-        Deque<Connection> packets = packetScope.get();
-        if (!packets.isEmpty()) {
-            packets.pop();
-        }
-        if (packets.isEmpty()) {
-            packetScope.remove();
-        }
-    }
-
-    static void enterRemoteScope(RemoteSession owner) {
-        scope.set(owner);
-    }
-
-    static void leaveRemoteScope() {
-        scope.remove();
-    }
-
-    /** The last error that kept a sandbox from opening, or the player from returning from one. */
+    /** The last error that kept a sandbox from opening, or the player from leaving one. */
     public static Throwable lastFailure() {
         return lastFailure;
     }
@@ -204,23 +247,492 @@ public final class SandboxSession {
         lastFailure = null;
     }
 
+    // ---------------------------------------------------------------- entering
+
     /**
-     * Whether a packet must be held back: it is on its way to the real server although the sandbox is what
-     * the client shows, and it does not come from an action of the real server. Only code that got hold of
-     * the real connection from inside the sandbox can have sent it. Every such packet is counted, see
-     * {@link #outboundLeaks()}. The answers the protocol needs are another matter: the real server would
-     * kick the player without them, and it asks for one every few seconds, so they are let through.
+     * Starts opening the sandbox around the player. Nothing is held up: the world is loaded in the
+     * background, and {@link #tick()} sees to the rest. On failure the real world is as it was,
+     * {@link #isActive()} becomes {@code false} in the same or the next tick, and {@link #lastFailure()}
+     * says why.
      */
-    public static boolean leaksToRealServer(Connection connection, Packet<?> packet) {
-        SandboxSession session = current;
-        if (session == null || !session.sandboxShown || scope.get() != null || session.remote.connection() != connection
-                || answersTheProtocol(packet)) {
+    static void open(int radiusChunks) {
+        Minecraft mc = Minecraft.getInstance();
+        if (!mc.isSameThread()) {
+            throw new IllegalStateException("The sandbox must be opened on the client thread");
+        }
+        if (current != null) {
+            throw new IllegalStateException("A sandbox is already open");
+        }
+        LocalPlayer player = mc.player;
+        if (player == null || mc.level == null || mc.getConnection() == null || mc.hasSingleplayerServer()) {
+            throw new IllegalStateException("The sandbox needs a connection to a remote server");
+        }
+        checkDimensionIsVanilla();
+
+        SandboxSession session = new SandboxSession(mc.getConnection(), radiusChunks, player.getId());
+        current = session;
+        session.openedNanos = System.nanoTime();
+        BlockPos block = player.blockPosition();
+        session.pending = SandboxServer.startLoading(new LevelData.RespawnData(
+                GlobalPos.of(mc.level.dimension(), block),
+                // The world keeps the angle of its spawn point within ±180°. Where the player looks is not.
+                Mth.wrapDegrees(player.getYRot()), Mth.clamp(player.getXRot(), -90.0F, 90.0F)));
+        OlelandClient.LOGGER.info("Sandbox: asked for at {}, its world is loading in the background", block);
+    }
+
+    /** Drives the entry; call once per client tick, see {@link SandboxManager#tick()}. */
+    private void advance() {
+        if (active) {
+            // In charge; the change of who is in charge was made once, see takeOverNow.
+            return;
+        }
+        Minecraft mc = Minecraft.getInstance();
+        if (pending != null) {
+            SandboxServer.Pending loading = pending;
+            if (!loading.isDone()) {
+                return;
+            }
+            // From here the load is launch's: it leaves nothing behind when it fails.
+            pending = null;
+            long launchStarted = System.nanoTime();
+            SandboxServer started = SandboxServer.launch(loading);
+            server = started;
+            serverUpNanos = System.nanoTime();
+            launchNanos = serverUpNanos - launchStarted;
+            OlelandClient.LOGGER.info("Sandbox: the server is starting {} ms after the key", millisSince(openedNanos));
+            return;
+        }
+        SandboxServer started = server;
+        if (!started.isInitialized()) {
+            if (started.isShutdown()) {
+                throw new IllegalStateException("The sandbox server did not start");
+            }
+            return;
+        }
+        if (sandbox == null) {
+            if (localConnection != null) {
+                // Logging in: the sandbox's server has its part to say first, and the play listener
+                // comes with it, see rememberListener.
+                return;
+            }
+            LocalPlayer player = mc.player;
+            if (!bodyMayStandStill(player)) {
+                // The player went up into the air while the sandbox was prepared. The body is left to land.
+                return;
+            }
+            if (mc.getConnection() != real || mc.player == null || mc.level == null) {
+                throw new IllegalStateException("The client left the real server while the sandbox was prepared");
+            }
+            levelAtSnapshot = mc.level;
+            long snapshotStarted = System.nanoTime();
+            snapshot = WorldSnapshot.capture(mc.level, player.blockPosition(), radiusChunks);
+            started.generator().retarget(snapshot);
+            snapshotNanos = System.nanoTime() - snapshotStarted;
+            login(mc);
+            return;
+        }
+        if (takenOver) {
+            takeOverNow(mc);
+        }
+    }
+
+    /** Logs into the sandbox the way singleplayer logs into its server: over a memory channel. */
+    private void login(Minecraft mc) {
+        long loginStarted = System.nanoTime();
+        // The sandbox's player is started with this, see startThePlayer; it is taken before the server can
+        // come to making that player.
+        loadout = PlayerLoadout.of(mc.player);
+        SandboxServer started = server;
+        SocketAddress address = started.getConnection().startMemoryChannel();
+        Connection connection = Connection.connectToLocalServer(address);
+        localConnection = connection;
+        retiredConnections.add(connection);
+        connection.initiateServerboundPlayConnection(address.toString(), 0,
+                new ClientHandshakePacketListenerImpl(connection, mc, null, null, true, null, message -> {
+                }, new LevelLoadTracker(), null));
+        connection.send(new ServerboundHelloPacket(mc.getUser().getName(), mc.getUser().getProfileId()));
+        loggingInNanos = System.nanoTime();
+        loginNanos = loggingInNanos - loginStarted;
+        OlelandClient.LOGGER.info("Sandbox: logging in {} ms after the key; {} chunks in the snapshot", millisSince(openedNanos),
+                snapshot.chunkCount());
+    }
+
+    /** The sandbox's play listener exists and is bound to the world: the change of who is in charge can fall. */
+    private void takeOverNow(Minecraft mc) {
+        LocalPlayer player = mc.player;
+        if (!bodyMayStandStill(player)) {
+            // The player jumped in the moment before. The body is left to land, and the sandbox waits.
+            return;
+        }
+        if (mc.level != levelAtSnapshot || mc.getConnection() != real) {
+            throw new IllegalStateException("The world changed while the sandbox was prepared");
+        }
+        long phase = System.nanoTime();
+
+        // The body stays where it is on the real server, so nothing that is in progress may continue.
+        if (player.containerMenu != player.inventoryMenu) {
+            player.closeContainer();
+        }
+        mc.gameMode.stopDestroyBlock();
+        if (player.isUsingItem()) {
+            mc.gameMode.releaseUsingItem(player);
+        }
+        player.setSprinting(false);
+        real.send(new ServerboundPlayerCommandPacket(player, ServerboundPlayerCommandPacket.Action.STOP_SPRINTING));
+        real.send(new ServerboundPlayerInputPacket(Input.EMPTY));
+        LocalPlayerInputAccessor input = (LocalPlayerInputAccessor) player;
+        input.oleland$lastInput(Input.EMPTY);
+        input.oleland$wasSprinting(false);
+        if (!player.isPassenger()) {
+            // What the client sends when nothing moves. It has the server look at where the body is now
+            // and find it standing on something, instead of going by the body's last movement.
+            real.send(new ServerboundMovePlayerPacket.StatusOnly(player.onGround(), player.horizontalCollision));
+        }
+        long held = System.nanoTime();
+
+        body = Stance.of(player);
+        playerState = PlayerState.capture(mc);
+        undo = new WorldUndo(mc.level, real);
+        deferred = new DeferredPackets();
+        entitiesBefore = new IntOpenHashSet();
+        int highest = Math.max(highestRealId, player.getId());
+        for (Entity entity : mc.level.entitiesForRendering()) {
+            entitiesBefore.add(entity.getId());
+            highest = Math.max(highest, entity.getId());
+        }
+        entitiesBefore.remove(player.getId());
+        // One counter for client and sandbox server alike, since they share the game's classes: from here
+        // their entities cannot be mistaken for the real server's.
+        int floor = highest + ID_MARGIN;
+        EntityAccessor.oleland$entityCounter().updateAndGet(value -> Math.max(value, floor));
+
+        active = true;
+        awaitingFirstTeleport = true;
+        if (player.isPassenger()) {            // The sandbox has nothing to ride in; the real server keeps the body where it sits.
+            player.stopRiding();
+        }
+        mc.gameMode.setLocalMode(sandboxMode);
+        // Fabric API's events for mods are told that the sandbox's connection has come to the game.
+        FabricNetworking.joined(sandbox);
+        // What the sandbox had said before it was the one in charge, in its turn.
+        List<Early> waiting = List.copyOf(early);
+        early.clear();
+        for (Early packet : waiting) {
+            show(packet.packet(), packet.show());
+        }
+        localConnection.send(new ServerboundPlayerLoadedPacket());
+        catchUpInventory(player);
+        // The sandbox's server put its player where its world's spawn point is. It is told where the body
+        // stands now; the client goes on from there in the same tick.
+        SandboxServer started = server;
+        started.execute(() -> placeThePlayer(started));
+        activeNanos = System.nanoTime();
+        OlelandClient.LOGGER.info("Sandbox: in charge {} ms after the key; the body is left {} ({} ms), the change itself {} ms, "
+                        + "{} packets of the sandbox kept for it; starting the server {} ms, the snapshot {} ms, logging in {} ms",
+                millisSince(openedNanos), body, millisBetween(phase, held), millisBetween(held, activeNanos), waiting.size(),
+                launchNanos / 1_000_000L, snapshotNanos / 1_000_000L, loginNanos / 1_000_000L);
+    }
+
+    /**
+     * The sandbox's login packet arrived. Called from the client thread by the play listener's mixin,
+     * before vanilla acts on the packet, which it then leaves to this session.
+     */
+    public void loginArrived(ClientboundLoginPacket packet) {
+        sandboxMode = packet.commonPlayerSpawnInfo().gameType();
+        takenOver = true;
+        takenOverNanos = System.nanoTime();
+        OlelandClient.LOGGER.info("Sandbox: logged in {} ms after the key", (takenOverNanos - openedNanos) / 1_000_000L);
+    }
+
+    /** Whether the connection is the one to the sandbox of this session. */
+    public boolean ownsLocal(Connection connection) {
+        return connection == localConnection;
+    }
+
+    public boolean isReturning() {
+        return returning;
+    }
+
+    /** Whether the sandbox is in charge, that is the client talks to it and not to the real server. */
+    public boolean inCharge() {
+        return active && !returning;
+    }
+
+    // ---------------------------------------------------------------- sandbox to client
+
+    /** A packet of the sandbox's server. {@code show} hands it to the client as vanilla would. */
+    private void fromSandbox(Packet<?> packet, Runnable show) {
+        if (returning) {
+            // Nothing of the sandbox is shown once leaving has begun.
+            return;
+        }
+        if (!active) {
+            if (packet instanceof ClientboundKeepAlivePacket || packet instanceof ClientboundPingPacket
+                    || packet instanceof ClientboundLoginPacket) {
+                // Of the login packet only what the sandbox's server wants of its player is kept, see the
+                // listener's mixin; nothing else of it comes to the player.
+                show.run();
+                return;
+            }
+            early.add(new Early(packet, show));
+            return;
+        }
+        show(packet, show);
+    }
+
+    private void show(Packet<?> packet, Runnable show) {
+        if (packet instanceof ClientboundKeepAlivePacket || packet instanceof ClientboundPingPacket) {
+            show.run();
+            return;
+        }
+        if (packet instanceof ClientboundPlayerPositionPacket position && awaitingFirstTeleport) {
+            // Where the sandbox's server put the player: exactly where they stand. Only its question is
+            // answered; setting them there again would cost them their speed.
+            awaitingFirstTeleport = false;
+            localConnection.send(new ServerboundAcceptTeleportationPacket(position.id()));
+            return;
+        }
+        if (packet instanceof ClientboundRespawnPacket || packet instanceof ClientboundStartConfigurationPacket) {
+            // The sandbox's server replaces its world or its data, as {@code /reload} does. It is left.
+            OlelandClient.LOGGER.info("Sandbox: its server starts over ({}) and is left", packet.getClass().getSimpleName());
+            localFailure = new DisconnectionDetails(Component.literal("The sandbox started over"));
+            SandboxManager.requestReturn();
+            return;
+        }
+        if (packet instanceof ClientboundGameEventPacket event && SESSION_EVENTS.contains(event.getEvent())) {
+            return;
+        }
+        // What changes a chunk without setting a block, its block entities' data or its light, takes the
+        // chunk down first, as it is now. Blocks are heard of before they change, see blockAboutToChange.
+        if (packet instanceof ClientboundBlockEntityDataPacket blockEntity) {
+            undo.chunkAboutToChange(blockEntity.getPos().getX() >> 4, blockEntity.getPos().getZ() >> 4);
+        } else if (packet instanceof ClientboundLightUpdatePacket light) {
+            if (!undo.changedAround(light.getX(), light.getZ())) {
+                // The light of a chunk where nothing changed: what the sandbox's server worked out on
+                // loading the chunk. The client has the real server's for the same blocks, and outside
+                // the snapshot the sandbox has nothing but void, whose light is not the world's.
+                return;
+            }
+            lightsShown++;
+            undo.chunkAboutToChange(light.getX(), light.getZ());
+        }
+        if (packet instanceof ClientboundLevelChunkWithLightPacket) {
+            chunksFromSandbox++;
+        }
+        PacketRoutes.Handling handling = PacketRoutes.of(packet.getClass());
+        if (handling == PacketRoutes.Handling.DROP || handling == null) {
+            if (handling == null) {
+                OlelandClient.LOGGER.warn("Sandbox: no route for a packet of the sandbox: {}", packet.getClass().getName());
+            }
+            return;
+        }
+        if (packet instanceof ClientboundAddEntityPacket added) {
+            undo.entityAdded(added.getId(), added.getType());
+        } else if (touchesEntity(packet)) {
+            foreignTouches++;
+        }
+        show.run();
+    }
+
+    /** Whether the packet speaks of an entity that was there before the sandbox; if so it is counted. */
+    private boolean touchesEntity(Packet<?> packet) {
+        int id = entityIdOf(packet);
+        if (id < 0 || id == body.entityId() || !entitiesBefore.contains(id)) {
             return false;
         }
-        if (outboundLeaks.incrementAndGet() == 1) {
-            firstOutboundLeak = packet.getClass().getName() + " was sent from\n" + whereFrom();
-            OlelandClient.LOGGER.warn("A packet of the sandbox's side was on its way to the real connection:\n{}", firstOutboundLeak);
+        OlelandClient.LOGGER.warn("Sandbox: {} speaks of the real server's entity {}", packet.getClass().getSimpleName(), id);
+        return true;
+    }
+
+    private static int entityIdOf(Packet<?> packet) {
+        if (packet instanceof ClientboundSetEntityDataPacket data) {
+            return data.id();
         }
+        if (packet instanceof ClientboundSetEquipmentPacket equipment) {
+            return equipment.getEntity();
+        }
+        if (packet instanceof ClientboundTeleportEntityPacket teleport) {
+            return teleport.id();
+        }
+        if (packet instanceof ClientboundEntityPositionSyncPacket sync) {
+            return sync.id();
+        }
+        if (packet instanceof ClientboundRotateHeadPacket head) {
+            return ((RotateHeadPacketAccessor) head).oleland$entityId();
+        }
+        if (packet instanceof ClientboundUpdateAttributesPacket attributes) {
+            return attributes.getEntityId();
+        }
+        if (packet instanceof ClientboundUpdateMobEffectPacket effect) {
+            return effect.getEntityId();
+        }
+        if (packet instanceof ClientboundSetPassengersPacket passengers) {
+            return passengers.getVehicle();
+        }
+        if (packet instanceof ClientboundSetEntityLinkPacket link) {
+            return link.getSourceId();
+        }
+        return -1;
+    }
+
+    // ---------------------------------------------------------------- real server to client
+
+    /** A packet of the real server. {@code show} hands it to the client as vanilla would. */
+    private void fromReal(Packet<?> packet, Runnable show) {
+        if (!inCharge()) {
+            noteId(packet);
+            show.run();
+            return;
+        }
+        if (packet instanceof ClientboundKeepAlivePacket || packet instanceof ClientboundPingPacket) {
+            // The real server would kick the player without an answer, and asks every few seconds.
+            show.run();
+            return;
+        }
+        if (packet instanceof ClientboundRespawnPacket || packet instanceof ClientboundStartConfigurationPacket
+                || packet instanceof ClientboundLoginPacket) {
+            // The real server replaces the world, or its data. That is for once the player is back.
+            if (forcedExit == null) {
+                OlelandClient.LOGGER.info("Real server: {} while the sandbox is in charge; it is left first",
+                        packet.getClass().getSimpleName());
+                forcedExit = show;
+                SandboxManager.requestReturn();
+            }
+            return;
+        }
+        if (RemoteTransient.is(packet)) {
+            return;
+        }
+        if (packet instanceof ClientboundTransferPacket) {
+            // Following the transfer now would do away with the connection the world belongs to. The
+            // sandbox goes on; it is followed once the player is back, after everything else the server
+            // sent is handed over, see returnToRemote.
+            notifyLocal(Component.translatable("oleland.message.transfer_deferred"));
+            if (keptTransfer == null) {
+                keptTransfer = show;
+            }
+            return;
+        }
+        if (packet instanceof ClientboundRemoveEntitiesPacket removed) {
+            DeferredPackets.forgetEntities(deferred, removed);
+        } else if (packet instanceof ClientboundForgetLevelChunkPacket forgotten) {
+            DeferredPackets.forgetChunk(deferred, forgotten);
+        }
+        deferred.keep(packet);
+    }
+
+    private static void noteId(Packet<?> packet) {
+        if (packet instanceof ClientboundAddEntityPacket added) {
+            highestRealId = Math.max(highestRealId, added.getId());
+        }
+    }
+
+    // ---------------------------------------------------------------- the one place packets are handed out
+
+    /**
+     * Hands {@code packet} of {@code listener} to the client: as vanilla would when no sandbox is in
+     * charge, and as this session says otherwise. Every packet the client receives comes through here,
+     * the members of a bundle included.
+     */
+    public static void dispatch(PacketListener listener, Packet<?> packet, Runnable show) {
+        SandboxSession session = current;
+        Connection owner = ownerOf(listener);
+        if (session != null && owner == session.localConnection) {
+            if (listener == session.sandbox) {
+                session.fromSandbox(packet, show);
+                return;
+            }
+            // Still logging in or configuring: vanilla, only that nothing it shows may reach the screen.
+            quietPackets++;
+            try {
+                show.run();
+            } finally {
+                quietPackets--;
+            }
+            return;
+        }
+        if (session != null && listener == session.real) {
+            session.fromReal(packet, show);
+            return;
+        }
+        if (owner != null && retiredConnections.contains(owner)) {
+            return;
+        }
+        noteId(packet);
+        show.run();
+    }
+
+    /**
+     * A block of {@code level} is about to be set to {@code state}. Called for every block that changes
+     * anywhere in the game, from the thread that changes it.
+     *
+     * <p>The world on the screen is the real one, so a change the sandbox makes to it is a change to that
+     * world, and the chunk is taken down as it is now, before anything of it is different, to be put back
+     * whole when the player leaves. It is heard of here and not when a packet of the sandbox arrives,
+     * because the first change to a chunk is often the client's own doing, predicted before the sandbox's
+     * server knows of it.
+     */
+    public static void blockAboutToChange(Level level, BlockPos pos, BlockState state) {
+        SandboxSession session = current;
+        if (session == null || session.levelAtSnapshot != level) {
+            // Not the world on the screen: none is open, or it is the sandbox's own world.
+            return;
+        }
+        if (!session.active || session.returning || session.undo == null || level.getBlockState(pos) == state) {
+            return;
+        }
+        session.undo.chunkAboutToChange(pos.getX() >> 4, pos.getZ() >> 4);
+    }
+
+    /** Whether a screen the sandbox's logging in wants to show is to be left out. */
+    public static boolean keepScreensOff() {
+        return quietPackets > 0;
+    }
+
+    /** Whether this is a connection whose session is over, or that Oleland closed: what it still has to say counts for nothing. */
+    public static boolean retired(Connection connection) {
+        return retiredConnections.contains(connection);
+    }
+
+    /** The connection a listener belongs to, or {@code null}. */
+    public static Connection ownerOf(PacketListener listener) {
+        WeakReference<Connection> reference = listenerOwners.get(listener);
+        return reference == null ? null : reference.get();
+    }
+
+    public static void rememberListener(Connection connection, PacketListener listener) {
+        listenerOwners.put(listener, new WeakReference<>(connection));
+        SandboxSession session = current;
+        if (session != null && connection == session.localConnection && listener instanceof ClientPacketListener play) {
+            // The sandbox's play listener is bound to the world that is on the screen. Left alone, vanilla
+            // would have it make a world of its own from the packets of the sandbox's server.
+            ((ClientPacketListenerAccessor) play).oleland$level(Minecraft.getInstance().level);
+            session.sandbox = play;
+        }
+    }
+
+    // ---------------------------------------------------------------- client to the servers
+
+    /**
+     * Whether a packet on its way out on the real connection is to go to the sandbox instead, which is
+     * so for everything the sandbox is in charge, except what only answers the protocol: the real server
+     * would kick the player without it, and it asks for that on its own.
+     */
+    public static boolean toTheSandbox(Connection connection, Packet<?> packet) {
+        SandboxSession session = current;
+        if (session == null || !session.inCharge() || session.realConnection != connection) {
+            return false;
+        }
+        if (answersTheProtocol(packet)) {
+            return false;
+        }
+        Connection local = session.localConnection;
+        if (local == null) {
+            // In charge without a way to the sandbox: the packet is dropped here, for the one thing it
+            // must not do is reach the real server in the player's name.
+            return true;
+        }
+        local.send(packet);
         return true;
     }
 
@@ -233,401 +745,244 @@ public final class SandboxSession {
                 || packet instanceof ServerboundClientTickEndPacket;
     }
 
-    /**
-     * How many packets were on their way to the real server from the sandbox's side since the last sandbox
-     * was opened, the protocol's own answers left out.
-     */
-    public static int outboundLeaks() {
-        return outboundLeaks.get();
-    }
-
-    /** The first of them as text, or {@code null}. */
-    public static String firstOutboundLeak() {
-        return firstOutboundLeak;
-    }
-
-    /** Where the current thread comes from, as far as the game, Fabric API and this mod are concerned. */
-    private static String whereFrom() {
-        StringBuilder text = new StringBuilder();
-        for (StackTraceElement element : Thread.currentThread().getStackTrace()) {
-            String name = element.getClassName();
-            if (name.startsWith("io.github.kelemiao.oleland.") || name.startsWith("net.minecraft.")
-                    || name.startsWith("net.fabricmc.")) {
-                text.append("    at ").append(element).append('\n');
-                if (text.length() > 1500) {
-                    break;
-                }
-            }
-        }
-        return text.toString();
-    }
+    // ---------------------------------------------------------------- chat
 
     /**
-     * Whether the real server lets the body be where it is without hearing from it. Vanilla marks a player
-     * as flying who neither falls nor has anything but air around and under them, and kicks them once that
-     * has lasted four seconds. The mark is made on every movement the client reports and kept while none
-     * comes, so a body left in mid-air is kicked for doing no more than stand still. The sandbox is opened
-     * only from a place the server takes as standing, or in one of the states vanilla exempts.
-     *
-     * <p>The server puts up with a body hanging up to half a block over something. This does not: while the
-     * body is still on its way down, it is left to land first.
+     * Whether a chat message typed in the sandbox goes to the sandbox: sent unsigned, for the real
+     * server's chain of signatures is not spent on the sandbox's chat.
      */
-    static boolean bodyMayStandStill(LocalPlayer player) {
-        if (player.isSpectator() || player.getAbilities().mayfly || player.hasEffect(MobEffects.LEVITATION)
-                || player.isFallFlying() || player.isAutoSpinAttack() || player.isPassenger() || player.isSleeping()) {
-            return true;
-        }
-        if (nothingButAirAround(player)) {
+    public static boolean chatToTheSandbox(ClientPacketListener listener, String message) {
+        SandboxSession session = inChargeFor(listener);
+        if (session == null) {
             return false;
         }
-        return player.onGround() || player.isInWater() || player.isInLava() || player.onClimbable()
-                || player.getDeltaMovement().y >= -0.03125;
+        session.localConnection.send(new ServerboundChatPacket(message, Instant.now(), 0L, null,
+                new LastSeenMessages.Update(0, new BitSet(), LastSeenMessages.Update.IGNORE_CHECKSUM)));
+        return true;
+    }
+
+    /** The same for a command: sent as vanilla sends one without arguments to sign. */
+    public static boolean commandToTheSandbox(ClientPacketListener listener, String command) {
+        SandboxSession session = inChargeFor(listener);
+        if (session == null) {
+            return false;
+        }
+        session.localConnection.send(new ServerboundChatCommandPacket(command));
+        return true;
+    }
+
+    private static SandboxSession inChargeFor(ClientPacketListener listener) {
+        SandboxSession session = current;
+        return session != null && session.inCharge() && listener == session.real && session.localConnection != null ? session : null;
+    }
+
+    // ---------------------------------------------------------------- the sandbox server's side
+
+    /**
+     * Starts the player the sandbox's server has just made for the client the way the client's player is:
+     * under their id, with what they carry, as healthy, fed and experienced. Called on the server's
+     * thread, before anything on the server knows the player.
+     */
+    public static void startThePlayer(MinecraftServer server, ServerPlayer player) {
+        SandboxSession session = current;
+        if (session == null || session.server != server) {
+            return;
+        }
+        player.setId(session.playerId);
+        PlayerLoadout taken = session.loadout;
+        if (taken != null) {
+            taken.applyTo(player);
+        }
     }
 
     /**
-     * The server's own test, {@code ServerGamePacketListenerImpl.noBlocksAround} of 1.21.11: nothing but
-     * air around the body and for a little more than half a block under it.
+     * What changed in the inventory since the loadout was taken, in the moment the client logged in, is
+     * given to the sandbox's player now, as the creative inventory gives it. The sandbox's server told
+     * the client what it started its player with, which was what the client had then.
      */
-    private static boolean nothingButAirAround(Entity entity) {
-        return entity.level().getBlockStates(entity.getBoundingBox().inflate(0.0625).expandTowards(0.0, -0.55, 0.0))
-                .allMatch(BlockState::isAir);
+    private void catchUpInventory(LocalPlayer player) {
+        PlayerLoadout taken = loadout;
+        Connection local = localConnection;
+        if (taken == null || local == null) {
+            return;
+        }
+        for (int slot = 0; slot < taken.items().size(); slot++) {
+            ItemStack stack = player.getInventory().getItem(slot);
+            if (!taken.sameItem(slot, stack)) {
+                local.send(new ServerboundSetCreativeModeSlotPacket(PlayerLoadout.menuSlot(slot), stack.copy()));
+            }
+        }
+        int selected = player.getInventory().getSelectedSlot();
+        if (selected != taken.selectedSlot()) {
+            local.send(new ServerboundSetCarriedItemPacket(selected));
+        }
     }
 
     /**
-     * Opens the sandbox for a snapshot taken around the player. On failure the real world is left as it
-     * was, {@link #isActive()} stays {@code false} and {@link #lastFailure()} says why.
-     *
-     * @throws IllegalArgumentException if the snapshot cannot be used here
+     * On the sandbox server's thread: its player is put where the body stands, as the client has them.
+     * Vanilla put them where the world's spawn point is, a block's centre, looking the spawn point's
+     * way; the real server has the body exactly where the client last had them, and the two are to
+     * agree from the first tick on.
      */
-    public static void open(WorldSnapshot snapshot) {
+    private void placeThePlayer(SandboxServer started) {
+        List<ServerPlayer> players = started.getPlayerList().getPlayers();
+        Stance stance = body;
+        if (players.size() != 1 || stance == null) {
+            OlelandClient.LOGGER.warn("Sandbox: the server has {} player(s), so the body's stance could not be given to it",
+                    players.size());
+            return;
+        }
+        ServerPlayer player = players.get(0);
+        player.teleportSetPosition(new PositionMoveRotation(new Vec3(stance.x(), stance.y(), stance.z()), Vec3.ZERO,
+                stance.yRot(), stance.xRot()), Set.of());
+        player.setYHeadRot(stance.yHeadRot());
+        player.setYBodyRot(stance.yBodyRot());
+        player.setOnGround(stance.onGround());
+        // From here the server takes the client's word for where the player is, as after a teleport.
+        player.connection.resetPosition();
+    }
+
+    // ---------------------------------------------------------------- leaving
+
+    /** Gives the sandbox up before it ever was in charge: nothing of the client has to be undone. */
+    private void abandon() {
+        returning = true;
+        SandboxServer started = server;
+        server = null;
+        SandboxServer.Pending loading = pending;
+        pending = null;
+        Connection local = localConnection;
+        localConnection = null;
+        if (local != null) {
+            local.disconnect(Component.literal("Leaving the sandbox"));
+        }
+        long now = System.nanoTime();
+        if (started != null) {
+            stopping.add(new Stopping(started, now));
+            started.stopTicking();
+        } else if (loading != null) {
+            abandoning.add(loading);
+        }
+        FabricNetworking.restore(real);
+        current = null;
+    }
+
+    /**
+     * Leaves the sandbox. What the sandbox changed is undone and the player is the body again, both
+     * between two ticks; what the real server sent in the meantime is handed over; the sandbox's server
+     * stops in the background and its world is removed once it has, see {@link #finishStopping()}.
+     */
+    public void returnToRemote() {
         Minecraft mc = Minecraft.getInstance();
         if (!mc.isSameThread()) {
-            throw new IllegalStateException("The sandbox must be opened on the client thread");
+            mc.execute(this::returnToRemote);
+            return;
         }
-        if (current != null) {
-            throw new IllegalStateException("A sandbox is already open");
+        if (returning) {
+            return;
         }
-        LocalPlayer player = mc.player;
-        if (player == null || mc.level == null || mc.getConnection() == null || mc.hasSingleplayerServer()) {
-            throw new IllegalStateException("The sandbox needs a connection to a remote server");
+        if (!mc.isRunning()) {
+            // Closing the window must not wait for anything.
+            shutdown();
+            return;
         }
-        if (!snapshot.dimension().equals(mc.level.dimension())) {
-            throw new IllegalArgumentException("The snapshot must be of the current dimension");
+        if (!active) {
+            abandon();
+            return;
         }
-        checkDimensionIsVanilla();
-
-        SandboxSession session = new SandboxSession(snapshot);
-        current = session;
-        outboundLeaks.set(0);
-        firstOutboundLeak = null;
-        session.openedNanos = System.nanoTime();
-        session.view = ViewPose.capture(mc);
-        // The last picture of the real world stays on the screen until the sandbox has taken its place.
-        FrameHold.begin();
+        long exitStarted = System.nanoTime();
+        returning = true;
+        boolean clean = true;
+        long restored = exitStarted;
         try {
-            long phase = System.nanoTime();
-            // Before the sandbox's world is loaded, because loading it replaces the tags of the registries
-            // that the client and the sandbox share.
-            SessionMetadata.capture();
-
-            // The body stays where it is on the real server, so nothing that is in progress may continue.
-            player.closeContainer();
-            mc.gameMode.stopDestroyBlock();
-            if (player.isUsingItem()) {
-                mc.gameMode.releaseUsingItem(player);
-            }
-            player.setSprinting(false);
-            session.remote.connection().send(new ServerboundPlayerCommandPacket(
-                    player, ServerboundPlayerCommandPacket.Action.STOP_SPRINTING));
-            session.remote.connection().send(new ServerboundPlayerInputPacket(Input.EMPTY));
-            LocalPlayerInputAccessor input = (LocalPlayerInputAccessor) player;
-            input.oleland$lastInput(Input.EMPTY);
-            input.oleland$wasSprinting(false);
-            if (!player.isPassenger()) {
-                // What the client sends when nothing moves. It has the server look at where the body is now
-                // and find it standing on something, instead of going by the body's last movement.
-                session.remote.connection().send(new ServerboundMovePlayerPacket.StatusOnly(
-                        player.onGround(), player.horizontalCollision));
-            }
-            OlelandClient.LOGGER.info("Sandbox: the real session is put on hold after {} ms",
-                    millisSince(phase));
-
-            phase = System.nanoTime();
-            session.server = SandboxServer.start(snapshot, new LevelData.RespawnData(
-                    GlobalPos.of(snapshot.dimension(), player.blockPosition()),
-                    // The world keeps the angle of its spawn point within ±180°. Where the player looks is not.
-                    Mth.wrapDegrees(player.getYRot()), Mth.clamp(player.getXRot(), -90.0F, 90.0F)));
-            OlelandClient.LOGGER.info("Sandbox: the server is up after {} ms", millisSince(phase));
-
-            // From here on nothing is shown until the sandbox can take the place of what was on the screen.
-            // The real world is kept by the remote session.
-            SandboxServer server = session.server;
-            session.sandboxShown = true;
-            mc.gameRenderer.resetData();
-            // From here on the renderer keeps what it has drawn of the real world for the sandbox.
-            LevelHandover.toSandbox();
-            mc.setLevel(null);
-            mc.player = null;
-            mc.gameMode = null;
-            MinecraftAccessor accessor = (MinecraftAccessor) mc;
-            accessor.oleland$server(server);
-            accessor.oleland$local(true);
-            long deadline = System.nanoTime() + WAIT_TIMEOUT_NANOS;
-            waitFor(() -> server.isReady() || server.isShutdown() || System.nanoTime() >= deadline);
-            if (!server.isReady()) {
-                throw new IllegalStateException("The sandbox server did not start");
-            }
-
-            // Logs into the sandbox the way singleplayer logs into its server: over a memory channel.
-            SocketAddress address = server.getConnection().startMemoryChannel();
-            Connection connection = Connection.connectToLocalServer(address);
-            session.localConnection = connection;
-            retiredConnections.add(connection);
-            connection.initiateServerboundPlayConnection(address.toString(), 0,
-                    new ClientHandshakePacketListenerImpl(connection, mc, null, null, true, null, message -> {
-                    }, new LevelLoadTracker(), null));
-            connection.send(new ServerboundHelloPacket(mc.getUser().getName(), mc.getUser().getProfileId()));
-            accessor.oleland$pending(connection);
-            OlelandClient.LOGGER.info("Sandbox: logging in after {} ms in all", millisSince(session.openedNanos));
-        } catch (Throwable error) {
-            OlelandClient.LOGGER.error("Could not open the sandbox", error);
-            lastFailure = error;
-            try {
-                session.returnToRemote();
-            } catch (RuntimeException | Error returnFailure) {
-                // Nothing else can be done; the sandbox stays so that leaving it can be tried again.
-                error.addSuppressed(returnFailure);
-                OlelandClient.LOGGER.error("Could not put the real world back after the sandbox failed to open",
-                        returnFailure);
-            }
-        }
-    }
-
-    /**
-     * The snapshot fits the section layout of the vanilla dimension types. A server that uses a dimension
-     * type of its own may have another layout, which would place the blocks at the wrong heights.
-     */
-    private static void checkDimensionIsVanilla() {
-        Minecraft mc = Minecraft.getInstance();
-        ResourceKey<Level> dimension = mc.level.dimension();
-        ResourceKey<DimensionType> expected = dimension.equals(Level.NETHER) ? BuiltinDimensionTypes.NETHER
-                : dimension.equals(Level.END) ? BuiltinDimensionTypes.END : BuiltinDimensionTypes.OVERWORLD;
-        var ops = mc.level.registryAccess().createSerializationContext(JsonOps.INSTANCE);
-        Holder<DimensionType> builtin = mc.level.registryAccess().lookupOrThrow(Registries.DIMENSION_TYPE).getOrThrow(expected);
-        if (!Objects.equals(DimensionType.NETWORK_CODEC.encodeStart(ops, builtin.value()).getOrThrow(),
-                DimensionType.NETWORK_CODEC.encodeStart(ops, mc.level.dimensionType()).getOrThrow())) {
-            throw new UnsupportedOperationException("The sandbox supports the vanilla dimension types only");
-        }
-    }
-
-    private static long millisSince(long fromNanos) {
-        return (System.nanoTime() - fromNanos) / 1_000_000L;
-    }
-
-    private static long millisBetween(long fromNanos, long toNanos) {
-        return (toNanos - fromNanos) / 1_000_000L;
-    }
-
-    /** When this sandbox was asked for. */
-    public long openedNanos() {
-        return openedNanos;
-    }
-
-    /**
-     * How long after the sandbox was asked for its world was complete, in milliseconds, or {@code -1}
-     * while it is not yet; for the self-test.
-     */
-    public long completeAfterMillis() {
-        return completeNanos == 0 ? -1L : (completeNanos - openedNanos) / 1_000_000L;
-    }
-
-    /**
-     * How long after the sandbox was complete it was put on the screen's way, in milliseconds, or
-     * {@code -1} until then; for the self-test.
-     */
-    public long revealedAfterCompleteMillis() {
-        return revealedNanos == 0 || completeNanos == 0 ? -1L : (revealedNanos - completeNanos) / 1_000_000L;
-    }
-
-    /**
-     * Whether the sandbox is on the screen. Until it is, the last picture of the real world stays there,
-     * see {@link FrameHold}.
-     */
-    public boolean isShown() {
-        return shown;
-    }
-
-    /** What the player saw when the picture was kept; {@code null} once the sandbox is left. */
-    ViewPose view() {
-        return view;
-    }
-
-    /** Whether the sandbox goes on from the camera of the picture that was on the screen, and not from where the player had got to by then. */
-    public boolean goesOnFromPicture() {
-        return view != null && view.ofPicture();
-    }
-
-    /** The pose the sandbox goes on from, as text; for the self-test. */
-    public String describeView() {
-        return String.valueOf(view);
-    }
-
-    /** The sandbox's server has said where its player is. Called from the client thread. */
-    public void placed() {
-        if (!placed) {
-            OlelandClient.LOGGER.info("Sandbox: the server has placed the player after {} ms", millisSince(openedNanos));
-        }
-        placed = true;
-    }
-
-    /** How often light is applied in one go before it is left to the ticks, see lightApplied. */
-    private static final int MOST_LIGHT_ROUNDS = 10_000;
-
-    /**
-     * Puts the sandbox on the screen once it can take the place of the picture that is kept: its server
-     * has placed the player and every chunk of the snapshot has arrived. The picture is let go with the
-     * next frame that is drawn in full, see {@link FrameHold#awaitView()}. Call once per client tick
-     * until it answers {@code true}.
-     */
-    boolean reveal(Minecraft mc) {
-        if (shown || !sandboxShown || !placed || mc.level == null || mc.player == null) {
-            return false;
-        }
-        if (!worldReady(mc)) {
-            return false;
-        }
-        if (completeNanos == 0) {
-            completeNanos = System.nanoTime();
-        }
-        ViewPose pose = view;
-        if (pose != null) {
-            // Where the picture was taken from, so that the sandbox goes on from what was seen.
-            pose.apply(mc, mc.player);
-        }
-        if (mc.screen instanceof LevelLoadingScreen) {
-            mc.setScreen(null);
-        }
-        shown = true;
-        LevelHandover.sandboxShown(mc.levelRenderer);
-        FrameHold.awaitView();
-        revealedNanos = System.nanoTime();
-        OlelandClient.LOGGER.info("Sandbox: complete and on the screen's way after {} ms; the picture of the real world is kept until a frame of the sandbox is drawn in full",
-                millisSince(openedNanos));
-        return true;
-    }
-
-    private boolean worldReady(Minecraft mc) {
-        // Nothing is in view before the first frame of the sandbox was drawn, and that frame is what
-        // makes the renderer start on the chunks. What the renderer kept of the real world is the picture,
-        // so nothing has to be compiled again for it; only the chunks have to be there.
-        if (mc.levelRenderer.getVisibleSections().isEmpty()) {
-            return false;
-        }
-        for (int chunkX = snapshot.minChunkX(); chunkX <= snapshot.maxChunkX(); chunkX++) {
-            for (int chunkZ = snapshot.minChunkZ(); chunkZ <= snapshot.maxChunkZ(); chunkZ++) {
-                if (snapshot.chunk(chunkX, chunkZ) != null
-                        && mc.level.getChunkSource().getChunk(chunkX, chunkZ, ChunkStatus.FULL, false) == null) {
-                    return false;
+            clean &= attempt(() -> {
+                LocalPlayer player = mc.player;
+                // A container the sandbox opened is closed on the client only: the real server has none to close.
+                if (player.containerMenu != player.inventoryMenu) {
+                    player.clientSideCloseContainer();
                 }
-            }
+                if (mc.screen != null) {
+                    mc.setScreen(null);
+                }
+                mc.gameMode.stopDestroyBlock();
+                undo.restore();
+                playerState.restore(mc);
+                // The body: where it stood and where it looked when the sandbox took over. The way of
+                // looking is set apart from the place: vanilla's absSnapTo with it takes the angle modulo
+                // 360°, and a player who has turned three times looks at 400°.
+                player.absSnapTo(body.x(), body.y(), body.z());
+                player.setYRot(body.yRot());
+                player.yRotO = body.yRot();
+                player.setXRot(body.xRot());
+                player.xRotO = body.xRot();
+                player.setYHeadRot(body.yHeadRot());
+                player.yHeadRotO = body.yHeadRot();
+                player.setYBodyRot(body.yBodyRot());
+                player.yBodyRotO = body.yBodyRot();
+                player.setOnGround(body.onGround());
+                player.setDeltaMovement(Vec3.ZERO);
+            }, "put the player and the world back");
+            restored = System.nanoTime();
+            // From here on what the client sends goes to the real server again.
+            active = false;
+        } finally {
+            SandboxServer started = server;
+            server = null;
+            Connection local = localConnection;
+            localConnection = null;
+            stopping.add(new Stopping(started, exitStarted));
+            started.stopTicking();
+            local.disconnect(Component.literal("Leaving the sandbox"));
+            FabricNetworking.restore(real);
         }
-        return lightApplied(mc.level);
-    }
-
-    /**
-     * Applies what arrived for a world in the way of light, all of it and now. Vanilla applies a little
-     * of it per frame. For the sandbox's chunks that is once, before it is on the screen: a section that
-     * is marked on account of it afterwards counts as changed in the sandbox, and would be drawn again on
-     * the way back. For the real world it is on the way back, before the picture is let go.
-     *
-     * @return whether nothing of it is left
-     */
-    static boolean lightApplied(ClientLevel level) {
-        Deque<Runnable> updates = ((ClientLevelAccessor) level).oleland$lightUpdates();
-        LevelLightEngine light = level.getChunkSource().getLightEngine();
-        for (int rounds = 0; !updates.isEmpty() || light.hasLightWork(); rounds++) {
-            if (rounds >= MOST_LIGHT_ROUNDS) {
-                OlelandClient.LOGGER.warn("The light that arrived for a world is not all applied after {} rounds", rounds);
-                return true;
-            }
-            level.pollLightUpdates();
-            light.runLightUpdates();
+        int handedOver = deferred.size();
+        clean &= attempt(() -> deferred.replay(packet -> ((Packet<ClientGamePacketListener>) packet).handle(real)), "hand over what the real server sent in the meantime");
+        deferred.clear();
+        // Outside the tick in which the sandbox was left, and after everything else the server sent:
+        // both do away with the world or the connection it belongs to.
+        Runnable after = forcedExit != null ? forcedExit : keptTransfer;
+        forcedExit = null;
+        keptTransfer = null;
+        undo.reportIfIncomplete();
+        current = null;
+        lastExitNanos = System.nanoTime() - exitStarted;
+        OlelandClient.LOGGER.info("Sandbox left in {} ms in all: the player and the world back after {} ({}), {} packets of the real server handed over"
+                        + " ({} came in while the sandbox was in charge)", lastExitNanos / 1_000_000L, millisBetween(exitStarted, restored), undo,
+                handedOver, deferred.received());
+        if (!realConnection.isConnected()) {
+            // The real server is gone; show why, as vanilla would after a disconnect.
+            mc.disconnect(remoteDisconnectScreen, false, false);
+        } else if (localFailure != null) {
+            notifyLocal(Component.translatable("oleland.message.local_connection_lost", localFailure.reason()));
         }
-        return true;
+        if (!clean) {
+            // The world is back, but the server's data may not be as the server knows it. Joining again puts it right.
+            notifyLocal(Component.translatable("oleland.message.server_data_not_restored"));
+        }
+        if (after != null) {
+            // Outside the tick in which the sandbox was left.
+            mc.execute(after);
+        }
     }
 
-    public SandboxServer server() {
-        return server;
-    }
+    // ---------------------------------------------------------------- once per tick
 
-    /** The snapshot the sandbox was made from. */
-    public WorldSnapshot snapshot() {
-        return snapshot;
-    }
-
-    /** Whether the snapshot has the chunk with these coordinates, so that the sandbox has the real world's blocks there. */
-    public boolean snapshotCovers(int chunkX, int chunkZ) {
-        return snapshot.chunk(chunkX, chunkZ) != null;
-    }
-
-    /** The level of the sandbox server, or {@code null} while it is starting. */
-    public ServerLevel level() {
-        return server == null ? null : server.sandboxLevel();
-    }
-
-    public boolean isReturning() {
-        return returning;
-    }
-
-    /**
-     * Drives the real connection while the sandbox is open, and sees to the servers of sandboxes that
-     * were left and stop in the background. Call once per client tick.
-     */
+    /** Drives the open sandbox, if any, and sees to the servers of sandboxes that stop in the background. */
     public static void tick() {
         SandboxSession session = current;
-        if (session != null) {
-            if (!session.returning) {
-                session.remote.tick();
-            }
-            session.reportEntry();
-            session.stayWithThePicture();
+        if (session != null && !session.returning) {
+            session.advance();
         }
         finishStopping();
     }
 
-    /**
-     * The sandbox is on the screen's way and the picture is still kept. The ticks go on behind the
-     * picture, and the frame that lets it go has to be drawn from where the picture was taken: so the
-     * player is put back there at the end of every tick for as long as the picture is kept. A player who
-     * is in the air on the picture would come down in those ticks, and stand lower once it is let go.
-     */
-    private void stayWithThePicture() {
-        Minecraft mc = Minecraft.getInstance();
-        if (shown && view != null && FrameHold.holding() && mc.player != null) {
-            view.apply(mc, mc.player);
-            mc.player.setDeltaMovement(Vec3.ZERO);
-        }
-    }
-
-    /** Says once how long entering took, in the first tick in which the picture is no longer kept. */
-    private void reportEntry() {
-        if (shown && !entryReported && !FrameHold.holding()) {
-            entryReported = true;
-            OlelandClient.LOGGER.info("Sandbox opened in {} ms: {} chunks within {} chunks of the player, {} not received; "
-                    + "the picture was kept for the last {} ms", millisSince(openedNanos), snapshot.chunkCount(),
-                    snapshot.radiusChunks(), snapshot.missingChunkCount(), FrameHold.heldMillis());
-        }
-    }
-
-    /** A sandbox whose player left it while its server was still stopping. */
+    /** A sandbox whose server stops, or is to stop, in the background. */
     private static final class Stopping {
         final SandboxServer server;
-        /** When leaving it was asked for. */
+        /** When leaving was asked for. */
         final long leftNanos;
         /** Whether the player was told that this server takes long. */
         boolean warned;
-        /** Whether it was said how long the picture was kept when leaving. */
-        boolean reported;
 
         Stopping(SandboxServer server, long leftNanos) {
             this.server = server;
@@ -637,20 +992,25 @@ public final class SandboxSession {
 
     /** The servers of sandboxes that were left, in the order of leaving. Used on the client thread only. */
     private static final Deque<Stopping> stopping = new ArrayDeque<>();
+    /** Worlds still loading for sandboxes that were given up. Used on the client thread only. */
+    private static final Deque<SandboxServer.Pending> abandoning = new ArrayDeque<>();
     /** How long a server that was told to stop may take to have its thread ended before it is said. */
     private static final long STOPPING_WARN_NANOS = 10_000_000_000L;
 
     /** Says and removes what is left of the sandboxes whose servers have ended by now. */
     private static void finishStopping() {
+        Iterator<SandboxServer.Pending> loads = abandoning.iterator();
+        while (loads.hasNext()) {
+            SandboxServer.Pending loading = loads.next();
+            if (loading.isDone()) {
+                attempt(() -> SandboxServer.discard(loading), "remove the world of a sandbox that was given up");
+                loads.remove();
+            }
+        }
         Iterator<Stopping> left = stopping.iterator();
         while (left.hasNext()) {
             Stopping stoppingServer = left.next();
             long since = System.nanoTime() - stoppingServer.leftNanos;
-            if (!stoppingServer.reported && !FrameHold.holding()) {
-                stoppingServer.reported = true;
-                OlelandClient.LOGGER.info("Sandbox closed: the picture of the sandbox was kept for {} ms when leaving",
-                        FrameHold.heldMillis());
-            }
             if (stoppingServer.server.isShutdown()) {
                 // The directory exists only as long as the server does.
                 attempt(() -> SandboxServer.deleteDirectory(stoppingServer.server.directory()), "remove the sandbox world");
@@ -663,80 +1023,7 @@ public final class SandboxSession {
         }
     }
 
-    static void tickRemote() {
-        SandboxSession session = current;
-        if (session != null) {
-            session.remote.tick();
-        }
-    }
-
-    /**
-     * Blocks the client thread until {@code done} holds or the game is being closed. Meanwhile packets
-     * are handled and queued work is done, as in the loop vanilla uses while a world loads; the window
-     * keeps being drawn without the world, and the real connection is served. Game time stands still.
-     *
-     * <p>To be called on the client thread, and only from a place where a client tick must not start
-     * over: the game's own tasks are run here, and a tick would otherwise be started again from inside.
-     */
-    static void waitFor(BooleanSupplier done) {
-        Minecraft mc = Minecraft.getInstance();
-        MinecraftAccessor accessor = (MinecraftAccessor) mc;
-        FrameHold.withoutTheWorld(true);
-        try {
-            while (!done.getAsBoolean() && mc.isRunning()) {
-                tickRemote();
-                mc.packetProcessor().processQueuedPackets();
-                while (mc.pollTask()) {
-                }
-                accessor.oleland$runFrame(false);
-            }
-        } finally {
-            FrameHold.withoutTheWorld(false);
-        }
-    }
-
-    public static boolean retired(Connection connection) {
-        return retiredConnections.contains(connection);
-    }
-
-    public static void rememberListener(Connection connection, PacketListener listener) {
-        listenerOwners.put(listener, new WeakReference<>(connection));
-    }
-
-    /**
-     * Runs an action the real server caused with the real session in the foreground, when the sandbox is
-     * open; otherwise runs it as it is. Late callbacks of retired connections are dropped.
-     */
-    public static void runFor(Connection connection, Runnable action) {
-        SandboxSession session = current;
-        if (retired(connection) && !(session != null && session.localConnection == connection && !session.returning)) {
-            return;
-        }
-        if (session != null && session.remote.owns(connection)) {
-            if (session.remote.active(connection)) {
-                session.remote.run(action);
-            }
-        } else {
-            action.run();
-        }
-    }
-
-    /** The same for a listener, which is how packet handling is dispatched. */
-    public static void runFor(PacketListener listener, Runnable action) {
-        SandboxSession session = current;
-        WeakReference<Connection> reference = listenerOwners.get(listener);
-        Connection owner = reference == null ? null : reference.get();
-        if (owner != null && retired(owner) && !(session != null && session.localConnection == owner && !session.returning)) {
-            return;
-        }
-        if (session != null && session.remote.owns(listener)) {
-            if (session.remote.accepts(listener)) {
-                session.remote.run(action);
-            }
-        } else {
-            action.run();
-        }
-    }
+    // ---------------------------------------------------------------- connections that close
 
     /**
      * The connection to the sandbox closed on its own, for example because its server crashed. Going
@@ -757,11 +1044,6 @@ public final class SandboxSession {
             session.noteLocalFailure(details != null ? details : new DisconnectionDetails(Component.literal("closed")));
             SandboxManager.requestReturn();
         });
-    }
-
-    /** Whether the connection to the sandbox is this session's. */
-    public boolean ownsLocal(Connection connection) {
-        return connection == localConnection;
     }
 
     /**
@@ -788,9 +1070,14 @@ public final class SandboxSession {
         localFailure = details;
     }
 
+    /** The real server disconnected while the sandbox was in charge; its screen is kept for when the player is back. */
+    public void remoteDisconnected(DisconnectionDetails details, Screen screen) {
+        remoteFailure = details;
+        remoteDisconnectScreen = screen;
+    }
+
     /** The game is closing: stop the sandbox without showing anything. */
     public static void shutdown() {
-        FrameHold.end();
         for (Stopping left : stopping) {
             // Nobody is left to see to them afterwards.
             attempt(() -> {
@@ -807,185 +1094,118 @@ public final class SandboxSession {
         }
         session.returning = true;
         SandboxServer server = session.server;
+        Connection local = session.localConnection;
         boolean clean = attempt(() -> {
-            if (session.localConnection != null) {
-                session.localConnection.disconnect(Component.literal("Client closing"));
+            if (local != null) {
+                local.disconnect(Component.literal("Client closing"));
             }
             if (server != null) {
                 server.halt(true);
             }
         }, "stop the sandbox while the game closes");
-        MinecraftAccessor accessor = (MinecraftAccessor) Minecraft.getInstance();
-        accessor.oleland$server(null);
-        accessor.oleland$pending(null);
-        accessor.oleland$local(false);
-        session.sandboxShown = false;
-        clean &= attempt(session.remote::restoreForShutdown, "put the real world back while the game closes");
-        SessionMetadata.clear();
-        if (session.remote.connected()) {
-            session.remote.connection().disconnect(Component.literal("Client closing"));
-        }
-        current = null;
-        LevelHandover.done();
         if (server != null && server.isShutdown()) {
             clean &= attempt(() -> SandboxServer.deleteDirectory(server.directory()), "remove the sandbox world while the game closes");
         }
-        if (!clean) {
+        current = null;
+        if (!clean || !abandoning.isEmpty() || session.pending != null) {
             OlelandClient.LOGGER.error("The sandbox was not closed cleanly; a world may be left in {}", SandboxServer.root());
         }
     }
 
-    /** How long the sandbox's server is given to leave its tick loop before the real world is put back regardless. */
-    private static final long TICK_OUT_NANOS = 500_000_000L;
+    // ---------------------------------------------------------------- for the self-test and the log
 
-    /**
-     * Leaves the sandbox and shows the real world again. The sandbox's server stops in the background:
-     * it is waited for to stop ticking, not to finish stopping, and its world is removed once it has,
-     * see {@link #finishStopping()}.
-     */
-    public void returnToRemote() {
-        Minecraft mc = Minecraft.getInstance();
-        if (!mc.isSameThread()) {
-            mc.execute(this::returnToRemote);
-            return;
-        }
-        if (returning) {
-            return;
-        }
-        if (!mc.isRunning()) {
-            // Closing the window must not wait for anything.
-            shutdown();
-            return;
-        }
-        // From here on the picture of the sandbox stays on the screen until the real world can take its place.
-        FrameHold.begin();
-        long exitStarted = System.nanoTime();
-        long realWorldReady = exitStarted;
-        long tickedOut = exitStarted;
-        long tagsBack = exitStarted;
-        long addonsBack = exitStarted;
-        long worldBack = exitStarted;
-        SandboxServer server = this.server;
-        boolean clean = true;
-        boolean realWorldComing = false;
-        try {
-            waitUntilRealWorldIsReady();
-            realWorldReady = System.nanoTime();
-            if (server != null) {
-                // Once its thread has left its tick loop, the sandbox's server touches no registry, and
-                // the real server's tags can go back while it goes on stopping in the background. Its
-                // world is removed once it has, whatever comes of the rest.
-                stopping.add(new Stopping(server, exitStarted));
-                server.stopTicking();
-                long deadline = System.nanoTime() + TICK_OUT_NANOS;
-                waitFor(() -> server.isStopped() || System.nanoTime() >= deadline);
-            }
-            tickedOut = System.nanoTime();
-
-            returning = true;
-            try {
-                if (localConnection != null) {
-                    localConnection.disconnect(Component.literal("Leaving the sandbox"));
-                    if (localConnection.getPacketListener() instanceof ClientPacketListener play) {
-                        play.close();
-                    }
-                }
-                MinecraftAccessor accessor = (MinecraftAccessor) mc;
-                accessor.oleland$server(null);
-                accessor.oleland$local(false);
-                accessor.oleland$pending(null);
-                mc.gameRenderer.resetData();
-                // The renderer keeps what it has drawn of the sandbox until the real world takes its place.
-                LevelHandover.toReal();
-                mc.setLevel(null);
-                mc.player = null;
-                mc.gameMode = null;
-                // With no world on screen nothing looks at the registries while they change.
-                sandboxShown = false;
-                clean &= attempt(SessionMetadata::restore, "put the tags of the real server back");
-                tagsBack = System.nanoTime();
-                clean &= attempt(FabricNetworking::restore, "give the network addons of Fabric API back to the real server");
-                addonsBack = System.nanoTime();
-                // The real player has not moved since the sandbox was entered, and is not to start behind
-                // the picture that is kept: what speed they had then would carry them on.
-                LocalPlayer real = remote.player();
-                if (real != null) {
-                    real.setDeltaMovement(0.0, real.getDeltaMovement().y, 0.0);
-                }
-                if (remote.connected()) {
-                    remote.restore();
-                } else {
-                    remote.restoreForShutdown();
-                }
-                worldBack = System.nanoTime();
-            } catch (RuntimeException | Error failure) {
-                lastFailure = failure;
-                throw new IllegalStateException("Could not leave the sandbox", failure);
-            } finally {
-                current = null;
-                SessionMetadata.clear();
-                LevelHandover.done();
-            }
-            // The real world is set up; the picture is let go with the next frame of it that is drawn in full.
-            FrameHold.awaitView();
-            realWorldComing = true;
-            OlelandClient.LOGGER.info("Sandbox left after {} ms in all: waiting for the real server {}, the sandbox's server leaving its loop {}, "
-                    + "the real server's tags {}, its network addons {}, its world {}",
-                    millisBetween(exitStarted, System.nanoTime()), millisBetween(exitStarted, realWorldReady),
-                    millisBetween(realWorldReady, tickedOut), millisBetween(tickedOut, tagsBack),
-                    millisBetween(tagsBack, addonsBack), millisBetween(addonsBack, worldBack));
-        } finally {
-            if (!realWorldComing) {
-                // The sandbox stays as it is: there is nothing to wait for.
-                FrameHold.end();
-            }
-        }
-
-        // Taken before anything else is taken apart: the real server may be gone already.
-        PacketListener realListener = remote.connection().getPacketListener();
-        if (!remote.connected()) {
-            // The real server is gone; show why, as vanilla would after a disconnect.
-            mc.disconnect(remote.disconnectScreen(), false, false);
-            FrameHold.end();
-        } else if (localFailure != null) {
-            notifyLocal(Component.translatable("oleland.message.local_connection_lost", localFailure.reason()));
-        }
-        if (!clean) {
-            // The world is back, but the server's data may not be as the server knows it. Joining again puts it right.
-            notifyLocal(Component.translatable("oleland.message.server_data_not_restored"));
-        }
-        followTransfer(mc, realListener);
+    /** When this sandbox was asked for. */
+    public long openedNanos() {
+        return openedNanos;
     }
 
-    /** Carries out the transfer the real server asked for while it was in the background. */
-    private void followTransfer(Minecraft mc, PacketListener realListener) {
-        ClientboundTransferPacket transfer = remote.takeTransfer();
-        if (transfer != null && realListener instanceof ClientCommonPacketListenerImpl listener) {
-            // Outside the tick in which the sandbox was left.
-            mc.execute(() -> listener.handleTransfer(transfer));
-        }
+    /** How long after the key the sandbox's server was started, in milliseconds, or {@code -1} until then. */
+    public long serverUpAfterMillis() {
+        return serverUpNanos == 0 ? -1L : (serverUpNanos - openedNanos) / 1_000_000L;
     }
 
-    /**
-     * Waits until the real world can be shown again. When the real server has not finished sending it,
-     * the sandbox stays and the player can try again.
-     */
-    private void waitUntilRealWorldIsReady() {
-        if (!remote.connected() || remote.foregroundReady()) {
-            return;
-        }
-        notifyLocal(Component.translatable("oleland.message.waiting_for_server"));
-        long deadline = System.nanoTime() + WAIT_TIMEOUT_NANOS;
-        waitFor(() -> !remote.connected() || remote.foregroundReady() || System.nanoTime() >= deadline);
-        if (remote.connected() && !remote.foregroundReady()) {
-            throw new IllegalStateException("The real server is still loading; the sandbox is kept");
-        }
+    /** How long after the key the sandbox was in charge, in milliseconds, or {@code -1} until then. */
+    public long inChargeAfterMillis() {
+        return activeNanos == 0 ? -1L : (activeNanos - openedNanos) / 1_000_000L;
     }
 
-    /** Tells the player something, in the sandbox or in the real world, whichever is shown. */
+    /** How long the last leaving took, in milliseconds: from being asked for to the player being back with everything handed over. */
+    public static long lastExitMillis() {
+        return lastExitNanos / 1_000_000L;
+    }
+
+    /** How long leaving this sandbox took when it was asked for; for {@link SandboxManager}. */
+    public boolean wasInCharge() {
+        return activeNanos != 0;
+    }
+
+    public SandboxServer server() {
+        return server;
+    }
+
+    /** The snapshot the sandbox was made from, or {@code null} until it was taken. */
+    public WorldSnapshot snapshot() {
+        return snapshot;
+    }
+
+    /** Where the body was left when the sandbox took over; {@code null} until then. */
+    public Stance body() {
+        return body;
+    }
+
+    /** The sandbox's listener, bound to the real world. */
+    public ClientPacketListener sandboxListener() {
+        return sandbox;
+    }
+
+    /** The real server's listener, which is still the client's. */
+    public ClientPacketListener realListener() {
+        return real;
+    }
+
+    public int deferredCount() {
+        return deferred == null ? 0 : deferred.size();
+    }
+
+    public int deferredReceived() {
+        return deferred == null ? 0 : deferred.received();
+    }
+
+    public int deferredBlockUpdatesAt(BlockPos pos) {
+        return deferred == null ? 0 : deferred.blockUpdatesAt(pos);
+    }
+
+    public int changedChunks() {
+        return undo == null ? 0 : undo.changedChunks();
+    }
+
+    public int addedEntities() {
+        return undo == null ? 0 : undo.addedEntities();
+    }
+
+    public int missingChunks() {
+        return undo == null ? 0 : undo.missingChunks();
+    }
+
+    /** How many whole chunks the sandbox's server sent; the client has the real server's and shows none of them. */
+    public int chunksFromSandbox() {
+        return chunksFromSandbox;
+    }
+
+    /** How many of the sandbox's light updates were shown to the client. */
+    public int lightsShown() {
+        return lightsShown;
+    }
+
+    /** How many of the sandbox's packets spoke of an entity that was there before it; {@code 0} unless something is wrong. */
+    public int foreignTouches() {
+        return foreignTouches;
+    }
+
+    /** Tells the player something, wherever they are. */
     public static void notifyLocal(Component message) {
         Minecraft mc = Minecraft.getInstance();
-        scheduleLocal(() -> {
+        mc.execute(() -> {
             if (mc.player != null) {
                 mc.player.displayClientMessage(message, false);
             } else {
@@ -994,46 +1214,20 @@ public final class SandboxSession {
         });
     }
 
-    /** The real server disconnected while it was in the background. */
-    static void notifyRemoteDisconnected(DisconnectionDetails details) {
-        notifyLocal(Component.translatable("oleland.message.remote_disconnected", details.reason()));
-    }
-
-    /** Queues a task for the client thread that runs without the real session in the foreground. */
-    public static void scheduleLocal(Runnable task) {
-        RemoteSession previous = scope.get();
-        scope.remove();
-        try {
-            Minecraft.getInstance().schedule(task);
-        } finally {
-            if (previous != null) {
-                scope.set(previous);
-            }
-        }
-    }
-
     /**
-     * The real server wants to show a screen. While the sandbox is shown, the screen is kept and shown
-     * on return instead.
+     * Whether the sandbox has seen {@code connection} to the real server close and keeps its screen for
+     * when the player is back. Vanilla has the game mode finish such a disconnect on every tick until it
+     * is done, and while the sandbox is in charge it is not: the disconnect was seen the first time, and
+     * the sandbox goes on.
      */
-    public static void queueRemoteScreen(Screen screen) {
-        RemoteSession remote = remote();
-        if (screen == null || screen.getClass().getName().contains("ReceivingLevel")) {
-            // The real world was replaced and is on its way; showing its loading screen later would only
-            // hide the world.
-            if (remote != null) {
-                remote.recordScreen(null);
-            }
-            return;
-        }
-        String name = screen.getClass().getName();
-        if (name.contains("LevelLoading") || name.contains("ServerReconfig")) {
-            return;
-        }
-        if (remote != null) {
-            remote.recordScreen(screen);
-        }
-        notifyLocal(Component.translatable("oleland.message.remote_screen", screen.getTitle()));
+    public static boolean keepsTheRealServersDisconnect(Connection connection) {
+        SandboxSession session = current;
+        return session != null && session.inCharge() && session.remoteFailure != null && session.realConnection == connection;
+    }
+
+    /** The real server disconnected while the sandbox was in charge: said in the sandbox, where the player may stay. */
+    public static void notifyRemoteDisconnected(DisconnectionDetails details) {
+        notifyLocal(Component.translatable("oleland.message.remote_disconnected", details.reason()));
     }
 
     private static boolean attempt(Runnable action, String what) {
@@ -1044,5 +1238,61 @@ public final class SandboxSession {
             OlelandClient.LOGGER.error("Could not {}", what, failure);
             return false;
         }
+    }
+
+    private static long millisSince(long fromNanos) {
+        return (System.nanoTime() - fromNanos) / 1_000_000L;
+    }
+
+    private static long millisBetween(long fromNanos, long toNanos) {
+        return (toNanos - fromNanos) / 1_000_000L;
+    }
+
+    /**
+     * The snapshot fits the section layout of the vanilla dimension types. A server that uses a dimension
+     * type of its own may have another layout, which would place the blocks at the wrong heights.
+     */
+    private static void checkDimensionIsVanilla() {
+        Minecraft mc = Minecraft.getInstance();
+        ResourceKey<Level> dimension = mc.level.dimension();
+        ResourceKey<DimensionType> expected = dimension.equals(Level.NETHER) ? BuiltinDimensionTypes.NETHER
+                : dimension.equals(Level.END) ? BuiltinDimensionTypes.END : BuiltinDimensionTypes.OVERWORLD;
+        var ops = mc.level.registryAccess().createSerializationContext(JsonOps.INSTANCE);
+        Holder<DimensionType> builtin = mc.level.registryAccess().lookupOrThrow(Registries.DIMENSION_TYPE).getOrThrow(expected);
+        if (!Objects.equals(DimensionType.NETWORK_CODEC.encodeStart(ops, builtin.value()).getOrThrow(),
+                DimensionType.NETWORK_CODEC.encodeStart(ops, mc.level.dimensionType()).getOrThrow())) {
+            throw new UnsupportedOperationException("The sandbox supports the vanilla dimension types only");
+        }
+    }
+
+    /**
+     * Whether the real server lets the body be where it is without hearing from it. Vanilla marks a player
+     * as flying who neither falls nor has anything but air around and under them, and kicks them once that
+     * has lasted four seconds. The mark is made on every movement the client reports and kept while none
+     * comes, so a body left in mid-air is kicked for doing no more than stand still. The body is left only
+     * from a place the server takes as standing, or in one of the states vanilla exempts.
+     *
+     * <p>The server puts up with a body hanging up to half a block over something. This does not: while the
+     * body is still on its way down, it is left to land first.
+     */
+    static boolean bodyMayStandStill(LocalPlayer player) {
+        if (player.isSpectator() || player.getAbilities().mayfly || player.hasEffect(MobEffects.LEVITATION)
+                || player.isFallFlying() || player.isAutoSpinAttack() || player.isPassenger() || player.isSleeping()) {
+            return true;
+        }
+        if (nothingButAirAround(player)) {
+            return false;
+        }
+        return player.onGround() || player.isInWater() || player.isInLava() || player.onClimbable()
+                || player.getDeltaMovement().y >= -0.03125;
+    }
+
+    /**
+     * The server's own test, {@code ServerGamePacketListenerImpl.noBlocksAround} of 1.21.11: nothing but
+     * air around the body and for a little more than half a block under it.
+     */
+    private static boolean nothingButAirAround(Entity entity) {
+        return entity.level().getBlockStates(entity.getBoundingBox().inflate(0.0625).expandTowards(0.0, -0.55, 0.0))
+                .allMatch(BlockState::isAir);
     }
 }

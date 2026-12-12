@@ -1,16 +1,18 @@
 package io.github.kelemiao.oleland.selftest;
 
+import io.github.kelemiao.oleland.mixin.session.ChatComponentAccessor;
 import io.github.kelemiao.oleland.mixin.session.ClientLevelAccessor;
+import io.github.kelemiao.oleland.mixin.session.ClientPacketListenerAccessor;
 import io.github.kelemiao.oleland.mixin.session.LevelRendererAccessor;
 import io.github.kelemiao.oleland.mixin.session.MinecraftAccessor;
-import io.github.kelemiao.oleland.sandbox.FrameHold;
-import io.github.kelemiao.oleland.sandbox.LevelHandover;
+import io.github.kelemiao.oleland.sandbox.FrameClock;
+import io.github.kelemiao.oleland.sandbox.PacketRoutes;
+import io.github.kelemiao.oleland.sandbox.RemoteTransient;
 import io.github.kelemiao.oleland.sandbox.SandboxManager;
 import io.github.kelemiao.oleland.sandbox.SandboxServer;
 import io.github.kelemiao.oleland.sandbox.SandboxSession;
 import io.github.kelemiao.oleland.selftest.JoinWorld.Marker;
 import io.github.kelemiao.oleland.selftest.SelfTestRun.Stage;
-import io.github.kelemiao.oleland.snapshot.WorldSnapshot;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.multiplayer.ClientPacketListener;
@@ -20,17 +22,30 @@ import net.minecraft.client.renderer.chunk.CompiledSectionMesh;
 import net.minecraft.client.renderer.chunk.SectionMesh;
 import net.minecraft.client.renderer.chunk.SectionRenderDispatcher.RenderSection;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
+import net.minecraft.core.HolderSet;
 import net.minecraft.core.SectionPos;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.network.protocol.Packet;
+import net.minecraft.network.protocol.game.ClientboundLoginPacket;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.tags.BlockTags;
 import net.minecraft.util.Mth;
+import net.minecraft.world.InteractionHand;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
 import net.minecraft.world.level.GameType;
-import net.minecraft.world.level.LightLayer;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.levelgen.Heightmap;
-import net.minecraft.world.level.chunk.LevelChunk;
-import net.minecraft.world.level.chunk.status.ChunkStatus;
+import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.Vec3;
 
+import java.io.IOException;
+import java.lang.reflect.Modifier;
+import java.net.URISyntaxException;
+import java.net.URL;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -41,32 +56,49 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.concurrent.CompletableFuture;
+import java.util.function.Supplier;
+import java.util.stream.Stream;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
 
 /**
  * Scenario "sandbox": open and close the sandbox a number of times while connected to the test
- * server, and show each time that the sandbox holds a copy of the world and that the real world is as it
- * was afterwards.
+ * server, and show each time that the sandbox takes over without anything on the screen changing,
+ * that what is done in it stays in it, and that the real world is as it was afterwards.
  *
  * <p>{@link JoinWorld} joins and waits for three markers the launcher places around the player: gold to
- * the east, diamond to the west, emerald to the north. Each iteration opens the sandbox, compares its
- * blocks with the snapshot, and closes it again. In the first iteration a command is run in the sandbox
- * that removes the gold marker there; the real world must still have it afterwards. The player looks
- * somewhere else each time, at angles that go past ±180° after a few turns; in the second iteration the
- * sandbox is asked for while the player is up in the air from a jump. At the end a command shows that the
- * real server still answers.
- * <p>
- * Both of those were found by hand, after every automated run had passed: the test player used to look
- * straight ahead and never leave the ground.
+ * the east, diamond to the west, emerald to the north. Each iteration presses the key and looks at what
+ * is the same before and after the sandbox takes over: the world, the player, the game mode's object,
+ * the connection, what is drawn on the screen, the camera, the registries and their tags. In the sandbox
+ * the gold marker is removed by a command, the diamond one is broken by hand, a stone taken from the
+ * creative inventory is placed by hand, and the player walks off and turns. Leaving has to undo all of
+ * that and put the player back where the body stood, looking where it looked. In the first iteration a
+ * block falls from the sky in the real world while the sandbox is open: it must not show before the
+ * player is back, and must show then. The player looks somewhere else each time, at angles that go past
+ * ±180° after a few turns; in the second iteration the key is pressed while the player is up in the
+ * air from a jump.
+ *
+ * <p>Nothing is held while the sandbox is prepared: the game goes on. The longest pause between two
+ * frames is measured from the key to some ticks after the sandbox is in charge, and again around
+ * leaving. At the end a command shows that the real server still answers, and the launcher, which reads
+ * the markers from the server afterwards, shows that nothing done in the sandbox reached it.
+ *
+ * <p>Every clientbound packet class of the game is held against the sandbox's routing table once.
  */
 final class SandboxTest implements Stage {
-    /** At least the chunks next to and around the player's must have arrived for a comparison. */
-    private static final int MIN_CHUNKS = 9;
-    private static final long MIN_COMPARED = 2_000L;
-    /** How many blocks apart the compared positions are, along x and z. Every height is compared. */
-    private static final int STRIDE = 2;
     private static final int SETTLE_TICKS = 20;
-    /** Ticks to wait for the last snapshot chunks; after that the chunks that arrived are compared. */
-    private static final int CHUNK_WAIT_TICKS = 200;
+    /** Ticks the test waits for the picture on the screen to show where the player turned. */
+    private static final int LOOK_WAIT_TICKS = 100;
+    /**
+     * Ticks for which the sections on the screen have to stay the same before the key is pressed. The
+     * renderer brings sections into view a frame or two after it has drawn the ones they are seen through.
+     */
+    private static final int PICTURE_SETTLE_TICKS = 5;
+    /** Ticks to be in the sandbox each time, beyond what the actions in it need. */
+    private static final int STAY_TICKS = 40;
+    /** Ticks for what the player does in the sandbox to be answered. */
+    private static final int ACTION_WAIT_TICKS = 200;
     private static final int DELETE_WAIT_TICKS = 40;
     /** Threads that may come and go between two iterations without meaning a leak. */
     private static final int THREAD_SLACK = 2;
@@ -79,145 +111,38 @@ final class SandboxTest implements Stage {
     private static final List<String> POOL_THREAD_PREFIXES = List.of(
             "Worker-Main-", "ForkJoinPool.commonPool-worker-", "IO-Worker-", "Netty Local IO #");
     private static final String LOCAL_IO_PREFIX = "Netty Local IO #";
-    /** Where the player wakes up in the sandbox, as far from where they stood as a block allows. */
-    private static final double SPAWN_TOLERANCE = 2.0;
-    /** The iteration in which the sandbox is asked for while the body is up in the air. */
+    /** The iteration in which the key is pressed while the body is up in the air. */
     private static final int JUMP_ITERATION = 2;
-    /** Ticks after the jump at which the sandbox is asked for: the body is well off the ground by then. */
+    /** Ticks after the jump at which the key is pressed: the body is well off the ground by then. */
     private static final int AIRBORNE_TICKS = 3;
     /** Ticks the sandbox may take to open once asked for in the air: a jump lasts about twelve. */
     private static final int LANDING_WAIT_TICKS = 100;
     /**
-     * Ticks to stay in the sandbox after entering from the air. The server kicks a body that hovers after
+     * Ticks to be in the sandbox after entering from the air. The server kicks a body that hovers after
      * 80, and a body that sends nothing keeps hovering as far as the server can tell.
      */
     private static final int HOVER_TICKS = 100;
     private static final float LOOK_TOLERANCE = 1.0e-3f;
-    private static final double POSITION_TOLERANCE = 1.0e-4;
-/** Ticks the test waits for the picture on the screen to show where the player turned, see Part.ENTERING. */
-private static final int LOOK_WAIT_TICKS = 100;
-/**
- * Ticks for which the sections on the screen have to stay the same before the key is pressed. The
- * renderer brings sections into view a frame or two after it has drawn the ones they are seen through.
- */
-private static final int PICTURE_SETTLE_TICKS = 5;
-    /** How far apart, squared, the camera of two pictures may be that are to look the same. */
-    private static final double VIEW_TOLERANCE_SQUARED = 1.0e-6;
-    /** Ticks the picture of the sandbox may stay after leaving it, until the real world is drawn in full. */
-    private static final int EXIT_HOLD_WAIT_TICKS = 200;
-    /** How long leaving the sandbox may keep the picture, in milliseconds. */
-    private static final long EXIT_HOLD_LIMIT_MILLIS = 300L;
+    /** The player does not move between two ticks before the sandbox takes over, so where they are is known exactly. */
+    private static final double STILL_TOLERANCE = 1.0e-10;
+    /** How far the sandbox's server may have its player from where the client has them: it goes by what arrived last. */
+    private static final double SERVER_TOLERANCE = 1.0e-3;
     /**
-     * How long entering the sandbox may keep the picture once the game has done it before, in
-     * milliseconds. A guard against waiting that comes back, not the goal: the first time, the classes
-     * of a world and a server still have to be loaded, and every time a server is started and logged
-     * into, which is where nearly all of it goes.
+     * How long the screen may go without a new frame around the sandbox taking over, or around leaving.
+     * A hundredth of a second is a dropped frame or two, which nobody sees; the first time, the classes
+     * of a server have to be loaded, and a few more may go.
      */
-    private static final long ENTRY_HOLD_LIMIT_MILLIS = 1400L;
-    /**
-     * How long the picture may be kept after the sandbox is complete, in milliseconds: one frame has to
-     * be drawn in full first.
-     */
-    private static final long LET_GO_LIMIT_MILLIS = 100L;
-    /** How long after the sandbox is complete it may be put on the screen's way: in the same tick. */
-    private static final long SAME_TICK_MILLIS = 10L;
+    private static final long FRAME_LIMIT_MILLIS = 100L;
+    private static final long FIRST_FRAME_LIMIT_MILLIS = 400L;
     private static final long OPEN_TIMEOUT_MILLIS = 120_000L;
-    private static final long CHUNK_TIMEOUT_MILLIS = 60_000L;
     private static final long COMMAND_TIMEOUT_MILLIS = 30_000L;
     private static final long DEFAULT_TIMEOUT_MILLIS = 120_000L;
     /** How far the reported day time may have advanced since the server applied the command. */
     private static final long TIME_TOLERANCE_TICKS = 100L;
     private static final long DAY_LENGTH_TICKS = 24000L;
-
-    private enum Part {
-        BASELINE,
-        ENTERING,
-        WAIT_FOR_SANDBOX,
-        WAIT_SANDBOX_CHUNKS,
-        SANDBOX_COMMAND,
-        RETURNING,
-        VERIFY_REAL
-    }
-
-    private Part part = Part.BASELINE;
-    private final Path ackFile;
-    private final int iterations;
-    private int partTicks;
-    /** Counts from 1. */
-    private int iteration = 1;
-    private List<Marker> markers = List.of();
-    /** Whether the launcher has read the player's position from the server after the last sandbox. */
-    private boolean launcherDone;
-
-    private ClientLevel realLevel;
-    private LocalPlayer realPlayer;
-    private MultiPlayerGameMode realMode;
-    private ClientPacketListener realListener;
-    private BlockPos realPos;
-    private Vec3 realVector;
-    /** Where the player looks when the sandbox is asked for. */
-    private float lookYaw;
-    private float lookPitch;
-    /** Ticks gone by since the player was made to jump, in the iteration that asks for the sandbox in the air. */
-    private int jumpTicks;
-    private Map<String, Integer> threadsBefore;
-    /** Taken after the first return: the first sandbox starts threads that are shared from then on. */
-    private Map<String, Integer> threadsSettled;
-    private SandboxServer server;
-    private Path serverDirectory;
-    private boolean returnRequested;
-    private long openStartedNanos;
-    private long returnStartedNanos;
-    private long openMillisTotal;
-    private long closeMillisTotal;
     /**
-     * The camera of the last picture of the real world that was shown, which the sandbox has to go on
-     * from. It is read at the start of every tick in the real world: the picture on the screen is the one
-     * drawn before, and nothing has moved the camera since. Read at the end of a tick, it can be that of
-     * a frame that was drawn behind a kept picture and never shown.
-     */
-    private Vec3 shownEye = Vec3.ZERO;
-    private float shownYaw;
-    private float shownPitch;
-    /** Where the player stood when the key was pressed. */
-    private Vec3 pressedAt = Vec3.ZERO;
-    /**
-     * What is written over the window in the real world. It says how the game is connected, and must not
-     * change because a sandbox is opened behind the picture: the window shows its title at once, whether
-     * or not the game hands it a new frame.
-     */
-    private String title = "";
-    private boolean titleAskedWhileOpening;
-    /**
-     * What the renderer had drawn for each chunk section when the key was pressed: the meshes themselves,
-     * by section. A section that is drawn again gets another mesh, so this tells a section that was kept
-     * from one that was drawn all over.
-     */
-    private Map<Long, SectionMesh> meshesBefore = Map.of();
-    private boolean carryChecked;
-    /**
-     * The sections that were on the screen when the key was pressed, by section: those in the renderer's
-     * list of what to draw whose mesh has something to draw. A mesh that is kept is not on the screen
-     * unless the renderer also goes on listing its section, so this is looked at apart from the meshes.
-     */
-    private Set<Long> drawnBefore = Set.of();
-    /** Whether the block the real server placed was seen to be held for the way back, in the first iteration. */
-    private boolean changeChecked;
-    /**
-     * Asked for in the air: the sandbox opens some ticks later, and goes on from the picture of that later
-     * moment. Until then the meshes and the sections on the screen are noted afresh at every tick, so
-     * that they are the ones of the tick in which the sandbox opens.
-     */
-    private boolean followsTheScreen;
-    /** The sections on the screen at the end of the last tick in which they had stopped changing, and for how many ticks. */
-    private Set<Long> settledScreen = Set.of();
-    private int settledTicks;
-    /** Where a block the real server places lands while the sandbox is on the screen, in the first iteration. */
-    private BlockPos serverChange;
-    /**
-     * How many sections may be drawn again although nothing changed in them. The real world goes on
-     * drawing a section again here and there while it is not on the screen, light that arrives late or a
-     * block that a random tick changed; that is not the sandbox's doing.
+     * How many sections may be drawn again although nothing changed in them. The world goes on drawing a
+     * section again here and there for light that arrives late or a block a random tick changed.
      */
     private static final int FEW_REDRAWN = 4;
     /** Beyond this share of the sections, "a few" is no longer few. */
@@ -227,17 +152,108 @@ private static final int PICTURE_SETTLE_TICKS = 5;
      * its 26 neighbours drawn again.
      */
     private static final int LIGHT_NEIGHBOURHOOD = 27;
+    /** What changes a block in an iteration: the gold marker removed, the diamond one broken, a stone placed, and in the first iteration the real server's block. */
+    private static final int CHANGES_PER_ITERATION = 4;
     /** Blocks east of the player where the real server's block lands, and how far above the ground it starts. */
     private static final int SERVER_CHANGE_AWAY = 7;
     private static final int SERVER_CHANGE_ABOVE = 24;
-    /** The picture was kept on every tick between the sandbox being asked for and being on the screen. */
-    private boolean pictureKept = true;
-    private boolean exitSeen;
-    private long exitHoldMillis = -1;
-    /** How long the picture was kept, entries and exits together. */
-    private long heldTotal;
+
+    private enum Part {
+        BASELINE,
+        STOCK,
+        TURN,
+        PREPARING,
+        IN_SANDBOX,
+        COMMAND,
+        ACT,
+        LEAVING,
+        VERIFY_REAL,
+        WAIT_LAUNCHER
+    }
+
+    private Part part = Part.BASELINE;
+    private final Path ackFile;
+    private final int iterations;
+    private int partTicks;
+    /** Counts from 1. */
+    private int iteration = 1;
+    private List<Marker> markers = List.of();
+
+    private ClientLevel realLevel;
+    private LocalPlayer realPlayer;
+    private MultiPlayerGameMode realMode;
+    private ClientPacketListener realListener;
+    private GameType realModeType;
+    private Map<String, Integer> threadsBefore;
+    /** Taken after the first return: the first sandbox starts threads that are shared from then on. */
+    private Map<String, Integer> threadsSettled;
+    private SandboxServer server;
+    private Path serverDirectory;
+    /** Where the player looks when the key is pressed. */
+    private float lookYaw;
+    private float lookPitch;
+    /** Ticks gone by since the player was made to jump, in the iteration that presses the key in the air. */
+    private int jumpTicks;
+    /** What is written over the window. It says how the game is connected and must not change because a sandbox opens. */
+    private String title = "";
+    /**
+     * What the renderer had drawn for each chunk section when the key was pressed: the mesh objects
+     * themselves. A section that is drawn again gets another mesh, so this tells a section that was kept
+     * from one that was drawn all over.
+     */
+    private Map<Long, SectionMesh> meshesBefore = Map.of();
+    /** The sections on the screen when the key was pressed: those in the renderer's list of what to draw whose mesh has something to draw. */
+    private Set<Long> drawnBefore = Set.of();
+    /** The sections on the screen at the end of the last tick in which they had stopped changing, and for how many ticks. */
+    private Set<Long> settledScreen = Set.of();
+    private int settledTicks;
+    /** Where the player stood and looked at the end of the last tick before the sandbox took over. */
+    private Vec3 lastPos = Vec3.ZERO;
+    private float lastYaw;
+    private float lastPitch;
+    private long lastDayTime;
+    /** Where the player stood when the key was pressed. */
+    private Vec3 pressedAt = Vec3.ZERO;
+    private long tookOverDayTime;
+    private long tookOverGameTime;
+    private long firstOpenMillis;
+    /** Where the body was left when the sandbox took over. */
+    private Vec3 bodyPos = Vec3.ZERO;
+    /** What the player had before the sandbox, to have again afterwards. */
+    private List<ItemStack> inventoryBefore = List.of();
+    private int selectedBefore;
+    private float healthBefore;
+    private int experienceBefore;
+    private int chatBefore;
+    private float rainBefore;
+    /** A tag of the game's own registry, the dimension type and the world's registries: they must be the same objects throughout. */
+    private HolderSet.Named<Block> tagBefore;
+    private Object dimensionTypeBefore;
+    private Object registriesBefore;
+    private long entryPause;
+    private long exitPause;
+    private long entryPauseTotal;
+    private long exitPauseTotal;
+    private long openMillisTotal;
+    private long exitMillisTotal;
+    private long returnStarted;
+    /** Where a block the real server places lands while the sandbox is open, in the first iteration. */
+    private BlockPos serverChange;
+    /** Whether the real server's block was seen to be kept for the way back, in the first iteration. */
+    private boolean changeChecked;
+    /** Whether the block above the emerald marker, where a stone is placed in the sandbox, was seen to be air. */
+    private boolean roomChecked;
     private boolean timeRequested;
     private long timeTarget;
+    /** How far the player got with what they do in the sandbox, and from which tick the answer is waited for. */
+    private int actStep;
+    private int actWaitFrom;
+    /** Where the player was put when they walked off: two blocks away, where there is room to stand. */
+    private Vec3 stepTo = Vec3.ZERO;
+    /** Where the sandbox's server has its one player, asked of the server on its own thread; the client's thread does not wait for the answer. */
+    private ServerReading<Vec3> playersPosition;
+    /** Whether the server has said where it started its player. */
+    private boolean stanceAnswered;
 
     /**
      * Creates the scenario.
@@ -258,9 +274,8 @@ private static final int PICTURE_SETTLE_TICKS = 5;
     @Override
     public long timeoutMillis() {
         return switch (part) {
-            case ENTERING, WAIT_FOR_SANDBOX, RETURNING -> OPEN_TIMEOUT_MILLIS;
-            case WAIT_SANDBOX_CHUNKS -> CHUNK_TIMEOUT_MILLIS;
-            case SANDBOX_COMMAND, VERIFY_REAL -> COMMAND_TIMEOUT_MILLIS;
+            case PREPARING -> OPEN_TIMEOUT_MILLIS;
+            case COMMAND, ACT, WAIT_LAUNCHER -> COMMAND_TIMEOUT_MILLIS;
             default -> DEFAULT_TIMEOUT_MILLIS;
         };
     }
@@ -275,32 +290,47 @@ private static final int PICTURE_SETTLE_TICKS = 5;
         return markers;
     }
 
-    /** Takes down the camera of the picture that is on the screen, see {@link #shownEye}. */
-    @Override
-    public void tickStart(Minecraft mc) {
-        if (mc.player != null && SandboxSession.current() == null && !FrameHold.holding()) {
-            shownEye = mc.gameRenderer.getMainCamera().position();
-            shownYaw = mc.gameRenderer.getMainCamera().yRot();
-            shownPitch = mc.gameRenderer.getMainCamera().xRot();
-            if (followsTheScreen) {
-                meshesBefore = meshesOf(mc);
-                drawnBefore = drawnSections(mc);
-            }
-        }
-    }
-
     @Override
     public Stage tick(Minecraft mc, SelfTestRun run) {
         partTicks++;
         switch (part) {
             case BASELINE -> {
                 JoinWorld.requireInWorld(mc, run);
+                if (!roomChecked) {
+                    // Above the emerald marker is where a stone is placed in the sandbox. The launcher clears
+                    // it after placing the markers, for the soak leaves blocks around the player's spot and
+                    // the test world is kept between runs; that may still be on its way.
+                    BlockPos aboveEmerald = markers.get(2).pos().above();
+                    if (!mc.level.getBlockState(aboveEmerald).isAir()) {
+                        if (partTicks < 100) {
+                            return this;
+                        }
+                        run.check("room-above-the-markers", false, "above the emerald marker is still " + mc.level.getBlockState(aboveEmerald));
+                    }
+                    roomChecked = true;
+                    run.check("room-above-the-markers", true, "above the emerald marker is air");
+                }
                 if (partTicks >= SETTLE_TICKS) {
                     takeBaseline(mc, run);
-                    return advance(Part.ENTERING);
+                    // The player has something to lose: what the sandbox does to the inventory has to be undone.
+                    // What an earlier run left in the first slot goes first; the test world is kept between runs.
+                    mc.getConnection().sendCommand("item replace entity @s hotbar.0 with minecraft:air");
+                    mc.getConnection().sendCommand("give @s minecraft:stone 5");
+                    return advance(Part.STOCK);
                 }
             }
-            case ENTERING -> {
+            case STOCK -> {
+                JoinWorld.requireInWorld(mc, run);
+                ItemStack stack = mc.player.getInventory().getItem(0);
+                if (stack.is(Blocks.STONE.asItem()) && stack.getCount() == 5) {
+                    run.note("the player carries " + stack + " in the first slot");
+                    return advance(Part.TURN);
+                }
+                if (partTicks > ACTION_WAIT_TICKS) {
+                    run.check("player-stocked", false, "the first slot holds " + stack + " after asking for five stones");
+                }
+            }
+            case TURN -> {
                 JoinWorld.requireInWorld(mc, run);
                 if (partTicks == 1) {
                     settledScreen = Set.of();
@@ -313,10 +343,9 @@ private static final int PICTURE_SETTLE_TICKS = 5;
                     mc.player.setXRot(lookPitch);
                     return this;
                 }
-                // A person turns, sees where they look, and presses afterwards. What the sandbox has to go
-                // on from is the picture that was last on the screen: the test presses only once that
-                // picture shows the new look. Ticks can pass without a frame in between, so ticks are not
-                // what to count.
+                // A person turns, sees where they look, and presses afterwards: the test presses once the
+                // last picture drawn shows the new look. Ticks can pass without a frame in between, so
+                // ticks are not what to count.
                 boolean drawn = Math.abs(Mth.wrapDegrees(mc.gameRenderer.getMainCamera().yRot() - lookYaw)) < LOOK_TOLERANCE
                         && Math.abs(mc.gameRenderer.getMainCamera().xRot() - lookPitch) < LOOK_TOLERANCE;
                 if (!drawn) {
@@ -329,8 +358,6 @@ private static final int PICTURE_SETTLE_TICKS = 5;
                 }
                 if (!worldIsStill(mc)) {
                     // The real world is still drawing something again, or still applying light it received.
-                    // What is on the screen once it has stopped is what the sandbox goes on from; only a
-                    // change that comes after that counts as one.
                     if (partTicks > LOOK_WAIT_TICKS) {
                         run.check("world-becomes-still#" + iteration, false, "after " + partTicks + " ticks: left to compile="
                                 + mc.levelRenderer.getSectionRenderDispatcher().getCompileQueueSize() + ", light updates waiting="
@@ -339,12 +366,8 @@ private static final int PICTURE_SETTLE_TICKS = 5;
                     }
                     return this;
                 }
-                // What is on the screen has to have stopped changing as well. The renderer works out what
-                // can be seen a little at a time: a section it has just drawn can bring others into view,
-                // and they are put into the list of what is drawn a frame or two later, with nothing left
-                // in any queue meanwhile. A key pressed in between opens the sandbox on a picture that was
-                // about to change, and the sandbox then shows sections that were not on the screen when
-                // the key was pressed.
+                // What is on the screen has to have stopped changing as well: the renderer works out what
+                // can be seen a little at a time, and a section it has just drawn can bring others into view.
                 Set<Long> onScreen = drawnSections(mc);
                 if (onScreen.equals(settledScreen)) {
                     settledTicks++;
@@ -368,252 +391,182 @@ private static final int PICTURE_SETTLE_TICKS = 5;
                         return this;
                     }
                 }
-                // Blocks until the sandbox's server is up, or has failed to start. Logging into it over
-                // the memory channel takes a few more ticks, which is what the next part waits for.
-                // Read before: once the sandbox is on its way there is no player to ask. The camera of
-                // the picture was taken down at the start of this tick, see tickStart.
-                boolean onGroundBefore = mc.player.onGround();
-                String whereBefore = String.valueOf(mc.player.position());
-                pressedAt = mc.player.position();
-                title = ((MinecraftAccessor) mc).oleland$title();
-                meshesBefore = meshesOf(mc);
-                drawnBefore = drawnSections(mc);
-                followsTheScreen = iteration == JUMP_ITERATION;
-                carryChecked = false;
-                changeChecked = false;
-                if (iteration == 1) {
-                    // Something changes in the real world while the sandbox is on the screen. A block falls from
-                    // the sky and lands a second or so later, next to the player, and it is the real server
-                    // that places it.
-                    BlockPos column = mc.player.blockPosition().east(SERVER_CHANGE_AWAY);
-                    serverChange = column.atY(mc.level.getHeight(Heightmap.Types.MOTION_BLOCKING, column.getX(), column.getZ()));
-                    realListener.sendCommand("summon minecraft:falling_block " + serverChange.getX() + " " + (serverChange.getY() + SERVER_CHANGE_ABOVE)
-                            + " " + serverChange.getZ() + " {BlockState:{Name:\"minecraft:diamond_block\"}}");
-                }
-                openStartedNanos = System.nanoTime();
-                boolean opened = SandboxManager.enter(SandboxManager.DEFAULT_RADIUS_CHUNKS);
-                if (SandboxSession.isActive()) {
-                    pictureKept = FrameHold.holding();
-                }
-                if (iteration == JUMP_ITERATION) {
-                    // The body is in the air. A body that then sends nothing hovers, as far as the real
-                    // server can tell, and it is kicked for flying after four seconds.
-                    run.check("asked-for-in-the-air#" + iteration, !onGroundBefore, "on the ground=" + onGroundBefore + " at " + whereBefore);
-                    run.check("waits-for-the-ground#" + iteration, !opened && !SandboxSession.isActive(),
-                            "open=" + opened + ", active=" + SandboxSession.isActive());
-                } else {
-                    run.check("sandbox-opens#" + iteration, opened,
-                            SandboxSession.lastFailure() == null ? "after " + elapsedMillis(openStartedNanos) + " ms"
-                                    : SandboxSession.lastFailure().toString());
-                }
-                return advance(Part.WAIT_FOR_SANDBOX);
+                return press(mc, run);
             }
-            case WAIT_FOR_SANDBOX -> {
-                if (!carryChecked && mc.level != null && mc.level != realLevel) {
-                    // The sandbox's world has taken the place of the real one in the client. What was drawn
-                    // of the real world is what the sandbox starts as, so every mesh is still the right one.
-                    carryChecked = true;
-                    Map<Long, SectionMesh> after = meshesOf(mc);
-                    boolean kept = after.size() == meshesBefore.size() && meshesBefore.entrySet().stream()
-                            .allMatch(entry -> after.get(entry.getKey()) == entry.getValue());
-                    run.check("meshes-carried" + tag(), kept, meshesBefore.size() + " sections were drawn before, " + after.size()
-                            + " are drawn now, " + redrawnSince(meshesBefore, mc) + " of them all over again");
-                }
-                if (!SandboxSession.isActive() && iteration == JUMP_ITERATION && partTicks < LANDING_WAIT_TICKS) {
-                    // Asked for in the air: the sandbox opens once the body has something to stand on.
-                    return this;
-                }
-                requireInSandbox(mc, run);
-                followsTheScreen = false;
-                if (!SandboxSession.current().isShown() || FrameHold.holding()) {
-                    // Not on the screen yet, or on its way with the picture still kept: it is let go once
-                    // a frame of the sandbox has been drawn in full. Until then the picture of the real
-                    // world is the one to be seen.
-                    pictureKept &= FrameHold.holding() || FrameHold.gaveUp();
-                    if (!titleAskedWhileOpening) {
-                        titleAskedWhileOpening = true;
-                        checkTitle(mc, run, "title-while-opening");
-                    }
-                    return this;
-                }
-                long millis = elapsedMillis(openStartedNanos);
-                openMillisTotal += millis;
-                heldTotal += FrameHold.heldMillis();
-                if (iteration > 1) {
-                    run.check("entry-hold-bounded#" + iteration, FrameHold.heldMillis() <= ENTRY_HOLD_LIMIT_MILLIS,
-                            "the picture was kept for " + FrameHold.heldMillis() + " ms; the sandbox was on the screen " + millis
-                                    + " ms after the key was pressed");
-                }
-                // Nothing is waited for once the sandbox is complete: it is put on the screen's way in the
-                // very tick in which it became so, and not a number of ticks later.
-                SandboxSession session = SandboxSession.current();
-                long completeAfter = session.completeAfterMillis();
-                long afterComplete = session.revealedAfterCompleteMillis();
-                run.check("revealed-when-complete" + tag(), afterComplete >= 0 && afterComplete <= SAME_TICK_MILLIS,
-                        "the sandbox was complete " + completeAfter + " ms after the key was pressed, and put on the screen's way "
-                                + afterComplete + " ms after that");
-                long letGo = FrameHold.heldMillis() - completeAfter;
-                run.check("let-go-promptly" + tag(), letGo <= LET_GO_LIMIT_MILLIS, "the sandbox was complete " + completeAfter
-                        + " ms after the key was pressed, and the picture was let go " + letGo + " ms after that");
-                run.state("SANDBOX", "iteration", Integer.toString(iteration), "millis", Long.toString(millis));
-                run.note("entry " + iteration + ": sandbox on the screen " + millis + " ms after the key; the picture was kept for "
-                        + FrameHold.heldMillis() + " ms of that, " + FrameHold.withheldFrames() + " frames drawn in that time were not shown");
-                checkEntry(mc, run);
-                if (iteration == JUMP_ITERATION) {
-                    // The body the real server has is kept by the remote session; it must be standing.
-                    boolean standing = SandboxSession.remote().player().onGround();
-                    run.check("opens-on-the-ground#" + iteration, standing,
-                            "the body " + (standing ? "is" : "is not") + " on the ground at " + SandboxSession.remote().player().position()
-                                    + ", after " + millis + " ms");
-                }
-                inspectSandbox(mc, run, millis);
-                return advance(Part.WAIT_SANDBOX_CHUNKS);
-            }
-            case WAIT_SANDBOX_CHUNKS -> {
-                requireInSandbox(mc, run);
-                if (partTicks == 1) {
-                    // The first frame that was shown of the sandbox, and the camera it was drawn with: the
-                    // camera of the frame that let the picture go. The camera as it is now would do as well
-                    // for a player who stands still, but one who was in the air on the picture comes down
-                    // once the picture is let go, and two ticks later is lower.
-                    Vec3 camera = FrameHold.revealedEye();
-                    run.check("first-frame-view" + tag(), camera != null && camera.distanceToSqr(shownEye) < VIEW_TOLERANCE_SQUARED,
-                            "the camera was at " + shownEye + ", the first frame of the sandbox was drawn from " + camera);
-                }
-                if (iteration == JUMP_ITERATION) {
-                    // Long enough for the real server to have kicked a hovering body.
-                    if (partTicks < HOVER_TICKS) {
+            case PREPARING -> {
+                JoinWorld.requireInWorld(mc, run);
+                if (!SandboxManager.isActive()) {
+                    // Asked for in the air: the sandbox is opened once the body has something to stand on.
+                    if (iteration == JUMP_ITERATION && partTicks < LANDING_WAIT_TICKS) {
                         return this;
                     }
+                    run.check("sandbox-opens#" + iteration, false, "it was asked for " + partTicks + " ticks ago and nothing is on its way: "
+                            + SandboxSession.lastFailure());
+                }
+                if (SandboxManager.state() != SandboxManager.State.ACTIVE) {
+                    // The sandbox is being made ready. Nothing of that is to show: the world is the real one and goes on.
+                    boolean goesOn = mc.level == realLevel && mc.player == realPlayer && mc.gameMode == realMode
+                            && mc.getConnection() == realListener && mc.screen == null && mc.getSingleplayerServer() == null;
+                    run.check("world-goes-on-while-preparing#" + iteration, goesOn, "level is the real one=" + (mc.level == realLevel)
+                            + ", player=" + (mc.player == realPlayer) + ", game mode=" + (mc.gameMode == realMode) + ", screen=" + mc.screen
+                            + ", singleplayerServer=" + mc.getSingleplayerServer() + ", after " + partTicks + " ticks");
+                    lastPos = mc.player.position();
+                    lastYaw = mc.player.getYRot();
+                    lastPitch = mc.player.getXRot();
+                    lastDayTime = mc.level.getDayTime();
+                    rainBefore = mc.level.getRainLevel(1.0F);
+                    chatBefore = ((ChatComponentAccessor) (Object) mc.gui.getChat()).oleland$allMessages().size();
+                    return this;
+                }
+                tookOver(mc, run);
+                return advance(Part.IN_SANDBOX);
+            }
+            case IN_SANDBOX -> {
+                requireInSandbox(mc, run);
+                if (!stanceAnswered) {
+                    // Where the sandbox's server has its player, compared with where the body was left. The
+                    // client's thread does not wait for the answer: the server may be busy with its chunks.
+                    Vec3 onServer = playersPosition.take();
+                    if (onServer != null) {
+                        stanceAnswered = true;
+                        run.check("server-starts-where-the-body-is" + tag(), onServer.distanceToSqr(bodyPos) < SERVER_TOLERANCE * SERVER_TOLERANCE,
+                                "the body was left at " + bodyPos + "; the sandbox's server has its player at " + onServer);
+                    } else if (partTicks > 100) {
+                        run.check("server-starts-where-the-body-is" + tag(), false, "the sandbox's server did not say in " + partTicks
+                                + " ticks where its player is; it is " + (server == null ? "gone" : "up with " + server.getPlayerCount() + " player(s)"));
+                    }
+                }
+                if (iteration == 1 && partTicks == 1) {
+                    // Something changes in the real world now that the sandbox is open. A block falls from
+                    // the sky and lands a second or so later, next to the player; it is the real server that
+                    // places it, from the launcher's console, which is not the client's way to the server.
+                    run.state("SANDBOX_CHANGE", "x", Integer.toString(serverChange.getX()),
+                            "y", Integer.toString(serverChange.getY() + SERVER_CHANGE_ABOVE), "z", Integer.toString(serverChange.getZ()));
+                }
+                if (iteration == JUMP_ITERATION && partTicks == HOVER_TICKS) {
+                    // Long enough for the real server to have kicked a hovering body.
                     boolean connected = realListener.getConnection().isConnected();
                     run.check("not-kicked-for-hovering#" + iteration, connected,
                             "the real server's connection after " + partTicks + " ticks in the sandbox: connected=" + connected);
                 }
-                if (!snapshotChunksLoaded(mc) && partTicks < CHUNK_WAIT_TICKS) {
-                    return this;
-                }
-                if (iteration == 1 && !realLevel.getBlockState(serverChange).is(Blocks.DIAMOND_BLOCK)) {
-                    // The real server's block has not landed. It has to land while the sandbox is on the screen.
-                    if (partTicks > CHUNK_WAIT_TICKS) {
-                        run.check("server-change-in-background#1", false, "the block the real server was to place at " + serverChange
-                                + " is not there after " + partTicks + " ticks; the real world has " + realLevel.getBlockState(serverChange));
-                    }
-                    return this;
-                }
-                if (iteration == 1 && !changeChecked) {
-                    // The real server's block has landed in the real world, which is not on the screen. Its
-                    // section shows the real world from before, so the renderer has to know to draw it again
-                    // on the way back, and to leave it alone until then.
+                if (iteration == 1 && !changeChecked && SandboxSession.current().deferredBlockUpdatesAt(serverChange) > 0) {
+                    // The real server's block has landed and what it said is kept for the way back. It is not on the screen.
                     changeChecked = true;
-                    long section = sectionOf(serverChange);
-                    run.check("server-change-held-apart#1", LevelHandover.heldApart(section), "the real server placed "
-                            + realLevel.getBlockState(serverChange) + " at " + serverChange + " while the sandbox is on the screen; "
-                            + (LevelHandover.heldApart(section) ? "its section is held for the way back"
-                                    : "nothing holds its section for the way back: the picture would go on without the block after the return"));
+                    BlockState shown = mc.level.getBlockState(serverChange);
+                    run.check("real-change-kept#1", !shown.is(Blocks.DIAMOND_BLOCK), "the real server changed " + serverChange
+                            + " while the sandbox is open, and the screen shows " + shown);
                 }
-                compareWorld(mc, run);
-                if (iteration == 1) {
-                    // A command for the sandbox's server only. The real world is checked afterwards.
-                    BlockPos gold = markers.get(0).pos();
-                    mc.player.connection.sendCommand(
-                            "setblock " + gold.getX() + " " + gold.getY() + " " + gold.getZ() + " minecraft:air");
-                    return advance(Part.SANDBOX_COMMAND);
+                if (partTicks >= STAY_TICKS && (iteration != 1 || changeChecked)) {
+                    if (iteration == 1) {
+                        run.check("real-change-kept#1", changeChecked, "the real server's block was to land at " + serverChange
+                                + " while the sandbox is open");
+                    }
+                    // Day time goes on as game time does: nothing of either server sets it while the sandbox is open.
+                    run.check("time-goes-on" + tag(), mc.level.getDayTime() - tookOverDayTime == mc.level.getGameTime() - tookOverGameTime,
+                            "since the sandbox took over the game time went on by " + (mc.level.getGameTime() - tookOverGameTime)
+                                    + " and the day time by " + (mc.level.getDayTime() - tookOverDayTime));
+                    // A moment after the sandbox took over: the pause between two frames around it is known by now.
+                    entryPause = FrameClock.longestPauseMillis();
+                    entryPauseTotal += entryPause;
+                    run.check("no-stutter-when-entering" + tag(), entryPause <= frameLimit(), "the longest the screen went without a new frame"
+                            + " from the key to " + partTicks + " ticks after the sandbox took over: " + entryPause + " ms, ending "
+                            + ((FrameClock.longestPauseEndedNanos() - SandboxSession.current().openedNanos()) / 1_000_000L)
+                            + " ms after the key; the sandbox was in"
+                            + " charge " + SandboxSession.current().inChargeAfterMillis() + " ms after the key");
+                    SandboxSession session = SandboxSession.current();
+                    run.note("entry " + iteration + ": in charge " + session.inChargeAfterMillis() + " ms after the key, its server started after "
+                            + session.serverUpAfterMillis() + " ms; " + partTicks + " ticks later the longest pause between frames was "
+                            + entryPause + " ms; " + session.snapshot().chunkCount() + " chunks in the snapshot");
+                    openMillisTotal += session.inChargeAfterMillis();
+                    run.state("SANDBOX", "iteration", Integer.toString(iteration), "millis", Long.toString(session.inChargeAfterMillis()));
+                    if (iteration == 1) {
+                        mc.player.connection.sendCommand(
+                                "setblock " + markers.get(0).pos().getX() + " " + markers.get(0).pos().getY() + " " + markers.get(0).pos().getZ()
+                                        + " minecraft:air");
+                        return advance(Part.COMMAND);
+                    }
+                    actStep = 0;
+                    return advance(Part.ACT);
                 }
-                return advance(Part.RETURNING);
             }
-            case SANDBOX_COMMAND -> {
+            case COMMAND -> {
                 requireInSandbox(mc, run);
-                if (mc.level.getBlockState(markers.get(0).pos()).isAir()) {
-                    run.check("sandbox-command#1", true, "the gold marker was removed in the sandbox");
-                    return advance(Part.RETURNING);
+                BlockPos gold = markers.get(0).pos();
+                if (mc.level.getBlockState(gold).isAir()) {
+                    run.check("sandbox-command#1", true, "the gold marker was removed in the sandbox, by a command to its server");
+                    actStep = 0;
+                    return advance(Part.ACT);
                 }
-                if (partTicks > CHUNK_WAIT_TICKS) {
-                    run.check("sandbox-command#1", false,
-                            "the gold marker is still " + mc.level.getBlockState(markers.get(0).pos()) + " after " + partTicks + " ticks");
+                if (partTicks > ACTION_WAIT_TICKS) {
+                    run.check("sandbox-command#1", false, "the gold marker is still " + mc.level.getBlockState(gold) + " after " + partTicks + " ticks");
                 }
             }
-            case RETURNING -> {
-                if (!returnRequested) {
+            case ACT -> {
+                requireInSandbox(mc, run);
+                if (act(mc, run)) {
+                    return advance(Part.LEAVING);
+                }
+                if (partTicks > actWaitFrom + ACTION_WAIT_TICKS) {
+                    run.check("sandbox-action" + tag(), false, whatIsWrong(mc));
+                }
+            }
+            case LEAVING -> {
+                if (partTicks == 1) {
                     requireInSandbox(mc, run);
-                    returnRequested = true;
-                    returnStartedNanos = System.nanoTime();
-                    checkFarPicture(mc, run);
+                    whatTheSandboxSent(run);
+                    returnStarted = System.nanoTime();
+                    FrameClock.mark();
                     SandboxManager.requestReturn();
                     return this;
                 }
-                if (SandboxSession.isActive()) {
+                if (partTicks == 2) {
+                    // The request was carried out at the end of the tick before, in the tick after it was made.
+                    left(mc, run);
                     return this;
                 }
-                if (!exitSeen) {
-                    exitSeen = true;
-                    run.check("exit-keeps-picture" + tag(), FrameHold.holding() && !FrameHold.gaveUp(),
-                            "picture kept=" + FrameHold.holding() + ", gave up=" + FrameHold.gaveUp());
+                JoinWorld.requireInWorld(mc, run);
+                if (partTicks == 4) {
+                    exitPause = FrameClock.longestPauseMillis();
+                    exitPauseTotal += exitPause;
+                    run.check("no-stutter-when-leaving" + tag(), exitPause <= frameLimit(), "the longest the screen went without a new frame"
+                            + " from asking to leave to " + partTicks + " ticks after: " + exitPause + " ms; leaving itself took "
+                            + SandboxSession.lastExitMillis() + " ms in the tick");
+                    return advance(Part.VERIFY_REAL);
                 }
-                if (FrameHold.holding() && partTicks < EXIT_HOLD_WAIT_TICKS) {
-                    // The picture of the sandbox stays until the real world is drawn in full again.
-                    return this;
-                }
-                if (exitHoldMillis < 0) {
-                    exitHoldMillis = FrameHold.heldMillis();
-                    heldTotal += exitHoldMillis;
-                    run.check("exit-picture-let-go" + tag(), !FrameHold.holding() && !FrameHold.gaveUp(),
-                            "still kept=" + FrameHold.holding() + ", gave up=" + FrameHold.gaveUp() + ", after " + exitHoldMillis + " ms");
-                    run.note("exit " + iteration + ": the picture of the sandbox was kept for " + exitHoldMillis + " ms, "
-                            + FrameHold.withheldFrames() + " frames drawn in that time were not shown");
-                    run.check("leaving-is-quick" + tag(), exitHoldMillis <= EXIT_HOLD_LIMIT_MILLIS,
-                            "the picture of the sandbox was kept for " + exitHoldMillis + " ms when leaving");
-                }
-                // Back in the real world: only what changed may have been drawn again. In the first iteration
-                // that is the section where the real server placed its block, and the one where the sandbox
-                // command removed the gold marker.
-                int redrawnAfter = redrawnSince(meshesBefore, mc);
-                int allowed = fewRedrawn() + (iteration == 1 ? 2 * LIGHT_NEIGHBOURHOOD : 0);
-                run.check("few-sections-redrawn-after-return" + tag(), redrawnAfter <= allowed,
-                        "nothing changed in most of the world, yet " + redrawnAfter + " of " + meshesBefore.size()
-                                + " sections were drawn all over again to show the real world: " + redrawnWhich(meshesBefore, mc));
-                checkDrawn(mc, run, "after-return");
-                if (iteration == 1) {
-                    boolean placed = realLevel.getBlockState(serverChange).is(Blocks.DIAMOND_BLOCK);
-                    run.check("server-change-in-background#1", placed, "the real world has " + realLevel.getBlockState(serverChange) + " at " + serverChange);
-                    long section = sectionOf(serverChange);
-                    run.check("server-change-drawn-after-return#1", placed && meshesOf(mc).get(section) != meshesBefore.get(section),
-                            "the section with the block the real server placed at " + serverChange + " is still drawn from the mesh from before the sandbox");
-                }
-                // Looked at once, now: from the next tick on the real player is ticked again.
-                checkTitle(mc, run, "title-after-return");
-                run.check("look-unchanged" + tag(), realPlayer.getYRot() == lookYaw && realPlayer.getXRot() == lookPitch,
-                        "was looking " + lookYaw + "° / " + lookPitch + "°, is " + realPlayer.getYRot() + "° / " + realPlayer.getXRot() + "°");
-                if (iteration == iterations) {
-                    // Loading a world is where vanilla takes the mouse; it must not have kept it.
-                    checkInputOut(mc, run, "after-the-sandboxes");
-                }
-                closeMillisTotal += elapsedMillis(returnStartedNanos);
-                // The sandbox's server stops in the background; its world is removed once it has. The file
-                // system may need a moment on Windows on top of that.
-                if (!Files.notExists(serverDirectory) && partTicks < DELETE_WAIT_TICKS) {
-                    return this;
-                }
-                run.note("after exit " + iteration + ": the sandbox's server had stopped and its world was gone " + elapsedMillis(returnStartedNanos)
-                        + " ms after leaving was asked for");
-                inspectReturned(mc, run);
-                // Only now: until the stage is left, the return is what was asked for last.
-                returnRequested = false;
-                if (iteration < iterations) {
-                    iteration++;
-                    return advance(Part.ENTERING);
-                }
-                run.note("opened " + iterations + " sandboxes in " + openMillisTotal + " ms in total, closed them in "
-                        + closeMillisTotal + " ms; the picture was kept for " + heldTotal + " ms of that, "
-                        + FrameHold.longestGapMillis() + " ms at the most in one go");
-                run.state("SANDBOX_DONE", "iterations", Integer.toString(iterations));
-                return advance(Part.VERIFY_REAL);
             }
             case VERIFY_REAL -> {
                 JoinWorld.requireInWorld(mc, run);
-                if (!launcherDone) {
-                    // The launcher asks the server where the player's body is, see SANDBOX_DONE. The game
-                    // stays open until that is answered: the server only has the player while they are in it.
-                    launcherDone = ackFile == null || Files.exists(ackFile);
+                // Back in the real world: only what changed may have been drawn again. The world has to be
+                // still first, and the sandbox's server to have stopped and its world to be gone.
+                boolean still = worldIsStill(mc) && mc.levelRenderer.getSectionRenderDispatcher().getToUpload() == 0;
+                boolean gone = serverDirectory == null || Files.notExists(serverDirectory);
+                if ((!still || !gone) && partTicks < DELETE_WAIT_TICKS) {
+                    return this;
+                }
+                int redrawn = redrawnSince(meshesBefore, mc);
+                int allowed = fewRedrawn() + CHANGES_PER_ITERATION * LIGHT_NEIGHBOURHOOD;
+                run.check("few-sections-redrawn-after-return" + tag(), redrawn <= allowed,
+                        "nothing changed in most of the world, yet " + redrawn + " of " + meshesBefore.size()
+                                + " sections were drawn all over again to show the real world: " + redrawnWhich(meshesBefore, mc));
+                run.note("after leaving " + iteration + ": the sandbox's server stopped and its world was gone " + elapsedMillis(returnStarted)
+                        + " ms after leaving was asked for");
+                inspectReturned(mc, run);
+                if (iteration < iterations) {
+                    iteration++;
+                    return advance(Part.TURN);
+                }
+                run.note("opened " + iterations + " sandboxes; each was in charge " + openMillisTotal / iterations + " ms after the key on"
+                        + " average (the first " + firstOpenMillis + " ms), and leaving took " + exitMillisTotal / iterations + " ms in the tick"
+                        + " on average; the longest the screen went without a new frame was at the most " + entryPauseTotal / iterations
+                        + " ms around entering and " + exitPauseTotal / iterations + " ms around leaving, on average");
+                run.state("SANDBOX_DONE", "iterations", Integer.toString(iterations));
+                return advance(Part.WAIT_LAUNCHER);
+            }
+            case WAIT_LAUNCHER -> {
+                // The launcher asks the server where the player's body is and whether the markers are still
+                // there, see SANDBOX_DONE. The game stays open until that is answered.
+                JoinWorld.requireInWorld(mc, run);
+                if (!(ackFile == null || Files.exists(ackFile))) {
                     return this;
                 }
                 if (!timeRequested) {
@@ -638,14 +591,478 @@ private static final int PICTURE_SETTLE_TICKS = 5;
         return this;
     }
 
-    private static long elapsedMillis(long fromNanos) {
-        return (System.nanoTime() - fromNanos) / 1_000_000L;
+    /** The key is pressed. The game goes on; the sandbox is in charge from the end of some later tick. */
+    private Stage press(Minecraft mc, SelfTestRun run) {
+        boolean onGroundBefore = mc.player.onGround();
+        String whereBefore = String.valueOf(mc.player.position());
+        // Read before the sandbox is on its way: what is on the screen has stopped changing by now.
+        title = ((MinecraftAccessor) mc).oleland$title();
+        meshesBefore = meshesOf(mc);
+        drawnBefore = drawnSections(mc);
+        lastPos = mc.player.position();
+        pressedAt = lastPos;
+        lastYaw = mc.player.getYRot();
+        lastPitch = mc.player.getXRot();
+        lastDayTime = mc.level.getDayTime();
+        FrameClock.mark();
+        if (iteration == 1) {
+            // Where the real server's block is to land while the sandbox is open, see IN_SANDBOX.
+            BlockPos column = mc.player.blockPosition().east(SERVER_CHANGE_AWAY);
+            serverChange = column.atY(mc.level.getHeight(Heightmap.Types.MOTION_BLOCKING, column.getX(), column.getZ()));
+        }
+        inventoryBefore = inventoryOf(mc.player);
+        selectedBefore = mc.player.getInventory().getSelectedSlot();
+        healthBefore = mc.player.getHealth();
+        experienceBefore = mc.player.experienceLevel;
+        boolean opened = SandboxManager.enter(SandboxManager.DEFAULT_RADIUS_CHUNKS);
+        if (iteration == JUMP_ITERATION) {
+            // The body is in the air. A body that then sends nothing hovers, as far as the real server can
+            // tell, and it is kicked for flying after four seconds.
+            run.check("asked-for-in-the-air#" + iteration, !onGroundBefore, "on the ground=" + onGroundBefore + " at " + whereBefore);
+            run.check("waits-for-the-ground#" + iteration, !opened && !SandboxSession.isActive(),
+                    "open=" + opened + ", active=" + SandboxSession.isActive());
+        } else {
+            run.check("sandbox-opens#" + iteration, opened, SandboxSession.lastFailure() == null ? "nothing held the game up"
+                    : SandboxSession.lastFailure().toString());
+        }
+        return advance(Part.PREPARING);
     }
 
-    /** The window must still say what it said in the real world, see {@link #title}. */
-    private void checkTitle(Minecraft mc, SelfTestRun run, String when) {
-        String now = ((MinecraftAccessor) mc).oleland$title();
-        run.check(when + tag(), title.equals(now), "the window said \"" + title + "\", it says \"" + now + "\"");
+    /** The first tick in which the sandbox is in charge: nothing on the screen has changed. */
+    /**
+     * What the sandbox's server said about chunks while it was in charge. The client has the world's
+     * chunks, and they are the real server's: the sandbox's server loads its own copies around its
+     * player, and what it says of them is not the world on the screen. Outside the snapshot its world is
+     * void, whose light would show every cave and every shade beyond it fully lit.
+     */
+    private void whatTheSandboxSent(SelfTestRun run) {
+        SandboxSession session = SandboxSession.current();
+        // Light only spreads as far as fifteen blocks: an update is the sandbox's doing only in a chunk
+        // where a block changed, or next to one.
+        int allowed = session.changedChunks() == 0 ? 0 : 9 * session.changedChunks();
+        run.check("light-only-around-changes" + tag(), session.lightsShown() <= allowed,
+                "the sandbox changed " + session.changedChunks() + " chunks and sent " + session.lightsShown()
+                        + " light updates, which were shown to the client");
+        run.check("no-chunks-from-the-sandbox" + tag(), session.chunksFromSandbox() == 0,
+                "the sandbox's server sent " + session.chunksFromSandbox() + " whole chunks while it was in charge");
+    }
+
+    private void tookOver(Minecraft mc, SelfTestRun run) {
+        SandboxSession session = SandboxSession.current();
+        ClientPacketListener sandboxListener = session.sandboxListener();
+        run.check("same-world" + tag(), mc.level == realLevel, "level=" + mc.level + ", real=" + realLevel);
+        run.check("same-player" + tag(), mc.player == realPlayer, "player=" + mc.player + ", real=" + realPlayer);
+        run.check("same-game-mode-object" + tag(), mc.gameMode == realMode, "game mode object=" + mc.gameMode + ", real=" + realMode);
+        run.check("same-connection" + tag(), mc.getConnection() == realListener, "connection=" + mc.getConnection() + ", real=" + realListener);
+        run.check("no-local-server" + tag(), mc.getSingleplayerServer() == null, "singleplayerServer=" + mc.getSingleplayerServer());
+        run.check("no-screen" + tag(), mc.screen == null, "screen=" + mc.screen);
+        run.check("same-camera" + tag(), mc.getCameraEntity() == realPlayer, "camera=" + mc.getCameraEntity());
+        run.check("sandbox-listener-bound-to-the-world" + tag(), sandboxListener != null && sandboxListener != realListener
+                && ((ClientPacketListenerAccessor) sandboxListener).oleland$level() == realLevel, "listener=" + sandboxListener + ", its level="
+                + (sandboxListener == null ? null : ((ClientPacketListenerAccessor) sandboxListener).oleland$level()));
+        run.check("creative-mode" + tag(), mc.gameMode.getPlayerMode() == GameType.CREATIVE, "game mode=" + mc.gameMode.getPlayerMode());
+        run.check("real-connection-kept" + tag(), realListener.getConnection().isConnected(), "connection=" + realListener.getConnection());
+
+        SandboxSession.Stance body = session.body();
+        boolean stayed = body != null && mc.player.position().distanceToSqr(lastPos) < STILL_TOLERANCE
+                && mc.player.getYRot() == lastYaw && mc.player.getXRot() == lastPitch;
+        run.check("player-stays" + tag(), stayed, "the player stood at " + lastPos + " at the end of the last tick; now " + mc.player.position()
+                + ", looking " + mc.player.getYRot() + "° / " + mc.player.getXRot() + "°; the body was left " + body);
+        bodyPos = body == null ? Vec3.ZERO : new Vec3(body.x(), body.y(), body.z());
+        run.check("look-unchanged" + tag(), realPlayer.getYRot() == lookYaw && realPlayer.getXRot() == lookPitch,
+                "was looking " + lookYaw + "° / " + lookPitch + "°, is " + realPlayer.getYRot() + "° / " + realPlayer.getXRot() + "°");
+        // The sandbox's server tells the client what its player carries, as it does any player who logs in.
+        // Its player was started with what the client's carried, so that is nothing new.
+        run.check("inventory-kept" + tag(), sameInventory(realPlayer, inventoryBefore)
+                && realPlayer.getInventory().getSelectedSlot() == selectedBefore,
+                "the first slot held " + (inventoryBefore.isEmpty() ? "?" : inventoryBefore.get(0)) + " before and holds "
+                        + realPlayer.getInventory().getItem(0) + "; the selected slot was " + selectedBefore + " and is "
+                        + realPlayer.getInventory().getSelectedSlot());
+        run.check("health-and-experience-kept" + tag(), realPlayer.getHealth() == healthBefore && realPlayer.experienceLevel == experienceBefore,
+                "health " + realPlayer.getHealth() + " (before " + healthBefore + "), experience level " + realPlayer.experienceLevel + " (before "
+                        + experienceBefore + ")");
+        server = session.server();
+        serverDirectory = server.directory();
+        playersPosition = new ServerReading<>();
+        playersPosition.ask(server, () -> thePlayersPosition(server));
+        stanceAnswered = false;
+
+        // What is on the screen: the same sections, drawn from the same meshes.
+        Set<Long> now = drawnSections(mc);
+        Set<Long> gone = new TreeSet<>(drawnBefore);
+        gone.removeAll(now);
+        Set<Long> added = new TreeSet<>(now);
+        added.removeAll(drawnBefore);
+        run.check("sections-on-screen-unchanged" + tag(), gone.isEmpty() && added.isEmpty(), drawnBefore.size() + " sections were on the screen"
+                + " when the key was pressed; " + now.size() + " are now; no longer: " + sections(gone) + "; new: " + sections(added));
+        run.check("meshes-kept" + tag(), redrawnSince(meshesBefore, mc) <= fewRedrawn(), "of " + meshesBefore.size() + " sections drawn before, "
+                + redrawnSince(meshesBefore, mc) + " are drawn from another mesh now: " + redrawnWhich(meshesBefore, mc));
+        run.check("view-complete" + tag(), mc.levelRenderer.getVisibleSections().isEmpty() || mc.levelRenderer.getSectionRenderDispatcher().getCompileQueueSize() == 0,
+                "left to compile=" + mc.levelRenderer.getSectionRenderDispatcher().getCompileQueueSize());
+        run.check("title-unchanged" + tag(), title.equals(((MinecraftAccessor) mc).oleland$title()), "the window said \"" + title + "\", it says \""
+                + ((MinecraftAccessor) mc).oleland$title() + "\"");
+
+        // Time and weather go on as they did: neither server sets them while the sandbox is open.
+        long sinceLastTick = mc.level.getDayTime() - lastDayTime;
+        run.check("time-does-not-jump" + tag(), sinceLastTick >= 0L && sinceLastTick <= 1L, "day time was " + lastDayTime + " at the end of the"
+                + " last tick and is " + mc.level.getDayTime());
+        run.check("weather-unchanged" + tag(), mc.level.getRainLevel(1.0F) == rainBefore, "rain level was " + rainBefore + ", is "
+                + mc.level.getRainLevel(1.0F));
+
+        // The registries are the real server's: the sandbox's world did not write its own tags into them.
+        run.check("tags-kept" + tag(), BuiltInRegistries.BLOCK.getOrThrow(BlockTags.MINEABLE_WITH_PICKAXE) == tagBefore, "the tag "
+                + BlockTags.MINEABLE_WITH_PICKAXE + " is " + System.identityHashCode(BuiltInRegistries.BLOCK.getOrThrow(BlockTags.MINEABLE_WITH_PICKAXE))
+                + " now and was " + System.identityHashCode(tagBefore));
+        run.check("registries-kept" + tag(), mc.level.dimensionType() == dimensionTypeBefore && mc.level.registryAccess() == registriesBefore,
+                "the dimension type is the same=" + (mc.level.dimensionType() == dimensionTypeBefore) + ", the registries are the same="
+                        + (mc.level.registryAccess() == registriesBefore));
+        int chatNow = ((ChatComponentAccessor) (Object) mc.gui.getChat()).oleland$allMessages().size();
+        run.check("chat-kept" + tag(), chatNow == chatBefore, "the chat held " + chatBefore + " messages before and holds " + chatNow);
+        tookOverDayTime = mc.level.getDayTime();
+        tookOverGameTime = mc.level.getGameTime();
+        if (iteration == 1) {
+            firstOpenMillis = session.inChargeAfterMillis();
+        }
+    }
+
+    /** What the player does in the sandbox, as a person would; whether all of it is done and answered. */
+    private boolean act(Minecraft mc, SelfTestRun run) {
+        BlockPos diamond = markers.get(1).pos();
+        BlockPos emerald = markers.get(2).pos();
+        BlockPos above = emerald.above();
+        LocalPlayer player = mc.player;
+        if (actStep == 0) {
+            actStep = 1;
+            actWaitFrom = partTicks;
+            mc.gameMode.startDestroyBlock(diamond, Direction.UP);
+            // A stone is taken from the creative inventory into the first slot of the hotbar, the way
+            // that screen does it: the slot is set here, and the server is told, which does not echo it.
+            ItemStack stone = new ItemStack(Blocks.STONE);
+            player.inventoryMenu.getSlot(36).set(stone);
+            mc.gameMode.handleCreativeModeItemAdd(stone, 36);
+            return false;
+        }
+        if (actStep == 1) {
+            if (!mc.level.getBlockState(diamond).isAir() || !player.getInventory().getItem(0).is(Items.STONE)) {
+                return false;
+            }
+            actStep = 2;
+            actWaitFrom = partTicks;
+            run.check("break-by-hand" + tag(), true, "the diamond marker was broken by hand in the sandbox");
+            run.check("pick-item" + tag(), true, "a stone was taken from the creative inventory into the first slot");
+            BlockHitResult hit = new BlockHitResult(Vec3.atCenterOf(above), Direction.UP, emerald, false);
+            mc.gameMode.useItemOn(player, InteractionHand.MAIN_HAND, hit);
+            return false;
+        }
+        if (actStep == 2) {
+            if (!mc.level.getBlockState(above).is(Blocks.STONE)) {
+                return false;
+            }
+            actStep = 3;
+            actWaitFrom = partTicks;
+            run.check("place-by-hand" + tag(), true, "a stone was placed on the emerald marker by hand");
+            // And then the player walks off and turns, to a place with room for them.
+            Vec3 stepTo = JoinWorld.roomToStand(mc, player);
+            this.stepTo = stepTo;
+            player.setPos(stepTo.x, stepTo.y, stepTo.z);
+            player.setYRot(lookYaw + 90.0f);
+            player.setXRot(0.0f);
+            return false;
+        }
+        if (partTicks < actWaitFrom + 10) {
+            return false;
+        }
+        SandboxSession session = SandboxSession.current();
+        // Asked anew every tick until the server has said where it has its player now.
+        playersPosition.ask(server, () -> thePlayersPosition(server));
+        Vec3 onServer = playersPosition.take();
+        if (onServer == null) {
+            return false;
+        }
+        boolean there = onServer.distanceTo(player.position()) < SERVER_TOLERANCE;
+        Vec3 now = player.position();
+        run.check("walked-away" + tag(), now.distanceTo(pressedAt) > 1.9, "the player stood at " + pressedAt + ", was put at " + stepTo
+                + ", and is at " + now + "; the block at their feet there is " + mc.level.getBlockState(BlockPos.containing(stepTo)));
+        run.check("moves-reach-the-sandbox" + tag(), there, "the player is at " + player.position() + " in the sandbox and its server has them at "
+                + onServer);
+        run.check("nothing-of-the-real-world-touched" + tag(), session.foreignTouches() == 0 && session.addedEntities() == 0,
+                session.foreignTouches() + " packets of the sandbox spoke of an entity that was there before it, and it created "
+                        + session.addedEntities() + " entities");
+        run.check("few-chunks-changed" + tag(), session.changedChunks() <= 3 && session.missingChunks() == 0, session.changedChunks()
+                + " chunks changed, " + session.missingChunks() + " of them not loaded");
+        return true;
+    }
+
+    private String whatIsWrong(Minecraft mc) {
+        BlockPos diamond = markers.get(1).pos();
+        BlockPos above = markers.get(2).pos().above();
+        return "step " + actStep + ": the diamond marker is " + mc.level.getBlockState(diamond) + ", the first slot holds "
+                + mc.player.getInventory().getItem(0) + ", above the emerald marker is " + mc.level.getBlockState(above) + "; the sandbox's server is "
+                + (server == null ? "gone" : "up with " + server.getPlayerCount() + " player(s)");
+    }
+
+    /** In the first tick after leaving was carried out: the player is the body again and the sandbox's doing is gone. */
+    private void left(Minecraft mc, SelfTestRun run) {
+        LocalPlayer player = mc.player;
+        run.check("left-in-the-tick-after" + tag(), !SandboxSession.isActive() && SandboxManager.state() == SandboxManager.State.IDLE,
+                "session=" + SandboxSession.current() + ", state=" + SandboxManager.state());
+        run.check("same-world-after" + tag(), mc.level == realLevel && mc.player == realPlayer && mc.gameMode == realMode,
+                "level is the real one=" + (mc.level == realLevel) + ", player=" + (mc.player == realPlayer) + ", game mode=" + (mc.gameMode == realMode));
+        run.check("same-connection-after" + tag(), mc.getConnection() == realListener && realListener.getConnection().isConnected(),
+                "listener=" + mc.getConnection() + ", connected=" + realListener.getConnection().isConnected());
+        run.check("no-local-server-after" + tag(), mc.getSingleplayerServer() == null, "singleplayerServer=" + mc.getSingleplayerServer());
+        run.check("no-screen-after" + tag(), mc.screen == null, "screen=" + mc.screen);
+        run.check("back-at-the-body" + tag(), player.position().distanceToSqr(bodyPos) < STILL_TOLERANCE && player.getYRot() == lastYaw
+                && player.getXRot() == lastPitch, "the body was left at " + bodyPos + " looking " + lastYaw + "° / " + lastPitch + "°; the player is at "
+                + player.position() + " looking " + player.getYRot() + "° / " + player.getXRot() + "°");
+        run.check("mode-restored" + tag(), mc.gameMode.getPlayerMode() == realModeType, "game mode=" + mc.gameMode.getPlayerMode()
+                + ", before=" + realModeType);
+        BlockState gold = mc.level.getBlockState(markers.get(0).pos());
+        BlockState diamond = mc.level.getBlockState(markers.get(1).pos());
+        BlockState above = mc.level.getBlockState(markers.get(2).pos().above());
+        BlockState emerald = mc.level.getBlockState(markers.get(2).pos());
+        run.check("sandbox-edits-discarded" + tag(), gold.is(Blocks.GOLD_BLOCK) && diamond.is(Blocks.DIAMOND_BLOCK) && above.isAir()
+                && emerald.is(Blocks.EMERALD_BLOCK), "gold marker: " + gold + ", diamond marker: " + diamond + ", above the emerald marker: "
+                + above + ", emerald marker: " + emerald);
+        if (iteration == 1) {
+            BlockState landed = mc.level.getBlockState(serverChange);
+            run.check("real-change-after-return#1", landed.is(Blocks.DIAMOND_BLOCK), "the real server changed " + serverChange
+                    + " while the sandbox was open; the screen shows " + landed + " now");
+        }
+        run.check("inventory-restored" + tag(), sameInventory(player, inventoryBefore) && player.getInventory().getSelectedSlot() == selectedBefore,
+                "the first slot holds " + player.getInventory().getItem(0) + ", before " + (inventoryBefore.isEmpty() ? "?" : inventoryBefore.get(0)));
+        run.check("health-and-experience-restored" + tag(), player.getHealth() == healthBefore && player.experienceLevel == experienceBefore,
+                "health " + player.getHealth() + " (before " + healthBefore + "), experience level " + player.experienceLevel + " (before "
+                        + experienceBefore + ")");
+        exitMillisTotal += SandboxSession.lastExitMillis();
+    }
+
+    /** The packets that were on their way when the player came back are applied by now; the server of the sandbox is gone. */
+    private void inspectReturned(Minecraft mc, SelfTestRun run) {
+        run.check("back-in-world" + tag(), mc.level != null && mc.player != null, "level=" + mc.level + ", player=" + mc.player + ", screen=" + mc.screen);
+        run.check("still-the-same-world" + tag(), mc.level == realLevel && mc.player == realPlayer && mc.gameMode == realMode && mc.getConnection() == realListener,
+                "level is the real one=" + (mc.level == realLevel) + ", player=" + (mc.player == realPlayer) + ", listener is the real one="
+                        + (mc.getConnection() == realListener));
+        BlockState gold = mc.level.getBlockState(markers.get(0).pos());
+        BlockState diamond = mc.level.getBlockState(markers.get(1).pos());
+        BlockState above = mc.level.getBlockState(markers.get(2).pos().above());
+        run.check("world-unchanged-by-the-sandbox" + tag(), gold.is(Blocks.GOLD_BLOCK) && diamond.is(Blocks.DIAMOND_BLOCK) && above.isAir()
+                && mc.level.getBlockState(markers.get(2).pos()).is(Blocks.EMERALD_BLOCK), "gold marker: " + gold + ", diamond marker: " + diamond
+                + ", above the emerald marker: " + above);
+        boolean unmoved = mc.player.position().distanceToSqr(bodyPos) < STILL_TOLERANCE;
+        run.check("position-unchanged" + tag(), unmoved, "the body was left at " + bodyPos + ", the player is at " + mc.player.position());
+        run.check("tags-kept-after" + tag(), BuiltInRegistries.BLOCK.getOrThrow(BlockTags.MINEABLE_WITH_PICKAXE) == tagBefore, "the tag " + BlockTags.MINEABLE_WITH_PICKAXE
+                + (BuiltInRegistries.BLOCK.getOrThrow(BlockTags.MINEABLE_WITH_PICKAXE) == tagBefore ? " is the same object as before" : " is another object now"));
+        run.check("sandbox-server-stopped" + tag(), server.isShutdown(), "thread alive=" + !server.isShutdown());
+        run.check("sandbox-world-deleted" + tag(), Files.notExists(serverDirectory), "the directory of its world " + (Files.notExists(serverDirectory) ? "is gone" : "is still there: " + serverDirectory));
+        Map<String, Integer> threads = threadNames();
+        if (threadsSettled == null) {
+            threadsSettled = threads;
+            run.note("threads: " + count(threadsBefore) + " before the first sandbox, " + count(threadsSettled)
+                    + " after leaving it. New since the baseline: " + difference(threadsSettled, threadsBefore));
+        } else {
+            run.note("threads after sandbox " + iteration + ": " + difference(threads, threadsSettled));
+        }
+        // Threads of the shared pools are left out: the bounded check at the end covers them.
+        int own = count(threads) - countNamed(threads, POOL_THREAD_PREFIXES);
+        int settled = count(threadsSettled) - countNamed(threadsSettled, POOL_THREAD_PREFIXES);
+        run.check("threads-settled" + tag(), own <= settled + THREAD_SLACK,
+                own + " threads, " + settled + " after the first sandbox (threads of shared pools not counted)");
+        // The window must still say what it said in the real world.
+        run.check("title-after-return" + tag(), title.equals(((MinecraftAccessor) mc).oleland$title()), "the window said \"" + title + "\", it says \""
+                + ((MinecraftAccessor) mc).oleland$title() + "\"");
+    }
+
+    /**
+     * Every packet class the game has for the client is named in the sandbox's routing table, and none of
+     * them is missing from the list of the real server's packets that are over when the player is back
+     * without being in that table too. Read from where the game's classes are loaded from.
+     */
+    private void checkRoutes(Minecraft mc, SelfTestRun run) {
+        List<Class<?>> packets;
+        try {
+            packets = clientboundPacketClasses();
+        } catch (IOException | URISyntaxException | ReflectiveOperationException e) {
+            run.check("packet-classes-readable", false, e.toString());
+            throw new IllegalStateException("unreachable: a failed check ends the scenario");
+        }
+        List<String> unrouted = new ArrayList<>();
+        for (Class<?> type : packets) {
+            if (PacketRoutes.of(type) == null) {
+                unrouted.add(type.getName());
+            }
+        }
+        run.check("every-packet-routed", unrouted.isEmpty() && !packets.isEmpty(), packets.size() + " clientbound packet classes in the game"
+                + ", " + PacketRoutes.namedClasses() + " named in the routing table; not routed: " + unrouted);
+        List<String> transientNotPackets = new ArrayList<>();
+        for (Class<?> type : packets) {
+            if (PacketRoutes.of(type) == PacketRoutes.Handling.DROP && RemoteTransient.isType(type)) {
+                transientNotPackets.add(type.getSimpleName());
+            }
+        }
+        run.check("transient-classes-exist", transientNotPackets.isEmpty(), "named in both tables: " + transientNotPackets);
+    }
+
+    /** Every concrete class of the game that is a clientbound packet. */
+    private static List<Class<?>> clientboundPacketClasses() throws IOException, URISyntaxException, ReflectiveOperationException {
+        URL source = ClientboundLoginPacket.class.getProtectionDomain().getCodeSource().getLocation();
+        String game = "net/minecraft/network/protocol/game/Clientbound";
+        String common = "net/minecraft/network/protocol/common/Clientbound";
+        List<String> names = new ArrayList<>();
+        Path root = Path.of(source.toURI());
+        if (Files.isDirectory(root)) {
+            for (String prefix : List.of(game, common)) {
+                Path directory = root.resolve(prefix);
+                if (!Files.isDirectory(directory)) {
+                    continue;
+                }
+                try (Stream<Path> files = Files.list(directory)) {
+                    for (Path file : files.filter(path -> path.getFileName().toString().endsWith(".class")).toList()) {
+                        names.add(prefix + "/" + file.getFileName());
+                    }
+                }
+            }
+        } else {
+            try (ZipInputStream zip = new ZipInputStream(Files.newInputStream(root))) {
+                for (ZipEntry entry = zip.getNextEntry(); entry != null; entry = zip.getNextEntry()) {
+                    String name = entry.getName();
+                    if (name.startsWith(game) || name.startsWith(common)) {
+                        names.add(name);
+                    }
+                }
+            }
+        }
+        names.sort(String::compareTo);
+        List<Class<?>> packets = new ArrayList<>();
+        for (String name : names) {
+            String className = name.substring(0, name.length() - ".class".length()).replace('/', '.');
+            Class<?> type = Class.forName(className, false, SandboxTest.class.getClassLoader());
+            if (!Modifier.isAbstract(type.getModifiers()) && Packet.class.isAssignableFrom(type)) {
+                packets.add(type);
+            }
+        }
+        return packets;
+    }
+
+    private Stage advance(Part next) {
+        part = next;
+        partTicks = 0;
+        if (next == Part.TURN) {
+            jumpTicks = 0;
+        }
+        return this;
+    }
+
+    /** The player's horizontal angle for an iteration: turned further each time, and not wrapped. */
+    private static float yawFor(int iteration) {
+        return -150.0f + iteration * 75.0f;
+    }
+
+    /** The player's vertical angle for an iteration, looking down and up in turn. */
+    private static float pitchFor(int iteration) {
+        return (iteration % 5 - 2) * 30.0f;
+    }
+
+    private long frameLimit() {
+        return iteration == 1 ? FIRST_FRAME_LIMIT_MILLIS : FRAME_LIMIT_MILLIS;
+    }
+
+    private String tag() {
+        return "#" + iteration;
+    }
+
+    private void takeBaseline(Minecraft mc, SelfTestRun run) {
+        realLevel = mc.level;
+        realPlayer = mc.player;
+        realMode = mc.gameMode;
+        realModeType = mc.gameMode.getPlayerMode();
+        realListener = mc.getConnection();
+        tagBefore = BuiltInRegistries.BLOCK.getOrThrow(BlockTags.MINEABLE_WITH_PICKAXE);
+        dimensionTypeBefore = mc.level.dimensionType();
+        registriesBefore = mc.level.registryAccess();
+        threadsBefore = threadNames();
+        run.note("baseline: position " + mc.player.position() + " in " + mc.player.blockPosition() + ", " + count(threadsBefore) + " threads, game mode "
+                + realModeType);
+        checkInputOut(mc, run, "at the start");
+        JoinWorld.requireAlone(mc, run, "alone-in-the-world" + tag());
+        SelfTest.strikeForwardKeyLater("keys-kept-out" + tag());
+        // Read from where the game's classes are loaded from: that takes a moment, and the take-over is
+        // not the time for it.
+        checkRoutes(mc, run);
+    }
+
+    /** Whoever is at the computer must have no hold on the player, see SelfTest.keepInputOut. */
+    private static void checkInputOut(Minecraft mc, SelfTestRun run, String when) {
+        boolean out = !mc.isWindowActive() && !mc.mouseHandler.isMouseGrabbed();
+        run.check("input-kept-out-" + when, out, "window counted as in front=" + mc.isWindowActive()
+                + ", mouse grabbed=" + mc.mouseHandler.isMouseGrabbed());
+    }
+
+    /** What the player has, slot by slot, as copies. */
+    private static List<ItemStack> inventoryOf(LocalPlayer player) {
+        List<ItemStack> items = new ArrayList<>();
+        for (int i = 0; i < player.getInventory().getContainerSize(); i++) {
+            items.add(player.getInventory().getItem(i).copy());
+        }
+        return items;
+    }
+
+    private static boolean sameInventory(LocalPlayer player, List<ItemStack> before) {
+        for (int i = 0; i < before.size(); i++) {
+            if (!ItemStack.isSameItemSameComponents(player.getInventory().getItem(i), before.get(i))
+                    || player.getInventory().getItem(i).getCount() != before.get(i).getCount()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** Where the server of the sandbox has its one player; it has none, or is gone, when this throws. */
+    private static Vec3 thePlayersPosition(SandboxServer server) {
+        List<ServerPlayer> players = server.getPlayerList().getPlayers();
+        if (players.size() != 1) {
+            throw new IllegalStateException("the sandbox's server has " + players.size() + " player(s)");
+        }
+        return players.get(0).position();
+    }
+
+    /**
+     * A reading of the sandbox's server, taken on its own thread. The client's thread asks and goes on:
+     * it never waits, for the server may be busy for a moment, and the test is to measure the game and
+     * not its own waiting.
+     */
+    private static final class ServerReading<T> {
+        private CompletableFuture<T> pending;
+
+        /** Asks, unless an answer is already on its way. */
+        void ask(SandboxServer server, Supplier<T> read) {
+            if (pending == null) {
+                pending = new CompletableFuture<>();
+                server.execute(() -> {
+                    try {
+                        pending.complete(read.get());
+                    } catch (Throwable failure) {
+                        pending.completeExceptionally(failure);
+                    }
+                });
+            }
+        }
+
+        /**
+         * The answer if it has come by now, else {@code null}. A reading is over once its answer is
+         * taken: the next one is asked for anew.
+         */
+        T take() {
+            CompletableFuture<T> answer = pending;
+            if (answer == null || !answer.isDone()) {
+                return null;
+            }
+            pending = null;
+            if (answer.isCompletedExceptionally()) {
+                throw new IllegalStateException("the sandbox's server did not answer: " + answer.exceptionNow());
+            }
+            return answer.getNow(null);
+        }
     }
 
     /** What the renderer has drawn, by chunk section: the mesh objects themselves. */
@@ -659,10 +1076,7 @@ private static final int PICTURE_SETTLE_TICKS = 5;
         return meshes;
     }
 
-    /**
-     * The first of the sections that were drawn in {@code before} and are drawn from another mesh now,
-     * as text, by section coordinates.
-     */
+    /** The first of the sections that were drawn in {@code before} and are drawn from another mesh now, as text. */
     private static String redrawnWhich(Map<Long, SectionMesh> before, Minecraft mc) {
         List<String> which = new ArrayList<>();
         for (RenderSection section : ((LevelRendererAccessor) mc.levelRenderer).oleland$viewArea().sections) {
@@ -675,10 +1089,7 @@ private static final int PICTURE_SETTLE_TICKS = 5;
         return which.toString();
     }
 
-    /**
-     * How many sections that were drawn in {@code before} are drawn from another mesh now, or are not
-     * drawn at all.
-     */
+    /** How many sections that were drawn in {@code before} are drawn from another mesh now, or are not drawn at all. */
     private static int redrawnSince(Map<Long, SectionMesh> before, Minecraft mc) {
         int redrawn = 0;
         for (RenderSection section : ((LevelRendererAccessor) mc.levelRenderer).oleland$viewArea().sections) {
@@ -694,31 +1105,6 @@ private static final int PICTURE_SETTLE_TICKS = 5;
         return redrawn;
     }
 
-    /**
-     * The snapshot's chunks aside, the sandbox has no blocks: what its server makes for that space is
-     * empty. What was drawn of the real world there is the picture for as long as the sandbox is on the
-     * screen, and is not to be drawn again from nothing.
-     */
-    private void checkFarPicture(Minecraft mc, SelfTestRun run) {
-        Map<Long, SectionMesh> now = meshesOf(mc);
-        int kept = 0;
-        int total = 0;
-        int radius = SandboxManager.DEFAULT_RADIUS_CHUNKS;
-        for (Map.Entry<Long, SectionMesh> entry : meshesBefore.entrySet()) {
-            long node = entry.getKey();
-            if (Math.abs(SectionPos.x(node) - (Mth.floor(pressedAt.x) >> 4)) <= radius
-                    && Math.abs(SectionPos.z(node) - (Mth.floor(pressedAt.z) >> 4)) <= radius) {
-                continue;
-            }
-            total++;
-            if (now.get(node) == entry.getValue()) {
-                kept++;
-            }
-        }
-        run.check("far-picture-kept" + tag(), kept == total, total + " sections beyond the snapshot's chunks were drawn before the sandbox; "
-                + kept + " of them still are when leaving");
-    }
-
     /** The sections the renderer draws: those in its list of what to draw whose mesh has something to draw. */
     private static Set<Long> drawnSections(Minecraft mc) {
         Set<Long> drawn = new HashSet<>();
@@ -728,23 +1114,6 @@ private static final int PICTURE_SETTLE_TICKS = 5;
             }
         }
         return drawn;
-    }
-
-    /**
-     * The sections on the screen are the ones that were when the key was pressed. The sandbox begins as
-     * the real world, seen from the same camera, and the real world is back after the return with the same
-     * camera, so working out what can be seen has to come to the same sections either time, far beyond
-     * the snapshot's chunks included.
-     */
-    private void checkDrawn(Minecraft mc, SelfTestRun run, String when) {
-        Set<Long> now = drawnSections(mc);
-        Set<Long> gone = new TreeSet<>(drawnBefore);
-        gone.removeAll(now);
-        Set<Long> added = new TreeSet<>(now);
-        added.removeAll(drawnBefore);
-        run.check("picture-drawn-" + when + tag(), gone.isEmpty() && added.isEmpty(),
-                drawnBefore.size() + " sections were on the screen when the key was pressed; " + now.size() + " are " + when
-                        + "; no longer: " + sections(gone) + "; new: " + sections(added));
     }
 
     /** Sections by coordinates, the first dozen of them, as text. */
@@ -768,11 +1137,6 @@ private static final int PICTURE_SETTLE_TICKS = 5;
         return Math.max(FEW_REDRAWN, meshesBefore.size() / TWENTIETH);
     }
 
-    /** The section a position is in. */
-    private static long sectionOf(BlockPos pos) {
-        return SectionPos.asLong(pos.getX() >> 4, pos.getY() >> 4, pos.getZ() >> 4);
-    }
-
     /** Whether nothing in the world is being drawn again and no light of it is waiting to be applied. */
     private static boolean worldIsStill(Minecraft mc) {
         return mc.levelRenderer.getSectionRenderDispatcher().isQueueEmpty()
@@ -780,261 +1144,8 @@ private static final int PICTURE_SETTLE_TICKS = 5;
                 && !mc.level.getChunkSource().getLightEngine().hasLightWork();
     }
 
-    private Stage advance(Part next) {
-        part = next;
-        partTicks = 0;
-        if (next == Part.ENTERING) {
-            jumpTicks = 0;
-            titleAskedWhileOpening = false;
-        }
-        if (next == Part.RETURNING) {
-            exitSeen = false;
-            exitHoldMillis = -1;
-        }
-        return this;
-    }
-
-    /** The player's horizontal angle for an iteration: turned further each time, and not wrapped. */
-    private static float yawFor(int iteration) {
-        return -150.0f + iteration * 75.0f;
-    }
-
-    /** The player's vertical angle for an iteration, looking down and up in turn. */
-    private static float pitchFor(int iteration) {
-        return (iteration % 5 - 2) * 30.0f;
-    }
-
-    private String tag() {
-        return "#" + iteration;
-    }
-
-    private void takeBaseline(Minecraft mc, SelfTestRun run) {
-        realLevel = mc.level;
-        realPlayer = mc.player;
-        realMode = mc.gameMode;
-        realListener = mc.getConnection();
-        realPos = realPlayer.blockPosition();
-        realVector = realPlayer.position();
-        threadsBefore = threadNames();
-        run.note("baseline: position " + realVector + " in " + realPos + ", " + count(threadsBefore) + " threads, game mode "
-                + realMode.getPlayerMode());
-        checkInputOut(mc, run, "at the start");
-        JoinWorld.requireAlone(mc, run, "alone-in-the-world" + tag());
-        SelfTest.strikeForwardKeyLater("keys-kept-out" + tag());
-    }
-
-    /** Whoever is at the computer must have no hold on the player, see SelfTest.keepInputOut. */
-    private static void checkInputOut(Minecraft mc, SelfTestRun run, String when) {
-        boolean out = !mc.isWindowActive() && !mc.mouseHandler.isMouseGrabbed();
-        run.check("input-kept-out-" + when, out, "window counted as in front=" + mc.isWindowActive()
-                + ", mouse grabbed=" + mc.mouseHandler.isMouseGrabbed());
-    }
-
-    /**
-     * The sandbox took the place of the picture without anything else being seen in between: the
-     * picture stayed the whole time, no screen came up, and the first frame of the sandbox is drawn from
-     * where the camera was.
-     */
-    private void checkEntry(Minecraft mc, SelfTestRun run) {
-        boolean kept = pictureKept && !FrameHold.gaveUp() && FrameHold.withheldFrames() > 0;
-        run.check("picture-kept" + tag(), kept, "kept on every tick=" + pictureKept + ", gave up=" + FrameHold.gaveUp()
-                + ", frames not shown=" + FrameHold.withheldFrames() + ", kept for " + FrameHold.heldMillis() + " ms");
-        run.check("no-screen-when-shown" + tag(), mc.screen == null, "screen=" + mc.screen);
-        checkTitle(mc, run, "title-in-sandbox");
-        int redrawn = redrawnSince(meshesBefore, mc);
-        run.check("few-sections-redrawn" + tag(), redrawn <= fewRedrawn(),
-                "the sandbox began as what was drawn before, yet " + redrawn + " of " + meshesBefore.size()
-                        + " sections were drawn all over again: " + redrawnWhich(meshesBefore, mc));
-        checkDrawn(mc, run, "in-sandbox");
-        float turned = Mth.wrapDegrees(mc.player.getViewYRot(1.0F) - shownYaw);
-        float tilted = mc.player.getViewXRot(1.0F) - shownPitch;
-        boolean looking = Math.abs(turned) < LOOK_TOLERANCE && Math.abs(tilted) < LOOK_TOLERANCE;
-        run.check("view-continues" + tag(), looking, "the camera was looking " + shownYaw + "° / " + shownPitch + "°; the sandbox has its player looking "
-                + mc.player.getViewYRot(1.0F) + "° / " + mc.player.getViewXRot(1.0F) + "°, taken from the picture="
-                + SandboxSession.current().goesOnFromPicture() + "; pose " + SandboxSession.current().describeView()
-                + "; sandbox player at " + mc.player.position() + ", eye height " + mc.player.getEyeHeight() + ", pose " + mc.player.getPose()
-                + ", scale " + mc.player.getScale());
-        // Where the player stood when the key was pressed is where they stand in the sandbox, exactly.
-        // From the air the sandbox is opened later, from where the player has come down by then.
-        boolean standing = iteration == JUMP_ITERATION || mc.player.position().distanceToSqr(pressedAt) < POSITION_TOLERANCE * POSITION_TOLERANCE;
-        run.check("player-stays" + tag(), standing, iteration == JUMP_ITERATION ? "opened from the air at " : "the player stood at " + pressedAt
-                + "; the sandbox has them at " + mc.player.position());
-        // The first picture of the sandbox is complete when every section in view is drawn, whichever mesh it is drawn from.
-        int undrawn = 0;
-        for (RenderSection section : mc.levelRenderer.getVisibleSections()) {
-            if (section.getSectionMesh() == CompiledSectionMesh.UNCOMPILED) {
-                undrawn++;
-            }
-        }
-        var dispatcher = mc.levelRenderer.getSectionRenderDispatcher();
-        run.check("view-complete-when-shown" + tag(), !mc.levelRenderer.getVisibleSections().isEmpty() && undrawn == 0,
-                "sections in view without a mesh=" + undrawn + ", left to compile=" + dispatcher.getCompileQueueSize() + ", left to upload="
-                        + dispatcher.getToUpload());
-    }
-
-    private void inspectSandbox(Minecraft mc, SelfTestRun run, long openMillis) {
-        SandboxSession session = SandboxSession.current();
-        if (session == null || session.server() == null) {
-            // The failed "sandbox-opens" check has already ended the scenario.
-            throw new IllegalStateException("unreachable: a failed check ends the scenario");
-        }
-        server = session.server();
-        serverDirectory = server.directory();
-        run.note("iteration " + iteration + ": opened in " + openMillis + " ms, sandbox world in " + serverDirectory
-                + ", " + session.snapshot().chunkCount() + " chunks in the snapshot, " + session.snapshot().missingChunkCount() + " not received");
-        run.check("state-active" + tag(), SandboxManager.state() == SandboxManager.State.ACTIVE,
-                "state=" + SandboxManager.state());
-        run.check("new-world" + tag(), mc.level != null && mc.level != realLevel, "level=" + mc.level);
-        run.check("new-player" + tag(), mc.player != null && mc.player != realPlayer, "player=" + mc.player);
-        boolean memory = mc.getConnection() != null && mc.getConnection().getConnection().isMemoryConnection();
-        run.check("memory-connection" + tag(), memory, "memory=" + memory + ", listener=" + mc.getConnection());
-        boolean creative = mc.gameMode != null && mc.gameMode.getPlayerMode() == GameType.CREATIVE;
-        run.check("creative-mode" + tag(), creative, "game mode=" + (mc.gameMode == null ? "none" : mc.gameMode.getPlayerMode()));
-        run.check("local-server" + tag(), mc.getSingleplayerServer() == server, "singleplayerServer=" + mc.getSingleplayerServer());
-        run.check("same-dimension" + tag(), mc.level.dimension() == realLevel.dimension(),
-                "sandbox=" + mc.level.dimension() + ", real=" + realLevel.dimension());
-        // The sandbox starts its player in the middle of the block they stood in.
-        double distance = mc.player.position().distanceTo(realVector);
-        boolean spawned = mc.player.blockPosition().equals(realPos) && distance <= SPAWN_TOLERANCE;
-        run.check("spawn-position" + tag(), spawned,
-                "real=" + realVector + ", sandbox=" + mc.player.position());
-        // The world keeps the angle of the spawn point wrapped, so it cannot take one past ±180° as it is.
-        float turned = Mth.wrapDegrees(mc.player.getYRot() - lookYaw);
-        run.check("same-look" + tag(), Math.abs(turned) < LOOK_TOLERANCE,
-                "looking " + lookYaw + "° outside, " + mc.player.getYRot() + "° inside; pitch " + lookPitch + "° outside, "
-                        + mc.player.getXRot() + "° inside");
-        run.check("real-connection-kept" + tag(), realListener.getConnection().isConnected(), "connection=" + realListener.getConnection());
-    }
-
-    private boolean snapshotChunksLoaded(Minecraft mc) {
-        WorldSnapshot snapshot = SandboxSession.current().snapshot();
-        for (int chunkX = snapshot.minChunkX(); chunkX <= snapshot.maxChunkX(); chunkX++) {
-            for (int chunkZ = snapshot.minChunkZ(); chunkZ <= snapshot.maxChunkZ(); chunkZ++) {
-                if (snapshot.chunk(chunkX, chunkZ) == null) {
-                    continue;
-                }
-                LevelChunk chunk = mc.level.getChunkSource().getChunk(chunkX, chunkZ, ChunkStatus.FULL, false);
-                if (chunk == null) {
-                    return false;
-                }
-            }
-        }
-        return true;
-    }
-
-    private void compareWorld(Minecraft mc, SelfTestRun run) {
-        WorldSnapshot snapshot = SandboxSession.current().snapshot();
-        int snapshotChunks = 0;
-        int loaded = 0;
-        long compared = 0;
-        long mismatched = 0;
-        String firstMismatch = null;
-        int minY = mc.level.getMinY();
-        int maxY = mc.level.getMaxY();
-        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
-        // The launcher's markers lie on the grass. Vanilla has grass under an opaque block turn to dirt
-        // now and then, a few ticks in: that is the sandbox being vanilla, not a wrong copy.
-        List<BlockPos> coveredGrass = new ArrayList<>();
-        for (Marker marker : markers) {
-            coveredGrass.add(marker.pos().below());
-        }
-        int settled = 0;
-        for (int chunkX = snapshot.minChunkX(); chunkX <= snapshot.maxChunkX(); chunkX++) {
-            for (int chunkZ = snapshot.minChunkZ(); chunkZ <= snapshot.maxChunkZ(); chunkZ++) {
-                if (snapshot.chunk(chunkX, chunkZ) == null) {
-                    continue;
-                }
-                snapshotChunks++;
-                if (mc.level.getChunkSource().getChunk(chunkX, chunkZ, ChunkStatus.FULL, false) == null) {
-                    continue;
-                }
-                loaded++;
-                int baseX = chunkX << 4;
-                int baseZ = chunkZ << 4;
-                for (int x = 0; x < 16; x += STRIDE) {
-                    for (int z = 0; z < 16; z += STRIDE) {
-                        for (int y = minY; y < maxY; y++) {
-                            pos.set(baseX + x, y, baseZ + z);
-                            BlockState expected = snapshot.getBlockState(pos);
-                            BlockState actual = mc.level.getBlockState(pos);
-                            compared++;
-                            if (expected != actual) {
-                                if (expected.is(Blocks.GRASS_BLOCK) && actual.is(Blocks.DIRT) && coveredGrass.contains(pos)) {
-                                    settled++;
-                                } else {
-                                    mismatched++;
-                                    if (firstMismatch == null) {
-                                        firstMismatch = pos + ": snapshot has " + expected + ", sandbox has " + actual;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        run.check("chunks-received" + tag(), loaded >= MIN_CHUNKS,
-                loaded + " of " + snapshotChunks + " snapshot chunks arrived after " + partTicks + " ticks");
-        run.check("blocks-match" + tag(), mismatched == 0 && compared >= MIN_COMPARED,
-                compared + " positions compared, " + mismatched + " differ" + (settled == 0 ? "" : ", " + settled
-                        + " turned from grass to dirt under a marker as vanilla does") + (firstMismatch == null ? "" : "; first at " + firstMismatch));
-
-        for (Marker marker : markers) {
-            boolean inSnapshot = snapshot.getBlockState(marker.pos()).is(marker.block());
-            boolean inSandbox = mc.level.getBlockState(marker.pos()).is(marker.block());
-            run.check("marker-in-sandbox-" + marker.name() + tag(), inSnapshot && inSandbox,
-                    marker.block() + " at " + marker.pos() + ": in the snapshot=" + inSnapshot + ", in the sandbox=" + inSandbox);
-        }
-
-        // Height and light are not in the snapshot; the sandbox has to work them out itself.
-        for (int i = -1; i < markers.size(); i++) {
-            BlockPos column = i < 0 ? realPos : markers.get(i).pos();
-            int expected = realLevel.getHeight(Heightmap.Types.MOTION_BLOCKING, column.getX(), column.getZ());
-            int actual = mc.level.getHeight(Heightmap.Types.MOTION_BLOCKING, column.getX(), column.getZ());
-            run.check("height-matches-" + (i < 0 ? "player" : markers.get(i).name()) + tag(), expected == actual,
-                    "column " + column.getX() + "," + column.getZ() + ": real=" + expected + ", sandbox=" + actual);
-        }
-        int sky = realLevel.getBrightness(LightLayer.SKY, realPos);
-        int sandboxSky = mc.level.getBrightness(LightLayer.SKY, realPos);
-        run.check("sky-light-matches" + tag(), sky == sandboxSky, "at " + realPos + ": real=" + sky + ", sandbox=" + sandboxSky);
-        int blockLight = realLevel.getBrightness(LightLayer.BLOCK, realPos);
-        int sandboxBlockLight = mc.level.getBrightness(LightLayer.BLOCK, realPos);
-        run.check("block-light-matches" + tag(), blockLight == sandboxBlockLight,
-                "at " + realPos + ": real=" + blockLight + ", sandbox=" + sandboxBlockLight);
-    }
-
-    private void inspectReturned(Minecraft mc, SelfTestRun run) {
-        run.check("back-in-world" + tag(), mc.level != null && mc.player != null,
-                "level=" + mc.level + ", player=" + mc.player + ", screen=" + mc.screen);
-        run.check("original-level" + tag(), mc.level == realLevel, "level=" + mc.level);
-        run.check("original-player" + tag(), mc.player == realPlayer, "player=" + mc.player);
-        run.check("original-game-mode" + tag(), mc.gameMode == realMode, "game mode=" + mc.gameMode);
-        boolean originalConnection = mc.getConnection() == realListener && realListener.getConnection().isConnected();
-        run.check("original-connection" + tag(), originalConnection,
-                "listener=" + mc.getConnection() + ", connected=" + (realListener.getConnection().isConnected()));
-        run.check("no-local-server" + tag(), mc.getSingleplayerServer() == null,
-                "singleplayerServer=" + mc.getSingleplayerServer());
-        boolean unmoved = realPos.equals(realPlayer.blockPosition()) && realPlayer.position().distanceTo(realVector) < POSITION_TOLERANCE;
-        run.check("position-unchanged" + tag(), unmoved, "was " + realVector + ", is " + realPlayer.position());
-        run.check("sandbox-server-stopped" + tag(), server.isShutdown(), "thread alive=" + !server.isShutdown());
-        run.check("sandbox-world-deleted" + tag(), Files.notExists(serverDirectory), "directory " + serverDirectory + " still exists");
-        if (iteration == 1) {
-            boolean kept = realLevel.getBlockState(markers.get(0).pos()).is(markers.get(0).block());
-            run.check("real-world-unchanged", kept, "the real world has " + realLevel.getBlockState(markers.get(0).pos()) + " at " + markers.get(0).pos());
-        }
-        Map<String, Integer> threads = threadNames();
-        if (threadsSettled == null) {
-            threadsSettled = threads;
-            run.note("threads: " + count(threadsBefore) + " before the first sandbox, " + count(threadsSettled)
-                    + " after leaving it. New since the baseline: " + difference(threadsSettled, threadsBefore));
-        } else {
-            run.note("threads after sandbox " + iteration + ": " + difference(threads, threadsSettled));
-        }
-        // Threads of the shared pools are left out: the bounded check at the end covers them.
-        int own = count(threads) - countNamed(threads, POOL_THREAD_PREFIXES);
-        int settled = count(threadsSettled) - countNamed(threadsSettled, POOL_THREAD_PREFIXES);
-        run.check("threads-settled" + tag(), own <= settled + THREAD_SLACK,
-                own + " threads, " + settled + " after the first sandbox (threads of shared pools not counted)");
+    private static long elapsedMillis(long fromNanos) {
+        return (System.nanoTime() - fromNanos) / 1_000_000L;
     }
 
     /** How many threads there are per name. */
@@ -1080,8 +1191,9 @@ private static final int PICTURE_SETTLE_TICKS = 5;
 
     /** Ends the scenario if the sandbox was left early, for example because its server crashed. */
     private void requireInSandbox(Minecraft mc, SelfTestRun run) {
-        if (!SandboxSession.isActive()) {
-            run.check("stays-in-sandbox" + tag(), false, "left the sandbox on its own: level=" + mc.level + ", screen=" + mc.screen);
+        if (!SandboxManager.isActive() || SandboxSession.current() == null || !SandboxSession.current().inCharge()) {
+            run.check("stays-in-sandbox" + tag(), false, "left the sandbox on its own: level=" + mc.level + ", screen=" + mc.screen
+                    + ", failure=" + SandboxSession.lastFailure());
         }
     }
 
