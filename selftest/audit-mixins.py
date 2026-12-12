@@ -21,7 +21,7 @@ import sys
 
 JAR, FABRIC, MIXINS, CACHE = sys.argv[1:5]
 JAVAP = shutil.which("javap", path=os.path.join(os.environ.get("JAVA_HOME", ""), "bin")) or shutil.which("javap")
-INJECTING = ("Inject", "WrapOperation", "WrapMethod", "ModifyArg", "ModifyVariable")
+INJECTING = ("Inject", "WrapOperation", "WrapMethod", "WrapWithCondition", "ModifyArg", "ModifyVariable")
 os.makedirs(CACHE, exist_ok=True)
 problems = 0
 checked = 0
@@ -83,9 +83,10 @@ for file_name in files:
     by_class = re.search(r"@Mixin\((?:value\s*=\s*)?(\w+(?:\.\w+)*)\.class", source)
     by_name = re.search(r"@Mixin\(targets\s*=\s*\"([^\"]*)\"", source)
     if by_class:
-        # Holder.Reference.class is the nested class Reference of the imported class Holder.
+        # Holder.Reference.class is the nested class Reference of the imported class Holder. A name
+        # that is written in full, net.minecraft.x.Y.class, is taken as it is.
         parts = by_class.group(1).split(".")
-        owner = ".".join([imports[parts[0]]] + parts)
+        owner = ".".join([imports[parts[0]]] + parts) if parts[0] in imports else by_class.group(1)
     else:
         owner = by_name.group(1)
     simple = owner.split(".")[-1]

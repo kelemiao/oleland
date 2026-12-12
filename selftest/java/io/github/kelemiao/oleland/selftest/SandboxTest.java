@@ -1,5 +1,6 @@
 package io.github.kelemiao.oleland.selftest;
 
+import io.github.kelemiao.oleland.sandbox.FrameHold;
 import io.github.kelemiao.oleland.sandbox.SandboxManager;
 import io.github.kelemiao.oleland.sandbox.SandboxServer;
 import io.github.kelemiao.oleland.sandbox.SandboxSession;
@@ -81,6 +82,12 @@ final class SandboxTest implements Stage {
     private static final int HOVER_TICKS = 100;
     private static final float LOOK_TOLERANCE = 1.0e-3f;
     private static final double POSITION_TOLERANCE = 1.0e-4;
+    /** Ticks the test waits for the picture on the screen to show where the player turned, see Part.ENTERING. */
+    private static final int LOOK_WAIT_TICKS = 100;
+    /** How far apart, squared, the camera of two pictures may be that are to look the same. */
+    private static final double VIEW_TOLERANCE_SQUARED = 1.0e-6;
+    /** Ticks the picture of the sandbox may stay after leaving it, until the real world is drawn in full. */
+    private static final int EXIT_HOLD_WAIT_TICKS = 200;
     private static final long OPEN_TIMEOUT_MILLIS = 120_000L;
     private static final long CHUNK_TIMEOUT_MILLIS = 60_000L;
     private static final long COMMAND_TIMEOUT_MILLIS = 30_000L;
@@ -130,6 +137,23 @@ final class SandboxTest implements Stage {
     private long returnStartedNanos;
     private long openMillisTotal;
     private long closeMillisTotal;
+    /**
+     * The camera of the last picture of the real world that was shown, which the sandbox has to go on
+     * from. It is read at the start of every tick in the real world: the picture on the screen is the one
+     * drawn before, and nothing has moved the camera since. Read at the end of a tick, it can be that of
+     * a frame that was drawn behind a kept picture and never shown.
+     */
+    private Vec3 shownEye = Vec3.ZERO;
+    private float shownYaw;
+    private float shownPitch;
+    /** Where the player stood when the key was pressed. */
+    private Vec3 pressedAt = Vec3.ZERO;
+    /** The picture was kept on every tick between the sandbox being asked for and being on the screen. */
+    private boolean pictureKept = true;
+    private boolean exitSeen;
+    private long exitHoldMillis = -1;
+    /** How long the picture was kept, entries and exits together. */
+    private long heldTotal;
     private boolean timeRequested;
     private long timeTarget;
 
@@ -169,6 +193,16 @@ final class SandboxTest implements Stage {
         return markers;
     }
 
+    /** Takes down the camera of the picture that is on the screen, see {@link #shownEye}. */
+    @Override
+    public void tickStart(Minecraft mc) {
+        if (mc.player != null && SandboxSession.current() == null && !FrameHold.holding()) {
+            shownEye = mc.gameRenderer.getMainCamera().position();
+            shownYaw = mc.gameRenderer.getMainCamera().yRot();
+            shownPitch = mc.gameRenderer.getMainCamera().xRot();
+        }
+    }
+
     @Override
     public Stage tick(Minecraft mc, SelfTestRun run) {
         partTicks++;
@@ -182,26 +216,50 @@ final class SandboxTest implements Stage {
             }
             case ENTERING -> {
                 JoinWorld.requireInWorld(mc, run);
-                if (iteration == JUMP_ITERATION && jumpTicks < AIRBORNE_TICKS) {
-                    if (jumpTicks == 0) {
-                        mc.player.jumpFromGround();
-                    }
-                    jumpTicks++;
+                if (partTicks == 1) {
+                    // The player looks somewhere else every time. The angle is not wrapped: it goes on past
+                    // ±180° after enough turns, and the sandbox has to cope with that.
+                    lookYaw = yawFor(iteration);
+                    lookPitch = pitchFor(iteration);
+                    mc.player.setYRot(lookYaw);
+                    mc.player.setXRot(lookPitch);
                     return this;
                 }
-                // The player looks somewhere else every time. The angle is not wrapped: it goes on past
-                // ±180° after enough turns, and the sandbox has to cope with that.
-                lookYaw = yawFor(iteration);
-                lookPitch = pitchFor(iteration);
-                mc.player.setYRot(lookYaw);
-                mc.player.setXRot(lookPitch);
+                // A person turns, sees where they look, and presses afterwards. What the sandbox has to go
+                // on from is the picture that was last on the screen: the test presses only once that
+                // picture shows the new look. Ticks can pass without a frame in between, so ticks are not
+                // what to count.
+                boolean drawn = Math.abs(Mth.wrapDegrees(mc.gameRenderer.getMainCamera().yRot() - lookYaw)) < LOOK_TOLERANCE
+                        && Math.abs(mc.gameRenderer.getMainCamera().xRot() - lookPitch) < LOOK_TOLERANCE;
+                if (!drawn) {
+                    if (partTicks > LOOK_WAIT_TICKS) {
+                        run.check("picture-shows-the-look#" + iteration, false, "the player looks " + lookYaw + "° / " + lookPitch
+                                + "°; the last picture drawn shows " + mc.gameRenderer.getMainCamera().yRot() + "° / "
+                                + mc.gameRenderer.getMainCamera().xRot() + "° after " + partTicks + " ticks");
+                    }
+                    return this;
+                }
+                if (iteration == JUMP_ITERATION) {
+                    if (jumpTicks < AIRBORNE_TICKS) {
+                        if (jumpTicks == 0) {
+                            mc.player.jumpFromGround();
+                        }
+                        jumpTicks++;
+                        return this;
+                    }
+                }
                 // Blocks until the sandbox's server is up, or has failed to start. Logging into it over
                 // the memory channel takes a few more ticks, which is what the next part waits for.
-                // Read before: once the sandbox is on its way there is no player to ask.
+                // Read before: once the sandbox is on its way there is no player to ask. The camera of
+                // the picture was taken down at the start of this tick, see tickStart.
                 boolean onGroundBefore = mc.player.onGround();
                 String whereBefore = String.valueOf(mc.player.position());
+                pressedAt = mc.player.position();
                 openStartedNanos = System.nanoTime();
                 boolean opened = SandboxManager.enter(SandboxManager.DEFAULT_RADIUS_CHUNKS);
+                if (SandboxSession.isActive()) {
+                    pictureKept = FrameHold.holding();
+                }
                 if (iteration == JUMP_ITERATION) {
                     // The body is in the air. A body that then sends nothing hovers, as far as the real
                     // server can tell, and it is kicked for flying after four seconds.
@@ -221,23 +279,36 @@ final class SandboxTest implements Stage {
                     return this;
                 }
                 requireInSandbox(mc, run);
-                if (mc.level != null && mc.player != null && mc.getConnection() != null) {
-                    long millis = elapsedMillis(openStartedNanos);
-                    openMillisTotal += millis;
-                    run.state("SANDBOX", "iteration", Integer.toString(iteration), "millis", Long.toString(millis));
-                    if (iteration == JUMP_ITERATION) {
-                        // The body the real server has is kept by the remote session; it must be standing.
-                        boolean standing = SandboxSession.remote().player().onGround();
-                        run.check("opens-on-the-ground#" + iteration, standing,
-                                "the body " + (standing ? "is" : "is not") + " on the ground at " + SandboxSession.remote().player().position()
-                                        + ", after " + millis + " ms");
-                    }
-                    inspectSandbox(mc, run, millis);
-                    return advance(Part.WAIT_SANDBOX_CHUNKS);
+                if (!SandboxSession.current().isShown()) {
+                    // Not on the screen yet: the picture of the real world is still the one to be seen.
+                    pictureKept &= FrameHold.holding() || FrameHold.gaveUp();
+                    return this;
                 }
+                long millis = elapsedMillis(openStartedNanos);
+                openMillisTotal += millis;
+                heldTotal += FrameHold.heldMillis();
+                run.state("SANDBOX", "iteration", Integer.toString(iteration), "millis", Long.toString(millis));
+                run.note("entry " + iteration + ": sandbox on the screen after " + millis + " ms; the picture was kept for the last "
+                        + FrameHold.heldMillis() + " ms, " + FrameHold.withheldFrames() + " frames drawn in that time were not shown");
+                checkEntry(mc, run);
+                if (iteration == JUMP_ITERATION) {
+                    // The body the real server has is kept by the remote session; it must be standing.
+                    boolean standing = SandboxSession.remote().player().onGround();
+                    run.check("opens-on-the-ground#" + iteration, standing,
+                            "the body " + (standing ? "is" : "is not") + " on the ground at " + SandboxSession.remote().player().position()
+                                    + ", after " + millis + " ms");
+                }
+                inspectSandbox(mc, run, millis);
+                return advance(Part.WAIT_SANDBOX_CHUNKS);
             }
             case WAIT_SANDBOX_CHUNKS -> {
                 requireInSandbox(mc, run);
+                if (partTicks == 1) {
+                    // The first frame that was shown of the sandbox, and the camera it was drawn with.
+                    Vec3 camera = mc.gameRenderer.getMainCamera().position();
+                    run.check("first-frame-view" + tag(), camera.distanceToSqr(shownEye) < VIEW_TOLERANCE_SQUARED,
+                            "the camera was at " + shownEye + ", the first frame of the sandbox was drawn from " + camera);
+                }
                 if (iteration == JUMP_ITERATION) {
                     // Long enough for the real server to have kicked a hovering body.
                     if (partTicks < HOVER_TICKS) {
@@ -282,6 +353,23 @@ final class SandboxTest implements Stage {
                 if (SandboxSession.isActive()) {
                     return this;
                 }
+                if (!exitSeen) {
+                    exitSeen = true;
+                    run.check("exit-keeps-picture" + tag(), FrameHold.holding() && !FrameHold.gaveUp(),
+                            "picture kept=" + FrameHold.holding() + ", gave up=" + FrameHold.gaveUp());
+                }
+                if (FrameHold.holding() && partTicks < EXIT_HOLD_WAIT_TICKS) {
+                    // The picture of the sandbox stays until the real world is drawn in full again.
+                    return this;
+                }
+                if (exitHoldMillis < 0) {
+                    exitHoldMillis = FrameHold.heldMillis();
+                    heldTotal += exitHoldMillis;
+                    run.check("exit-picture-let-go" + tag(), !FrameHold.holding() && !FrameHold.gaveUp(),
+                            "still kept=" + FrameHold.holding() + ", gave up=" + FrameHold.gaveUp() + ", after " + exitHoldMillis + " ms");
+                    run.note("exit " + iteration + ": the picture of the sandbox was kept for " + exitHoldMillis + " ms, "
+                            + FrameHold.withheldFrames() + " frames drawn in that time were not shown");
+                }
                 // Looked at once, now: from the next tick on the real player is ticked again.
                 run.check("look-unchanged" + tag(), realPlayer.getYRot() == lookYaw && realPlayer.getXRot() == lookPitch,
                         "was looking " + lookYaw + "° / " + lookPitch + "°, is " + realPlayer.getYRot() + "° / " + realPlayer.getXRot() + "°");
@@ -302,7 +390,8 @@ final class SandboxTest implements Stage {
                     return advance(Part.ENTERING);
                 }
                 run.note("opened " + iterations + " sandboxes in " + openMillisTotal + " ms in total, closed them in "
-                        + closeMillisTotal + " ms");
+                        + closeMillisTotal + " ms; the picture was kept for " + heldTotal + " ms of that, "
+                        + FrameHold.longestGapMillis() + " ms at the most in one go");
                 run.state("SANDBOX_DONE", "iterations", Integer.toString(iterations));
                 return advance(Part.VERIFY_REAL);
             }
@@ -346,6 +435,10 @@ final class SandboxTest implements Stage {
         if (next == Part.ENTERING) {
             jumpTicks = 0;
         }
+        if (next == Part.RETURNING) {
+            exitSeen = false;
+            exitHoldMillis = -1;
+        }
         return this;
     }
 
@@ -381,6 +474,34 @@ final class SandboxTest implements Stage {
         boolean out = !mc.isWindowActive() && !mc.mouseHandler.isMouseGrabbed();
         run.check("input-kept-out-" + when, out, "window counted as in front=" + mc.isWindowActive()
                 + ", mouse grabbed=" + mc.mouseHandler.isMouseGrabbed());
+    }
+
+    /**
+     * The sandbox took the place of the picture without anything else being seen in between: the
+     * picture stayed the whole time, no screen came up, and the first frame of the sandbox is drawn from
+     * where the camera was.
+     */
+    private void checkEntry(Minecraft mc, SelfTestRun run) {
+        boolean kept = pictureKept && !FrameHold.gaveUp() && FrameHold.withheldFrames() > 0;
+        run.check("picture-kept" + tag(), kept, "kept on every tick=" + pictureKept + ", gave up=" + FrameHold.gaveUp()
+                + ", frames not shown=" + FrameHold.withheldFrames() + ", kept for " + FrameHold.heldMillis() + " ms");
+        run.check("no-screen-when-shown" + tag(), mc.screen == null, "screen=" + mc.screen);
+        float turned = Mth.wrapDegrees(mc.player.getViewYRot(1.0F) - shownYaw);
+        float tilted = mc.player.getViewXRot(1.0F) - shownPitch;
+        boolean looking = Math.abs(turned) < LOOK_TOLERANCE && Math.abs(tilted) < LOOK_TOLERANCE;
+        run.check("view-continues" + tag(), looking, "the camera was looking " + shownYaw + "° / " + shownPitch + "°; the sandbox has its player looking "
+                + mc.player.getViewYRot(1.0F) + "° / " + mc.player.getViewXRot(1.0F) + "°, taken from the picture="
+                + SandboxSession.current().goesOnFromPicture() + "; pose " + SandboxSession.current().describeView()
+                + "; sandbox player at " + mc.player.position() + ", eye height " + mc.player.getEyeHeight() + ", pose " + mc.player.getPose()
+                + ", scale " + mc.player.getScale());
+        // Where the player stood when the key was pressed is where they stand in the sandbox, exactly.
+        // From the air the sandbox is opened later, from where the player has come down by then.
+        boolean standing = iteration == JUMP_ITERATION || mc.player.position().distanceToSqr(pressedAt) < POSITION_TOLERANCE * POSITION_TOLERANCE;
+        run.check("player-stays" + tag(), standing, iteration == JUMP_ITERATION ? "opened from the air at " : "the player stood at " + pressedAt
+                + "; the sandbox has them at " + mc.player.position());
+        var dispatcher = mc.levelRenderer.getSectionRenderDispatcher();
+        run.check("view-complete-when-shown" + tag(), dispatcher.isQueueEmpty(),
+                "left to compile=" + dispatcher.getCompileQueueSize() + ", left to upload=" + dispatcher.getToUpload());
     }
 
     private void inspectSandbox(Minecraft mc, SelfTestRun run, long openMillis) {

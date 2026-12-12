@@ -216,7 +216,9 @@ final class SoakTest implements Stage {
             }
             case WAIT_SANDBOX -> {
                 requireInSandbox(mc, run);
-                if (mc.level != null && mc.player != null && mc.getConnection() != null) {
+                // On the screen, not only on its way: until then the picture of the real world is kept.
+                if (SandboxManager.state() == SandboxManager.State.ACTIVE && mc.level != null && mc.player != null
+                        && mc.getConnection() != null) {
                     sandboxLevel = mc.level;
                     sandboxPlayer = mc.player;
                     serverDirectory = SandboxSession.current().server().directory();

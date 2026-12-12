@@ -1,5 +1,9 @@
 package io.github.kelemiao.oleland.mixin.session;
 
+import com.llamalad7.mixinextras.injector.WrapWithCondition;
+import com.mojang.blaze3d.TracyFrameCapture;
+import com.mojang.blaze3d.platform.Window;
+import io.github.kelemiao.oleland.sandbox.FrameHold;
 import io.github.kelemiao.oleland.sandbox.SandboxSession;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.Screen;
@@ -22,6 +26,27 @@ public abstract class MinecraftMixin {
     @Inject(method = "destroy", at = @At("HEAD"))
     private void oleland$closing(CallbackInfo ci) {
         SandboxSession.shutdown();
+    }
+
+    /**
+     * The one place where a frame the client has drawn is handed to the screen. While a picture is kept,
+     * it stays as it is, see {@link FrameHold}.
+     */
+    @WrapWithCondition(method = "runTick", at = @At(value = "INVOKE",
+            target = "Lcom/mojang/blaze3d/platform/Window;updateDisplay(Lcom/mojang/blaze3d/TracyFrameCapture;)V"))
+    private boolean oleland$keepPicture(Window window, TracyFrameCapture capture) {
+        return !FrameHold.withhold();
+    }
+
+    /**
+     * Vanilla's key handling takes a player for granted. Between the real world leaving and the sandbox
+     * arriving there is none, and nothing for it to handle.
+     */
+    @Inject(method = "handleKeybinds", at = @At("HEAD"), cancellable = true)
+    private void oleland$noPlayerYet(CallbackInfo ci) {
+        if (((Minecraft) (Object) this).player == null && SandboxSession.current() != null) {
+            ci.cancel();
+        }
     }
 
     @Inject(method = "setLevel", at = @At("HEAD"), cancellable = true)

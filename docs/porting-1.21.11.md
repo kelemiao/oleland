@@ -229,3 +229,69 @@ M2 另外新增的、参考里没有的东西：
 - **`selftest/audit-mixins.py`**。把每个 mixin 的注入点对到字节码上，不启动游戏。
 
 以上各项由自测的 `soak` 场景把关，做法见 `selftest/README.md`：停留期间服务器的聊天、标题、方块改动和 `/reload` 都不惊动沙盒；转服和被踢各在单独一次沙盒里试。
+
+## 8. 无感切换：渲染、摄像机、登录与光照的内部结构
+
+进入沙盒时看到的“加载过程”有四个来源：同步阻塞、“正在打开沙盒…”和原版的 `LevelLoadingScreen`、换世界后已编译的区块被整个丢弃、看到的东西没有带全。去掉它要用到下面这些内部结构，全部在 1.21.11 的字节码上用 `javap` 核对过（Mojang 命名）。
+
+### 8.1 客户端的区块渲染
+
+| 对象 | 核对到的内容 |
+|---|---|
+| `Minecraft.setLevel(level)` | 只改 `level` 字段并调 `updateLevelInEngines(level)`。后者依次是 `soundManager.stop()`、`setCameraEntity(null)`、`pendingConnection = null`、`levelRenderer.setLevel(level)`、`particleEngine.setLevel(level)`、`gameRenderer.setLevel(level)`、`updateTitle()` |
+| `LevelRenderer.setLevel(level)` | `lastCameraSection* = MIN_VALUE`，改 `level` 字段。`level` 不为空时调 `allChanged()`；为空时把一切放掉：`entityRenderDispatcher.resetCamera()`、`viewArea.releaseAllBuffers()`、`viewArea = null`、`sectionRenderDispatcher.dispose()` 并置空、`sectionOcclusionGraph.waitAndReset(viewArea)`、`clearVisibleSections()`、`gameTestBlockHighlightRenderer.clear()` |
+| `LevelRenderer.allChanged()` | `level.clearTintCaches()`；分发器为空就新建，否则 `sectionRenderDispatcher.setLevel(level)`；`cloudRenderer.markForRebuild()`；记下有效渲染距离；`viewArea.releaseAllBuffers()`；`sectionRenderDispatcher.clearCompileQueue()`；**新建 `ViewArea`**；`sectionOcclusionGraph.waitAndReset(viewArea)`；`clearVisibleSections()`；`viewArea.repositionCamera(...)` |
+| `ViewArea` | `protected final` 的 `levelRenderer`、`level`、`sections`（`RenderSection[]`）。`createSections` 只能在客户端线程上调；`repositionCamera` 在所在的 section 节点变了之后调 `graph.invalidate()` |
+| `RenderSection` | 网格在 `AtomicReference<SectionMesh> sectionMesh` 里。`reset()` 取消任务、把网格换成 `CompiledSectionMesh.UNCOMPILED` 并关掉旧的、标脏；`setSectionNode(long)` 先 `reset()` 再换节点 |
+| `SectionRenderDispatcher` | `setLevel(level)` 只改字段。`isQueueEmpty()` 即 `compileQueue` 空且 `toUpload` 空；另有 `getCompileQueueSize()`、`getToUpload()`、`clearCompileQueue()`、`uploadAllPendingUploads()`、`dispose()` |
+| 一次重编 | `RebuildTask.doTask` → `sectionCompiler.compile(...)` → `CompiledSectionMesh` → `section.upload` → `setSectionMesh`（`getAndSet`，旧网格进 `toClose`）。**新网格上传之前，画面上一直是旧网格**，所以后台刷新看不出来 |
+| `CompiledSectionMesh` | 持有 `renderableBlockEntities`，是**编译时那个世界**里的方块实体对象 |
+| 脏标记 | `LevelRenderer.setSectionDirty` → `viewArea.setDirty`；`setSectionDirtyWithNeighbors` → `setSectionRangeDirty`；`onChunkReadyToRender` → `sectionOcclusionGraph.onChunkReadyToRender`；`addRecentlyCompiledSection` → `schedulePropagationFrom` |
+| `SectionOcclusionGraph` | `invalidate()` 置 `needsFullUpdate`；`waitAndReset(viewArea)` 先等当前的全量更新跑完，再换 `viewArea` |
+
+结论：已编译的网格由 `ViewArea.sections` 里的各个 `RenderSection` 持有，`allChanged()` 重建 `ViewArea` 并把旧的 section 全部 `reset()`，这就是“换世界后头几帧是空的”的来源。两个内容相同的世界之间切换时，可以拦下 `allChanged()`，留下 `viewArea`、分发器和各个网格，只改三个 `level` 引用（`LevelRenderer.level`、`SectionRenderDispatcher.level`、`ViewArea.level`），再让遮裁图失效。带可渲染方块实体的 section 要重编，因为它记着旧世界的方块实体。
+
+### 8.2 摄像机与上屏
+
+| 对象 | 核对到的内容 |
+|---|---|
+| `Window.updateDisplay` | `Minecraft.runTick` 里只有一处调用，是唯一的上屏点 |
+| `GameRenderer.render(DeltaTracker, boolean)` | **无条件**先调 `updateCamera(DeltaTracker)`，`Camera.setup` 在这里；之后才按参数、`level` 是否为空等条件决定画不画世界。所以**不画世界的过渡帧也会移动摄像机** |
+| `Minecraft.runTick(boolean)` | 参数即 `renderLevel`：为真才处理数据包；拍数由 `advanceTime(now, renderLevel)` 给出，为假时直接得 0 拍，不画世界的帧里没有游戏拍 |
+| `Camera.setup(Level, Entity, boolean, boolean, float)` | 位置是实体新旧坐标的插值加上 `eyeHeight` 的插值；朝向取 `entity.getViewYRot(pt)`、`getViewXRot(pt)`。`reset()` 不动位置和朝向，只清 `level`、`entity` 和 `initialized`。`eyeHeight`、`eyeHeightOld` 是私有字段 |
+| `LocalPlayer.getViewYRot(pt)` | 不插值，就是 `getYRot()`；`getViewXRot(pt)` 就是 `getXRot()` |
+| `Minecraft.tick()` | 无条件调 `handleKeybinds()`，而后者解引用 `player`：没有玩家时会抛空指针 |
+| `MouseHandler.handleAccumulatedMovement()` | 在 `runTick` 里、渲染之前调用 |
+| `ItemInHandRenderer.tick()` | 把 `mc.player.getMainHandItem()` 和自己存的上一帧物品按**引用**比较，不是同一个对象就播放“放下再抬起”的动画。换玩家对象或换物品栈时都会触发，第 4 步带背包进沙盒时要处理 |
+
+`updateCamera` 这一条是自测查出来的：`open()` 阻塞启动服务端期间跑了几个不画世界的过渡帧，摄像机在其中跟着还在下落的真实玩家继续移动，事后再去读摄像机，读到的是从未上屏的位置。所以 `ViewPose` 必须在定帧开始的那一刻取，不能事后补取；自测也是在每一拍的**开头**读摄像机，那时没有定帧，读到的就是上一帧上屏的画面。
+
+### 8.3 登录与加载界面
+
+- `ClientPacketListener.handleLogin`：新建 `MultiPlayerGameMode` 和 `ClientLevel`，`mc.setLevel(level)`，**仅当 `mc.player == null`** 时新建 `LocalPlayer`（`resetPos()` 把他放在出生点），`level.addEntity(player)`，`startWaitingForNewLevel(player, level, LevelLoadingScreen.Reason.OTHER)`，`gameMode.setLocalMode`，`options.setServerRenderDistance(chunkRadius)`。
+- `startWaitingForNewLevel`（私有）：`levelLoadTracker.startClientLoad(...)`；屏幕已经是 `LevelLoadingScreen` 就只更新，否则保留聊天屏幕并 `mc.setScreenAndShow(new LevelLoadingScreen(tracker, reason))`。这是登录路径上加载界面的唯一来源，`ReceivingLevelScreen` 不参与。
+- `ClientConfigurationPacketListenerImpl.handleConfigurationFinished` 建好 `ClientPacketListener` 之后不摆任何界面。
+- `handleMovePlayer`：把包应用到 `mc.player`，然后回 `ServerboundAcceptTeleportationPacket` 和 `ServerboundMovePlayerPacket.PosRot`。
+- `Minecraft.setScreen(null)` 会 `grabMouse()` 并恢复按键的开关状态；`setScreen(screen)` 会 `releaseMouse()`、`KeyMapping.releaseAll()`；`setScreenAndShow` 是 `setScreen` 加一次不画世界的 `runTick(false)`。
+- `GameRenderer.resetData()`：`screenEffectRenderer.resetItemActivation()`、`mapTextureManager.resetData()`、`mainCamera.reset()`、`hasWorldScreenshot = false`。`GameRenderer.setLevel(level)` 只按维度更新光照贴图的类型。
+
+### 8.4 客户端的区块与光照
+
+- `ClientChunkCache.replaceWithPacketData(x, z, buf, heightmaps, consumer)`：范围检查 → 新建或复用 `LevelChunk` → `chunk.replaceWithPacketData` → `storage.replace`（或刷新已有区块的空区段）→ `level.onChunkLoaded(pos)`。全程不标脏，也不碰渲染器，可以直接拿来把快照区块装进新的客户端世界。
+- `ClientPacketListener.handleLevelChunkWithLight`：先 `updateLevelChunk(x, z, data)`，再 `level.queueLightUpdate(...)`；轮到它时 `applyLightData`、`enableChunkLight`、`levelRenderer.onChunkReadyToRender(pos)`。
+- `applyLightData(x, z, data, flag)`：对天空光和方块光各调一次 `readSectionList`，然后 `lightEngine.setLightEnabled(pos, true)`。`readSectionList`：掩码里有的每一层调 `lightEngine.queueSectionData(layer, SectionPos, DataLayer)`；`flag` 为真时另调 `level.setSectionDirtyWithNeighbors`。
+- `enableChunkLight`：每个区段调 `lightEngine.updateSectionStatus(sectionPos, section.hasOnlyAir())`，然后 `level.setSectionRangeDirty(...)`。
+- `ClientboundLightUpdatePacketData(ChunkPos, LevelLightEngine, BitSet, BitSet)`：两个掩码传 `null` 即全部区段；数据取自 `engine.getLayerListener(layer).getDataLayerData(SectionPos)`，客户端的光照引擎也能用。也就是说，可以用公开接口从真实世界的客户端光照引擎造出等价的光照数据，再灌进沙盒的引擎。
+- `ClientLevel` 另有 `queueLightUpdate`、`pollLightUpdates`、`onChunkLoaded`、`clearTintCaches`、`getWorldBorder`。
+
+### 8.5 服务端
+
+- `IntegratedServer` 没有覆盖视距。视距和模拟距离在 `PlayerList` 上：`getViewDistance()`、`getSimulationDistance()`、`setViewDistance(int)`、`setSimulationDistance(int)`。沙盒服务端现在报的是客户端选项里的 16 和 12，而快照只有 9×9。
+- `net.minecraft.server.network.PlayerChunkSender`：`markChunkPendingToSend(LevelChunk)` 是区块入队的地方；另有 `pendingChunks`、`memoryConnection`、`desiredChunksPerTick`、`batchQuota`、`unacknowledgedBatches`，以及 `dropChunk`、`sendNextChunks(ServerPlayer)`、`sendChunk`、`collectChunksToSend(ChunkMap, ChunkPos)`、`onChunkBatchReceivedByClient(float)`、`isPending(long)`。
+- `PrepareSpawnTask`：`start(Consumer<Packet<?>>)`、`tick()`、`spawnPlayer(Connection, CommonListenerCookie)`、`PREPARE_CHUNK_RADIUS`，私有的 `method_72293(ServerLevel, RespawnData)` 调 `findRespawnPositionAndUseSpawnBlock`，是把玩家精确放到指定位置的挂载点。
+- `MinecraftServer`：`halt(boolean)`、`stopServer()`、`saveAllChunks`、`isReady`、`pollTask`。`IntegratedServer`：`isPaused`、`processPacketsAndTick`、`tickPaused`、`stopServer`、`halt(boolean)`、`saveEverything(boolean, boolean, boolean)`。
+- **崩溃路径不经过 `destroy()`。** `Minecraft.run` 捕获异常后走 `emergencySaveAndCrash` → `fillReport` → `emergencySave` → `crash`（保存报告、`soundManager.emergencyShutdown()`、`System.exit`）。挂在 `destroy` 上的清理（`MinecraftMixin.oleland$closing` → `SandboxSession.shutdown()`）在游戏崩溃时不执行，沙盒的临时世界目录会留下来。
+
+### 8.6 还没有核对的
+
+第 3 步开工时先核对：`ServerGamePacketListenerImpl.handleMovePlayer` 的“等待传送确认”和“移动过快”规则；`PlayerList.placeNewPlayer` 开头发了哪些包；传送之后 `ChunkMap` 发区块中心包的行为。

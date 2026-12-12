@@ -1,7 +1,6 @@
 {
   "key.category.oleland.main": "Oleland",
   "key.oleland.enter_sandbox": "进入或离开沙盒",
-  "oleland.message.loading": "正在打开沙盒…",
   "oleland.message.waiting_for_server": "正在等待真实世界加载完成，随后离开沙盒…",
   "oleland.message.enter_failed": "无法打开沙盒：%s",
   "oleland.message.return_failed": "无法回到真实世界：%s",

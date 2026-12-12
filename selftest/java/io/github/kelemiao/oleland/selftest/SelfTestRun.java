@@ -39,6 +39,14 @@ final class SelfTestRun {
          */
         Stage tick(Minecraft mc, SelfTestRun run);
 
+        /**
+         * Called first in the same client tick, before anything in the game has ticked for it. The picture
+         * shown last was drawn before, and what it was drawn from can be read here undisturbed. Does
+         * nothing unless a part needs it.
+         */
+        default void tickStart(Minecraft mc) {
+        }
+
         /** How long this part may take before the whole scenario counts as failed. */
         long timeoutMillis();
     }
@@ -140,6 +148,18 @@ final class SelfTestRun {
     }
 
     /** Records a check and ends the scenario if it failed. */
+    /** See {@link Stage#tickStart}. */
+    void tickStart(Minecraft mc) {
+        if (finished) {
+            return;
+        }
+        try {
+            stage.tickStart(mc);
+        } catch (RuntimeException | Error e) {
+            fail(mc, stage.name() + " threw " + e + " at the start of a tick");
+        }
+    }
+
     void check(String name, boolean condition, String detail) {
         String line = "CHECK " + (condition ? "PASS " : "FAIL ") + name + " (" + detail + ")";
         report.add(line);

@@ -6,7 +6,7 @@ import io.github.kelemiao.oleland.mixin.session.LocalPlayerInputAccessor;
 import io.github.kelemiao.oleland.mixin.session.MinecraftAccessor;
 import io.github.kelemiao.oleland.snapshot.WorldSnapshot;
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.gui.screens.GenericMessageScreen;
+import net.minecraft.client.gui.screens.LevelLoadingScreen;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.multiplayer.ClientCommonPacketListenerImpl;
 import net.minecraft.client.multiplayer.ClientHandshakePacketListenerImpl;
@@ -37,6 +37,7 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.player.Input;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.level.dimension.BuiltinDimensionTypes;
 import net.minecraft.world.level.dimension.DimensionType;
 import net.minecraft.world.level.storage.LevelData;
@@ -96,6 +97,17 @@ public final class SandboxSession {
     private volatile DisconnectionDetails localFailure;
     /** Set while the client shows the sandbox, or nothing at all, in between the real world leaving the screen and coming back. */
     private volatile boolean sandboxShown;
+    /** What the player saw when the picture was kept, and has to go on seeing in the sandbox, see {@link ViewPose}. */
+    private volatile ViewPose view;
+    /** Set once the sandbox's server has said where its player is. */
+    private volatile boolean placed;
+    /**
+     * Set once the sandbox has taken the place of the picture of the real world. Until then that picture
+     * is kept on the screen, see {@link FrameHold}.
+     */
+    private volatile boolean shown;
+    private int settledTicks;
+    private volatile long openedNanos;
 
     private SandboxSession(WorldSnapshot snapshot) {
         this.remote = new RemoteSession(Minecraft.getInstance());
@@ -298,7 +310,12 @@ public final class SandboxSession {
         current = session;
         outboundLeaks.set(0);
         firstOutboundLeak = null;
+        session.openedNanos = System.nanoTime();
+        session.view = ViewPose.capture(mc);
+        // The last picture of the real world stays on the screen until the sandbox has taken its place.
+        FrameHold.begin();
         try {
+            long phase = System.nanoTime();
             // Before the sandbox's world is loaded, because loading it replaces the tags of the registries
             // that the client and the sandbox share.
             SessionMetadata.capture();
@@ -322,21 +339,24 @@ public final class SandboxSession {
                 session.remote.connection().send(new ServerboundMovePlayerPacket.StatusOnly(
                         player.onGround(), player.horizontalCollision));
             }
+            OlelandClient.LOGGER.info("Sandbox: the real session is put on hold after {} ms",
+                    millisSince(phase));
 
+            phase = System.nanoTime();
             session.server = SandboxServer.start(snapshot, new LevelData.RespawnData(
                     GlobalPos.of(snapshot.dimension(), player.blockPosition()),
                     // The world keeps the angle of its spawn point within ±180°. Where the player looks is not.
                     Mth.wrapDegrees(player.getYRot()), Mth.clamp(player.getXRot(), -90.0F, 90.0F)));
+            OlelandClient.LOGGER.info("Sandbox: the server is up after {} ms", millisSince(phase));
 
-            // From here on the client shows nothing until the sandbox has taken over. The real world is
-            // kept by the remote session.
+            // From here on nothing is shown until the sandbox can take the place of what was on the screen.
+            // The real world is kept by the remote session.
             SandboxServer server = session.server;
             session.sandboxShown = true;
             mc.gameRenderer.resetData();
             mc.setLevel(null);
             mc.player = null;
             mc.gameMode = null;
-            mc.setScreen(new GenericMessageScreen(Component.translatable("oleland.message.loading")));
             MinecraftAccessor accessor = (MinecraftAccessor) mc;
             accessor.oleland$server(server);
             accessor.oleland$local(true);
@@ -356,6 +376,7 @@ public final class SandboxSession {
                     }, new LevelLoadTracker(), null));
             connection.send(new ServerboundHelloPacket(mc.getUser().getName(), mc.getUser().getProfileId()));
             accessor.oleland$pending(connection);
+            OlelandClient.LOGGER.info("Sandbox: logging in after {} ms in all", millisSince(session.openedNanos));
         } catch (Throwable error) {
             OlelandClient.LOGGER.error("Could not open the sandbox", error);
             lastFailure = error;
@@ -385,6 +406,92 @@ public final class SandboxSession {
                 DimensionType.NETWORK_CODEC.encodeStart(ops, mc.level.dimensionType()).getOrThrow())) {
             throw new UnsupportedOperationException("The sandbox supports the vanilla dimension types only");
         }
+    }
+
+    private static long millisSince(long fromNanos) {
+        return (System.nanoTime() - fromNanos) / 1_000_000L;
+    }
+
+    /** When this sandbox was asked for. */
+    public long openedNanos() {
+        return openedNanos;
+    }
+
+    /**
+     * Whether the sandbox is on the screen. Until it is, the last picture of the real world stays there,
+     * see {@link FrameHold}.
+     */
+    public boolean isShown() {
+        return shown;
+    }
+
+    /** What the player saw when the picture was kept; {@code null} once the sandbox is left. */
+    ViewPose view() {
+        return view;
+    }
+
+    /** Whether the sandbox goes on from the camera of the picture that was on the screen, and not from where the player had got to by then. */
+    public boolean goesOnFromPicture() {
+        return view != null && view.ofPicture();
+    }
+
+    /** The pose the sandbox goes on from, as text; for the self-test. */
+    public String describeView() {
+        return String.valueOf(view);
+    }
+
+    /** The sandbox's server has said where its player is. Called from the client thread. */
+    public void placed() {
+        placed = true;
+    }
+
+    /** Ticks the world on screen has to be complete, with nothing left to compile, before the picture is let go. */
+    private static final int SETTLED_TICKS = 3;
+
+    /**
+     * Puts the sandbox on the screen once it can take the place of the picture that is kept: its server
+     * has placed the player, every chunk of the snapshot has arrived, and the view has been drawn in
+     * full for a few ticks. Call once per client tick until it answers {@code true}.
+     */
+    boolean reveal(Minecraft mc) {
+        if (shown || !sandboxShown || !placed || mc.level == null || mc.player == null) {
+            return false;
+        }
+        settledTicks = worldReady(mc) ? settledTicks + 1 : 0;
+        if (settledTicks < SETTLED_TICKS) {
+            return false;
+        }
+        ViewPose pose = view;
+        if (pose != null) {
+            // Where the picture was taken from, so that the sandbox goes on from what was seen.
+            pose.apply(mc, mc.player);
+        }
+        if (mc.screen instanceof LevelLoadingScreen) {
+            mc.setScreen(null);
+        }
+        shown = true;
+        FrameHold.end();
+        OlelandClient.LOGGER.info("Sandbox shown after {} ms, the picture was kept for the last {} ms of that",
+                millisSince(openedNanos), FrameHold.heldMillis());
+        return true;
+    }
+
+    private boolean worldReady(Minecraft mc) {
+        // Nothing is in view before the first frame of the sandbox was drawn, and that frame is what
+        // makes the renderer start on the chunks.
+        if (mc.levelRenderer.getVisibleSections().isEmpty()
+                || !mc.levelRenderer.getSectionRenderDispatcher().isQueueEmpty()) {
+            return false;
+        }
+        for (int chunkX = snapshot.minChunkX(); chunkX <= snapshot.maxChunkX(); chunkX++) {
+            for (int chunkZ = snapshot.minChunkZ(); chunkZ <= snapshot.maxChunkZ(); chunkZ++) {
+                if (snapshot.chunk(chunkX, chunkZ) != null
+                        && mc.level.getChunkSource().getChunk(chunkX, chunkZ, ChunkStatus.FULL, false) == null) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     public SandboxServer server() {
@@ -535,6 +642,7 @@ public final class SandboxSession {
 
     /** The game is closing: stop the sandbox without showing anything. */
     public static void shutdown() {
+        FrameHold.end();
         SandboxSession session = current;
         if (session == null) {
             return;
@@ -583,48 +691,67 @@ public final class SandboxSession {
             shutdown();
             return;
         }
-        waitUntilRealWorldIsReady();
+        // From here on the picture of the sandbox stays on the screen until the real world can take its place.
+        FrameHold.begin();
         SandboxServer server = this.server;
-        if (server != null) {
-            server.halt(true);
-            if (!server.isShutdown()) {
-                // Nothing has been changed on the client yet, so the sandbox can simply stay.
-                throw new IllegalStateException("The sandbox server has not stopped; the sandbox is kept");
-            }
-        }
-
-        returning = true;
         boolean clean = true;
+        boolean realWorldComing = false;
         try {
-            if (localConnection != null) {
-                localConnection.disconnect(Component.literal("Leaving the sandbox"));
-                if (localConnection.getPacketListener() instanceof ClientPacketListener play) {
-                    play.close();
+            waitUntilRealWorldIsReady();
+            if (server != null) {
+                server.halt(true);
+                if (!server.isShutdown()) {
+                    // Nothing has been changed on the client yet, so the sandbox can simply stay.
+                    throw new IllegalStateException("The sandbox server has not stopped; the sandbox is kept");
                 }
             }
-            MinecraftAccessor accessor = (MinecraftAccessor) mc;
-            accessor.oleland$server(null);
-            accessor.oleland$local(false);
-            accessor.oleland$pending(null);
-            mc.gameRenderer.resetData();
-            mc.setLevel(null);
-            mc.player = null;
-            mc.gameMode = null;
-            // With no world on screen nothing looks at the registries while they change.
-            sandboxShown = false;
-            clean &= attempt(SessionMetadata::restore, "put the tags of the real server back");
-            clean &= attempt(FabricNetworking::restore, "give the network addons of Fabric API back to the real server");
-            if (remote.connected()) {
-                remote.restore();
-            } else {
-                remote.restoreForShutdown();
+
+            returning = true;
+            try {
+                if (localConnection != null) {
+                    localConnection.disconnect(Component.literal("Leaving the sandbox"));
+                    if (localConnection.getPacketListener() instanceof ClientPacketListener play) {
+                        play.close();
+                    }
+                }
+                MinecraftAccessor accessor = (MinecraftAccessor) mc;
+                accessor.oleland$server(null);
+                accessor.oleland$local(false);
+                accessor.oleland$pending(null);
+                mc.gameRenderer.resetData();
+                mc.setLevel(null);
+                mc.player = null;
+                mc.gameMode = null;
+                // With no world on screen nothing looks at the registries while they change.
+                sandboxShown = false;
+                clean &= attempt(SessionMetadata::restore, "put the tags of the real server back");
+                clean &= attempt(FabricNetworking::restore, "give the network addons of Fabric API back to the real server");
+                // The real player has not moved since the sandbox was entered, and is not to start behind
+                // the picture that is kept: what speed they had then would carry them on.
+                LocalPlayer real = remote.player();
+                if (real != null) {
+                    real.setDeltaMovement(0.0, real.getDeltaMovement().y, 0.0);
+                }
+                if (remote.connected()) {
+                    remote.restore();
+                } else {
+                    remote.restoreForShutdown();
+                }
+            } catch (RuntimeException | Error failure) {
+                lastFailure = failure;
+                throw new IllegalStateException("Could not leave the sandbox", failure);
+            } finally {
+                current = null;
+                SessionMetadata.clear();
             }
-        } catch (RuntimeException | Error failure) {
-            lastFailure = failure;
-            throw new IllegalStateException("Could not leave the sandbox", failure);
+            // The real world is set up; its chunks are drawn again before the picture is let go.
+            FrameHold.awaitView();
+            realWorldComing = true;
         } finally {
-            current = null;
-            SessionMetadata.clear();
+            if (!realWorldComing) {
+                // The sandbox stays as it is: there is nothing to wait for.
+                FrameHold.end();
+            }
         }
 
         // Taken before anything else is taken apart: the real server may be gone already.
@@ -632,6 +759,7 @@ public final class SandboxSession {
         if (!remote.connected()) {
             // The real server is gone; show why, as vanilla would after a disconnect.
             mc.disconnect(remote.disconnectScreen(), false, false);
+            FrameHold.end();
         } else if (localFailure != null) {
             notifyLocal(Component.translatable("oleland.message.local_connection_lost", localFailure.reason()));
         }

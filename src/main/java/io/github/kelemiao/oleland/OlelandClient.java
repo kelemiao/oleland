@@ -1,12 +1,14 @@
 package io.github.kelemiao.oleland;
 
 import com.mojang.blaze3d.platform.InputConstants;
+import io.github.kelemiao.oleland.sandbox.FrameHold;
 import io.github.kelemiao.oleland.sandbox.SandboxManager;
 import io.github.kelemiao.oleland.sandbox.SandboxSession;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
 import net.minecraft.client.KeyMapping;
+import net.minecraft.client.Minecraft;
 import net.minecraft.resources.Identifier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -60,5 +62,7 @@ public final class OlelandClient implements ClientModInitializer {
             SandboxSession.fail(failure);
             SandboxManager.requestReturn();
         }
+        // Last, so that a picture is not let go in the very tick it was begun to be kept.
+        FrameHold.tick(Minecraft.getInstance());
     }
 }

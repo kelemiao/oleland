@@ -32,6 +32,7 @@ public final class SelfTest implements ClientModInitializer {
         ClientTickEvents.START_CLIENT_TICK.register(mc -> {
             if (run != null) {
                 keepInputOut(mc);
+                run.tickStart(mc);
             }
         });
     }
