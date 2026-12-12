@@ -7,6 +7,7 @@ import net.minecraft.client.gui.screens.DisconnectedScreen;
 import net.minecraft.client.multiplayer.ServerData;
 import net.minecraft.client.multiplayer.resolver.ServerAddress;
 import net.minecraft.core.BlockPos;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
@@ -154,6 +155,12 @@ final class JoinWorld implements Stage {
                         run.check("server-to-client-block-" + marker.name(), true,
                                 marker.block() + " arrived at " + marker.pos());
                     }
+                    // Now that the chunks around the player are running, what is in them can go, see requireAlone.
+                    // The player is an operator by now: the launcher made them one before placing the markers.
+                    // Twice over: what is killed drops something, and the drops are entities as well.
+                    String clear = "kill @e[type=!minecraft:player]";
+                    mc.getConnection().sendCommand(clear);
+                    mc.getConnection().sendCommand(clear);
                     return next;
                 }
             }
@@ -230,6 +237,23 @@ final class JoinWorld implements Stage {
                     : "screen=" + mc.screen;
             run.check("stays-in-world", false, "left the world: " + screen);
         }
+    }
+
+    /**
+     * Nothing is to be in the world but the player. The test world is used again between runs, and what
+     * wanders in it stays: a wandering trader and their llamas have pushed the test player aside by a
+     * few hundredths of a block in the middle of a run, which no check of the player's position can
+     * tell from a fault. Whatever else is around is removed when the world has joined, see {@link #tick};
+     * this sees to it that it is gone.
+     */
+    static void requireAlone(Minecraft mc, SelfTestRun run, String name) {
+        List<String> others = new ArrayList<>();
+        for (Entity entity : mc.level.entitiesForRendering()) {
+            if (entity != mc.player) {
+                others.add(entity.getType().toShortString() + " " + entity.getId() + " at " + entity.position());
+            }
+        }
+        run.check(name, others.isEmpty(), String.join("; ", others));
     }
 
     static String disconnectReason(DisconnectedScreen screen) {

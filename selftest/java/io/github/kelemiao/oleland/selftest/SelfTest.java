@@ -2,6 +2,7 @@ package io.github.kelemiao.oleland.selftest;
 
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -25,6 +26,12 @@ public final class SelfTest implements ClientModInitializer {
 
     private SelfTestRun run;
     private boolean lookedForProperties;
+    /** The key to strike once this tick is over, see {@link #strikeForwardKeyLater}. */
+    private static KeyMapping keyToStrike;
+    /** What the check of the tick after that is called. */
+    private static String struckKeyName;
+    /** The key struck after the last tick, for as long as its check is out. */
+    private KeyMapping struckKey;
 
     @Override
     public void onInitializeClient() {
@@ -33,21 +40,68 @@ public final class SelfTest implements ClientModInitializer {
             if (run != null) {
                 keepInputOut(mc);
                 run.tickStart(mc);
+                if (struckKey != null) {
+                    checkStruckKey(mc);
+                }
             }
         });
     }
 
     /**
+     * Whoever is at the computer may strike a key while the test runs, and the game is told once a tick
+     * that no key is held, see {@link #keepInputOut}. To see that nothing comes of a key, the forward
+     * key is struck as the keyboard strikes it once this tick is over, and the tick that follows checks
+     * on it.
+     *
+     * @param name what the check is called
+     */
+    public static void strikeForwardKeyLater(String name) {
+        keyToStrike = Minecraft.getInstance().options.keyUp;
+        struckKeyName = name;
+    }
+
+    private void strikeKey(Minecraft mc) {
+        keyToStrike.setDown(true);
+        KeyMapping.click(keyToStrike.getDefaultKey());
+        struckKey = keyToStrike;
+        keyToStrike = null;
+    }
+
+    /** What came of the key struck after the last tick: with the keys kept out, nothing. */
+    private void checkStruckKey(Minecraft mc) {
+        int held = 0;
+        int clicks = 0;
+        for (KeyMapping keyMapping : mc.options.keyMappings) {
+            if (keyMapping.isDown()) {
+                held++;
+            }
+            while (keyMapping.consumeClick()) {
+                clicks++;
+            }
+        }
+        run.check(struckKeyName, held == 0 && clicks == 0,
+                held + " keys held, " + clicks + " clicks waiting; the forward key was struck after the last tick");
+        struckKey = null;
+    }
+
+    /**
      * The window of the test client takes the focus when it opens, and vanilla then hands it the mouse:
-     * whoever is at the computer could turn the player by only moving it. For the time of the test the
-     * game is told, once a tick, that its window is not the one in front, which is what vanilla goes by,
-     * and the mouse is given back. Vanilla pauses the game when its window is not in front unless told
-     * not to, see {@code pauseOnLostFocus} below.
+     * whoever is at the computer could turn the player by only moving it, and any key struck there while
+     * the window has the focus would reach the game. For the time of the test the game is told, once a
+     * tick, that its window is not the one in front, which is what vanilla goes by, the mouse is given
+     * back, and the keys are let go of before the game goes by them. Vanilla pauses the game when its
+     * window is not in front unless told not to, see {@code pauseOnLostFocus} below.
      */
     private static void keepInputOut(Minecraft mc) {
         mc.setWindowActive(false);
         if (mc.mouseHandler.isMouseGrabbed()) {
             mc.mouseHandler.releaseMouse();
+        }
+        for (KeyMapping keyMapping : mc.options.keyMappings) {
+            keyMapping.setDown(false);
+            while (keyMapping.consumeClick()) {
+                // What the key asked for is dropped with it.
+            }
         }
     }
 
@@ -74,5 +128,8 @@ public final class SelfTest implements ClientModInitializer {
         }
 
         run.tick(mc);
+        if (keyToStrike != null) {
+            strikeKey(mc);
+        }
     }
 }

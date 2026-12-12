@@ -523,6 +523,7 @@ final class SoakTest implements Stage {
         run.check("server-tag-received", hasTestTag(), TEST_TAG + " holds " + BuiltInRegistries.BLOCK.get(TEST_TAG)
                 .map(tag -> tag.stream().map(holder -> String.valueOf(holder.unwrapKey().orElse(null))).toList()).orElse(List.of("the tag is absent")));
         run.check("server-vanilla-tag-received", diamondIsDirt(), "diamond block is " + BlockTags.DIRT + "=" + diamondIsDirt());
+        JoinWorld.requireAlone(mc, run, "alone-in-the-world");
         Connection addon = addonConnection();
         run.check("addon-is-real-server", addon == realConnection, "connection=" + addon);
     }

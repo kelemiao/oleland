@@ -101,6 +101,8 @@ $clientDir = Join-Path $workDir 'client'
 $logDir = Join-Path $workDir 'logs'
 $artifactDir = Join-Path (Join-Path $root 'build') 'selftest'
 $playerName = 'OlelandSelfTest'
+# Where the test player is put at the start of every run: on the flat ground, the middle of the block, looking south.
+$testSpot = '-5.5 -60 -9.5 0 0'
 $javaMajorByMinecraft = @{ '1.21.11' = '21'; '26.2' = '25'; '26.3' = '25' }
 
 # The self-test sources are written for the active Stonecutter version; the client runs that node.
@@ -371,6 +373,15 @@ function Start-TestServer {
         # The answer proves that console commands are carried out and that their output arrives here.
         $server.Send('list')
         [void]$server.WaitForOutput('players online', 30)
+
+        # The world is used again between runs, and what wanders in it stays: a wandering trader and their
+        # llamas have pushed the test player aside by a few hundredths of a block in the middle of a run.
+        # Nothing is to spawn from now on. What is already there the client has removed once it is in
+        # the world, see JoinWorld: without a player the server has only its spawn chunks running.
+        foreach ($rule in @('spawn_mobs', 'spawn_monsters', 'spawn_wandering_traders')) {
+            $server.Send("gamerule $rule false")
+            [void]$server.WaitForOutput("$rule is now set to", 30)
+        }
     }
     catch {
         # Never leave a server running behind a failed start.
@@ -632,6 +643,12 @@ function Invoke-Client {
                     # block has arrived, so the order is guaranteed.
                     $Server.Send("op $playerName")
                     $serverLines += $Server.WaitForOutput('operator', 30)
+
+                    # The test player stands on the same spot in every run. Where they were left depends on
+                    # what went on in earlier runs (the world is used again), and what the picture does at the
+                    # edge of the view depends on where the player stands.
+                    $Server.Send("tp $playerName $testSpot")
+                    [void]$Server.WaitForOutput('Teleported', 30)
 
                     # The first half of the round trip: a block change sent by the server. The server's
                     # confirmation is awaited, so that a refused command ends the run here with its reason

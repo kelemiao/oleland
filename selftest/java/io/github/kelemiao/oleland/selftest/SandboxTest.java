@@ -819,6 +819,8 @@ private static final int PICTURE_SETTLE_TICKS = 5;
         run.note("baseline: position " + realVector + " in " + realPos + ", " + count(threadsBefore) + " threads, game mode "
                 + realMode.getPlayerMode());
         checkInputOut(mc, run, "at the start");
+        JoinWorld.requireAlone(mc, run, "alone-in-the-world" + tag());
+        SelfTest.strikeForwardKeyLater("keys-kept-out" + tag());
     }
 
     /** Whoever is at the computer must have no hold on the player, see SelfTest.keepInputOut. */
