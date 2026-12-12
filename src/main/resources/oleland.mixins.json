@@ -10,8 +10,10 @@
     "session.ClientChatMixin",
     "session.ClientCommonListenerMixin",
     "session.ClientConfigurationListenerMixin",
+    "session.ClientLevelAccessor",
     "session.ClientLevelMixin",
     "session.ClientLoginListenerMixin",
+    "session.ClientPacketListenerAccessor",
     "session.ClientPacketListenerMixin",
     "session.ClientRegistryLayerMixin",
     "session.ConnectionMixin",
@@ -21,6 +23,8 @@
     "session.FabricNetworkingMixin",
     "session.FabricScheduleMixin",
     "session.HolderReferenceMixin",
+    "session.IntegratedServerMixin",
+    "session.LevelRendererAccessor",
     "session.LevelRendererMixin",
     "session.LocalPlayerInputAccessor",
     "session.MappedRegistryMixin",
@@ -28,12 +32,14 @@
     "session.MinecraftMixin",
     "session.MouseHandlerMixin",
     "session.NamedHolderSetMixin",
+    "session.OptionsAccessor",
     "session.PacketDecoderMixin",
     "session.PacketEncoderMixin",
     "session.PacketMixin",
     "session.RegistryIdMapMixin",
     "session.ServerDisconnectMixin",
-    "session.TaskMixin"
+    "session.TaskMixin",
+    "session.ViewAreaAccessor"
   ],
   "injectors": {
     "defaultRequire": 1

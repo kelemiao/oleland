@@ -6,6 +6,7 @@ import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.mojang.blaze3d.TracyFrameCapture;
 import com.mojang.blaze3d.platform.Window;
 import io.github.kelemiao.oleland.sandbox.FrameHold;
+import io.github.kelemiao.oleland.sandbox.LevelHandover;
 import io.github.kelemiao.oleland.sandbox.RemoteSession;
 import io.github.kelemiao.oleland.sandbox.SandboxSession;
 import net.minecraft.client.Minecraft;
@@ -13,6 +14,7 @@ import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.client.server.IntegratedServer;
+import net.minecraft.client.sounds.SoundManager;
 import net.minecraft.network.chat.Component;
 import net.minecraft.world.entity.Entity;
 import org.spongepowered.asm.mixin.Mixin;
@@ -71,6 +73,16 @@ public abstract class MinecraftMixin {
             target = "Lnet/minecraft/client/Minecraft;singleplayerServer:Lnet/minecraft/client/server/IntegratedServer;"))
     private IntegratedServer oleland$titleSeesNoLocalServer(Minecraft mc, Operation<IntegratedServer> original) {
         return SandboxSession.current() != null ? null : original.call(mc);
+    }
+
+    /**
+     * Vanilla stops the music when another world comes on the screen. The sandbox is the same world to
+     * the ear as long as it is handed over, so the sounds go on.
+     */
+    @WrapWithCondition(method = "updateLevelInEngines(Lnet/minecraft/client/multiplayer/ClientLevel;Z)V", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/client/sounds/SoundManager;stop()V"))
+    private boolean oleland$soundsGoOn(SoundManager sounds) {
+        return !LevelHandover.underWay();
     }
 
     @Inject(method = "setLevel", at = @At("HEAD"), cancellable = true)

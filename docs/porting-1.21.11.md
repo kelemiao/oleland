@@ -249,7 +249,15 @@ M2 另外新增的、参考里没有的东西：
 | 脏标记 | `LevelRenderer.setSectionDirty` → `viewArea.setDirty`；`setSectionDirtyWithNeighbors` → `setSectionRangeDirty`；`onChunkReadyToRender` → `sectionOcclusionGraph.onChunkReadyToRender`；`addRecentlyCompiledSection` → `schedulePropagationFrom` |
 | `SectionOcclusionGraph` | `invalidate()` 置 `needsFullUpdate`；`waitAndReset(viewArea)` 先等当前的全量更新跑完，再换 `viewArea` |
 
-结论：已编译的网格由 `ViewArea.sections` 里的各个 `RenderSection` 持有，`allChanged()` 重建 `ViewArea` 并把旧的 section 全部 `reset()`，这就是“换世界后头几帧是空的”的来源。两个内容相同的世界之间切换时，可以拦下 `allChanged()`，留下 `viewArea`、分发器和各个网格，只改三个 `level` 引用（`LevelRenderer.level`、`SectionRenderDispatcher.level`、`ViewArea.level`），再让遮裁图失效。带可渲染方块实体的 section 要重编，因为它记着旧世界的方块实体。
+结论：已编译的网格由 `ViewArea.sections` 里的各个 `RenderSection` 持有，`allChanged()` 重建 `ViewArea` 并把旧的 section 全部 `reset()`，这就是“换世界后头几帧是空的”的来源。两个内容相同的世界之间切换时，可以拦下 `allChanged()`，留下 `viewArea`、分发器和各个网格，只改三个 `level` 引用（`LevelRenderer.level`、`SectionRenderDispatcher.level`、`ViewArea.level`），再让遮裁图失效。带可渲染方块实体的 section 要重编，因为它记着旧世界的方块实体。Oleland 的做法在 `sandbox/LevelHandover`。
+
+做第 2 步时另外核对的几条：
+
+- **只有脏的 section 才会被重编。** 编译由私有的 `LevelRenderer.compileSections(Camera)` 安排：它遍历可见的和附近可见的 section，对 `isDirty()` 的调 `rebuildSectionSync`（近处）或 `rebuildSectionAsync`（远处）。`SectionOcclusionGraph.onChunkReadyToRender` 只管可见性传播，不安排编译。所以留下来的网格不会因为区块到达而被整屏重编。
+- **脏标记只有一个汇集点。** `setSectionDirty(III)`、`setSectionRangeDirty`、`setBlocksDirty`、`setSectionDirtyWithNeighbors`、`setBlockDirty` 最终都进私有的 `setSectionDirty(IIIZ)V`，再到 `ViewArea.setDirty`。`ClientChunkCache.onLightUpdate` 也走这里。`destroyBlockProgress` 是另一条路（挖掘裂纹），要单独拦。
+- **客户端每拍只处理一部分排队的光照更新。** `ClientLevel.pollLightUpdates()` 每次最多处理 `max(10, 队列长度 / 10)` 个（队列不短于 1000 时全部处理）。区块带来的 `method_51769` 就排在这条队里，它调 `enableChunkLight` 给整列 section 打脏标记。承接网格之后画面揭开得早，这些晚到的标记会被当成沙盒里的改动。Oleland 在揭开之前用 `pollLightUpdates()` 加 `LevelLightEngine.runLightUpdates()` 一次把它们做完（`hasLightWork()` 判断是否还有活）。
+- **本地服务端每拍同步客户端的选项。** `IntegratedServer.tickServer` 在 `super.tickServer` 之后读 `minecraft.options.renderDistance().get()` 和 `simulationDistance().get()`，与 `PlayerList` 的视距、模拟距离不同就调 `setViewDistance`、`setSimulationDistance`（后者会广播包并更新各维度的 `ServerChunkCache`）。`PlayerList` 的两个字段只在 setter 里赋值；`IntegratedServer.initServer` 不设它们。
+- **客户端的有效视距一变，渲染器就清空重来。** `LevelRenderer.cullTerrain` 比较 `lastViewDistance` 与 `options.getEffectiveRenderDistance()`，不同就 `allChanged()`。有效视距是 `min(客户端选项, options里的serverRenderDistance)`，后者由 `ClientPacketListener.handleLogin` 用登录包的 `chunkRadius()` 设置。所以沙盒服务端必须声明与真实服务器相同的距离。模拟距离存在监听器的私有字段 `serverSimulationDistance` 里。
 
 ### 8.2 摄像机与上屏
 
@@ -287,12 +295,17 @@ M2 另外新增的、参考里没有的东西：
 
 ### 8.5 服务端
 
-- `IntegratedServer` 没有覆盖视距。视距和模拟距离在 `PlayerList` 上：`getViewDistance()`、`getSimulationDistance()`、`setViewDistance(int)`、`setSimulationDistance(int)`。沙盒服务端现在报的是客户端选项里的 16 和 12，而快照只有 9×9。
-- `net.minecraft.server.network.PlayerChunkSender`：`markChunkPendingToSend(LevelChunk)` 是区块入队的地方；另有 `pendingChunks`、`memoryConnection`、`desiredChunksPerTick`、`batchQuota`、`unacknowledgedBatches`，以及 `dropChunk`、`sendNextChunks(ServerPlayer)`、`sendChunk`、`collectChunksToSend(ChunkMap, ChunkPos)`、`onChunkBatchReceivedByClient(float)`、`isPending(long)`。
-- `PrepareSpawnTask`：`start(Consumer<Packet<?>>)`、`tick()`、`spawnPlayer(Connection, CommonListenerCookie)`、`PREPARE_CHUNK_RADIUS`，私有的 `method_72293(ServerLevel, RespawnData)` 调 `findRespawnPositionAndUseSpawnBlock`，是把玩家精确放到指定位置的挂载点。
+- `IntegratedServer` 没有覆盖视距。视距和模拟距离在 `PlayerList` 上：`getViewDistance()`、`getSimulationDistance()`、`setViewDistance(int)`、`setSimulationDistance(int)`。`IntegratedServer.tickServer` 每拍读客户端选项里的渲染距离和模拟距离（`OptionInstance.get()`），和 `PlayerList` 上的不同就设置过去，所以沙盒服务端现在报的是客户端选项里的值。Oleland 让它报真实服务器的：`IntegratedServerMixin` 把那两次 `get()` 换成 `SandboxServer.viewDistance()` 和 `simulationDistance()`，数值取自 `Options.serverRenderDistance` 和 `ClientPacketListener.serverSimulationDistance`（都是私有字段，由 `handleLogin` 从登录包写入），拿不到时退回客户端选项。
+- `net.minecraft.server.network.PlayerChunkSender`：`markChunkPendingToSend(LevelChunk)` 是区块入队的地方；另有 `pendingChunks`、`memoryConnection`、`desiredChunksPerTick`、`batchQuota`、`unacknowledgedBatches`，以及 `dropChunk`、`sendNextChunks(ServerPlayer)`、`sendChunk`、`collectChunksToSend(ChunkMap, ChunkPos)`、`onChunkBatchReceivedByClient(float)`、`isPending(long)`。`sendNextChunks` 每拍调一次：未确认的批次到了上限就什么都不发；否则配额加上 `desiredChunksPerTick`（下限 1）。`collectChunksToSend` 在内存连接上（`memoryConnection` 为真）或者配额够用时，把待发的区块按远近**全部**一次发完；否则只发最近的 `floor(配额)` 个。所以登录沙盒的那一拍之后，服务端已经加载好的区块一两拍内就都到了。
+- `PrepareSpawnTask`：`start(Consumer<Packet<?>>)`、`tick()`、`spawnPlayer(Connection, CommonListenerCookie)`、`PREPARE_CHUNK_RADIUS`（值为 3），私有的 `method_72293(ServerLevel, RespawnData)` 调 `findRespawnPositionAndUseSpawnBlock`，是把玩家精确放到指定位置的挂载点。`Preparing.tick` 等出生位置的 future 完成，然后用 `addTicketAndLoadWithRadius(TicketType, ChunkPos, 3, …)` 把出生点周围半径 3 的区块加载到可发送。`PlayerList.placeNewPlayer` 随后依次发登录包、难度、能力、手持格、配方、权限等级、统计、配方书、计分板，再 `teleport(x, y, z, yaw, pitch)`：登录包和定位包挨得很近。
 - `MinecraftServer`：`halt(boolean)`、`stopServer()`、`saveAllChunks`、`isReady`、`pollTask`。`IntegratedServer`：`isPaused`、`processPacketsAndTick`、`tickPaused`、`stopServer`、`halt(boolean)`、`saveEverything(boolean, boolean, boolean)`。
+- **停服务端时做了什么。** `MinecraftServer.halt(wait)` 置 `running = false`，`wait` 为真就 `join` 服务端线程。线程在 `runServer` 的收尾里调 `stopServer()`，依次是：关包处理器 → `getConnection().stop()` → `playerList.saveAll()`、`removeAll()` → 每个维度 `deactivateTicketsOnClosing()`，然后只要 `chunkSource.tick(() -> true)` 还有活就 `waitUntilNextTick()` 再试 → `saveAllChunks(false, true, true)` → 每个维度 `level.close()` → `resources.close()`（私有字段）→ `storageSource.close()`。`IntegratedServer.stopServer` 只多一个 `lanServerPinger.interrupt()`。耗时的是存盘和那段一拍一拍的等待。
 - **崩溃路径不经过 `destroy()`。** `Minecraft.run` 捕获异常后走 `emergencySaveAndCrash` → `fillReport` → `emergencySave` → `crash`（保存报告、`soundManager.emergencyShutdown()`、`System.exit`）。挂在 `destroy` 上的清理（`MinecraftMixin.oleland$closing` → `SandboxSession.shutdown()`）在游戏崩溃时不执行，沙盒的临时世界目录会留下来。
 
 ### 8.6 还没有核对的
 
-第 3 步开工时先核对：`ServerGamePacketListenerImpl.handleMovePlayer` 的“等待传送确认”和“移动过快”规则；`PlayerList.placeNewPlayer` 开头发了哪些包；传送之后 `ChunkMap` 发区块中心包的行为。
+第 3 步开工时先核对：`ServerGamePacketListenerImpl.handleMovePlayer` 的“等待传送确认”和“移动过快”规则；传送之后 `ChunkMap` 发区块中心包的行为。
+
+### 8.7 实测：快照之外的地形在沙盒里是定格的
+
+2026-12-12 的 sandbox 自测里量到的：快照（9×9）之外已编译的区块段有 503 到 510 个，进入沙盒、快照的区块到齐、直到离开，它们全部还是进入时的网格对象，没有一个被重画（`far-picture-kept`）。这片地方沙盒的生成器给出的是空的区块；内存连接上区块不分批（见 8.5 的 `PlayerChunkSender`），按推断它们在画面揭开之前就到了，带来的“重画”标记被 `LevelHandover` 在 `arriving` 期间放掉。所以远处屏幕上是进入那一刻的画；真实世界在那里的改动记在 `changedInBackground` 里，退出时才画。

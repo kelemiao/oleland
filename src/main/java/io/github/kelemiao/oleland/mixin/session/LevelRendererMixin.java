@@ -1,21 +1,51 @@
 package io.github.kelemiao.oleland.mixin.session;
 
+import io.github.kelemiao.oleland.sandbox.LevelHandover;
 import io.github.kelemiao.oleland.sandbox.SandboxSession;
+import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.LevelRenderer;
+import net.minecraft.core.BlockPos;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
- * The renderer knows the sandbox only. A change to the real world would make it draw parts of the
- * sandbox again for nothing, or change the wrong blocks.
+ * The renderer hands what it has drawn from the real world to the sandbox and back, see
+ * {@link LevelHandover}, and is told about a change in the world that is not on the screen only when
+ * that world is back: drawing it again meanwhile would make the section from the wrong blocks.
  */
 @Mixin(LevelRenderer.class)
 public abstract class LevelRendererMixin {
-    @Inject(method = {"setSectionDirty", "setSectionRangeDirty", "setBlocksDirty", "setSectionDirtyWithNeighbors",
-            "setBlockDirty", "destroyBlockProgress"}, at = @At("HEAD"), cancellable = true)
-    private void oleland$backgroundDirty(CallbackInfo ci) {
+    @Inject(method = "setLevel", at = @At("HEAD"), cancellable = true)
+    private void oleland$keepWhatIsDrawn(ClientLevel level, CallbackInfo ci) {
+        if (!LevelHandover.settingLevel((LevelRenderer) (Object) this, level)) {
+            ci.cancel();
+        }
+    }
+
+    /** Vanilla's answer to a new world is to draw everything again; not while the world is handed over. */
+    @Inject(method = "allChanged", at = @At("HEAD"), cancellable = true)
+    private void oleland$notWhileHandingOver(CallbackInfo ci) {
+        if (LevelHandover.isAdopting()) {
+            ci.cancel();
+        }
+    }
+
+    /**
+     * Every mark that a section is to be drawn again ends here, from a block that changed, from light
+     * that arrived, from a chunk that came.
+     */
+    @Inject(method = "setSectionDirty(IIIZ)V", at = @At("HEAD"), cancellable = true)
+    private void oleland$whichWorld(int x, int y, int z, boolean rerender, CallbackInfo ci) {
+        if (!LevelHandover.sectionChanged(x, y, z)) {
+            ci.cancel();
+        }
+    }
+
+    /** The cracks of someone mining in the real world are not on the sandbox's picture. */
+    @Inject(method = "destroyBlockProgress", at = @At("HEAD"), cancellable = true)
+    private void oleland$noCrackingInBackground(int breakerId, BlockPos pos, int progress, CallbackInfo ci) {
         if (SandboxSession.inRemoteScope()) {
             ci.cancel();
         }

@@ -2,6 +2,7 @@ package io.github.kelemiao.oleland.sandbox;
 
 import com.mojang.serialization.JsonOps;
 import io.github.kelemiao.oleland.OlelandClient;
+import io.github.kelemiao.oleland.mixin.session.ClientLevelAccessor;
 import io.github.kelemiao.oleland.mixin.session.LocalPlayerInputAccessor;
 import io.github.kelemiao.oleland.mixin.session.MinecraftAccessor;
 import io.github.kelemiao.oleland.snapshot.WorldSnapshot;
@@ -12,6 +13,7 @@ import net.minecraft.client.multiplayer.ClientCommonPacketListenerImpl;
 import net.minecraft.client.multiplayer.ClientHandshakePacketListenerImpl;
 import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.client.multiplayer.LevelLoadTracker;
+import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.GlobalPos;
 import net.minecraft.core.Holder;
@@ -44,6 +46,7 @@ import net.minecraft.world.level.storage.LevelData;
 
 import java.lang.ref.WeakReference;
 import java.net.SocketAddress;
+import net.minecraft.world.level.lighting.LevelLightEngine;
 import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.Collections;
@@ -354,6 +357,8 @@ public final class SandboxSession {
             SandboxServer server = session.server;
             session.sandboxShown = true;
             mc.gameRenderer.resetData();
+            // From here on the renderer keeps what it has drawn of the real world for the sandbox.
+            LevelHandover.toSandbox();
             mc.setLevel(null);
             mc.player = null;
             mc.gameMode = null;
@@ -442,11 +447,16 @@ public final class SandboxSession {
 
     /** The sandbox's server has said where its player is. Called from the client thread. */
     public void placed() {
+        if (!placed) {
+            OlelandClient.LOGGER.info("Sandbox: the server has placed the player after {} ms", millisSince(openedNanos));
+        }
         placed = true;
     }
 
     /** Ticks the world on screen has to be complete, with nothing left to compile, before the picture is let go. */
     private static final int SETTLED_TICKS = 3;
+    /** How often light is applied in one go before it is left to the ticks, see lightApplied. */
+    private static final int MOST_LIGHT_ROUNDS = 10_000;
 
     /**
      * Puts the sandbox on the screen once it can take the place of the picture that is kept: its server
@@ -470,6 +480,7 @@ public final class SandboxSession {
             mc.setScreen(null);
         }
         shown = true;
+        LevelHandover.sandboxShown(mc.levelRenderer);
         FrameHold.end();
         OlelandClient.LOGGER.info("Sandbox shown after {} ms, the picture was kept for the last {} ms of that",
                 millisSince(openedNanos), FrameHold.heldMillis());
@@ -478,9 +489,9 @@ public final class SandboxSession {
 
     private boolean worldReady(Minecraft mc) {
         // Nothing is in view before the first frame of the sandbox was drawn, and that frame is what
-        // makes the renderer start on the chunks.
-        if (mc.levelRenderer.getVisibleSections().isEmpty()
-                || !mc.levelRenderer.getSectionRenderDispatcher().isQueueEmpty()) {
+        // makes the renderer start on the chunks. What the renderer kept of the real world is the picture,
+        // so nothing has to be compiled again for it; only the chunks have to be there.
+        if (mc.levelRenderer.getVisibleSections().isEmpty()) {
             return false;
         }
         for (int chunkX = snapshot.minChunkX(); chunkX <= snapshot.maxChunkX(); chunkX++) {
@@ -490,6 +501,27 @@ public final class SandboxSession {
                     return false;
                 }
             }
+        }
+        return lightApplied(mc.level);
+    }
+
+    /**
+     * Applies what the chunks that arrived bring in the way of light, all of it and now. Vanilla applies
+     * a little of it per tick; once the sandbox is on the screen a section that is marked on account of it
+     * counts as changed there, and would be drawn again on the way back.
+     *
+     * @return whether nothing of it is left
+     */
+    private static boolean lightApplied(ClientLevel level) {
+        Deque<Runnable> updates = ((ClientLevelAccessor) level).oleland$lightUpdates();
+        LevelLightEngine light = level.getChunkSource().getLightEngine();
+        for (int rounds = 0; !updates.isEmpty() || light.hasLightWork(); rounds++) {
+            if (rounds >= MOST_LIGHT_ROUNDS) {
+                OlelandClient.LOGGER.warn("The light of the sandbox's chunks is not all applied after {} rounds", rounds);
+                return true;
+            }
+            level.pollLightUpdates();
+            light.runLightUpdates();
         }
         return true;
     }
@@ -668,6 +700,7 @@ public final class SandboxSession {
             session.remote.connection().disconnect(Component.literal("Client closing"));
         }
         current = null;
+        LevelHandover.done();
         if (server != null && server.isShutdown()) {
             clean &= attempt(() -> SandboxServer.deleteDirectory(server.directory()), "remove the sandbox world while the game closes");
         }
@@ -719,6 +752,8 @@ public final class SandboxSession {
                 accessor.oleland$local(false);
                 accessor.oleland$pending(null);
                 mc.gameRenderer.resetData();
+                // The renderer keeps what it has drawn of the sandbox until the real world takes its place.
+                LevelHandover.toReal();
                 mc.setLevel(null);
                 mc.player = null;
                 mc.gameMode = null;
@@ -743,6 +778,7 @@ public final class SandboxSession {
             } finally {
                 current = null;
                 SessionMetadata.clear();
+                LevelHandover.done();
             }
             // The real world is set up; its chunks are drawn again before the picture is let go.
             FrameHold.awaitView();

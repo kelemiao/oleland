@@ -17,6 +17,7 @@ import org.slf4j.LoggerFactory;
  * Client entrypoint of Oleland.
  */
 public final class OlelandClient implements ClientModInitializer {
+
     public static final String MOD_ID = "oleland";
     public static final String VERSION = /*$ mod_version*/"0.1.0";
     public static final String MINECRAFT_VERSION = /*$ minecraft*/"1.21.11";

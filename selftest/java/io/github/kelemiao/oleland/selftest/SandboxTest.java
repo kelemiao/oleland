@@ -1,5 +1,7 @@
 package io.github.kelemiao.oleland.selftest;
 
+import io.github.kelemiao.oleland.mixin.session.ClientLevelAccessor;
+import io.github.kelemiao.oleland.mixin.session.LevelRendererAccessor;
 import io.github.kelemiao.oleland.mixin.session.MinecraftAccessor;
 import io.github.kelemiao.oleland.sandbox.FrameHold;
 import io.github.kelemiao.oleland.sandbox.SandboxManager;
@@ -13,7 +15,11 @@ import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.client.multiplayer.MultiPlayerGameMode;
 import net.minecraft.client.player.LocalPlayer;
+import net.minecraft.client.renderer.chunk.CompiledSectionMesh;
+import net.minecraft.client.renderer.chunk.SectionMesh;
+import net.minecraft.client.renderer.chunk.SectionRenderDispatcher.RenderSection;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.SectionPos;
 import net.minecraft.util.Mth;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.LightLayer;
@@ -27,6 +33,7 @@ import net.minecraft.world.phys.Vec3;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
@@ -156,6 +163,31 @@ final class SandboxTest implements Stage {
      */
     private String title = "";
     private boolean titleAskedWhileOpening;
+    /**
+     * What the renderer had drawn for each chunk section when the key was pressed: the meshes themselves,
+     * by section. A section that is drawn again gets another mesh, so this tells a section that was kept
+     * from one that was drawn all over.
+     */
+    private Map<Long, SectionMesh> meshesBefore = Map.of();
+    private boolean carryChecked;
+    /** Where a block the real server places lands while the sandbox is on the screen, in the first iteration. */
+    private BlockPos serverChange;
+    /**
+     * How many sections may be drawn again although nothing changed in them. The real world goes on
+     * drawing a section again here and there while it is not on the screen, light that arrives late or a
+     * block that a random tick changed; that is not the sandbox's doing.
+     */
+    private static final int FEW_REDRAWN = 4;
+    /** Beyond this share of the sections, "a few" is no longer few. */
+    private static final int TWENTIETH = 20;
+    /**
+     * Sections around one whose light changed: light passes section borders, so vanilla has a section and
+     * its 26 neighbours drawn again.
+     */
+    private static final int LIGHT_NEIGHBOURHOOD = 27;
+    /** Blocks east of the player where the real server's block lands, and how far above the ground it starts. */
+    private static final int SERVER_CHANGE_AWAY = 7;
+    private static final int SERVER_CHANGE_ABOVE = 24;
     /** The picture was kept on every tick between the sandbox being asked for and being on the screen. */
     private boolean pictureKept = true;
     private boolean exitSeen;
@@ -247,6 +279,18 @@ final class SandboxTest implements Stage {
                     }
                     return this;
                 }
+                if (!worldIsStill(mc)) {
+                    // The real world is still drawing something again, or still applying light it received.
+                    // What is on the screen once it has stopped is what the sandbox goes on from; only a
+                    // change that comes after that counts as one.
+                    if (partTicks > LOOK_WAIT_TICKS) {
+                        run.check("world-becomes-still#" + iteration, false, "after " + partTicks + " ticks: left to compile="
+                                + mc.levelRenderer.getSectionRenderDispatcher().getCompileQueueSize() + ", light updates waiting="
+                                + ((ClientLevelAccessor) mc.level).oleland$lightUpdates().size() + ", light work="
+                                + mc.level.getChunkSource().getLightEngine().hasLightWork());
+                    }
+                    return this;
+                }
                 if (iteration == JUMP_ITERATION) {
                     if (jumpTicks < AIRBORNE_TICKS) {
                         if (jumpTicks == 0) {
@@ -264,6 +308,17 @@ final class SandboxTest implements Stage {
                 String whereBefore = String.valueOf(mc.player.position());
                 pressedAt = mc.player.position();
                 title = ((MinecraftAccessor) mc).oleland$title();
+                meshesBefore = meshesOf(mc);
+                carryChecked = false;
+                if (iteration == 1) {
+                    // Something changes in the real world while the sandbox is on the screen. A block falls from
+                    // the sky and lands a second or so later, next to the player, and it is the real server
+                    // that places it.
+                    BlockPos column = mc.player.blockPosition().east(SERVER_CHANGE_AWAY);
+                    serverChange = column.atY(mc.level.getHeight(Heightmap.Types.MOTION_BLOCKING, column.getX(), column.getZ()));
+                    realListener.sendCommand("summon minecraft:falling_block " + serverChange.getX() + " " + (serverChange.getY() + SERVER_CHANGE_ABOVE)
+                            + " " + serverChange.getZ() + " {BlockState:{Name:\"minecraft:diamond_block\"}}");
+                }
                 openStartedNanos = System.nanoTime();
                 boolean opened = SandboxManager.enter(SandboxManager.DEFAULT_RADIUS_CHUNKS);
                 if (SandboxSession.isActive()) {
@@ -283,6 +338,16 @@ final class SandboxTest implements Stage {
                 return advance(Part.WAIT_FOR_SANDBOX);
             }
             case WAIT_FOR_SANDBOX -> {
+                if (!carryChecked && mc.level != null && mc.level != realLevel) {
+                    // The sandbox's world has taken the place of the real one in the client. What was drawn
+                    // of the real world is what the sandbox starts as, so every mesh is still the right one.
+                    carryChecked = true;
+                    Map<Long, SectionMesh> after = meshesOf(mc);
+                    boolean kept = after.size() == meshesBefore.size() && meshesBefore.entrySet().stream()
+                            .allMatch(entry -> after.get(entry.getKey()) == entry.getValue());
+                    run.check("meshes-carried" + tag(), kept, meshesBefore.size() + " sections were drawn before, " + after.size()
+                            + " are drawn now, " + redrawnSince(meshesBefore, mc) + " of them all over again");
+                }
                 if (!SandboxSession.isActive() && iteration == JUMP_ITERATION && partTicks < LANDING_WAIT_TICKS) {
                     // Asked for in the air: the sandbox opens once the body has something to stand on.
                     return this;
@@ -334,6 +399,14 @@ final class SandboxTest implements Stage {
                 if (!snapshotChunksLoaded(mc) && partTicks < CHUNK_WAIT_TICKS) {
                     return this;
                 }
+                if (iteration == 1 && !realLevel.getBlockState(serverChange).is(Blocks.DIAMOND_BLOCK)) {
+                    // The real server's block has not landed. It has to land while the sandbox is on the screen.
+                    if (partTicks > CHUNK_WAIT_TICKS) {
+                        run.check("server-change-in-background#1", false, "the block the real server was to place at " + serverChange
+                                + " is not there after " + partTicks + " ticks; the real world has " + realLevel.getBlockState(serverChange));
+                    }
+                    return this;
+                }
                 compareWorld(mc, run);
                 if (iteration == 1) {
                     // A command for the sandbox's server only. The real world is checked afterwards.
@@ -360,6 +433,7 @@ final class SandboxTest implements Stage {
                     requireInSandbox(mc, run);
                     returnRequested = true;
                     returnStartedNanos = System.nanoTime();
+                    checkFarPicture(mc, run);
                     SandboxManager.requestReturn();
                     return this;
                 }
@@ -382,6 +456,21 @@ final class SandboxTest implements Stage {
                             "still kept=" + FrameHold.holding() + ", gave up=" + FrameHold.gaveUp() + ", after " + exitHoldMillis + " ms");
                     run.note("exit " + iteration + ": the picture of the sandbox was kept for " + exitHoldMillis + " ms, "
                             + FrameHold.withheldFrames() + " frames drawn in that time were not shown");
+                }
+                // Back in the real world: only what changed may have been drawn again. In the first iteration
+                // that is the section where the real server placed its block, and the one where the sandbox
+                // command removed the gold marker.
+                int redrawnAfter = redrawnSince(meshesBefore, mc);
+                int allowed = fewRedrawn() + (iteration == 1 ? 2 * LIGHT_NEIGHBOURHOOD : 0);
+                run.check("few-sections-redrawn-after-return" + tag(), redrawnAfter <= allowed,
+                        "nothing changed in most of the world, yet " + redrawnAfter + " of " + meshesBefore.size()
+                                + " sections were drawn all over again to show the real world: " + redrawnWhich(meshesBefore, mc));
+                if (iteration == 1) {
+                    boolean placed = realLevel.getBlockState(serverChange).is(Blocks.DIAMOND_BLOCK);
+                    run.check("server-change-in-background#1", placed, "the real world has " + realLevel.getBlockState(serverChange) + " at " + serverChange);
+                    long section = sectionOf(serverChange);
+                    run.check("server-change-drawn-after-return#1", placed && meshesOf(mc).get(section) != meshesBefore.get(section),
+                            "the section with the block the real server placed at " + serverChange + " is still drawn from the mesh from before the sandbox");
                 }
                 // Looked at once, now: from the next tick on the real player is ticked again.
                 checkTitle(mc, run, "title-after-return");
@@ -449,6 +538,94 @@ final class SandboxTest implements Stage {
         run.check(when + tag(), title.equals(now), "the window said \"" + title + "\", it says \"" + now + "\"");
     }
 
+    /** What the renderer has drawn, by chunk section: the mesh objects themselves. */
+    private static Map<Long, SectionMesh> meshesOf(Minecraft mc) {
+        Map<Long, SectionMesh> meshes = new HashMap<>();
+        for (RenderSection section : ((LevelRendererAccessor) mc.levelRenderer).oleland$viewArea().sections) {
+            if (section != null && section.getSectionMesh() != CompiledSectionMesh.UNCOMPILED) {
+                meshes.put(section.getSectionNode(), section.getSectionMesh());
+            }
+        }
+        return meshes;
+    }
+
+    /**
+     * The first of the sections that were drawn in {@code before} and are drawn from another mesh now,
+     * as text, by section coordinates.
+     */
+    private static String redrawnWhich(Map<Long, SectionMesh> before, Minecraft mc) {
+        List<String> which = new ArrayList<>();
+        for (RenderSection section : ((LevelRendererAccessor) mc.levelRenderer).oleland$viewArea().sections) {
+            if (section != null && which.size() < 12 && section.getSectionMesh() != CompiledSectionMesh.UNCOMPILED
+                    && before.get(section.getSectionNode()) != section.getSectionMesh()) {
+                long node = section.getSectionNode();
+                which.add(SectionPos.x(node) + " " + SectionPos.y(node) + " " + SectionPos.z(node));
+            }
+        }
+        return which.toString();
+    }
+
+    /**
+     * How many sections that were drawn in {@code before} are drawn from another mesh now, or are not
+     * drawn at all.
+     */
+    private static int redrawnSince(Map<Long, SectionMesh> before, Minecraft mc) {
+        int redrawn = 0;
+        for (RenderSection section : ((LevelRendererAccessor) mc.levelRenderer).oleland$viewArea().sections) {
+            if (section == null) {
+                continue;
+            }
+            SectionMesh mesh = section.getSectionMesh();
+            if (mesh == CompiledSectionMesh.UNCOMPILED ? before.containsKey(section.getSectionNode())
+                    : before.get(section.getSectionNode()) != mesh) {
+                redrawn++;
+            }
+        }
+        return redrawn;
+    }
+
+    /**
+     * The snapshot's chunks aside, the sandbox has no blocks: what its server makes for that space is
+     * empty. What was drawn of the real world there is the picture for as long as the sandbox is on the
+     * screen, and is not to be drawn again from nothing.
+     */
+    private void checkFarPicture(Minecraft mc, SelfTestRun run) {
+        Map<Long, SectionMesh> now = meshesOf(mc);
+        int kept = 0;
+        int total = 0;
+        int radius = SandboxManager.DEFAULT_RADIUS_CHUNKS;
+        for (Map.Entry<Long, SectionMesh> entry : meshesBefore.entrySet()) {
+            long node = entry.getKey();
+            if (Math.abs(SectionPos.x(node) - (Mth.floor(pressedAt.x) >> 4)) <= radius
+                    && Math.abs(SectionPos.z(node) - (Mth.floor(pressedAt.z) >> 4)) <= radius) {
+                continue;
+            }
+            total++;
+            if (now.get(node) == entry.getValue()) {
+                kept++;
+            }
+        }
+        run.check("far-picture-kept" + tag(), kept == total, total + " sections beyond the snapshot's chunks were drawn before the sandbox; "
+                + kept + " of them still are when leaving");
+    }
+
+    /** What counts as a few sections drawn again: a handful, or a twentieth, whichever is more. */
+    private int fewRedrawn() {
+        return Math.max(FEW_REDRAWN, meshesBefore.size() / TWENTIETH);
+    }
+
+    /** The section a position is in. */
+    private static long sectionOf(BlockPos pos) {
+        return SectionPos.asLong(pos.getX() >> 4, pos.getY() >> 4, pos.getZ() >> 4);
+    }
+
+    /** Whether nothing in the world is being drawn again and no light of it is waiting to be applied. */
+    private static boolean worldIsStill(Minecraft mc) {
+        return mc.levelRenderer.getSectionRenderDispatcher().isQueueEmpty()
+                && ((ClientLevelAccessor) mc.level).oleland$lightUpdates().isEmpty()
+                && !mc.level.getChunkSource().getLightEngine().hasLightWork();
+    }
+
     private Stage advance(Part next) {
         part = next;
         partTicks = 0;
@@ -508,6 +685,10 @@ final class SandboxTest implements Stage {
                 + ", frames not shown=" + FrameHold.withheldFrames() + ", kept for " + FrameHold.heldMillis() + " ms");
         run.check("no-screen-when-shown" + tag(), mc.screen == null, "screen=" + mc.screen);
         checkTitle(mc, run, "title-in-sandbox");
+        int redrawn = redrawnSince(meshesBefore, mc);
+        run.check("few-sections-redrawn" + tag(), redrawn <= fewRedrawn(),
+                "the sandbox began as what was drawn before, yet " + redrawn + " of " + meshesBefore.size()
+                        + " sections were drawn all over again: " + redrawnWhich(meshesBefore, mc));
         float turned = Mth.wrapDegrees(mc.player.getViewYRot(1.0F) - shownYaw);
         float tilted = mc.player.getViewXRot(1.0F) - shownPitch;
         boolean looking = Math.abs(turned) < LOOK_TOLERANCE && Math.abs(tilted) < LOOK_TOLERANCE;
@@ -521,9 +702,17 @@ final class SandboxTest implements Stage {
         boolean standing = iteration == JUMP_ITERATION || mc.player.position().distanceToSqr(pressedAt) < POSITION_TOLERANCE * POSITION_TOLERANCE;
         run.check("player-stays" + tag(), standing, iteration == JUMP_ITERATION ? "opened from the air at " : "the player stood at " + pressedAt
                 + "; the sandbox has them at " + mc.player.position());
+        // The first picture of the sandbox is complete when every section in view is drawn, whichever mesh it is drawn from.
+        int undrawn = 0;
+        for (RenderSection section : mc.levelRenderer.getVisibleSections()) {
+            if (section.getSectionMesh() == CompiledSectionMesh.UNCOMPILED) {
+                undrawn++;
+            }
+        }
         var dispatcher = mc.levelRenderer.getSectionRenderDispatcher();
-        run.check("view-complete-when-shown" + tag(), dispatcher.isQueueEmpty(),
-                "left to compile=" + dispatcher.getCompileQueueSize() + ", left to upload=" + dispatcher.getToUpload());
+        run.check("view-complete-when-shown" + tag(), !mc.levelRenderer.getVisibleSections().isEmpty() && undrawn == 0,
+                "sections in view without a mesh=" + undrawn + ", left to compile=" + dispatcher.getCompileQueueSize() + ", left to upload="
+                        + dispatcher.getToUpload());
     }
 
     private void inspectSandbox(Minecraft mc, SelfTestRun run, long openMillis) {

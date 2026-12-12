@@ -1,6 +1,8 @@
 package io.github.kelemiao.oleland.sandbox;
 
 import io.github.kelemiao.oleland.OlelandClient;
+import io.github.kelemiao.oleland.mixin.session.ClientPacketListenerAccessor;
+import io.github.kelemiao.oleland.mixin.session.OptionsAccessor;
 import io.github.kelemiao.oleland.snapshot.SnapshotChunkGenerator;
 import io.github.kelemiao.oleland.snapshot.WorldSnapshot;
 import net.minecraft.CrashReport;
@@ -70,13 +72,42 @@ public final class SandboxServer extends IntegratedServer {
 
     private final LevelData.RespawnData respawn;
     private final Path directory;
+    private final int viewDistance;
+    private final int simulationDistance;
 
     private SandboxServer(Thread thread, LevelStorageSource.LevelStorageAccess storage, PackRepository packs,
-                          WorldStem stem, LevelData.RespawnData respawn, Path directory) {
+                          WorldStem stem, LevelData.RespawnData respawn, Path directory, int viewDistance,
+                          int simulationDistance) {
         super(thread, Minecraft.getInstance(), storage, packs, stem, Minecraft.getInstance().services(),
                 LoggingLevelLoadListener.forSingleplayer());
         this.respawn = respawn;
         this.directory = directory;
+        this.viewDistance = viewDistance;
+        this.simulationDistance = simulationDistance;
+    }
+
+    /** How far around the player this server sends chunks: what the real server sent. */
+    public int viewDistance() {
+        return viewDistance;
+    }
+
+    /** How far around the player this server simulates: what the real server simulated. */
+    public int simulationDistance() {
+        return simulationDistance;
+    }
+
+    /**
+     * Says to the client how far the real server let it see, before anyone logs in. Vanilla makes an
+     * integrated server take the client's options, see {@code IntegratedServerMixin}.
+     */
+    @Override
+    public boolean initServer() {
+        boolean ready = super.initServer();
+        if (ready) {
+            getPlayerList().setViewDistance(viewDistance);
+            getPlayerList().setSimulationDistance(simulationDistance);
+        }
+        return ready;
     }
 
     /** The directory all sandbox worlds are created in: {@code <game directory>/oleland/sandboxes}. */
@@ -111,6 +142,13 @@ public final class SandboxServer extends IntegratedServer {
             ResourceKey<LevelStem> sourceStem = stemOf(respawn.dimension());
             AtomicReference<SnapshotChunkGenerator> snapshotGenerator = new AtomicReference<>();
             Minecraft mc = Minecraft.getInstance();
+            // What the real server said when the client logged in to it. This runs while the real session is
+            // still the client's; without it the client's own options stand in.
+            int realViewDistance = ((OptionsAccessor) mc.options).oleland$serverRenderDistance();
+            int realSimulationDistance = mc.getConnection() instanceof ClientPacketListenerAccessor listener
+                    ? listener.oleland$serverSimulationDistance() : 0;
+            int viewDistance = realViewDistance > 0 ? realViewDistance : mc.options.renderDistance().get();
+            int simulationDistance = realSimulationDistance > 0 ? realSimulationDistance : mc.options.simulationDistance().get();
             CompletableFuture<WorldStem> loading = WorldLoader.load(initConfig, context -> {
                 HolderGetter<DimensionType> types = context.datapackWorldgen().lookupOrThrow(Registries.DIMENSION_TYPE);
                 Holder<Biome> voidBiome = context.datapackWorldgen().lookupOrThrow(Registries.BIOME)
@@ -162,7 +200,8 @@ public final class SandboxServer extends IntegratedServer {
                 generator.bind(loaded.registries().compositeAccess());
             }
             storage.saveDataTag(loaded.registries().compositeAccess(), loaded.worldData());
-            return MinecraftServer.spin(thread -> new SandboxServer(thread, storage, packs, loaded, respawn, directory));
+            return MinecraftServer.spin(thread -> new SandboxServer(thread, storage, packs, loaded, respawn, directory,
+                    viewDistance, simulationDistance));
         } catch (Throwable failure) {
             if (stem != null) {
                 try {
