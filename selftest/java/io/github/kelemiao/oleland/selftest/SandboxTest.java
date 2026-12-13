@@ -567,6 +567,8 @@ final class SandboxTest implements Stage {
         COLLIDING,
         /** Once, after COLLIDING: the key itself, held down, let go of, and pressed again. */
         KEY,
+        /** Once, after KEY: the sandbox made ready meanwhile is kept from letting the client in, and is to be given up in time; then another is made ready. */
+        STUCK_LOGIN,
         WAIT_LAUNCHER
     }
 
@@ -588,6 +590,14 @@ final class SandboxTest implements Stage {
     private Map<String, Integer> threadsSettled;
     private SandboxServer server;
     private Path serverDirectory;
+    /**
+     * The first of the two quick entries, see QUICK, once the next one is asked for while its server is
+     * still stopping: its server and world are looked for at the return from the next entry.
+     * {@code null} at any other time.
+     */
+    private SandboxServer leftBehind;
+    private Path leftBehindDirectory;
+    private int leftBehindIteration;
     /** Where the player looks when the key is pressed. */
     private float lookYaw;
     private float lookPitch;
@@ -940,10 +950,31 @@ final class SandboxTest implements Stage {
     private volatile boolean holdingTheNext;
     /** The server of the sandbox made ready meanwhile whose configuration is to be kept, see {@link #holdTheNext}; {@code null} when none is. */
     private volatile SandboxServer heldFor;
-    /** How long the server of the sandbox made ready meanwhile is kept at the most, see {@link #holdTheNext}: in case nothing lets it go on. */
-    private static final long HOLD_MILLIS = 5_000L;
+    /** How long at the most the server of the sandbox made ready meanwhile is kept, see {@link #holdTheNext}: in case nothing lets it go on. The part STUCK_LOGIN keeps it for longer. */
+    private volatile long holdMillis = 5_000L;
     /** Whether the event at which the server is kept is listened for, see {@link #holdTheNext}. */
     private boolean listeningForTheNext;
+    /** Where the part STUCK_LOGIN is. */
+    private enum Stuck {
+        /** A sandbox is entered and left, and the next one's server kept before its login begins. */
+        FINDING,
+        /** The next sandbox's server is kept from letting the client in: the sandbox is to be given up in time. */
+        HELD,
+        /** Given up: another is waited for to be made ready. */
+        GONE
+    }
+    private Stuck stuck = Stuck.FINDING;
+    private int stuckTicks;
+    /** The sandbox made ready meanwhile whose login is kept from coming to an end in the part STUCK_LOGIN. */
+    private SandboxSession stuckSandbox;
+    /** What had kept a sandbox from being made ready before the one of the part STUCK_LOGIN began logging in; the failure noted then is another. */
+    private Throwable failureBefore;
+    /** Ticks the part STUCK_LOGIN waits for it to be given up: the time a login may take, and a margin. */
+    private static final int STUCK_WAIT_TICKS = 260;
+    /** Ticks the part STUCK_LOGIN waits for another to be made ready then: ten seconds after a failure, and the making. */
+    private static final int STUCK_ANOTHER_TICKS = 320;
+    /** How long the part STUCK_LOGIN keeps a server at the most, in milliseconds. */
+    private static final long STUCK_HOLD_MILLIS = 40_000L;
     /** How far the server of the sandbox made ready lets its player see and simulates, read on its own thread. */
     private ServerReading<int[]> waitingReach;
     /** The same for the sandbox in charge. */
@@ -1696,16 +1727,11 @@ final class SandboxTest implements Stage {
                                 + " ticks where its player is; it is " + (server == null ? "gone" : "up with " + server.getPlayerCount() + " player(s)"));
                     }
                 }
-                if (rainyIteration() && partTicks == 1) {
-                    // By commands to the sandbox, as a player would who wants to see their build at night and
-                    // dry: the screen is the sandbox's from now on, so all three are to show.
-                    mc.player.connection.sendCommand("time set " + NIGHT);
-                    mc.player.connection.sendCommand("weather clear");
-                    mc.player.connection.sendCommand("difficulty peaceful");
-                }
                 if (!worldAnswered && server != null) {
                     // What the sandbox's server has of the world, read on its own thread: it is to be what the
-                    // screen had when the sandbox took over.
+                    // screen had when the sandbox took over. Asked before the commands of the rainy iteration
+                    // are sent below, and they change it: asked after them, the server now and then ran them
+                    // first, and the day time was the night asked for (run 318).
                     worldOnServer.ask(server, () -> theWorldOnTheServer(server));
                     WorldOnServer onServer = worldOnServer.take();
                     if (onServer == null) {
@@ -1718,6 +1744,13 @@ final class SandboxTest implements Stage {
                         worldAnswered = true;
                         askTheServerChecks(mc, run, onServer);
                     }
+                }
+                if (rainyIteration() && partTicks == 1) {
+                    // By commands to the sandbox, as a player would who wants to see their build at night and
+                    // dry: the screen is the sandbox's from now on, so all three are to show.
+                    mc.player.connection.sendCommand("time set " + NIGHT);
+                    mc.player.connection.sendCommand("weather clear");
+                    mc.player.connection.sendCommand("difficulty peaceful");
                 }
                 if (partTicks == 1) {
                     // The first thing done in the sandbox is done in the first tick of it: a block is put
@@ -1938,8 +1971,27 @@ final class SandboxTest implements Stage {
                 // still first, and the sandbox's server to have stopped and its world to be gone.
                 boolean still = worldIsStill(mc) && mc.levelRenderer.getSectionRenderDispatcher().getToUpload() == 0;
                 boolean gone = serverDirectory == null || Files.notExists(serverDirectory);
-                if ((!still || !gone) && partTicks < DELETE_WAIT_TICKS) {
+                // The first of the two quick entries, see QUICK: the next one is asked for as soon as the player
+                // is back, as one does who leaves and comes straight back, and not once the server of this one
+                // has stopped and its world is removed, which is done in the background meanwhile. Its server and
+                // world are looked for at the return from the next entry, see leftBehind. Waited for here, the
+                // next one was ready by the time the key came again now and then (run 319), and so the waiting
+                // for one that is still being made ready, which is what the part is about, was not tried.
+                boolean carrying = quickAgain && !quickSecond;
+                if ((!still || !gone && !carrying) && partTicks < DELETE_WAIT_TICKS) {
                     return this;
+                }
+                if (!carrying && leftBehind != null) {
+                    boolean stopped = leftBehind.isShutdown();
+                    run.check("quick-first-server-stopped#" + leftBehindIteration, stopped && Files.notExists(leftBehindDirectory),
+                            "at the return from the sandbox that was waited for, the server of the one before is " + (stopped ? "stopped" : "still running")
+                                    + " and the directory of its world " + (Files.notExists(leftBehindDirectory) ? "is gone" : "is still there: " + leftBehindDirectory));
+                    leftBehind = null;
+                }
+                if (carrying && leftBehind == null) {
+                    leftBehind = server;
+                    leftBehindDirectory = serverDirectory;
+                    leftBehindIteration = iteration;
                 }
                 // Looked at once. The ticks after may be taken by the sweeps, see below.
                 if (!returnLookedAt) {
@@ -1948,8 +2000,11 @@ final class SandboxTest implements Stage {
                     run.check("few-sections-redrawn-after-return" + tag(), redrawn <= allowed,
                             "nothing changed in most of the world, yet " + redrawn + " of " + meshesBefore.size()
                                     + " sections were drawn all over again to show the real world: " + redrawnWhich(meshesBefore, mc));
-                    run.note("after leaving " + iteration + ": the sandbox's server stopped and its world was gone " + elapsedMillis(returnStarted)
-                            + " ms after leaving was asked for");
+                    run.note(carrying
+                            ? "after leaving " + iteration + ": the player is back " + elapsedMillis(returnStarted) + " ms after leaving was asked for"
+                                    + ", the sandbox's server still stopping"
+                            : "after leaving " + iteration + ": the sandbox's server stopped and its world was gone " + elapsedMillis(returnStarted)
+                                    + " ms after leaving was asked for");
                     inspectReturned(mc, run);
                     returnLookedAt = true;
                     if (crowdIteration()) {
@@ -2065,6 +2120,10 @@ final class SandboxTest implements Stage {
                     return this;
                 }
                 return theKey(run);
+            }
+            case STUCK_LOGIN -> {
+                JoinWorld.requireInWorld(mc, run);
+                return stuckLogin(run);
             }
             case QUICK -> {
                 JoinWorld.requireInWorld(mc, run);
@@ -2338,6 +2397,17 @@ final class SandboxTest implements Stage {
      */
     @Override
     public void tickStart(Minecraft mc) {
+        if (part == Part.STUCK_LOGIN) {
+            if (stuck == Stuck.FINDING) {
+                // The server of the sandbox being made ready is kept before its login begins, see stuckLogin.
+                SandboxSession next = SandboxSession.parked();
+                if (next != null && next.server() != null && !next.isLoggingIn()) {
+                    holdMillis = STUCK_HOLD_MILLIS;
+                    holdTheNext(next);
+                }
+            }
+            return;
+        }
         if (part != Part.COLLIDING || colliding != Colliding.INSIDE) {
             return;
         }
@@ -2389,7 +2459,7 @@ final class SandboxTest implements Stage {
             return;
         }
         heldTheNext = true;
-        long until = System.nanoTime() + HOLD_MILLIS * 1_000_000L;
+        long until = System.nanoTime() + holdMillis * 1_000_000L;
         while (holdingTheNext && System.nanoTime() < until) {
             Thread.onSpinWait();
         }
@@ -2398,6 +2468,78 @@ final class SandboxTest implements Stage {
     /** Lets the login of the sandbox made ready meanwhile go on from where it was kept, see {@link #holdTheNext}. */
     private void letTheNextGoOn() {
         holdingTheNext = false;
+    }
+
+    /**
+     * The part STUCK_LOGIN, one tick. A sandbox made ready in the background is kept from letting the
+     * client in: its server is held where the window of run 275 is, see {@link #holdTheNextsServer}, so
+     * that the login never comes to an end while the connection is open. Nothing else would ever say that
+     * such a sandbox is lost, and it would be the one asked for next, and waited for until the entry ran
+     * out of time, a minute long. It is to be given up by itself once a login's time is over, and another
+     * made ready after it.
+     *
+     * <p>To have a sandbox logging in meanwhile, one made ready is entered and left: the next is made
+     * ready while one is in use, see {@code SandboxSession.keepOneParked}.
+     */
+    private Stage stuckLogin(SelfTestRun run) {
+        stuckTicks++;
+        SandboxSession next = SandboxSession.parked();
+        switch (stuck) {
+            case FINDING -> {
+                if (stuckTicks == 1) {
+                    heldTheNext = false;
+                }
+                if (heldTheNext && next != null && next.isLoggingIn()) {
+                    run.check("stuck-login-held", true, "the sandbox made ready meanwhile began logging in and its server is kept from saying what it"
+                            + " has to say after the client's answer, " + stuckTicks + " ticks into the part");
+                    stuckSandbox = next;
+                    failureBefore = SandboxSession.lastParkingFailure();
+                    stuck = Stuck.HELD;
+                    stuckTicks = 0;
+                } else if (stuckTicks >= READY_WAIT_TICKS + COLLISION_WAIT_TICKS) {
+                    letTheNextGoOn();
+                    run.check("stuck-login-held", false, "in " + stuckTicks + " ticks no sandbox made ready meanwhile was kept from letting the client in: "
+                            + (next == null ? "none is being made ready" : "the one waiting for the key is " + (next.isReady() ? "ready" : "being made ready")
+                                    + ", its server " + (heldTheNext ? "kept" : "not kept")));
+                    return sandboxesDone(run);
+                } else if (!heldTheNext) {
+                    SandboxManager.State state = SandboxManager.state();
+                    if (state == SandboxManager.State.ACTIVE) {
+                        SandboxManager.requestReturn();
+                    } else if (state == SandboxManager.State.IDLE && next != null && next.isReady()) {
+                        SandboxManager.enter();
+                    }
+                }
+            }
+            case HELD -> {
+                boolean still = next == stuckSandbox;
+                if (still && stuckTicks < STUCK_WAIT_TICKS) {
+                    return this;
+                }
+                letTheNextGoOn();
+                Throwable failure = SandboxSession.lastParkingFailure();
+                boolean forTakingTooLong = failure != null && failure != failureBefore
+                        && String.valueOf(failure.getMessage()).contains("did not let the client in within");
+                run.check("stuck-login-given-up", !still && forTakingTooLong, still
+                        ? "the sandbox made ready meanwhile is still the one waiting for the key " + stuckTicks + " ticks after its login began, "
+                                + (stuckSandbox.isReady() ? "ready by now" : "still logging in") + "; the failure noted: " + failure
+                        : "it is no longer the one waiting for the key " + stuckTicks + " ticks after its login began; the failure noted: " + failure);
+                stuck = Stuck.GONE;
+                stuckTicks = 0;
+            }
+            case GONE -> {
+                boolean ready = next != null && next.isReady();
+                if (!ready && stuckTicks < STUCK_ANOTHER_TICKS) {
+                    return this;
+                }
+                run.check("another-made-ready-after-stuck", ready, ready
+                        ? "another sandbox is made ready " + stuckTicks + " ticks after the stuck one was given up"
+                        : "no sandbox is made ready " + stuckTicks + " ticks after the stuck one was given up: "
+                                + (next == null ? "none is being made" : "the one being made is not ready"));
+                return sandboxesDone(run);
+            }
+        }
+        return this;
     }
 
     /**
@@ -2686,7 +2828,7 @@ final class SandboxTest implements Stage {
                             + " ticks after it was asked for without the key, which had let go of it; " + how);
                     run.note("the key: held down it opened the sandbox and kept it; pressed again and held it left the sandbox and kept it left;"
                             + " let go of, it opened the sandbox again");
-                    return sandboxesDone(run);
+                    return advance(Part.STUCK_LOGIN);
                 } else if (keyTicks > KEY_LEAVES_WITHIN_TICKS + KEY_WAIT_TICKS) {
                     keyDoesNot(run, "key-then-plain-leave", "not left " + keyTicks + " ticks after it was asked for without the key; " + how);
                 }
@@ -4337,8 +4479,11 @@ final class SandboxTest implements Stage {
         run.check("tags-kept-after" + tag(), BuiltInRegistries.BLOCK.getOrThrow(BlockTags.MINEABLE_WITH_PICKAXE) == tagBefore, "the tag " + BlockTags.MINEABLE_WITH_PICKAXE
                 + (BuiltInRegistries.BLOCK.getOrThrow(BlockTags.MINEABLE_WITH_PICKAXE) == tagBefore ? " is the same object as before" : " is another object now"));
         ServerWithoutTags.stillLacking(run, "tags-stay-apart-after" + tag());
-        run.check("sandbox-server-stopped" + tag(), server.isShutdown(), "thread alive=" + !server.isShutdown());
-        run.check("sandbox-world-deleted" + tag(), Files.notExists(serverDirectory), "the directory of its world " + (Files.notExists(serverDirectory) ? "is gone" : "is still there: " + serverDirectory));
+        // Not said for the one whose server was still stopping as the next was asked for, see VERIFY_REAL.
+        if (leftBehind == null) {
+            run.check("sandbox-server-stopped" + tag(), server.isShutdown(), "thread alive=" + !server.isShutdown());
+            run.check("sandbox-world-deleted" + tag(), Files.notExists(serverDirectory), "the directory of its world " + (Files.notExists(serverDirectory) ? "is gone" : "is still there: " + serverDirectory));
+        }
         // The threads are counted before the next key is pressed, see readyForTheKey: a sandbox is made
         // ready as soon as this one is left, and the count is worth comparing once it is up.
         // The window must still say what it said in the real world.

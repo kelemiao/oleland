@@ -198,8 +198,15 @@ public final class SandboxSession {
     /** The listener the failures are counted for; another one starts anew. */
     private static volatile ClientPacketListener parkedFor;
     private static int parkFailures;
+    /** Why the last sandbox made ready in the background was given up; see {@link #lastParkingFailure}. */
+    private static volatile Throwable lastParkingFailure;
     /** How long the way in may take once the player is held between the two servers. */
     private static final long HOLD_TIMEOUT_NANOS = 2_000_000_000L;
+    /**
+     * How long the client's login into a sandbox may take once begun. With ninety-three mods it takes a
+     * quarter to half a second (runs 293 and 301); one that is not over long after that is not going to be.
+     */
+    private static final long LOGIN_TIMEOUT_NANOS = 10_000_000_000L;
     /**
      * How many chunks past what the server lets the client see the client keeps before it drops them:
      * {@code ClientChunkCache.calculateStorageRange} is the view distance plus this.
@@ -489,6 +496,14 @@ public final class SandboxSession {
                         ? "The sandbox's connection was closed as the player was being taken in" + why
                         : current == this ? "The sandbox's connection was closed as the client was logging into it" + why
                         : "The connection to the sandbox closed while it was being made ready" + why);
+            }
+            if (local != null && System.nanoTime() - loggingInNanos > LOGIN_TIMEOUT_NANOS) {
+                // Its connection is open and its login does not come to an end. Waited out, it would be the one
+                // asked for next, and waited for again until the entry ran out of time, a minute long.
+                throw new IllegalStateException(holding
+                        ? "The sandbox's server did not let the client in within " + LOGIN_TIMEOUT_NANOS / 1_000_000_000L + " s, as the player was being taken in"
+                        : current == this ? "The sandbox's server did not let the client in within " + LOGIN_TIMEOUT_NANOS / 1_000_000_000L + " s"
+                        : "The sandbox's server did not let the client in within " + LOGIN_TIMEOUT_NANOS / 1_000_000_000L + " s while it was being made ready");
             }
             if (localConnection == null) {
                 if (mc.getConnection() != real || mc.player == null || mc.level == null) {
@@ -1888,12 +1903,23 @@ public final class SandboxSession {
         }
     }
 
-    /** Notes that making a sandbox ready came to nothing, and how long to wait before it is tried again. */
+    /**
+     * Notes that making a sandbox ready came to nothing, and how long to wait before it is tried again.
+     * A warning and not an error: the player never asked for that sandbox, and goes on without it.
+     * Another is made ready after {@link #PARK_AFTER_FAILURE_NANOS}, or, if one is asked for first, from
+     * the key.
+     */
     private static void parkingFailed(Throwable failure) {
         parkFailures++;
         parkNotBeforeNanos = System.nanoTime() + PARK_AFTER_FAILURE_NANOS;
-        OlelandClient.LOGGER.error("Could not make a sandbox ready in the background ({} of {} for this server)",
-                parkFailures, PARK_FAILURES_PER_SERVER, failure);
+        lastParkingFailure = failure;
+        OlelandClient.LOGGER.warn("Could not make a sandbox ready in the background ({} of {} for this server); another is tried in {} s",
+                parkFailures, PARK_FAILURES_PER_SERVER, PARK_AFTER_FAILURE_NANOS / 1_000_000_000L, failure);
+    }
+
+    /** Why the last sandbox that was being made ready in the background was given up, or {@code null} if none was; for the self-test. */
+    public static Throwable lastParkingFailure() {
+        return lastParkingFailure;
     }
 
     /** A sandbox whose server stops, or is to stop, in the background. */
