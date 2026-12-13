@@ -25,7 +25,8 @@ import java.util.Map;
  * <p>It is taken on the client thread and never changes afterwards, so the sandbox server's generation
  * workers can read it freely. Only what the client has received is in it: blocks, biomes and the block
  * entities the server has sent. Chunks that the client has not received are missing, which the sandbox
- * shows as void.
+ * has as void. Heightmaps and light are not taken along: the sandbox server works them out from the
+ * blocks, as it does for any chunk, see {@code SnapshotChunkGenerator}.
  */
 public final class WorldSnapshot {
     /** One chunk. The sections are copies that share nothing with the client's chunk. */
@@ -60,31 +61,30 @@ public final class WorldSnapshot {
     }
 
     /**
-     * Copies the chunks within {@code radiusChunks} of the chunk that contains {@code center}.
+     * Copies the chunks within {@code radiusChunks} of {@code centre}, as far as the client has them.
      *
      * @param level        the client world, on the client thread
-     * @param center       the position the sandbox is taken around
+     * @param centre       the chunk the copy is taken around
      * @param radiusChunks how many chunks away from the centre chunk to copy
-     * @return the copy, which is empty apart from the centre when nothing is loaded
+     * @return the copy, which is empty when nothing is loaded there
      */
-    public static WorldSnapshot capture(ClientLevel level, BlockPos center, int radiusChunks) {
+    public static WorldSnapshot capture(ClientLevel level, ChunkPos centre, int radiusChunks) {
         if (radiusChunks < 0) {
             throw new IllegalArgumentException("radiusChunks must not be negative: " + radiusChunks);
         }
 
-        int centerChunkX = center.getX() >> 4;
-        int centerChunkZ = center.getZ() >> 4;
-        int minChunkX = centerChunkX - radiusChunks;
-        int minChunkZ = centerChunkZ - radiusChunks;
-        int maxChunkX = centerChunkX + radiusChunks;
-        int maxChunkZ = centerChunkZ + radiusChunks;
+        int minChunkX = centre.x - radiusChunks;
+        int minChunkZ = centre.z - radiusChunks;
+        int maxChunkX = centre.x + radiusChunks;
+        int maxChunkZ = centre.z + radiusChunks;
 
         Map<Long, Chunk> chunks = new HashMap<>();
         int missing = 0;
         for (int chunkX = minChunkX; chunkX <= maxChunkX; chunkX++) {
             for (int chunkZ = minChunkZ; chunkZ <= maxChunkZ; chunkZ++) {
                 LevelChunk chunk = level.getChunkSource().getChunk(chunkX, chunkZ, ChunkStatus.FULL, false);
-                if (chunk == null) {
+                if (chunk == null || chunk.isEmpty()) {
+                    // Nothing is there where the client has no chunk; one that is not filled in yet does not count either.
                     missing++;
                     continue;
                 }
@@ -145,7 +145,7 @@ public final class WorldSnapshot {
         return chunks.size();
     }
 
-    /** How many of the chunks in the radius the client had not received when the snapshot was taken. */
+    /** How many of the chunks within the radius the client had not received when the snapshot was taken. */
     public int missingChunkCount() {
         return missingChunks;
     }

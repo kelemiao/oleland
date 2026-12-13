@@ -16,7 +16,7 @@ import org.spongepowered.asm.mixin.injection.At;
 public abstract class ServerDisconnectMixin {
     @WrapWithCondition(method = "onDisconnect", at = @At(value = "INVOKE", target = "Lnet/minecraft/server/MinecraftServer;halt(Z)V"))
     private boolean oleland$keepSandbox(MinecraftServer server, boolean wait) {
-        SandboxSession session = SandboxSession.current();
-        return !(server instanceof SandboxServer) || session == null || session.server() != server || session.isReturning();
+        SandboxSession session = SandboxSession.ofServer(server);
+        return !(server instanceof SandboxServer) || session == null || session.isReturning();
     }
 }

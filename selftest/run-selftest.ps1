@@ -38,6 +38,11 @@ failure and what Gradle printed so far is shown.
 .PARAMETER StaySeconds
 "smoke": how long the client stays in the world before it finishes.
 
+.PARAMETER ViewDistance
+How far, in chunks, the test server lets the player see. 6 by default. A larger one shows what the
+snapshot of all loaded chunks costs on a server that shows more; the test player is then shown that
+far too, since the test client's own render distance is 16.
+
 .PARAMETER ServerOnly
 Start the test server, check that it accepts console commands, and stop it again. The client is
 not launched.
@@ -77,6 +82,9 @@ param(
 
     [ValidateRange(30, 7200)]
     [int]$SoakSeconds = 600,
+
+    [ValidateRange(2, 32)]
+    [int]$ViewDistance = 6,
 
     [switch]$ServerOnly,
 
@@ -259,14 +267,16 @@ function Get-ClientLogErrors {
 class TestServer {
     [string]$Directory
     [int]$Port
+    [int]$ViewDistance
     [string]$LogPath
     [System.Diagnostics.Process]$Process
     hidden [System.Collections.Concurrent.ConcurrentQueue[string]]$output = [System.Collections.Concurrent.ConcurrentQueue[string]]::new()
     hidden [System.Management.Automation.PowerShell[]]$readers = @()
 
-    TestServer([string]$directory, [int]$port) {
+    TestServer([string]$directory, [int]$port, [int]$viewDistance) {
         $this.Directory = $directory
         $this.Port = $port
+        $this.ViewDistance = $viewDistance
         $this.LogPath = Join-Path $directory 'logs\latest.log'
     }
 
@@ -293,8 +303,8 @@ class TestServer {
             'spawn-monsters=false',
             'spawn-npcs=false',
             'spawn-protection=0',
-            'view-distance=6',
-            'simulation-distance=6',
+            "view-distance=$($this.ViewDistance)",
+            "simulation-distance=$([Math]::Min(6, $this.ViewDistance))",
             'max-players=5',
             # The "soak" scenario ends with a transfer, which the server must accept.
             'accepts-transfers=true',
@@ -364,7 +374,7 @@ class TestServer {
 
 function Start-TestServer {
     param([string]$ServerJarPath, [string]$JavaPath)
-    $server = [TestServer]::new($serverDir, (Get-FreeTcpPort))
+    $server = [TestServer]::new($serverDir, (Get-FreeTcpPort), $ViewDistance)
     Write-Log "Starting the test server on 127.0.0.1:$($server.Port) with $JavaPath"
     try {
         $server.Start($JavaPath, $ServerJarPath)
@@ -545,6 +555,12 @@ function Invoke-SoakAction {
 function Invoke-Client {
     param($Server)
     New-Item -ItemType Directory -Force -Path $clientDir, $artifactDir, $logDir | Out-Null
+
+    # A world of a sandbox that an earlier run of the game left behind, as a crash or a kill does. The
+    # game removes such worlds when it starts; the client's test sees to it that this one is gone.
+    $leftover = Join-Path $clientDir 'oleland\sandboxes\sandbox-launchers-leftover'
+    New-Item -ItemType Directory -Force -Path $leftover | Out-Null
+    Set-Content -LiteralPath (Join-Path $leftover 'level.dat') -Encoding Ascii -Value 'left behind on purpose'
     $resultFile = Join-Path $artifactDir 'result.txt'
     $statusFile = Join-Path $artifactDir 'status.txt'
     $ackFile = Join-Path $artifactDir 'launcher-done.txt'
@@ -647,6 +663,27 @@ function Invoke-Client {
                     # The test player stands on the same spot in every run. Where they were left depends on
                     # what went on in earlier runs (the world is used again), and what the picture does at the
                     # edge of the view depends on where the player stands.
+                    #
+                    # Where they stood when the client said where the markers go is not always that spot: a
+                    # run that was stopped short leaves them wherever they were, in a minecart two blocks
+                    # off with their feet a little low (run 207), and the markers went into the ground the
+                    # next time, which was then carved out to be cleared for them. The markers are wanted
+                    # round the spot: all the client said is moved by the difference, and the client looks
+                    # for them round wherever it stands by then, see JoinWorld.
+                    $stood = (Get-ServerPlayerPosition $Server).Position
+                    $spotParts = $testSpot.Split(' ')
+                    $shiftX = [int][Math]::Floor([double]$spotParts[0]) - [int][Math]::Floor($stood.X)
+                    $shiftY = [int][Math]::Floor([double]$spotParts[1]) - [int][Math]::Floor($stood.Y)
+                    $shiftZ = [int][Math]::Floor([double]$spotParts[2]) - [int][Math]::Floor($stood.Z)
+                    $marker.X += $shiftX
+                    $marker.Y += $shiftY
+                    $marker.Z += $shiftZ
+                    if ($null -ne $markerSpots) {
+                        $markerSpots.MinX += $shiftX
+                        $markerSpots.MaxX += $shiftX
+                        $markerSpots.Y += $shiftY
+                        $markerSpots.Z += $shiftZ
+                    }
                     $Server.Send("tp $playerName $testSpot")
                     [void]$Server.WaitForOutput('Teleported', 30)
 
@@ -673,10 +710,24 @@ function Invoke-Client {
                     # Otherwise that answer could pass for the confirmation of the command that follows.
                     foreach ($name in @('diamond', 'emerald')) {
                         if ($line -match (' {0}X=(-?\d+) {0}Y=(-?\d+) {0}Z=(-?\d+)' -f $name)) {
-                            $Server.Send("setblock $($Matches[1]) $($Matches[2]) $($Matches[3]) minecraft:air")
+                            $spotX = [int]$Matches[1] + $shiftX
+                            $spotY = [int]$Matches[2] + $shiftY
+                            $spotZ = [int]$Matches[3] + $shiftZ
+                            if ($name -eq 'diamond') {
+                                # Looked at on the server again after the sandboxes, see SANDBOX_DONE.
+                                $diamondMarker = @{ X = $spotX; Y = $spotY; Z = $spotZ }
+                            }
+                            $Server.Send("setblock $spotX $spotY $spotZ minecraft:air")
                             $serverLines += $Server.WaitForOutput('Changed the block at|Could not set the block|attempting to set that block', 30)
-                            $Server.Send("setblock $($Matches[1]) $($Matches[2]) $($Matches[3]) minecraft:${name}_block")
+                            $Server.Send("setblock $spotX $spotY $spotZ minecraft:${name}_block")
                             $serverLines += $Server.WaitForOutput('Changed the block at', 30)
+                            if ($name -eq 'emerald') {
+                                # Above the emerald marker is where the sandbox places a stone. The soak
+                                # leaves blocks around the player's spot, and the test world is kept between
+                                # runs. The client waits for this before it goes on.
+                                $Server.Send("setblock $spotX $($spotY + 1) $spotZ minecraft:air")
+                                $serverLines += $Server.WaitForOutput('Changed the block at|Could not set the block|attempting to set that block', 30)
+                            }
                         }
                     }
 
@@ -718,6 +769,14 @@ function Invoke-Client {
                         }
                     }
                 }
+                elseif ($Scenario -eq 'sandbox' -and $line -match '^STATE SANDBOX_CHANGE x=(-?\d+) y=(-?\d+) z=(-?\d+)') {
+                    # The sandbox is open. Something changes in the real world now: a block falls from the
+                    # sky next to the player. It must not show while the sandbox is open, and must show
+                    # once the player is back.
+                    $Server.Send("summon minecraft:falling_block $($Matches[1]) $($Matches[2]) $($Matches[3]) {BlockState:{Name:`"minecraft:diamond_block`"}}")
+                    $serverLines += $Server.WaitForOutput('Summoned new Falling', 30)
+                    Write-Log 'A diamond block is falling in the real world while the sandbox is open.'
+                }
                 elseif ($Scenario -eq 'sandbox' -and $line -match '^STATE SANDBOX_DONE') {
                     # The player has to be in the server for this: the client waits for the acknowledgement
                     # file instead of closing the game as soon as the last sandbox is gone.
@@ -726,6 +785,20 @@ function Invoke-Client {
                     $positionAfter = $query.Position
                     Write-Log ("The server has the player at {0}, {1}, {2} after the last sandbox." -f `
                         $positionAfter.X, $positionAfter.Y, $positionAfter.Z)
+                    # What was done in the sandboxes stayed in them. The gold marker was removed there by a
+                    # command and the diamond one broken by hand, every time: on the server both are still
+                    # there, or something of the sandbox reached it.
+                    foreach ($kept in @(@('gold', $marker), @('diamond', $diamondMarker))) {
+                        $name = $kept[0]
+                        $at = $kept[1]
+                        $Server.Send("execute if block $($at.X) $($at.Y) $($at.Z) minecraft:${name}_block")
+                        $answer = $Server.WaitForOutput('Tests? passed|Tests? failed', 30)
+                        $serverLines += $answer
+                        if (@($answer | Where-Object { $_ -match 'Tests? passed' }).Count -eq 0) {
+                            throw "The $name marker is gone from the test server after the sandboxes, at $($at.X) $($at.Y) $($at.Z): what was done in a sandbox reached the server."
+                        }
+                        Write-Log "The $name marker is still on the test server after $Iterations sandboxes."
+                    }
                     Set-Content -LiteralPath $ackFile -Encoding Ascii -Value 'position read'
                 }
                 elseif ($Scenario -eq 'soak' -and $line -match '^STATE SOAK_ENTERED') {
@@ -797,12 +870,18 @@ function Invoke-Client {
     $crashReports = @(Get-NewCrashReports $launchTime)
     $clientLog = Join-Path $clientDir 'logs\latest.log'
     $logErrors = @(Get-ClientLogErrors @($clientLog))
+    # Vanilla says this when a disconnect is handed to it a second time. It does so on every tick that
+    # the game goes on after the real server went away, which in the sandbox is as long as the player
+    # stays. One line is vanilla's own; more mean the sandbox does not keep that to itself.
+    $disconnectWarnings = @(Get-Content -LiteralPath $clientLog -Encoding UTF8 |
+        Where-Object { $_ -match 'handleDisconnection\(\) called twice' }).Count
     return @{
         Outcome = $outcome
         ResultLines = $resultLines
         TimedOut = $timedOut
         CrashReports = $crashReports
         LogErrors = $logErrors
+        DisconnectWarnings = $disconnectWarnings
         ServerLog = $serverLines
         PositionBefore = $positionBefore
         PositionAfter = $positionAfter
@@ -882,7 +961,12 @@ try {
             if (-not $joinedTwice) { Write-Log 'The test server did not report the player as joined a second time.' Yellow }
         }
 
-        if ($client.Outcome -eq 'PASS' -and -not $client.TimedOut -and -not $bodyMoved -and $joinedTwice -and
+        $disconnectSeenOnce = $client.DisconnectWarnings -le 1
+        if (-not $disconnectSeenOnce) {
+            Write-Log ("The client log says {0} times that a disconnect was handled twice; one is vanilla's own, the rest are one for every tick the player stayed in the sandbox after the real server went away." -f $client.DisconnectWarnings) Yellow
+        }
+
+        if ($client.Outcome -eq 'PASS' -and -not $client.TimedOut -and -not $bodyMoved -and $joinedTwice -and $disconnectSeenOnce -and
             $client.CrashReports.Count -eq 0 -and $client.LogErrors.Count -eq 0) {
             Write-Log 'SELF-TEST PASSED' Green
             $exitCode = 0

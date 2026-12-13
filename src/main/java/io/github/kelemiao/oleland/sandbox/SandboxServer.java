@@ -5,8 +5,9 @@ import io.github.kelemiao.oleland.mixin.session.ClientPacketListenerAccessor;
 import io.github.kelemiao.oleland.mixin.session.MinecraftServerAccessor;
 import io.github.kelemiao.oleland.mixin.session.OptionsAccessor;
 import io.github.kelemiao.oleland.snapshot.SnapshotChunkGenerator;
-import io.github.kelemiao.oleland.snapshot.WorldSnapshot;
 import net.minecraft.CrashReport;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.GlobalPos;
 import net.minecraft.ReportType;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.server.IntegratedServer;
@@ -35,6 +36,7 @@ import net.minecraft.world.level.LevelSettings;
 import net.minecraft.world.level.WorldDataConfiguration;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.biome.Biomes;
+import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.chunk.ChunkGenerator;
 import net.minecraft.world.level.dimension.BuiltinDimensionTypes;
 import net.minecraft.world.level.dimension.DimensionType;
@@ -43,10 +45,12 @@ import net.minecraft.world.level.gamerules.GameRules;
 import net.minecraft.world.level.levelgen.FlatLevelSource;
 import net.minecraft.world.level.levelgen.WorldDimensions;
 import net.minecraft.world.level.levelgen.WorldOptions;
+import net.minecraft.world.level.levelgen.flat.FlatLayerInfo;
 import net.minecraft.world.level.levelgen.flat.FlatLevelGeneratorSettings;
 import net.minecraft.world.level.storage.LevelData;
 import net.minecraft.world.level.storage.LevelStorageSource;
 import net.minecraft.world.level.storage.PrimaryLevelData;
+import net.minecraft.world.level.storage.WorldData;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -58,65 +62,144 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * A normal integrated server whose world is disposable: it is created from a snapshot, lives in a
+ * A normal integrated server whose world is disposable: it is created around a snapshot, lives in a
  * temporary directory, is never saved to, and is deleted when its thread has ended after the player
  * left it.
  *
  * <p>Derived from Simulatica's {@code WorkshopServer} (MIT, Copyright (c) 2026 Ryan100C); see
  * {@code THIRD_PARTY_NOTICES.md}. The difference is where the content comes from: here the snapshot is
  * placed by the chunk generator, so heightmaps and lighting are the vanilla pipeline's work.
+ *
+ * <p>Its world has three dimensions. The snapshot is placed in one, see {@link #sandboxLevel}. In
+ * another the server's player waits until they are taken into the snapshot: a floor of bedrock and
+ * nothing above it, of which next to nothing has to be loaded. The third is void. Until then the
+ * server is logged into and running, which is what makes taking the player in a thing of a tick.
+ *
+ * <p>Its world comes up in the background while the player goes on playing, see {@link Pending}: loading
+ * the data of the world's packs takes longer than a frame, and it is not the client's to wait for.
  */
 public final class SandboxServer extends IntegratedServer {
     private static final String WORLD_NAME = "Oleland sandbox";
     private static final String DIRECTORY_PREFIX = "sandbox-";
-    private static final long LOAD_TIMEOUT_NANOS = 120_000_000_000L;
+    /**
+     * How the loaded data of a sandbox world becomes its stem. It is an object of its own, so that a
+     * sandbox's world being loaded can be told from any other, see {@code WorldLoaderMixin}.
+     */
+    private static final WorldLoader.ResultFactory<WorldData, WorldStem> STEM_FACTORY =
+            WorldStem::new;
     /**
      * How far around the player, in chunks, this server loads before placing them; vanilla loads three.
      * Everything else is generated once the player is placed and their chunks are asked for.
      */
     public static final int SPAWN_CHUNK_RADIUS = 1;
+    /**
+     * How far around its player this server has chunks loaded and simulated while the player waits to be
+     * taken in. How far the real server let the player see is set when they are taken in, see
+     * {@code SandboxSession.takeThePlayerIn}.
+     */
+    public static final int PARKED_DISTANCE = 2;
 
-    private final LevelData.RespawnData respawn;
+    /** Loads the data of sandbox worlds, one at a time, and never on the client's thread. */
+    private static final ExecutorService LOADER = Executors.newSingleThreadExecutor(runnable -> {
+        Thread thread = new Thread(runnable, "Oleland sandbox world");
+        thread.setDaemon(true);
+        return thread;
+    });
+    /**
+     * Where the last step of loading a sandbox world's data is done: its recipes, advancements and
+     * commands are made from what was read. Vanilla has the client's thread do that, for a world the
+     * client is about to be in; a sandbox's is made while the client goes on playing, see
+     * {@link #loadWorld}.
+     */
+    private static final ExecutorService APPLIER = Executors.newSingleThreadExecutor(runnable -> {
+        Thread thread = new Thread(runnable, "Oleland sandbox data");
+        thread.setDaemon(true);
+        return thread;
+    });
+
+    /** The dimension of the sandbox world the snapshot is placed in: the one the client is in. */
+    private final ResourceKey<Level> dimension;
     private final Path directory;
+    private final SnapshotChunkGenerator generator;
+    /** How far the real server let the player see, and how far it simulated: what this server does from {@link #takenIn} on. */
     private final int viewDistance;
     private final int simulationDistance;
+    /**
+     * Set on this server's thread once its player is taken from where they waited into the snapshot, see
+     * {@link #takeIn()}. Until then there is nothing around them but the floor they stand on, and the server
+     * sees and simulates {@link #PARKED_DISTANCE}, however far the real server let the player see.
+     */
+    private volatile boolean takenIn;
+    /** Set once the server's world is loaded, see {@link #initServer()}. */
+    private volatile boolean initialized;
 
     private SandboxServer(Thread thread, LevelStorageSource.LevelStorageAccess storage, PackRepository packs,
-                          WorldStem stem, LevelData.RespawnData respawn, Path directory, int viewDistance,
-                          int simulationDistance) {
+                          WorldStem stem, ResourceKey<Level> dimension, Path directory, SnapshotChunkGenerator generator,
+                          int viewDistance, int simulationDistance) {
         super(thread, Minecraft.getInstance(), storage, packs, stem, Minecraft.getInstance().services(),
                 LoggingLevelLoadListener.forSingleplayer());
-        this.respawn = respawn;
+        this.dimension = dimension;
         this.directory = directory;
+        this.generator = generator;
         this.viewDistance = viewDistance;
         this.simulationDistance = simulationDistance;
     }
 
-    /** How far around the player this server sends chunks: what the real server sent. */
+    /** How far around the player this server sends chunks: {@link #PARKED_DISTANCE} while they wait, and what the real server sent once they are taken in. */
     public int viewDistance() {
-        return viewDistance;
+        return takenIn ? viewDistance : PARKED_DISTANCE;
     }
 
-    /** How far around the player this server simulates: what the real server simulated. */
+    /** How far around the player this server simulates: {@link #PARKED_DISTANCE} while they wait, and what the real server simulated once they are taken in. */
     public int simulationDistance() {
-        return simulationDistance;
+        return takenIn ? simulationDistance : PARKED_DISTANCE;
     }
 
     /**
-     * Says to the client how far the real server let it see, before anyone logs in. Vanilla makes an
-     * integrated server take the client's options, see {@code IntegratedServerMixin}.
+     * On this server's thread: its player is taken from where they waited into the snapshot. From now the
+     * sandbox reaches as far as the real server let the player see and be simulated. Vanilla makes an
+     * integrated server take the client's own settings every tick; this server is asked for these two
+     * instead, see {@code IntegratedServerMixin}, and says the distances of here.
+     */
+    public void takeIn() {
+        takenIn = true;
+        getPlayerList().setViewDistance(viewDistance);
+        getPlayerList().setSimulationDistance(simulationDistance);
+    }
+
+    /** The generator that places the snapshot; it is told the snapshot once it is taken, see {@link SnapshotChunkGenerator#retarget}. */
+    public SnapshotChunkGenerator generator() {
+        return generator;
+    }
+
+    /**
+     * Before anyone logs in, the server sees and simulates no more than {@link #PARKED_DISTANCE} around
+     * its player. Vanilla would have an integrated server take the client's options, see {@code IntegratedServerMixin}.
      */
     @Override
     public boolean initServer() {
         boolean ready = super.initServer();
         if (ready) {
-            getPlayerList().setViewDistance(viewDistance);
-            getPlayerList().setSimulationDistance(simulationDistance);
+            getPlayerList().setViewDistance(PARKED_DISTANCE);
+            getPlayerList().setSimulationDistance(PARKED_DISTANCE);
+            initialized = true;
         }
         return ready;
+    }
+
+    /**
+     * Whether the server's world is loaded and the server is on its own, so a player may be logged in.
+     * Vanilla's {@code isReady} is true earlier: already while the server still waits for the chunks
+     * around its spawn point to be loaded.
+     */
+    public boolean isInitialized() {
+        return initialized;
     }
 
     /** The directory all sandbox worlds are created in: {@code <game directory>/oleland/sandboxes}. */
@@ -125,108 +208,202 @@ public final class SandboxServer extends IntegratedServer {
                 .resolve("oleland").resolve("sandboxes");
     }
 
+    /** The factory a sandbox's world is loaded with; the last step of the load can be told by it. */
+    public static WorldLoader.ResultFactory<WorldData, WorldStem> stemFactory() {
+        return STEM_FACTORY;
+    }
+
+    /** A sandbox world on its way: its data loading in the background, or loaded and waiting for its server. */
+    static final class Pending {
+        private final ResourceKey<Level> dimension;
+        private final int viewDistance;
+        private final int simulationDistance;
+        private final AtomicReference<SnapshotChunkGenerator> generator = new AtomicReference<>();
+        private final CompletableFuture<WorldStem> stem;
+        /** Set on the loading thread, before {@link #stem} is done. */
+        private volatile Path directory;
+        private volatile LevelStorageSource.LevelStorageAccess storage;
+        private volatile PackRepository packs;
+
+        private Pending(ResourceKey<Level> dimension, int viewDistance, int simulationDistance, Path root) {
+            this.dimension = dimension;
+            this.viewDistance = viewDistance;
+            this.simulationDistance = simulationDistance;
+            this.stem = CompletableFuture.supplyAsync(() -> loadWorld(this, root), LOADER);
+        }
+
+        /** Whether the world's data is loaded, or could not be. */
+        boolean isDone() {
+            return stem.isDone();
+        }
+
+        /** The snapshot's generator of this world, once its data is loaded. */
+        SnapshotChunkGenerator generator() {
+            return generator.get();
+        }
+    }
+
     /**
-     * Creates a world from the snapshot and starts a server on it. Blocks the client thread until the
-     * world data is loaded; the server itself keeps starting in the background.
+     * Starts loading a world for a sandbox, in the background. Nothing of the client waits for it; the
+     * client thread asks {@link Pending#isDone()} until it is loaded and then calls {@link #launch}.
      *
-     * @param respawn where the player wakes up in the sandbox
-     * @return the server, which is starting; wait for {@link #isReady()}
-     * @throws Exception if the world could not be created; nothing is left behind then
+     * @param dimension the dimension the client is in, and so the one of the sandbox world the snapshot
+     *                  is placed in. Where the player is started is the waiting dimension, see the class
      */
-    static SandboxServer start(WorldSnapshot snapshot, LevelData.RespawnData respawn) throws Exception {
-        Path root = root();
-        Files.createDirectories(root);
-        Path directory = Files.createTempDirectory(root, DIRECTORY_PREFIX);
-        LevelStorageSource.LevelStorageAccess storage = LevelStorageSource.createDefault(root)
-                .createAccess(directory.getFileName().toString());
-        WorldStem stem = null;
+    static Pending startLoading(ResourceKey<Level> dimension) {
+        Minecraft mc = Minecraft.getInstance();
+        // What the real server said when the client logged in to it.
+        int realViewDistance = ((OptionsAccessor) mc.options).oleland$serverRenderDistance();
+        int realSimulationDistance = mc.getConnection() instanceof ClientPacketListenerAccessor listener
+                ? listener.oleland$serverSimulationDistance() : 0;
+        int viewDistance = realViewDistance > 0 ? realViewDistance : mc.options.renderDistance().get();
+        int simulationDistance = realSimulationDistance > 0 ? realSimulationDistance : mc.options.simulationDistance().get();
+        return new Pending(dimension, viewDistance, simulationDistance, root());
+    }
+
+    /**
+     * On the loading thread: creates the world's directory and loads the data of the world's packs into
+     * it. Only what was read is made into recipes and the like elsewhere, on {@link #APPLIER}, since that
+     * is what vanilla gives the client's thread to do; nothing of it is the client's.
+     */
+    private static WorldStem loadWorld(Pending pending, Path root) {
+        Path directory;
+        LevelStorageSource.LevelStorageAccess storage;
         try {
-            PackRepository packs = ServerPacksSource.createPackRepository(storage);
-            WorldLoader.InitConfig initConfig = new WorldLoader.InitConfig(
-                    new WorldLoader.PackConfig(packs, WorldDataConfiguration.DEFAULT, false, false),
-                    Commands.CommandSelection.INTEGRATED, LevelBasedPermissionSet.OWNER);
+            Files.createDirectories(root);
+            directory = Files.createTempDirectory(root, DIRECTORY_PREFIX);
+            storage = LevelStorageSource.createDefault(root).createAccess(directory.getFileName().toString());
+        } catch (IOException failure) {
+            throw new UncheckedIOException(failure);
+        }
+        pending.directory = directory;
+        pending.storage = storage;
+        PackRepository packs = ServerPacksSource.createPackRepository(storage);
+        pending.packs = packs;
+        WorldLoader.InitConfig initConfig = new WorldLoader.InitConfig(
+                new WorldLoader.PackConfig(packs, WorldDataConfiguration.DEFAULT, false, false),
+                Commands.CommandSelection.INTEGRATED, LevelBasedPermissionSet.OWNER);
 
-            // Three dimensions, each flat without layers, which is void. The snapshot's dimension gets
-            // the generator that places the snapshot.
-            ResourceKey<LevelStem> sourceStem = stemOf(respawn.dimension());
-            AtomicReference<SnapshotChunkGenerator> snapshotGenerator = new AtomicReference<>();
-            Minecraft mc = Minecraft.getInstance();
-            // What the real server said when the client logged in to it. This runs while the real session is
-            // still the client's; without it the client's own options stand in.
-            int realViewDistance = ((OptionsAccessor) mc.options).oleland$serverRenderDistance();
-            int realSimulationDistance = mc.getConnection() instanceof ClientPacketListenerAccessor listener
-                    ? listener.oleland$serverSimulationDistance() : 0;
-            int viewDistance = realViewDistance > 0 ? realViewDistance : mc.options.renderDistance().get();
-            int simulationDistance = realSimulationDistance > 0 ? realSimulationDistance : mc.options.simulationDistance().get();
-            CompletableFuture<WorldStem> loading = WorldLoader.load(initConfig, context -> {
-                HolderGetter<DimensionType> types = context.datapackWorldgen().lookupOrThrow(Registries.DIMENSION_TYPE);
-                Holder<Biome> voidBiome = context.datapackWorldgen().lookupOrThrow(Registries.BIOME)
-                        .getOrThrow(Biomes.THE_VOID);
+        // The snapshot's dimension gets the generator that places the snapshot; another is where the
+        // player waits; the third stays void.
+        ResourceKey<LevelStem> sourceStem = stemOf(pending.dimension);
+        ResourceKey<LevelStem> waitingStem = waitingStemOf(sourceStem);
+        return WorldLoader.load(initConfig, context -> {
+            HolderGetter<DimensionType> types = context.datapackWorldgen().lookupOrThrow(Registries.DIMENSION_TYPE);
+            Holder<Biome> voidBiome = context.datapackWorldgen().lookupOrThrow(Registries.BIOME)
+                    .getOrThrow(Biomes.THE_VOID);
 
-                Map<ResourceKey<LevelStem>, LevelStem> stems = new LinkedHashMap<>();
-                for (ResourceKey<LevelStem> key : List.of(LevelStem.OVERWORLD, LevelStem.NETHER, LevelStem.END)) {
-                    ResourceKey<DimensionType> type = key == LevelStem.NETHER ? BuiltinDimensionTypes.NETHER
-                            : key == LevelStem.END ? BuiltinDimensionTypes.END : BuiltinDimensionTypes.OVERWORLD;
-                    FlatLevelGeneratorSettings layers = new FlatLevelGeneratorSettings(
-                            Optional.of(HolderSet.direct()), voidBiome, List.of());
-                    layers.updateLayers();
-                    ChunkGenerator generator = new FlatLevelSource(layers);
-                    if (key == sourceStem) {
-                        generator = new SnapshotChunkGenerator(snapshot, layers);
-                        snapshotGenerator.set((SnapshotChunkGenerator) generator);
-                    }
-                    stems.put(key, new LevelStem(types.getOrThrow(type), generator));
+            Map<ResourceKey<LevelStem>, LevelStem> stems = new LinkedHashMap<>();
+            for (ResourceKey<LevelStem> key : List.of(LevelStem.OVERWORLD, LevelStem.NETHER, LevelStem.END)) {
+                // Flat without layers is void; the waiting place gets a floor of bedrock to stand on.
+                FlatLevelGeneratorSettings layers = new FlatLevelGeneratorSettings(Optional.of(HolderSet.direct()), voidBiome, List.of());
+                if (key == waitingStem) {
+                    layers = layers.withBiomeAndLayers(List.of(new FlatLayerInfo(1, Blocks.BEDROCK)), Optional.of(HolderSet.direct()), voidBiome);
                 }
-                WorldDimensions.Complete dimensions = new WorldDimensions(stems)
-                        .bake(context.datapackDimensions().lookupOrThrow(Registries.LEVEL_STEM));
-
-                // The player wakes up exactly at the given position, not somewhere near it.
-                GameRules rules = new GameRules(context.dataConfiguration().enabledFeatures());
-                rules.set(GameRules.RESPAWN_RADIUS, 0, null);
-                LevelSettings settings = new LevelSettings(WORLD_NAME, GameType.CREATIVE, false,
-                        Difficulty.PEACEFUL, true, rules, context.dataConfiguration());
-                PrimaryLevelData data = new PrimaryLevelData(settings, new WorldOptions(0, false, false),
-                        dimensions.specialWorldProperty(), dimensions.lifecycle());
-                // Marked as initialized so that vanilla keeps this spawn point instead of searching for one
-                // of its own. A player without saved data starts at the world's spawn point.
-                data.setSpawn(respawn);
-                data.setInitialized(true);
-                return new WorldLoader.DataLoadOutput<>(data, dimensions.dimensionsRegistryAccess());
-            }, WorldStem::new, Util.backgroundExecutor(), mc);
-
-            // Blocks the client thread: the window keeps being drawn and the real connection served.
-            long deadline = System.nanoTime() + LOAD_TIMEOUT_NANOS;
-            SandboxSession.waitFor(() -> loading.isDone() || System.nanoTime() >= deadline);
-            if (!loading.isDone()) {
-                // Without this the sandbox would never open, and nothing would say why.
-                throw new IllegalStateException("The sandbox world's data did not load within "
-                        + LOAD_TIMEOUT_NANOS / 1_000_000_000L + " s (" + mc.getPendingTasksCount() + " tasks waiting)");
-            }
-            WorldStem loaded = loading.get();
-            stem = loaded;
-            SnapshotChunkGenerator generator = snapshotGenerator.get();
-            if (generator != null) {
-                generator.bind(loaded.registries().compositeAccess());
-            }
-            storage.saveDataTag(loaded.registries().compositeAccess(), loaded.worldData());
-            return MinecraftServer.spin(thread -> new SandboxServer(thread, storage, packs, loaded, respawn, directory,
-                    viewDistance, simulationDistance));
-        } catch (Throwable failure) {
-            if (stem != null) {
-                try {
-                    stem.close();
-                } catch (Throwable cleanupFailure) {
-                    failure.addSuppressed(cleanupFailure);
+                layers.updateLayers();
+                ChunkGenerator generator = new FlatLevelSource(layers);
+                if (key == sourceStem) {
+                    generator = new SnapshotChunkGenerator(layers);
+                    pending.generator.set((SnapshotChunkGenerator) generator);
                 }
+                stems.put(key, new LevelStem(types.getOrThrow(builtinTypeOf(key)), generator));
             }
+            WorldDimensions.Complete dimensions = new WorldDimensions(stems)
+                    .bake(context.datapackDimensions().lookupOrThrow(Registries.LEVEL_STEM));
+
+            GameRules rules = new GameRules(context.dataConfiguration().enabledFeatures());
+            rules.set(GameRules.RESPAWN_RADIUS, 0, null);
+            // The sandbox's player is taken in where the body stands, a teleport as far as the server
+            // need know. Vanilla would take a start that is far from where it last saw them for moving
+            // too quickly, and move them back.
+            rules.set(GameRules.PLAYER_MOVEMENT_CHECK, false, null);
+            // The world on the screen is the real server's, and nothing in it is to appear that the real
+            // server never put there: animals would otherwise be spawned on the surface, by the biomes
+            // of the snapshot, as in any world.
+            rules.set(GameRules.SPAWN_MOBS, false, null);
+            // The weather of the sandbox's world does not change on its own: it is given the real world's
+            // as the player is taken in, and changes only when asked for in the sandbox. Left to its own
+            // cycle, rain would come to the screen from the sandbox and not from the real server.
+            rules.set(GameRules.ADVANCE_WEATHER, false, null);
+            LevelSettings settings = new LevelSettings(WORLD_NAME, GameType.CREATIVE, false,
+                    Difficulty.PEACEFUL, true, rules, context.dataConfiguration());
+            PrimaryLevelData data = new PrimaryLevelData(settings, new WorldOptions(0, false, false),
+                    dimensions.specialWorldProperty(), dimensions.lifecycle());
+            // The world's spawn point is in the waiting dimension, on its floor. A player the server
+            // makes for one who logs in starts there, in whichever dimension it names.
+            data.setSpawn(new LevelData.RespawnData(GlobalPos.of(ResourceKey.<Level>create(Registries.DIMENSION, waitingStem.identifier()),
+                    new BlockPos(0, types.getOrThrow(builtinTypeOf(waitingStem)).value().minY(), 0)), 0.0F, 0.0F));
+            // Marked as initialized so that vanilla keeps this spawn point instead of searching for one
+            // of its own.
+            data.setInitialized(true);
+            return new WorldLoader.DataLoadOutput<>(data, dimensions.dimensionsRegistryAccess());
+        }, STEM_FACTORY, Util.backgroundExecutor(), APPLIER).join();
+    }
+
+    /**
+     * Starts the server of a world whose data is loaded. Call on the client thread once {@link Pending#isDone()}.
+     *
+     * @return the server, which is starting; wait for {@link #isReady()}
+     * @throws IllegalStateException if the world's data could not be loaded; nothing is left behind then
+     */
+    static SandboxServer launch(Pending pending) {
+        WorldStem loaded;
+        try {
+            loaded = pending.stem.join();
+        } catch (CompletionException failure) {
+            discard(pending);
+            throw new IllegalStateException("The sandbox world's data could not be loaded", failure.getCause());
+        }
+        SnapshotChunkGenerator generator = pending.generator();
+        if (generator == null) {
+            IllegalStateException failure = new IllegalStateException("The sandbox world has no generator for the snapshot");
+            discard(pending);
+            throw failure;
+        }
+        try {
+            generator.bind(loaded.registries().compositeAccess());
+            pending.storage.saveDataTag(loaded.registries().compositeAccess(), loaded.worldData());
+            return MinecraftServer.spin(thread -> new SandboxServer(thread, pending.storage, pending.packs, loaded,
+                    pending.dimension, pending.directory, generator, pending.viewDistance, pending.simulationDistance));
+        } catch (RuntimeException | Error failure) {
             try {
-                storage.close();
-                deleteDirectory(directory);
+                loaded.close();
             } catch (Throwable cleanupFailure) {
                 failure.addSuppressed(cleanupFailure);
-                OlelandClient.LOGGER.error("Could not remove the sandbox world at {}", directory, cleanupFailure);
             }
+            remove(pending.storage, pending.directory);
             throw failure;
+        }
+    }
+
+    /** Removes the world of a sandbox that was given up before its server started: its data is loaded by now. */
+    static void discard(Pending pending) {
+        try {
+            if (!pending.stem.isCompletedExceptionally()) {
+                pending.stem.join().close();
+            }
+            remove(pending.storage, pending.directory);
+        } catch (RuntimeException | Error failure) {
+            OlelandClient.LOGGER.error("Could not remove the world of a sandbox at {}", pending.directory, failure);
+        }
+    }
+
+    /** Closes the world's files and deletes its directory, if there are any. */
+    private static void remove(LevelStorageSource.LevelStorageAccess storage, Path directory) {
+        try {
+            if (storage != null) {
+                try {
+                    storage.close();
+                } catch (IOException failure) {
+                    throw new UncheckedIOException(failure);
+                }
+            }
+            if (directory != null && Files.exists(directory)) {
+                // Gone already when the world was given up twice, which loading may have done itself.
+                deleteDirectory(directory);
+            }
+        } catch (RuntimeException | Error failure) {
+            OlelandClient.LOGGER.error("Could not remove the world of a sandbox at {}", directory, failure);
         }
     }
 
@@ -239,6 +416,55 @@ public final class SandboxServer extends IntegratedServer {
             return LevelStem.END;
         }
         return LevelStem.OVERWORLD;
+    }
+
+    /** The vanilla dimension type of one of the three vanilla stems. */
+    private static ResourceKey<DimensionType> builtinTypeOf(ResourceKey<LevelStem> stem) {
+        if (stem == LevelStem.NETHER) {
+            return BuiltinDimensionTypes.NETHER;
+        }
+        return stem == LevelStem.END ? BuiltinDimensionTypes.END : BuiltinDimensionTypes.OVERWORLD;
+    }
+
+    /**
+     * The dimension the sandbox's player waits in: another one than the snapshot's. Never the End's
+     * type over the snapshot's, for the End has a dragon in it and no floor to stand on; and the
+     * waiting place is made of a floor.
+     */
+    static ResourceKey<LevelStem> waitingStemOf(ResourceKey<LevelStem> source) {
+        return source == LevelStem.NETHER ? LevelStem.OVERWORLD : LevelStem.NETHER;
+    }
+
+    /**
+     * Removes the worlds of sandboxes that an earlier run of the game left in {@link #root()}, because
+     * it crashed or was killed while one was there. Call once when the game starts, before any sandbox
+     * is made. A world that another run of the game is using cannot be told from one that nobody uses,
+     * only by its files being locked; such a one is left alone.
+     *
+     * @return how many were removed
+     */
+    public static int removeLeftovers() {
+        Path root = root();
+        if (!Files.isDirectory(root)) {
+            return 0;
+        }
+        int removed = 0;
+        try (var paths = Files.list(root)) {
+            for (Path path : paths.toList()) {
+                if (!Files.isDirectory(path) || !path.getFileName().toString().startsWith(DIRECTORY_PREFIX)) {
+                    continue;
+                }
+                try {
+                    deleteDirectory(path);
+                    removed++;
+                } catch (RuntimeException failure) {
+                    OlelandClient.LOGGER.warn("Could not remove the world of a sandbox left behind at {}", path, failure);
+                }
+            }
+        } catch (IOException failure) {
+            OlelandClient.LOGGER.error("Could not look for worlds of sandboxes left behind in {}", root, failure);
+        }
+        return removed;
     }
 
     /** Deletes a sandbox world directory, and nothing else. */
@@ -343,8 +569,8 @@ public final class SandboxServer extends IntegratedServer {
         return directory;
     }
 
-    /** The level the snapshot was placed in. */
+    /** The level the snapshot is placed in: the one the client is in. */
     public ServerLevel sandboxLevel() {
-        return getLevel(respawn.dimension());
+        return getLevel(dimension);
     }
 }

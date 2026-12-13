@@ -9,13 +9,13 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 
 /**
- * Every packet is handled through here. Handling a packet of the real server runs with the real session
- * in the foreground, so that vanilla writes what it receives into the real world and not the sandbox.
+ * The one place the client hands a packet to its listener. Every packet goes through it, and so through
+ * the sandbox's say on what becomes of it, see {@link SandboxSession#dispatch}.
  */
 @Mixin(targets = "net.minecraft.network.PacketProcessor$ListenerAndPacket")
 public abstract class PacketMixin {
     @WrapOperation(method = "handle", at = @At(value = "INVOKE", target = "Lnet/minecraft/network/protocol/Packet;handle(Lnet/minecraft/network/PacketListener;)V"))
-    private void oleland$handleAsOwner(Packet<?> packet, PacketListener listener, Operation<Void> original) {
-        SandboxSession.runFor(listener, () -> original.call(packet, listener));
+    private void oleland$route(Packet<?> packet, PacketListener listener, Operation<Void> original) {
+        SandboxSession.dispatch(listener, packet, () -> original.call(packet, listener));
     }
 }

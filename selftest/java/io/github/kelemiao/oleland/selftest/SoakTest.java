@@ -1,13 +1,11 @@
 package io.github.kelemiao.oleland.selftest;
 
 import io.github.kelemiao.oleland.mixin.session.FabricAddonAccessor;
-import io.github.kelemiao.oleland.sandbox.RemoteSession;
 import io.github.kelemiao.oleland.sandbox.SandboxManager;
 import io.github.kelemiao.oleland.sandbox.SandboxServer;
 import io.github.kelemiao.oleland.sandbox.SandboxSession;
 import io.github.kelemiao.oleland.selftest.JoinWorld.Marker;
 import io.github.kelemiao.oleland.selftest.SelfTestRun.Stage;
-import io.github.kelemiao.oleland.snapshot.WorldSnapshot;
 import net.fabricmc.fabric.impl.networking.client.ClientNetworkingImpl;
 import net.fabricmc.fabric.impl.networking.client.ClientPlayNetworkAddon;
 import net.minecraft.client.GuiMessage;
@@ -29,6 +27,7 @@ import net.minecraft.network.Connection;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.common.ClientboundTransferPacket;
 import net.minecraft.resources.Identifier;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.TagKey;
 import net.minecraft.world.level.block.Block;
@@ -44,11 +43,13 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Scenario "soak": the acceptance of milestone M2. The sandbox stays open for some minutes while the
@@ -58,6 +59,11 @@ import java.util.Set;
  * <p>Before the sandbox is opened the launcher has a data pack on the test server that adds a tag of its
  * own and puts the diamond block into {@code #minecraft:dirt}. That is what tells the real server's
  * registry tags from the sandbox's, which are vanilla's.
+ *
+ * <p>The world on the screen is the real one while the sandbox runs in it. So what the server says and
+ * changes is kept, and is on the screen once the player is back. That goes for a reload of the server's
+ * data too: it sends its tags and its recipes again, and nothing more comes of it while the player is in
+ * the sandbox; the tags are the reloaded ones once they are back.
  *
  * <p>What the real server can do to a player is tried from inside two more sandboxes, each opened after
  * the one before was returned from. The server asking for a transfer must be kept until the player is back
@@ -77,13 +83,20 @@ final class SoakTest implements Stage {
     private static final int SETTLE_TICKS = 20;
     private static final int CHUNK_WAIT_TICKS = 200;
     private static final int DELETE_WAIT_TICKS = 40;
+    /** How long the server of the sandbox may take to answer what is asked of it. */
+    private static final int SERVER_ANSWER_TICKS = 100;
     /** Ticks between an event and looking for what it did. */
     private static final int EVENT_SETTLE_TICKS = 20;
     private static final int EVENTS_READ_TICKS = 10;
     private static final int CONNECTED_CHECK_TICKS = 100;
+    /** Ticks the test waits for the rain to come up once asked for: a hundredth a tick, five seconds for the whole way. */
+    private static final int RAIN_WAIT_TICKS = 300;
+    /** How far the rain level may have moved between the tick before the key and the sandbox's first one in charge. */
+    private static final float RAIN_TOLERANCE = 0.1f;
     private static final long STAY_TIMEOUT_EXTRA_MILLIS = 180_000L;
     private static final long TRANSFER_TIMEOUT_MILLIS = 60_000L;
     private static final double POSITION_TOLERANCE = 1.0e-4;
+    private static final double STILL_TOLERANCE = 1.0e-10;
     private static final long TIME_TOLERANCE_TICKS = 100L;
     private static final long DAY_LENGTH_TICKS = 24000L;
 
@@ -91,7 +104,6 @@ final class SoakTest implements Stage {
         BASELINE,
         ENTERING,
         WAIT_SANDBOX,
-        WAIT_CHUNKS,
         STAY,
         LEAVING,
         RETURNING,
@@ -118,6 +130,8 @@ final class SoakTest implements Stage {
     private Part part = Part.BASELINE;
     private int partTicks;
     private List<Marker> markers = List.of();
+    /** Where the player stood when the marker was taken down. */
+    private BlockPos markersFrom;
     /** Which sandbox is open: the soak's, the one for the transfer, or the one for the kick. */
     private int round = 1;
 
@@ -131,24 +145,36 @@ final class SoakTest implements Stage {
     /** A holder and a tag of the game's own registry, taken before the sandbox is opened. */
     private Holder<Block> diamond;
     private HolderSet.Named<Block> dirt;
-    /** The sandbox's world and player, to tell them from the real ones. */
-    private ClientLevel sandboxLevel;
-    private LocalPlayer sandboxPlayer;
     private Path serverDirectory;
+    /** Whether the real server's reload was seen in the events, so that it is looked at once. */
+    private boolean reloadSeen;
+    /** Whether the real server's transfer packet was followed, and when it was handed to the client. */
+    private boolean transferHanded;
+    private int transferAt;
+    /** A block change asked of the sandbox's server while the real one is gone, and from which tick the answer is waited for. */
+    private BlockPos askedOfSandbox;
+    private int sandboxAnswerAt;
+    private long dayTimeWhenAsked;
+    private boolean sandboxAnswerChecked;
 
     private long stayStarted;
-    private int leaksSeen;
+    /** The rain level in the last tick before the key. */
+    private float rainBefore;
     private int controlAt;
     private int chatCheckAt;
     private int chatsSeen;
     private final Set<BlockPos> blocksSeen = new HashSet<>();
+    /**
+     * Where the launcher has the server change blocks while the sandbox is open, counted from the block the
+     * player stands in. The world is used again between runs, so a spot may show anything before.
+     */
+    private static final int[][] SOAK_OFFSETS = {{-4, 0, 0}, {-4, 1, 0}, {0, 0, -4}, {-4, 0, -4}};
+    /** What the screen showed at each of those spots before the sandbox was opened. */
+    private final Map<BlockPos, BlockState> soakSpotsBefore = new HashMap<>();
     /** Block changes of the server, each looked at in the real world a moment after the launcher noted it. */
     private final List<Map.Entry<BlockPos, Block>> pendingBlocks = new ArrayList<>();
     private int blockCheckAt;
     private int titleCheckAt;
-    /** 0 not seen, 1 the real server is reloading, 2 its world is there to be read, 3 its new tags were looked for. */
-    private int reloadState;
-    private int reloadStartedTick;
     private int nextConnectedCheck;
     private int nextEventsRead;
     private Events events = Events.NONE;
@@ -160,6 +186,10 @@ final class SoakTest implements Stage {
     private boolean kickAsked;
     /** The tick by which the kick has been looked at, or 0 while the real server is still there. */
     private int kickNoted;
+    /** Where the player was moved once the real server was gone, from which tick the sandbox's server was asked where it has them, and its answer. */
+    private Vec3 movedWithoutServer;
+    private int moveAt;
+    private final AtomicReference<Vec3> positionOnTheSandbox = new AtomicReference<>();
     /** How many of the server's block changes were looked at in the real world. */
     private int blocksChecked;
     /** The listener that was given the transfer packet: the client must end up with another one. */
@@ -189,6 +219,7 @@ final class SoakTest implements Stage {
 
     /** The markers of this scenario: only the gold one, which every scenario starts with. */
     List<Marker> markers(Minecraft mc, SelfTestRun run) {
+        markersFrom = mc.player.blockPosition().immutable();
         markers = List.of(JoinWorld.goldMarker(mc, run));
         return markers;
     }
@@ -199,60 +230,72 @@ final class SoakTest implements Stage {
         switch (part) {
             case BASELINE -> {
                 JoinWorld.requireInWorld(mc, run);
+                if (partTicks == 1) {
+                    // The launcher has had the player stand on the test spot since the marker was taken down, round
+                    // wherever they stood when they came into the world, and moved it by the difference.
+                    markers = JoinWorld.movedTo(markers, markersFrom, mc);
+                    // It rains before the sandbox is opened, and is to go on raining in it for the whole
+                    // stay: the sandbox's world has the weather of the screen, and does not change it on its own.
+                    mc.player.connection.sendCommand("weather rain");
+                }
+                if (partTicks > RAIN_WAIT_TICKS && !rainIsUp(mc)) {
+                    run.check("rain-comes-up", false, "the weather was asked to rain " + partTicks + " ticks ago; the rain level is "
+                            + mc.level.getRainLevel(1.0F));
+                }
                 // The launcher is still at work around the player when the markers arrive: the soak's
                 // tags among other things. Going ahead earlier left without a world to check around.
-                if (ackAtLeast(1) && partTicks >= SETTLE_TICKS) {
+                if (ackAtLeast(1) && partTicks >= SETTLE_TICKS && rainIsUp(mc)) {
                     takeBaseline(mc, run);
+                    rainBefore = mc.level.getRainLevel(1.0F);
                     return advance(Part.ENTERING);
                 }
             }
             case ENTERING -> {
                 JoinWorld.requireInWorld(mc, run);
-                long started = System.nanoTime();
-                boolean opened = SandboxManager.enter(SandboxManager.DEFAULT_RADIUS_CHUNKS);
-                run.check(round == 1 ? "sandbox-opens" : "sandbox-opens-again#" + round, opened, SandboxSession.lastFailure() == null
-                        ? "after " + elapsedMillis(started) + " ms" : SandboxSession.lastFailure().toString());
+                boolean opened = SandboxManager.enter();
+                run.check(round == 1 ? "sandbox-opens" : "sandbox-opens-again#" + round,
+                        opened, SandboxSession.lastFailure() == null ? "nothing held the game up" : SandboxSession.lastFailure().toString());
                 return advance(Part.WAIT_SANDBOX);
             }
             case WAIT_SANDBOX -> {
-                requireInSandbox(mc, run);
-                // On the screen, not only on its way: until then the picture of the real world is kept.
-                if (SandboxManager.state() == SandboxManager.State.ACTIVE && mc.level != null && mc.player != null
-                        && mc.getConnection() != null) {
-                    sandboxLevel = mc.level;
-                    sandboxPlayer = mc.player;
+                if (SandboxManager.state() == SandboxManager.State.ACTIVE) {
+                    // The world is the real one still; only who the client talks to has changed.
+                    requireInSandbox(mc, run);
                     serverDirectory = SandboxSession.current().server().directory();
                     Connection addon = addonConnection();
                     run.check(round == 1 ? "addon-is-sandbox" : "addon-is-sandbox-again#" + round,
                             addon != null && addon.isMemoryConnection(), "connection=" + addon);
-                    return advance(Part.WAIT_CHUNKS);
+                    if (round == 1) {
+                        // The sandbox's world was made in the background. It runs the vanilla data packs; the
+                        // client's tags must still be the real server's, with what its pack adds.
+                        inspectTags(run);
+                        // It rains as it did: the sandbox's world has the weather of the screen from the
+                        // moment the player was taken in, and says nothing of its own on the way in.
+                        run.check("weather-unchanged", mc.level.isRaining() && Math.abs(mc.level.getRainLevel(1.0F) - rainBefore) <= RAIN_TOLERANCE,
+                                "rain level was " + rainBefore + " before the key and is " + mc.level.getRainLevel(1.0F) + " (" + (mc.level.isRaining() ? "raining" : "not raining")
+                                        + ") as the sandbox takes over");
+                    }
+                    if (round > 1) {
+                        // The same sandbox as before; only what the real server does meanwhile is different.
+                        return advance(round == 2 ? Part.DEFERRING : Part.KICKED);
+                    }
+                    stayStarted = System.nanoTime();
+                    run.state("SOAK_ENTERED", "millis", Long.toString(elapsedMillis(stayStarted)));
+                    nextConnectedCheck = partTicks + CONNECTED_CHECK_TICKS;
+                    return advance(Part.STAY);
                 }
-            }
-            case WAIT_CHUNKS -> {
-                requireInSandbox(mc, run);
-                if ((!snapshotChunksLoaded(mc) && partTicks < CHUNK_WAIT_TICKS)) {
-                    return this;
-                }
-                if (round > 1) {
-                    // The same sandbox as before; only what the real server does meanwhile is different.
-                    return advance(round == 2 ? Part.DEFERRING : Part.KICKED);
-                }
-                inspectTags(mc, run);
-                stayStarted = System.nanoTime();
-                nextConnectedCheck = partTicks + CONNECTED_CHECK_TICKS;
-                run.state("SOAK_ENTERED", "millis", Long.toString(elapsedMillis(stayStarted)), "chunks",
-                        Integer.toString(SandboxSession.current().snapshot().chunkCount()));
-                return advance(Part.STAY);
+                JoinWorld.requireInWorld(mc, run);
             }
             case STAY -> {
                 requireInSandbox(mc, run);
                 Stage next = stay(mc, run);
                 if (partTicks >= nextConnectedCheck) {
                     nextConnectedCheck = partTicks + CONNECTED_CHECK_TICKS;
-                    run.check("still-connected#" + (partTicks / CONNECTED_CHECK_TICKS),
-                            realConnection.isConnected() && SandboxSession.remote().connected(),
-                            "after " + elapsedMillis(stayStarted) + " ms: connected=" + realConnection.isConnected()
-                                    + ", disconnected=" + (SandboxSession.remote() == null ? null : !SandboxSession.remote().connected()));
+                    run.check("still-connected#" + (partTicks / CONNECTED_CHECK_TICKS), realConnection.isConnected(),
+                            "after " + elapsedMillis(stayStarted) + " ms: connected=" + realConnection.isConnected());
+                    // Nothing changed the weather in the sandbox, and its world's does not change on its own.
+                    run.check("rain-stays#" + (partTicks / CONNECTED_CHECK_TICKS), mc.level.isRaining() && mc.level.getRainLevel(1.0F) >= 1.0F - RAIN_TOLERANCE,
+                            "after " + elapsedMillis(stayStarted) + " ms in the sandbox: rain level " + mc.level.getRainLevel(1.0F) + " (" + (mc.level.isRaining() ? "raining" : "not raining") + ")");
                 }
                 return next;
             }
@@ -261,7 +304,8 @@ final class SoakTest implements Stage {
                 return advance(Part.RETURNING);
             }
             case RETURNING -> {
-                if (SandboxSession.isActive() || (!Files.notExists(serverDirectory) && partTicks < DELETE_WAIT_TICKS)) {
+                // Leaving is carried out at the end of the tick after it is asked for.
+                if (partTicks < 2 || SandboxSession.isActive() || (!Files.notExists(serverDirectory) && partTicks < DELETE_WAIT_TICKS)) {
                     return this;
                 }
                 if (round == 2) {
@@ -295,7 +339,7 @@ final class SoakTest implements Stage {
                 if (events.chatAfter() && timeChecked) {
                     run.check("server-chat-shown-in-real-world",
                             chat().stream().anyMatch(message -> message.contains(SERVER_TEXT)), chatSummary());
-                    // The reload may have sent the real world again: what is on screen now is what counts.
+                    // Only what is on screen now counts for the next sandbox.
                     takeRealWorld(mc);
                     round = 2;
                     return advance(Part.ENTERING);
@@ -312,13 +356,19 @@ final class SoakTest implements Stage {
                 if (!transferInjected) {
                     transferInjected = true;
                     oldListener = realListener;
+                    transferAt = partTicks;
                     run.note("the real server asks for a transfer to " + host + ":" + port + " while the sandbox is open");
-                    // What the server's packet does to the listener, in vanilla's own way.
-                    realListener.handleTransfer(new ClientboundTransferPacket(host, port));
-                    run.check("transfer-kept-in-sandbox", sandboxIntact(mc), intactState(mc));
+                    // The way a packet of the real server reaches the client: through the sandbox's say in it.
+                    ClientboundTransferPacket transfer = new ClientboundTransferPacket(host, port);
+                    SandboxSession.dispatch(realListener, transfer, () -> {
+                        transferHanded = true;
+                        transfer.handle(realListener);
+                    });
+                    run.check("transfer-kept-in-sandbox", !transferHanded && sandboxIntact(mc), intactState(mc) + ", the transfer was followed="
+                            + transferHanded);
                     return this;
                 }
-                if (partTicks >= EVENT_SETTLE_TICKS) {
+                if (partTicks >= transferAt + EVENT_SETTLE_TICKS) {
                     run.check("transfer-not-followed-in-sandbox", sandboxIntact(mc) && realConnection.isConnected(),
                             intactState(mc) + ", the real server is connected=" + realConnection.isConnected());
                     run.check("transfer-notice-shown",
@@ -341,22 +391,63 @@ final class SoakTest implements Stage {
                         }
                         return this;
                     }
-                    // The real server is gone. The sandbox's own server is asked for a day time, to see
-                    // that it answers without the real one.
-                    kickNoted = partTicks + EVENT_SETTLE_TICKS;
-                    timeTarget = ((mc.level.getDayTime() / TIME_TOLERANCE_TICKS + 60L) * TIME_TOLERANCE_TICKS) % DAY_LENGTH_TICKS;
-                    mc.player.connection.sendCommand("time set " + timeTarget);
+                    // The real server is gone. The sandbox's own server is asked to remove the gold marker,
+                    // to see that it answers without the real one.
+                    askedOfSandbox = markers.get(0).pos();
+                    mc.player.connection.sendCommand("setblock " + askedOfSandbox.getX() + " " + askedOfSandbox.getY() + " " + askedOfSandbox.getZ()
+                            + " minecraft:air");
+                    dayTimeWhenAsked = mc.level.getDayTime();
+                    sandboxAnswerAt = partTicks + SERVER_ANSWER_TICKS;
+                    kickNoted = partTicks;
                     return this;
                 }
-                if (partTicks < kickNoted) {
+                if (!sandboxAnswerChecked) {
+                    if (mc.level.getBlockState(askedOfSandbox).isAir()) {
+                        sandboxAnswerChecked = true;
+                        run.check("sandbox-answers-without-server", true, "asked to remove the gold marker while the real server is gone, and it is gone");
+                    } else if (partTicks >= sandboxAnswerAt) {
+                        run.check("sandbox-answers-without-server", false, "the gold marker is still " + mc.level.getBlockState(askedOfSandbox)
+                                + " after " + partTicks + " ticks");
+                    } else {
+                        return this;
+                    }
+                }
+                if (movedWithoutServer == null) {
+                    // The real server is gone: the player goes on moving in the sandbox, and the sandbox's
+                    // server still follows, which is to say the sandbox does not lean on the real one.
+                    movedWithoutServer = JoinWorld.roomToStand(mc, mc.player);
+                    mc.player.setPos(movedWithoutServer);
+                    moveAt = partTicks + EVENT_SETTLE_TICKS;
                     return this;
+                }
+                if (positionOnTheSandbox.get() == null) {
+                    if (partTicks < moveAt + SERVER_ANSWER_TICKS) {
+                        if (partTicks >= moveAt) {
+                            // Asked anew every tick until the server has said where it has its player.
+                            SandboxServer sandboxServer = SandboxSession.current().server();
+                            sandboxServer.execute(() -> {
+                                List<ServerPlayer> players = sandboxServer.getPlayerList().getPlayers();
+                                if (players.size() == 1) {
+                                    positionOnTheSandbox.set(players.get(0).position());
+                                }
+                            });
+                        }
+                        return this;
+                    }
+                    run.check("moves-without-server", false,
+                            "the sandbox's server did not say in " + (partTicks - moveAt) + " ticks where it has the player");
+                } else {
+                    Vec3 here = mc.player.position();
+                    Vec3 there = positionOnTheSandbox.get();
+                    run.check("moves-without-server", here.distanceTo(movedWithoutServer) < STILL_TOLERANCE
+                            && there.distanceTo(movedWithoutServer) < POSITION_TOLERANCE, "the player was moved to " + movedWithoutServer
+                                    + " with the real server gone; the client has them at " + here + " and the sandbox's server at " + there);
                 }
                 run.check("sandbox-survives-kick", sandboxIntact(mc), intactState(mc));
                 run.check("disconnect-notice-shown",
                         chat().stream().anyMatch(message -> message.contains(disconnectNotice())), chatSummary());
-                long sinceTarget = Math.floorMod(mc.level.getDayTime() - timeTarget, DAY_LENGTH_TICKS);
-                run.check("sandbox-answers-without-server", sinceTarget <= TIME_TOLERANCE_TICKS,
-                        "day time is " + mc.level.getDayTime() + " (" + timeTarget + " was asked for)");
+                run.check("time-goes-on-without-server", mc.level.getDayTime() > dayTimeWhenAsked, "day time was " + dayTimeWhenAsked
+                        + " when the real server was gone, and is " + mc.level.getDayTime());
                 return advance(Part.LEAVING);
             }
             case TRANSFERRING -> {
@@ -387,12 +478,6 @@ final class SoakTest implements Stage {
 
     /** One tick of the stay: reacts to what the launcher does, and ends the stay when its time is over. */
     private Stage stay(Minecraft mc, SelfTestRun run) {
-        int leaks = SandboxSession.outboundLeaks();
-        if (leaks != leaksSeen) {
-            leaksSeen = leaks;
-            run.note("packets the outbound guard held back on their way from the sandbox's side to the real connection: "
-                    + leaks + ", after " + elapsedMillis(stayStarted) + " ms\n" + SandboxSession.firstOutboundLeak());
-        }
 
         if (controlAt == 0 && partTicks >= EVENT_SETTLE_TICKS) {
             mc.player.displayClientMessage(Component.literal(LOCAL_TEXT), false);
@@ -423,7 +508,7 @@ final class SoakTest implements Stage {
                 blockCheckAt = partTicks + EVENT_SETTLE_TICKS;
             }
         }
-        if (!pendingBlocks.isEmpty() && partTicks >= blockCheckAt && checkBlocks(run)) {
+        if (!pendingBlocks.isEmpty() && partTicks >= blockCheckAt && checkBlocks(mc, run)) {
             pendingBlocks.clear();
         }
         if (events.titles() > 0 && titleCheckAt == 0) {
@@ -434,54 +519,22 @@ final class SoakTest implements Stage {
             String shown = titlesOnScreen(mc);
             run.check("server-title-hidden", shown.isEmpty(), "after " + events.titles() + " titles from the server: " + shown);
         }
-        if (events.reloads() > 0 && reloadState == 0) {
-            reloadState = 1;
-            reloadStartedTick = partTicks;
+        if (!reloadSeen && events.reloads() > 0) {
+            reloadSeen = true;
+            // The real server reloaded its data and sent its tags again, and the launcher has changed what
+            // its pack puts in them. None of that is the sandbox's: the world on the screen is as it was
+            // when the sandbox took over, so the new tags are kept for the way back, as the server's chat
+            // and block changes are. The sandbox itself goes on.
+            run.check("reload-kept-out-of-the-sandbox", sandboxIntact(mc) && !testTagIsTheReloadedOne()
+                    && hasTestTag() && diamondIsDirt() && dirtHasDiamond(), intactState(mc) + "; " + TEST_TAG
+                            + " holds " + testTagText() + ", diamond block is " + BlockTags.DIRT + "=" + diamondIsDirt()
+                            + ", " + BlockTags.DIRT + " holds it=" + dirtHasDiamond());
             run.note("the real server reloads its data, with a tag of its own changed, after "
-                    + elapsedMillis(stayStarted) + " ms");
-        }
-        boolean waitingForTags = false;
-        if (reloadState == 1) {
-            RemoteSession remote = SandboxSession.remote();
-            if (remote.level() != null && remote.player() != null) {
-                reloadState = 2;
-                run.check("survives-reload", SandboxSession.isActive() && mc.level == sandboxLevel && mc.player == sandboxPlayer,
-                        "level is the sandbox's=" + (mc.level == sandboxLevel) + ", player is the sandbox's=" + (mc.player == sandboxPlayer));
-                run.check("remote-connection-kept-after-reload", remote.connection() == realConnection && realConnection.isConnected(),
-                        "connection=" + remote.connection());
-                run.check("real-player-kept-after-reload", realPos.equals(remote.player().blockPosition()),
-                        "was " + realPos + ", is " + remote.player().blockPosition());
-            } else if (partTicks > reloadStartedTick + CHUNK_WAIT_TICKS) {
-                reloadState = 3;
-                run.check("real-world-back-after-reload", false,
-                        "after " + (partTicks - reloadStartedTick) + " ticks: level=" + remote.level() + ", player=" + remote.player());
-            }
-        }
-        if (reloadState == 2) {
-            // The server sends its tags again when it reloads, and the launcher has changed one of the
-            // pack's. They must be on the real server's side of the registries, and nowhere near the sandbox.
-            boolean[] reloaded = {false};
-            boolean[] own = {false, false};
-            String[] seen = {"<not read>"};
-            SandboxSession.remote().run(() -> {
-                reloaded[0] = testTagIsTheReloadedOne();
-                seen[0] = testTagText();
-            });
-            own[0] = hasTestTag();
-            own[1] = diamondIsDirt();
-            if (!reloaded[0] && partTicks <= reloadStartedTick + CHUNK_WAIT_TICKS) {
-                waitingForTags = true;
-            } else {
-                reloadState = 3;
-                run.check("remote-scope-sees-reloaded-tags", reloaded[0],
-                        "for the real server " + TEST_TAG + " holds " + seen[0] + "; the sandbox's registry says " + testTagText());
-                run.check("sandbox-tags-stay-their-own-after-reload", !own[0] && !own[1],
-                        TEST_TAG + " has the diamond block=" + own[0] + ", diamond block is " + BlockTags.DIRT + "=" + own[1]);
-            }
+                    + elapsedMillis(stayStarted) + " ms; the sandbox goes on");
         }
 
         long elapsed = elapsedMillis(stayStarted);
-        if (elapsed < soakMillis || waitingForTags) {
+        if (elapsed < soakMillis) {
             return this;
         }
         if (!doneSaid) {
@@ -495,9 +548,6 @@ final class SoakTest implements Stage {
         }
         // Step 2 of the launcher's acknowledgements: everything on its schedule has been done.
         if (ackAtLeast(2)) {
-            run.check("no-outbound-leak", SandboxSession.outboundLeaks() == 0, SandboxSession.outboundLeaks()
-                    + " packets were on their way from the sandbox's side to the real connection, and were held back"
-                    + (SandboxSession.firstOutboundLeak() == null ? "" : "\n" + SandboxSession.firstOutboundLeak()));
             run.check("all-events-received", events.chats() >= 3 && events.blocks().size() >= 4 && events.titles() >= 1 && events.reloads() >= 1,
                     events.chats() + " chats, " + events.blocks().size() + " block changes, " + events.titles() + " titles, "
                             + events.reloads() + " reloads");
@@ -508,6 +558,11 @@ final class SoakTest implements Stage {
         return this;
     }
 
+    /** Whether it rains as hard as it gets: the level is all the way up. */
+    private static boolean rainIsUp(Minecraft mc) {
+        return mc.level.isRaining() && mc.level.getRainLevel(1.0F) >= 1.0F;
+    }
+
     private void takeBaseline(Minecraft mc, SelfTestRun run) {
         realLevel = mc.level;
         realPlayer = mc.player;
@@ -516,6 +571,7 @@ final class SoakTest implements Stage {
         realConnection = realListener.getConnection();
         realPos = realPlayer.blockPosition();
         realVector = realPlayer.position();
+        takeSoakSpots(mc);
         diamond = Blocks.DIAMOND_BLOCK.builtInRegistryHolder();
         dirt = BuiltInRegistries.BLOCK.getOrThrow(BlockTags.DIRT);
         run.note("baseline: position " + realVector + " in " + realPos + ", game mode " + realMode.getPlayerMode());
@@ -528,59 +584,42 @@ final class SoakTest implements Stage {
         run.check("addon-is-real-server", addon == realConnection, "connection=" + addon);
     }
 
-    private void inspectTags(Minecraft mc, SelfTestRun run) {
-        // In the sandbox the tags are the sandbox's data packs': vanilla's, without the server's additions.
-        run.check("sandbox-tags-are-its-own", !hasTestTag() && !diamondIsDirt() && !dirtHasDiamond(),
+    private void inspectTags(SelfTestRun run) {
+        // The sandbox's world runs the vanilla data packs. The client's registries are the real server's,
+        // and the sandbox's world being made must not have written vanilla's tags into them.
+        run.check("server-tags-kept-in-sandbox", hasTestTag() && diamondIsDirt() && dirtHasDiamond(),
                 TEST_TAG + " present=" + hasTestTag() + ", diamond block is " + BlockTags.DIRT + "=" + diamondIsDirt()
                         + ", " + BlockTags.DIRT + " holds it=" + dirtHasDiamond());
-        run.check("sandbox-tag-control", Blocks.DIRT.builtInRegistryHolder().is(BlockTags.DIRT), "dirt is " + BlockTags.DIRT);
-        boolean[] seen = new boolean[3];
-        boolean[] outside = new boolean[3];
-        SandboxSession.remote().run(() -> {
-            seen[0] = hasTestTag();
-            seen[1] = diamondIsDirt();
-            seen[2] = dirtHasDiamond();
-        });
-        outside[0] = hasTestTag();
-        outside[1] = diamondIsDirt();
-        outside[2] = dirtHasDiamond();
-        run.check("remote-scope-sees-server-tags", seen[0] && seen[1] && seen[2],
-                TEST_TAG + " present=" + seen[0] + ", diamond block is " + BlockTags.DIRT + "=" + seen[1]
-                        + ", " + BlockTags.DIRT + " holds it=" + seen[2]);
-        run.check("sandbox-scope-sees-sandbox-tags", !outside[0] && !outside[1] && !outside[2],
-                TEST_TAG + " present=" + outside[0] + ", diamond block is " + BlockTags.DIRT + "=" + outside[1]
-                        + ", " + BlockTags.DIRT + " holds it=" + outside[2]);
+        run.check("tag-objects-kept", BuiltInRegistries.BLOCK.getOrThrow(BlockTags.DIRT) == dirt, "the tag " + BlockTags.DIRT + " is another object now");
+        run.check("vanilla-tag-control", Blocks.DIRT.builtInRegistryHolder().is(BlockTags.DIRT), "dirt is " + BlockTags.DIRT);
     }
 
     /**
-     * Whether what the server changed has reached the real world, which is in the background. False while
-     * the real world is not there to be read, because the server is sending it again.
+     * Whether the server's changes are kept for the way back: the screen shows each spot as it showed it
+     * before the sandbox was opened, whatever that was. Not being what the server set is not enough: the
+     * world is used again between runs, and a spot may have shown that block all along.
      */
-    private boolean checkBlocks(SelfTestRun run) {
-        RemoteSession remote = SandboxSession.remote();
-        if (remote.level() == null) {
-            return false;
-        }
+    private boolean checkBlocks(Minecraft mc, SelfTestRun run) {
         for (Map.Entry<BlockPos, Block> change : pendingBlocks) {
-            BlockState[] found = {null};
-            remote.run(() -> found[0] = remote.level().getBlockState(change.getKey()));
+            BlockState shown = mc.level.getBlockState(change.getKey());
+            BlockState before = soakSpotsBefore.get(change.getKey());
             blocksChecked++;
-            run.check("real-world-follows-server#" + blocksChecked,
-                    found[0] != null && found[0].is(change.getValue()),
-                    change.getValue() + " at " + change.getKey() + ": the real world has " + found[0]);
+            run.check("server-change-kept#" + blocksChecked, before != null && shown == before,
+                    change.getValue() + " at " + change.getKey() + ": the real server set it, the screen showed " + before
+                            + " before the sandbox" + (before == null ? " (not one of the spots looked at)" : "") + " and shows " + shown);
         }
         return true;
     }
 
     private void inspectReturned(Minecraft mc, SelfTestRun run) {
         run.check("back-in-world", mc.level != null && mc.player != null, "level=" + mc.level + ", player=" + mc.player + ", screen=" + mc.screen);
-        run.check("same-connection", mc.getConnection() != null && mc.getConnection().getConnection() == realConnection,
-                "connection=" + (mc.getConnection() == null ? null : mc.getConnection().getConnection()));
-        boolean unmoved = realPos.equals(mc.player.blockPosition()) && mc.player.position().distanceTo(realVector) < POSITION_TOLERANCE;
+        run.check("same-connection", mc.getConnection() != null && mc.getConnection() == realListener,
+                "listener=" + mc.getConnection() + ", real=" + realListener);
+        boolean unmoved = realPos.equals(mc.player.blockPosition()) && mc.player.position().distanceTo(realVector) < STILL_TOLERANCE;
         run.check("position-unchanged", unmoved, "was " + realVector + ", is " + mc.player.position());
         // A reload sends the server's tags again, but not its world: everything is as it was left.
         boolean survived = mc.level == realLevel && mc.player == realPlayer && mc.gameMode == realMode;
-        run.check("same-objects", survived, "the server reloaded " + events.reloads() + " times; level is the old one=" + (mc.level == realLevel)
+        run.check("same-objects", survived, "level is the one from before the sandbox=" + (mc.level == realLevel)
                 + ", player=" + (mc.player == realPlayer) + ", game mode=" + (mc.gameMode == realMode));
         int agreed = 0;
         String firstMismatch = null;
@@ -604,49 +643,47 @@ final class SoakTest implements Stage {
                 + ", " + BlockTags.DIRT + " holds it=" + dirtHasDiamond());
         Connection addon = addonConnection();
         run.check("addon-is-real-server-again", addon == realConnection, "connection=" + addon);
-        run.check("sandbox-world-deleted", Files.notExists(serverDirectory), "directory " + serverDirectory + " still exists");
-        run.check("no-outbound-leak-after-return", SandboxSession.outboundLeaks() == 0,
-                SandboxSession.outboundLeaks() + " packets were held back on their way from the sandbox's side to the real connection"
-                        + (SandboxSession.firstOutboundLeak() == null ? "" : "\n" + SandboxSession.firstOutboundLeak()));
+        run.check("sandbox-world-deleted", Files.notExists(serverDirectory),
+                "the directory of its world " + (Files.notExists(serverDirectory) ? "is gone" : "is still there: " + serverDirectory));
+        // What was said in the sandbox was said in the sandbox.
+        run.check("sandbox-chat-discarded", chat().stream().noneMatch(message -> message.contains(LOCAL_TEXT)), chatSummary());
         requestTime(mc, run);
     }
 
-    /** What the real server is now: a reload or joining it again makes new objects. */
+    /** What the real server is now: joining it again, as after a transfer, makes new objects. */
     private void takeRealWorld(Minecraft mc) {
+        realLevel = mc.level;
+        realPlayer = mc.player;
+        realMode = mc.gameMode;
         realListener = mc.getConnection();
         realConnection = realListener.getConnection();
         realPos = mc.player.blockPosition();
         realVector = mc.player.position();
+        takeSoakSpots(mc);
+    }
+
+    private void takeSoakSpots(Minecraft mc) {
+        soakSpotsBefore.clear();
+        for (int[] offset : SOAK_OFFSETS) {
+            BlockPos spot = realPos.offset(offset[0], offset[1], offset[2]);
+            soakSpotsBefore.put(spot, mc.level.getBlockState(spot));
+        }
     }
 
     /**
-     * Whether the sandbox is still what is on screen and the client is not leaving it: following a transfer
-     * or being kicked at once would have put up the disconnect or the connecting screen. Whatever screen
-     * the sandbox has meanwhile is its own business, such as its loading screen going away.
+     * Whether the sandbox is still in charge and the client is not leaving it: following a transfer or
+     * being kicked at once would have put up the disconnect or the connecting screen.
      */
     private boolean sandboxIntact(Minecraft mc) {
-        return SandboxSession.isActive() && mc.level == sandboxLevel && mc.player == sandboxPlayer
+        SandboxSession session = SandboxSession.current();
+        return session != null && session.inCharge() && mc.level == realLevel && mc.player == realPlayer && mc.gameMode == realMode
                 && !(mc.screen instanceof DisconnectedScreen) && !(mc.screen instanceof ConnectScreen);
     }
 
     private String intactState(Minecraft mc) {
-        return "active=" + SandboxSession.isActive() + ", level is the sandbox's=" + (mc.level == sandboxLevel)
-                + ", player is the sandbox's=" + (mc.player == sandboxPlayer) + ", screen=" + mc.screen;
-    }
-
-    private boolean snapshotChunksLoaded(Minecraft mc) {
-        WorldSnapshot snapshot = SandboxSession.current().snapshot();
-        for (int chunkX = snapshot.minChunkX(); chunkX <= snapshot.maxChunkX(); chunkX++) {
-            for (int chunkZ = snapshot.minChunkZ(); chunkZ <= snapshot.maxChunkZ(); chunkZ++) {
-                if (snapshot.chunk(chunkX, chunkZ) == null) {
-                    continue;
-                }
-                if (mc.level.getChunkSource().getChunk(chunkX, chunkZ, ChunkStatus.FULL, false) == null) {
-                    return false;
-                }
-            }
-        }
-        return true;
+        SandboxSession session = SandboxSession.current();
+        return "in charge=" + (session != null && session.inCharge()) + ", level is the real one=" + (mc.level == realLevel)
+                + ", player=" + (mc.player == realPlayer) + ", screen=" + mc.screen;
     }
 
     private static boolean chunksLoaded(Minecraft mc) {
@@ -666,8 +703,9 @@ final class SoakTest implements Stage {
 
     /** Ends the scenario if the sandbox was left early, for example because its server crashed. */
     private void requireInSandbox(Minecraft mc, SelfTestRun run) {
-        if (!SandboxSession.isActive()) {
-            run.check("stays-in-sandbox", false, "left the sandbox on its own: level=" + mc.level + ", screen=" + mc.screen);
+        if (!SandboxSession.isActive() || !SandboxSession.current().inCharge()) {
+            run.check("stays-in-sandbox", false, "left the sandbox on its own: level=" + mc.level + ", screen=" + mc.screen + ", failure="
+                    + SandboxSession.lastFailure());
         }
     }
 

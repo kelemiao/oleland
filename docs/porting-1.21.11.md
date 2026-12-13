@@ -337,3 +337,202 @@ M2 另外新增的、参考里没有的东西：
 ### 8.7 实测：快照之外的地形在沙盒里是定格的
 
 2026-12-12 的 sandbox 自测里量到的：快照（9×9）之外已编译的区块段有 503 到 510 个，进入沙盒、快照的区块到齐、直到离开，它们全部还是进入时的网格对象，没有一个被重画（`far-picture-kept`）。这片地方沙盒的生成器给出的是空的区块；内存连接上区块不分批（见 8.5 的 `PlayerChunkSender`），按推断它们在画面揭开之前就到了，带来的“重画”标记被 `LevelHandover` 在 `arriving` 期间放掉。所以远处屏幕上是进入那一刻的画；真实世界在那里的改动记在 `changedInBackground` 里，退出时才画（第 3a 步之前这条记录实际上是空的，见 8.1）。
+
+## 9. 数据包层面接管：核对过的挂载点
+
+第 24.9 节的方向变更之后，内核不再切换客户端的世界。下面是 2026-12-13 用 `javap` 在 1.21.11 上逐个核对过的位置，按包的流向排列。第 3 节的对照表里有几行已经随旧内核退役（`SessionMetadata`、资源包归属、世界切换），以这一节为准。
+
+### 9.1 客户端收发包的两处总口
+
+| 位置 | 1.21.11 的事实 | 用法 |
+|---|---|---|
+| `PacketProcessor$ListenerAndPacket.handle` | 监听器在别的线程上时，`PacketUtils.ensureRunningOnSameThread` 把 `ListenerAndPacket` 排进客户端的包处理器；它在客户端线程上调 `Packet.handle(listener)`。`handle` 先问 `shouldHandleMessage`，出异常交给 `onPacketError` | `PacketMixin` 包住这一处调用，每个包先过 `SandboxSession.dispatch` |
+| `ClientPacketListener.handleBundlePacket` | bundle 的成员由监听器自己逐个交给 `handle`，不经过包处理器 | 另包一处，成员同样过 `dispatch` |
+| `Connection.send(Packet, ChannelFutureListener, boolean)` | 客户端所有发送方式最后都到这里 | `ConnectionMixin` 在开头改道去沙盒 |
+| `Connection.setupInboundProtocol` | 每换一次监听器都调用 | 返回处记下监听器属于哪条连接，`dispatch` 靠它找主人 |
+| `Connection.handleDisconnection` | 连接自己关上时最先知道 | 包一层，通知会话 |
+| `ClientCommonPacketListenerImpl.onDisconnect` | 断开的收尾：清世界、留断开界面 | 沙盒期间两边都不能照原版办 |
+| `MultiPlayerGameMode.tick` | 真实连接已断开时每拍调一次 `Connection.handleDisconnection()`；第二次起只打一行 `handleDisconnection() called twice` | 沙盒扣着真实服务器的断开时，第一拍之后的不放行 |
+
+### 9.2 沙盒登录时不许动的东西
+
+| 位置 | 1.21.11 的事实 | 用法 |
+|---|---|---|
+| `ClientPacketListener.handleLogin` | 原版在这里造新世界、新玩家、新游戏模式；第一行就是换到客户端线程 | 沙盒连接的登录包在开头截下，只取其中的游戏模式 |
+| `ClientPacketListener.<init>` | 调 `ChatComponent.restoreState`，把聊天栏恢复成连接开始时的样子 | 沙盒的监听器不恢复 |
+| `ClientConfigurationPacketListenerImpl.handleRegistryData`、`handleUpdateTags`、`handleResetChat` | 配置阶段收注册表数据和标签 | 沙盒连接的一律跳过 |
+| `ClientConfigurationPacketListenerImpl.method_57043` | 调 `RegistryDataCollector.collectGameRegistries` 收集注册表 | 沙盒连接直接借用屏幕上那个世界的 |
+| `WorldLoader.load` | 开头调 `TagLoader.loadTagsForExistingRegistries`，结尾（私有静态的 `method_42097`）调 `updateStaticRegistryTags` | 沙盒世界的加载把前者换成空列表：一个标签都不读，配方用的是客户端已有的标签。只拦后者不够，沙盒的配方会拿到没绑定的标签 |
+| `FabricNetworkingImpl.getClientPlayAddon` | 有玩家时返回 `mc.player.connection` 的 addon | 接管期间返回沙盒连接的 addon |
+
+### 9.3 服务端那边
+
+| 位置 | 1.21.11 的事实 | 用法 |
+|---|---|---|
+| `PrepareSpawnTask$Ready.spawn` | 在这里造 `ServerPlayer`，然后 `PlayerList.placeNewPlayer` | 包住后者：玩家一造出来就给它客户端的编号和背包 |
+| `PlayerList.placeNewPlayer` | 依次发登录、难度、能力、选中的格子、配方、权限等级、配方书、记分板、聊天、**传送**、状态、玩家列表、关卡信息，然后 `addNewPlayer`、Boss 栏、效果、背包、`initInventoryMenu`；只有末尾才恢复 flush | 不能在里面阻塞：登录的 flush 会跟着等 |
+| `MinecraftServer.isReady` | 第一拍之后就为真，`prepareLevels` 还在等出生区块 | 会话等的是 `initServer` 返回 |
+| `ServerPlayer.teleportTo(ServerLevel, …)` | 经 `Player.teleportTo` 到 `Entity.teleport(TeleportTransition)`，再到 `ServerPlayer.teleport(TeleportTransition)`：同步完成。跨维度时依次发 `ClientboundRespawnPacket`、难度、权限等级，把玩家从旧维度摘掉放进新维度，发位置包，重置位置，再发能力、关卡信息、**全部玩家信息**（背包、选中的格子）、已有状态效果；并把上次发过的生命、饥饿、经验置为“没发过”，下一拍重发 | 第 2 阶段让待命的玩家从待命区进到站位要用它 |
+| `ServerGamePacketListenerImpl.handleMovePlayer` | 服务端每收到一个移动包：等传送确认期间只采纳转向，过了 20 拍没等到就再发一次位置包（`updateAwaitingTeleport`）；位移减去速度的平方超过 100 判“动得太快”，把玩家传回去（规则 `player_movement_check` 关掉后，不在下落的玩家不查这一条，下落的照查，见 `shouldCheckPlayerMovement`）；然后**自己带着碰撞把玩家挪一遍**，终点嵌进了原先没碰到的方块就把玩家传回原处，创造模式也不例外。悬空的判定在这里：没有东西可站又不在飞，记满 80 拍踢出 | 沙盒的服务端照这套规矩办，所以测试里“挪开两格”的地方得有地方站（第 159 轮）；本体冻结时发一个“什么都没动”的包，就是为了让真实服务器按这一套把本体记成站着的 |
+| `Entity.absSnapTo(double, double, double, float, float)`、`absSnapRotationTo` | 角度先对 360 取余再写进字段（`setYRot(yRot % 360f)`，俯仰角再夹到 ±90），然后把上一拍的角也设成这个值。`setYRot`、`setXRot` 本身不取余。原版客户端从不归一玩家的水平角，转了三圈的玩家看着 400° | 把玩家摆回原位时位置和朝向要分开恢复，否则水平角的数值会变（第 160 轮的 `back-at-the-body#7`：375° 回来成了 15°） |
+| `ChunkMap.markChunkPendingToSend(ServerPlayer, LevelChunk)` | 私有静态，只做一件事：把区块加进玩家的 `PlayerChunkSender.pendingChunks`。`pendingChunks` 只有这一处加 | 沙盒的服务端在这里放手：区块不进队列，`sendNextChunks` 就什么都不发 |
+| `ChunkHolder.broadcastChanges` | 问 `playerProvider.getPlayers` 要这个区块的玩家，方块改动和光照更新都发给这份名单。`ChunkMap` 给每个玩家的 `ChunkTrackingView` 把还在 `PlayerChunkSender.pendingChunks` 里的区块算作没有：还在等整块包的玩家收不到这个区块的改动，原版指望整块包把它带过去 | 取消“发送”而不取消“入队”会让沙盒的方块改动全都不上屏，第 153 轮自测就是这样失败的 |
+| `ChunkHolder.broadcastBlockEntity`、`broadcastBlockEntityIfNeeded` | 只在方块改动时调用；区块首次加载时的方块实体数据在整块包里 | 不发整块包，首次同步也就没有了 |
+| `ChunkMap.saveAllChunks(Z)` | 存盘 | 沙盒的世界不存 |
+| `PlayerList.reloadResources` | 广播新的标签，给每人发配方和配方书；不调 `switchToConfig`（1.21.11 里只有 `DebugConfigCommand` 调它）。独立服务器 `/reload` 不让玩家重新登录 | 沙盒穿过 `/reload` 不受影响；标签和配方扣到退出时再交 |
+| `ClientCommonPacketListenerImpl.handleTransfer` | 立刻断开旧连接（理由 `disconnect.transfer`）、设成只读、办断开（世界被清掉），再 `ConnectScreen.startConnecting`，带着 cookie 和已见过的玩家 | 转服包必须排在所有被扣的包之后、在那一拍之外交给原版 |
+| `GameRules` | 规则的常量按 Mojang 名字：刷怪是 `SPAWN_MOBS`，另有 `SPAWN_MONSTERS`、`SPAWN_PATROLS`、`SPAWN_PHANTOMS`、`SPAWN_WANDERING_TRADERS`；没有 `RULE_DOMOBSPAWNING` | 沙盒世界关掉刷怪 |
+
+### 9.4 客户端改方块的入口
+
+| 位置 | 1.21.11 的事实 |
+|---|---|
+| `ClientLevel.setBlock(BlockPos, BlockState, int, int)` | 玩家自己的预测走这里（预测期间先把旧状态记进 `BlockStatePredictionHandler`），两个分支都用 `invokespecial` 调父类的 `Level.setBlock` |
+| `ClientLevel.setServerVerifiedBlockState` | 服务器发包改方块的入口。先问预测处理器：这个位置客户端预测过，就只记下服务器的说法；否则同样用 `invokespecial` 直接调 `Level.setBlock`，**不经过 `ClientLevel.setBlock` 的重写** |
+| `ClientLevel.syncBlockState` | 预测被确认或纠正时调用；状态不同才调 `setBlock(pos, state, 19)`，这个是虚调用，经过 `ClientLevel.setBlock` |
+| `Level.setBlock(BlockPos, BlockState, int, int)` | 以上三条最后都到这里，再到 `LevelChunk.setBlockState`。客户端的类里没有谁直接调 `LevelChunk.setBlockState`（扫过 jar 的常量池） |
+| `ClientChunkCache.replaceWithPacketData` | 整块替换，只由 `ClientboundLevelChunkWithLightPacket` 和生物群系包触发 |
+
+所以“方块一变之前就记下它所在的区块”的钩子放在 `Level.setBlock` 的开头（`LevelMixin`）。只钩 `ClientLevel.setBlock` 会漏掉服务器发包的那条路。
+
+### 9.5 把玩家摆回原位
+
+`Entity.absSnapTo(x, y, z, yRot, xRot)` 看着是“连位置带朝向一次摆好”，其实朝向先对 360 取余（见 9.3）。要原样恢复就用 `absSnapTo(x, y, z)` 摆位置，再 `setYRot`、`setXRot` 写角度，并把 `yRotO`、`xRotO` 设成同样的值，这正是原版那个方法最后做的一步。`LivingEntity`、`Player`、`LocalPlayer` 都没有重写这几个方法，`setYHeadRot`、`setYBodyRot` 只是写字段。
+
+### 9.6 MixinExtras 的写法
+
+`@WrapOperation` 的处理方法参数依次是：被包住的调用的接收者、这个调用的参数、`Operation`、目标方法自己的参数。目标方法是静态的，处理方法就必须是静态的，反过来也一样。写反了编译能过，游戏应用 mixin 时才报 `has an invalid signature`；静态与否写反了同样到那时才报，而且会话每一拍重试、每拍报一次。`audit-mixins.py` 查后一条（STATIC MISMATCH），查不了参数顺序。
+
+### 9.7 沙盒常驻与安顿：把玩家接进来时核对过的位置
+
+第 24.9 节的第 2 阶段让沙盒的服务端在玩家按键之前就启动、登录好，玩家在一个“待命维度”里等；按键时只做两件事：把快照交给它，把它的玩家从待命维度搬进快照维度。下面是 2026-12-13 为此用 `javap` 核对过的位置。
+
+| 位置 | 1.21.11 的事实 | 用法 |
+|---|---|---|
+| `IntegratedServer.tickServer` | 调完 `MinecraftServer.tickServer` 之后，**每一拍**都把视距设成 `max(2, options.renderDistance())`、模拟距离设成 `max(2, options.simulationDistance())`，每次改动打一行 `Changing view distance to {}, from {}`。这是单人游戏“视距跟着设置走”的来处 | `IntegratedServerMixin` 包住里面两次 `OptionInstance.get()`，让沙盒的服务端报自己的距离：待命时是 `PARKED_DISTANCE`，玩家接进来之后才是真实服务器的。不这样做，待命的沙盒第一拍就被拉到真实服务器的距离（第 170 轮的 `sandbox-waits-small`：要 2，实际 6），玩家在服务器上待多久，它就白保留多大的一个世界 |
+| Fabric 的 `ServerTickEvents.END_SERVER_TICK` | 在 `MinecraftServer.tickServer` 的末尾调用，这时各维度都拍过、`tickChildren` 里区块也发过了；在服务端自己的线程上 | 沙盒的服务端每一拍末尾看它的玩家安顿了没有（`SandboxSession.serverTicked`），安顿了就说第二句话。原先的做法是客户端每一拍往服务端投一个任务去问，要多等一拍；`Util.getScheduledExecutor` 在 1.21.11 里也不存在 |
+| `ChunkMap.addEntity` → `updatePlayerStatus(ServerPlayer, boolean)` | 玩家被放进一个维度时（包级私有，由 `ServerChunkCache.addEntity` 调）就把他记进 `playerMap` 和 `DistanceManager`，再把 `ChunkTrackingView` 设成以他所在区块为中心的正方形，边长是视距。之后每一拍 `updateChunkTracking` 只对一遍中心和视距有没有变 | 传送本身就是登记。玩家一进快照维度，`getPlayers(pos, false)` 就能找到他 |
+| `ChunkMap.markChunkPendingToSend(ServerPlayer, ChunkPos)` | 私有，只有 `getChunkToSend(pos)` 非空的区块才进 `pendingChunks`；区块后来才变到“可发”时，`onChunkReadyToSend` 再补一次 | 两处都不入队（9.3）。所以沙盒的玩家一登记，`isChunkTracked` 就是真 |
+| `PlayerChunkSender` | 和旧版不一样：`sendNextChunks` 由 `MinecraftServer.tickChildren` 在各维度拍完之后调；每批取 `batchQuota` 个（初值 9，客户端每确认一批就按它报的速度调）**离玩家最近**的待发区块；上一批没等到客户端的 `ServerboundChunkBatchReceivedPacket` 就不发下一批。`dropChunk` 顺手发一个 `ClientboundForgetLevelChunkPacket` | 原版服务器给刚传送到的玩家发区块是按远近、九个一批，所以最坏情况不随视距变大。沙盒的服务端不入队，这些都不发生 |
+| `ChunkHolder.getChunkToSend`、`getTickingChunk` | 前者在 `sendSync` 完成之后才返回后者，否则为空。`tickingChunkFuture` 要等票据级别到 `FullChunkStatus.BLOCK_TICKING`（32）才完成，而这要周围 3×3 的区块先生成、照亮——传送时服务端只同步加载玩家脚下那一个区块，其余的走异步的队列 | “安顿”的条件：玩家脚下 3×3 的区块 `getChunkToSend` 都非空。实测从传送到安顿：常驻的沙盒 80 到 130 毫秒，现起的一个 285 毫秒；两个服务端同时启动的那个 650 毫秒 |
+| `ChunkHolder.blockChanged(BlockPos)` | `getTickingChunk()` 为空就直接返回 false，这处改动**不记**。记下的由 `ServerChunkCache.blockChanged` 放进 `chunkHoldersToBroadcast`，下一拍 `broadcastChanges` 发给 `getPlayers(pos, false)`；名单是空的，这一段记下的改动就清掉，以后也不会再发 | 玩家刚传送过去的第一两拍里，脚下的区块可能还没 ticking：这时服务端改的方块永远到不了客户端（第 164、167、168 轮的 `acts-at-once`）。所以接管要等服务端把玩家安顿好 |
+| `ServerPlayer.teleportTo(ServerLevel, x, y, z, …)` | 见 9.3：其中那一步位置包，坐标正是传进去的 `(x, y, z)`，相对标志为空 | 客户端认“第一句话”的标准是位置包里的坐标等于本体的位置；服务端在待命维度里发的位置包不算（`atTheBody`） |
+| `ClientPacketListener`、`Options` | 没有读取服务器视距、模拟距离的公开方法 | 用访问器：`OptionsAccessor.oleland$serverRenderDistance()`、`ClientPacketListenerAccessor.oleland$serverSimulationDistance()` |
+| `MinecraftServer.execute`、`shouldRun`、`waitUntilNextTick` | 客户端线程 `execute` 上去的任务带着当时的 `tickCount`，进 `pendingRunnables`。`pollTask` 只看队头，`shouldRun` 是 `task.getTick() + 3 < tickCount || haveTime()`。但 `waitUntilNextTick` 在等到下一拍之前一直在 `managedBlock` 里，这时 `blockingCount` 大于 0，什么任务都立刻执行；没事做就 `yield` 加 `parkNanos` 100 微秒 | 服务端只要在正常拍，客户端投过去的任务一拍之内必然执行（自测的读数 2 拍来回，含客户端自己那一拍）。**超过一两拍没执行，是服务端线程卡在某一拍里，不是队列慢**：这时该去看它的线程栈（`ThreadMXBean.getThreadInfo`，带在等哪把锁）。接人的那一步（`takeThePlayerIn`）走的也是这个队列 |
+| `MinecraftServer.synchronizeTime`、`ClientLevel.setTimeFromServer` | `tickChildren` 每逢 `tickCount % 20 == 0` 就给所有玩家发一个 `ClientboundSetTimePacket`（游戏时间、白天时间、`ADVANCE_TIME` 规则）；客户端在 `ClientPacketListener.handleSetTime` 里直接 `setTimeFromServer`，两个时间都设成服务器说的，不做平滑 | 多人游戏的客户端时间本来就每秒被服务器校正一次，差多少补多少。所以“一拍里时间不能跳”这条检查不能比 20 拍更严（第 180 轮 +6）。沙盒的服务端有自己的钟（世界时间从生成起算），它的时间包必须丢弃（`PacketRoutes`，自测 `sandbox-time-dropped`）。沙盒退出时交给客户端的是真实服务器**最后一个**时间包，照原样，最多旧 19 拍，下一次对时才补回来；第 4 阶段处理时间时改成按它等了多少拍折算 |
+
+三个只在自测里才暴露出来的坑，都记在这里：
+
+- **“安顿”要在对的维度上判断。** 换成拍末事件之后，`sayWhenSettled` 在服务端把玩家搬进快照之前就跑了一次：玩家还在待命维度的出生点上，那里当然一切都好，于是它提前说了第二句话，客户端把传送自己的那个位置包当成了第二句，立刻接管。那两拍里玩家脚下的区块还没 ticking，`setblock` 的更新就被原版丢掉了（第 167、168 轮）。现在只有身处快照维度的玩家才算数。
+- **测试按键的位置和真人不一样。** 真人按键在拍末的回调里，`SandboxManager.enter` 之后紧跟 `tick`，同一拍就开始接人；自测是在自己那一拍里直接调 `enter`，接人晚了一拍，量出来多 50 毫秒。现在 `open` 认领常驻的沙盒时当场就把人接进去，不依赖调用它的位置在拍的哪一头。- **两个读数互相错开。** 自测在按键之前向待命的服务端一次问两个问题（玩家在哪个维度、视距和模拟距离各是多少）。原先每个回答一到就被取走、下一拍重新问：两个回答只要错开一拍到达，往后就永远错开——每一拍各到一个、各被取走一个，同一拍里另一个总是刚问出去的。第 172、177 轮等了 128、77 拍碰巧对上，第 176 轮 120 秒都没对上，看上去和“服务端卡住”一模一样。按上一条结论去核对（线程活着、能停、没有一拍卡住）才想到去数：等了那么久，“一拍没回答就看线程”的诊断却一次都没触发，说明每一拍都有回答。现在回答到了先留着，凑齐再取。
+
+### 9.8 快照覆盖全部已加载区块：客户端手里有什么，服务器发了什么
+
+第 24.9 节的第 3 阶段把快照从“玩家周围 9×9”改成“客户端已加载的全部区块”。原因在第 184 轮的自测里直接看到了：接管之后屏幕上留着客户端自己的区块，快照之外那些地方看起来是地面，沙盒的服务端里却是虚空。下面是 2026-12-13 为此用 `javap` 核对过的位置。
+
+| 位置 | 1.21.11 的事实 | 用法 |
+|---|---|---|
+| `ClientChunkCache.calculateStorageRange(int)` | 返回 `max(2, 视距) + 3`。这是 `Storage.chunkRadius`；`Storage.inRange(x, z)` 是两个轴上的距离都不超过它。也就是说客户端在视距之外还能再留 3 个区块的旧区块才丢掉 | 快照按“玩家所在区块 ±（服务器视距 + 3）”去取，客户端可能有的都在这个正方形里。取不到的位置跳过 |
+| `ClientChunkCache.updateViewCenter(x, z)` | 只写 `Storage.viewCenterX/Z`，由 `ClientboundSetChunkCacheCenterPacket` 触发 | 客户端区块的中心是服务器眼里的玩家所在区块，可能比玩家真正所在的区块晚一拍。所以快照的中心用玩家自己的区块，半径多留 3，宁可多扫几格 |
+| `ClientPacketListener.handleSetChunkCacheRadius` | 写 `serverChunkRadius`，调 `Options.setServerRenderDistance`，再 `updateViewRadius` | 服务器视距读 `OptionsAccessor.oleland$serverRenderDistance()` |
+| `ChunkTrackingView.isWithinDistance(x, z, cx, cz, 距离, 缩减)` | 服务器给玩家发哪些区块的判据是一个**圆**：`max(0, |x−cx| − 内缩)` 的平方加 `max(0, |z−cz| − 内缩)` 的平方，小于距离的平方；内缩是 1（`缩减` 为真时是 2）。视距 16 时是 921 个区块，不是 33×33 的 1089 个（第 189 轮的检查里打印的就是这个数） | 自测数“服务器给客户端的区块到齐了没有”时照这个公式数（`chunksTheServerShows`、`notShownYet`）。第 188 轮按正方形写期望，量出稳定在 1057 个而不是 1089 |
+| `PlayerChunkSender.sendNextChunks` | 每批取配额（初值 9，客户端每确认一批就按它报的速度调）里**离玩家最近**的待发区块，上一批没等到确认不发下一批 | 视距大时客户端要一两秒才把圆里的区块收齐。自测按键之前先等到齐 |
+| `ClientChunkCache.getChunk(x, z, 状态, 是否必须有)` | 有就返回那一个；没有时，“是否必须有”为真返回一个空的占位区块，为假返回 `null`。`LevelChunk.isEmpty()` 就是它还没被数据填过（`loaded` 为假） | 取快照时用 `false`，`null` 和没填过的都算没有 |
+| `LevelChunkSection(LevelChunkSection)`（也就是 `copy()`） | 逐字段抄计数，方块容器调 `PalettedContainer.copy()`（压缩好的数据数组和调色板各抄一份），群系容器同样 | 在客户端线程上同步取，不涉及高度图和光照。自测里量过：24 节全塞满 300 种方块的最坏区块抄一个 16 到 34 微秒，视距 16 的 1089 个区块 16 到 37 毫秒；平地世界里客户端有的 1057 个区块 3 毫秒，头一回 12 毫秒（含类的加载） |
+| 命令里的 `@e` 选择器（实测，第 187 轮） | 只找得到“实体在跳”的区块里的实体，也就是模拟距离之内。模拟距离 6 的服务器上，7 个区块外的猪羊连发 80 次 `kill @e` 都是 “No entity was found” | 自测判“世界里只剩玩家”时只看模拟距离之内；更远的不会动，推不到人，记一笔就好（`JoinWorld.simulationDistance`） |
+
+取到快照之后沙盒的服务端自己要做的事没有在这里量：它按视距把圆里的区块都从快照里生成、算高度图和光照，在它的工作线程上，视距 16 时是 1000 来个区块。测试世界是平的，这件事在平地上几乎不花时间；真实地形的光照要重多少，自测量不出来。
+
+### 9.9 时间、天气、难度和边界：客户端被告知什么，服务端自己留着什么
+
+第 24.9 节的第 4 阶段让沙盒的服务端在接人那一刻采用屏幕上的世界，接管之后屏幕上的时间、天气和难度由它说了算，退出时还原成真实服务器的。下面是 2026-12-13 为此用 `javap` 核对过的位置。凡是这里写的"客户端被告知"，都是沙盒的服务端同样可以告诉它的：接人时先采用，之后照原版说，客户端就分不出差别。
+
+| 位置 | 1.21.11 的事实 | 用法 |
+|---|---|---|
+| `ClientLevel.tick` | 只要 `tickRateManager().runsNormally()`，每一拍先 `getWorldBorder().tick()`，再 `tickTime()` | 屏幕上的时钟是客户端自己一拍一拍走的，世界边界也是自己按原样移动的；沙盒不碰这两样，它们照常 |
+| `ClientLevel.tickTime`、`setTimeFromServer(long, long, boolean)` | `tickTime` 把游戏时间加一，并且只在私有的 `tickDayTime` 为真时把一天的时间加一；`setTimeFromServer` 两个都直接设，并设 `tickDayTime`。只有 `handleSetTime` 调它 | 客户端知道"时间走不走"，但这个标志是私有字段，内核读不到：真实服务器的时间包里带着同一个值（第三个参数），内核记下真实服务器最后说的那一个（`SandboxSession.realDayTimeGoes`）。时间定格的服务器上，客户端的钟自己就不走，不靠对时 |
+| `MinecraftServer.synchronizeTime(ServerLevel)` | 每 20 拍（`tickCount % 20`）给该维度的玩家发 `ClientboundSetTimePacket(gameTime, dayTime, ADVANCE_TIME 规则)` | 沙盒的服务端照原版发。接管之后这个包不再丢弃：沙盒里的 `/time set` 就是靠它在 20 拍之内到屏幕上的 |
+| `ServerLevel.tickTime`、`setDayTime(long)` | `tickTime`：游戏时间加一，跑定时事件，`ADVANCE_TIME` 为真时一天的时间加一。`setDayTime` 只设数据，不发包 | 采用时直接写 `ServerLevelData`（`ServerLevel.getLevelData()` 的类型是 `LevelData`，要转成 `ServerLevelData`）；接管时悄悄把沙盒的钟对到屏幕上的，谁也不告诉 |
+| `PlayerList.sendLevelInfo(ServerPlayer, ServerLevel)` | 依次发：`ClientboundInitializeBorderPacket`、时间包、出生点包、`isRaining()` 为真时的 `START_RAINING`、`RAIN_LEVEL_CHANGE(level.getRainLevel(1.0F))`、`THUNDER_LEVEL_CHANGE`、`LEVEL_CHUNKS_LOAD_START`，最后告诉玩家游戏的拍速。登录和跨维度传送都调它 | 沙盒把玩家从待命维度搬进快照时就说这一串。采用必须在这之前做完；这一串本身在接人的路上丢掉（`SandboxSession.saysTheWorld`），因为它说的时间是路上那几拍之前的 |
+| `ServerPlayer.teleport(TeleportTransition)` 跨维度的那一支 | 依次发 `ClientboundRespawnPacket`、`ClientboundChangeDifficultyPacket(新维度的难度, 是否锁定)`、权限等级，然后把人搬过去，再发 `ClientboundPlayerAbilitiesPacket`、`sendLevelInfo`、`sendAllPlayerInfo`、`sendActivePlayerEffects` | 同上：难度包也在接人的路上丢掉 |
+| `ClientPacketListener.handleGameEvent` | `START_RAINING`：`levelData.setRaining(true)`、`level.setRainLevel(1.0F)`；`STOP_RAINING`：`setRaining(false)`、`setRainLevel(0.0F)`；`RAIN_LEVEL_CHANGE`、`THUNDER_LEVEL_CHANGE`：`level.setRainLevel(参数)`、`setThunderLevel(参数)`；`IMMEDIATE_RESPAWN`：`player.setShowDeathScreen`；`LIMITED_CRAFTING`：`player.setDoLimitedCrafting`；`LEVEL_CHUNKS_LOAD_START`：`levelLoadTracker.loadingPacketsReceived()` | 天气的四个事件接管之后照原版交给客户端，用的是沙盒的监听器，而它的 `level` 字段指向屏幕上的世界。后三个是会话自己的，一直丢掉 |
+| `Level.setRainLevel(float)`、`getRainLevel(float)`、`getThunderLevel(float)` | 设：把 `oRainLevel` 和 `rainLevel` **都**设成 `clamp(f)`；取：`lerp(oRainLevel, rainLevel, partialTick)`；雷是 `lerp(oThunderLevel, thunderLevel, t) * getRainLevel(t)`。`rainLevel`、`thunderLevel` 是 `protected` 字段，用 `LevelAccessor` 读（雷必须读字段：`getThunderLevel` 乘了雨量） | 客户端手里没有"上一次"的值可比，每一次说的都把两个设成一样。所以雨在变大还是变小，客户端没有任何地方可读，只能每一拍看一眼屏幕上的雨量动没动（`SandboxSession.watchTheWeather`）。第一版按"两个值相减"读方向，在雨正在停的那一轮量出沙盒里的雨涨到了满（第 197 轮） |
+| `Level.isRaining()`、`isThundering()`、`canHaveWeather()` | 下雨 = 能有天气且 `rainLevel > 0.2`；打雷 = 能有天气且 `thunderLevel > 0.9`；能有天气 = 维度类型有天空光、没有顶，并且就是主世界 | 客户端的 `raining` 标志是雨涨过五分之一时才由 `START_RAINING` 设下的，落回去时由 `STOP_RAINING` 收走：雨在 0.2 以上往回落时它还是真。所以方向要看雨量的涨落；从来没见过它动（一进世界就是满的，或者是晴的）才看标志。下界和末地没有天气，采用和还原都跳过 |
+| `ClientLevel$ClientLevelData` | `isThundering()` 恒为假；`isRaining()` 就是 `raining` 字段；`difficulty`、`difficultyLocked` 有设的方法 | 还原屏幕时把 `raining` 也设回去 |
+| `ServerLevel.advanceWeatherCycle()` | 能有天气时：只有 `ADVANCE_WEATHER` 为真才走计时的那一段（决定下一次变天）；然后把 `oThunderLevel`/`oRainLevel` 设成当前值，雷和雨各朝 `isThundering()`/`isRaining()` 那一头走 0.01（夹在 0 到 1 之间）；值变了就给该维度的玩家发 `RAIN_LEVEL_CHANGE`/`THUNDER_LEVEL_CHANGE`；最后 `isRaining()` 翻转了才发 `START_RAINING` 或 `STOP_RAINING` | 沙盒的世界关掉 `ADVANCE_WEATHER`：天气只随命令变。采用时写 `ServerLevelData.setRaining/setThundering`（方向）和两个强度（半路上），沙盒的服务端就从那里照原样涨落，屏幕跟着走 |
+| `ServerLevel.tickThunder(LevelChunk)` | 由 `ServerChunkCache` 每拍调用：下着雨又在打雷时，万分之一的机会在区块里挑一个落点（避雷针之类优先），那里淋得到雨就劈一道闪电（刷怪规则允许时，还可能留下一匹骷髅马陷阱）。不看 `ADVANCE_WEATHER` | 雷暴在沙盒里也会劈闪电，和真的一样。自测只用雨，不用雷：闪电是实体，`nothing-of-the-real-world-touched` 会数进去 |
+| `GameRules` | 1.21.11 里这几条叫 `ADVANCE_TIME`、`ADVANCE_WEATHER`、`LIMITED_CRAFTING`、`IMMEDIATE_RESPAWN`。`set(规则, 值, null)` 是安全的：服务器参数只在有回调的规则上用，这三条没有 | 采用时直接设 |
+| `WorldData.setDifficulty(Difficulty)`、`setDifficultyLocked(boolean)` | 就是写数据。`MinecraftServer.setDifficulty(难度, 是否强制)` 写完再给每个玩家发 `ClientboundChangeDifficultyPacket` | 采用时写 `server.getWorldData()`；沙盒里 `/difficulty` 走原版，包照原版处理 |
+| `ClientGamePacketListener.handleSetTime`、`handleChangeDifficulty` | 没有泛泛的 `handle(包)`，每个包一个名字。`handleChangeDifficulty` 写的是**调用它的那个监听器**自己的 `levelData`，不是 `level` 的 | 沙盒的难度包要交给真实服务器的监听器处理（`real.handleChangeDifficulty`），交给沙盒自己的监听器就写错了地方 |
+| `WorldBorder` 的设值方法 | 每个 `setXxx` 都通知监听器；服务端唯一的监听器是 `PlayerList` 里的那一个，给**该维度**的玩家发包 | 采用时玩家还在待命维度，一个包也不发。边界包一直丢弃：屏幕上的边界是客户端自己的，照常移动；沙盒里 `/worldborder` 只改沙盒的服务端 |
+| `Vec2Argument.vec2()`（`worldborder center` 的参数） | 默认带"中心修正"：写整数 `-5` 取的是那一格的中心 `-5.5`，带小数点才是原数 | 自测发 `-5.0 -9.0` |
+
+### 9.10 实体：客户端手里有什么，沙盒的服务端照着造什么
+
+第 24.9 节的第 5 阶段让屏幕上的生物、展示框、画、掉落物在沙盒里活起来。数据包接管之后屏幕上的实体本来就是客户端自己的对象，一直留着；要做的是让沙盒的服务端按同样的编号各造一个，接管之后由它来说了算，退出时再把屏幕上的对象摆回接管那一刻的样子（`EntityMirrors`）。下面是 2026-12-13 为此用 `javap` 核对过的位置。
+
+| 位置 | 1.21.11 的事实 | 用法 |
+|---|---|---|
+| `SynchedEntityData` | 私有的 `DataItem<?>[] itemsById` 是全部登记过的值；`DataItem` 是公开的类，有 `getAccessor`、`getValue`、`setValue`、`isDirty`、`isSetToDefault`。`getNonDefaultValues()` 只给和初值不同的那些；`assignValues(List<DataValue<?>>)` 只设交给它的那些，每个值设完调一次 `entity.onSyncedDataUpdated(accessor)`，最后调 `onSyncedDataUpdated(list)`。`DataValue<T>` 是公开的记录 `(id, serializer, value)` | 用 `SynchedEntityDataAccessor` 读 `itemsById`，每一个值都取（`EntityMirrors.everyValue`），不只取非默认的：沙盒里照包新造的实体，初值是它自己那套。玩家的数据也是这样取（`PlayerState`） |
+| 依赖注册表的实体数据序列化器 | `Holder<…>` 一类：猫、鸡、牛、狼、狼的声音、青蛙、猪、鹦鹉螺、画的变种；另一个是 `ItemStack`（展示框和物品展示实体拿着的东西） | 不能原样交给沙盒的服务端，两边的注册表不是同一批对象，见下面“注册表”一行 |
+| `AttributeMap` | 实例是**按需造**的：`getInstance(holder` 是 `computeIfAbsent`，初值取 `AttributeSupplier` 的；`hasAttribute` 是"表里有，或者 supplier 有"；`pack()` 给出此刻表里的全部实例。`getSyncableAttributes()` 是其中**已经存在**并且可同步的那些，不是 supplier 里所有可同步的 | 服务端没碰过的属性不会下发给客户端：一个刚 `/summon` 出来的马，表里一个实例都没有，配对的属性包整个不发。这时镜像里没有它，沙盒里新造的实体用 supplier 的默认值，和真实服务器上那个没被碰过的是同一个数。只有真实服务器动过的属性才进镜像 |
+| `AttributeInstance` | `Packed(attribute, baseValue, modifiers)` 只带**永久的**修饰符；`apply(Packed)` 直接写 `baseValue`、把修饰符放进各个表，不清原有的；`removeModifiers()` 把每一种修饰符都摘掉（药水的、临时的也在内）；`replaceFrom(另一个实例)` 把初值、全部修饰符、永久修饰符、按运算分的那份都照抄过来，最后 `setDirty()`；`addPermanentModifier` 在同名的修饰符已经存在时抛 `IllegalArgumentException`（"Modifier is already applied on this attribute!"）。构造函数是 `(Holder<Attribute>, Consumer<AttributeInstance>)` | 给沙盒的：先 `removeModifiers()` 再 `apply(packed)`，之后才 `assignValues`：同步数据一变，实体自己的 `onSyncedDataUpdated` 会跟着动属性。屏幕上的对象在接管那一刻每个属性留一份副本（`new AttributeInstance` 之后 `replaceFrom`），退出时 `replaceFrom` 回去：连药水带来的临时修饰符也原样，因为那些是客户端经属性包收到的，`pack()` 里没有。读"属性是多少"要分清：`getAttributeValue` 把修饰符算进去了，`getAttributeBaseValue` 才是初值 |
+| 可同步的属性 | `Attributes` 的静态初始化里调了 `setSyncable(true)` 的 27 个：`armor`、`armor_toughness`、`attack_speed`、`block_break_speed`、`block_interaction_range`、`burning_time`、`camera_distance`、`explosion_knockback_resistance`、`entity_interaction_range`、`fall_damage_multiplier`、`flying_speed`、`gravity`、`jump_strength`、`luck`、`max_absorption`、`max_health`、`mining_efficiency`、`movement_efficiency`、`movement_speed`、`oxygen_bonus`、`safe_fall_distance`、`scale`、`sneaking_speed`、`step_height`、`submerged_mining_speed`、`sweeping_damage_ratio`、`water_movement_efficiency`。不可同步的：`attack_damage`、`attack_knockback`、`follow_range`、`knockback_resistance`、`spawn_reinforcements`、`tempt_range`、`waypoint_transmit_range`、`waypoint_receive_range` | 可同步的属性只要服务端动过，客户端就知道，镜像就带得走。不可同步的客户端从来不知道，沙盒里是新实体的默认值。读法：`javap -c` 看 `Attributes.<clinit>`，每个 `new RangedAttribute` 前面那个字符串是翻译键，后面 `iconst_1` 加 `setSyncable` 才是可同步 |
+| `Entity.recreateFromPacket(ClientboundAddEntityPacket)` | **不是空的**：`syncPacketPositionCodec`、`snapTo(x, y, z, yRot, xRot)`、`setId`、`setUUID`、`setDeltaMovement`。`snapTo`（五个参数）最后调 `reapplyPosition()`，那是个虚方法，会走到 `setPos`，展示框和画这一类因此把自己挂到方块上 | 沙盒里的实体用原版的 `recreateFromPacket` 造，和客户端收到真实服务器的包时一样；位置随后自己摆：`absSnapTo(x, y, z)` 加 `setYRot`、`setXRot`（`absSnapTo` 的五参数版会把水平角对 360 取余），再补上旧坐标、头和身子的转角、速度和落地与否（`AsItStood`）。第一版是照 `javap -c` 的浓缩视图读的，把它当成了空方法，补上 `recreateFromPacket` 之后才改正；要下判断的方法要读完整的字节码 |
+| `ClientboundAddEntityPacket` | 原始构造函数是 `(id, uuid, x, y, z, xRot, yRot, 类型, data, 速度, 头部转角)`；给挂着的实体的那个 `(Entity, int data, BlockPos)` 写的是**整数**方块坐标。包里没有 NBT，也没有实体的标签 | `Mirror.spawnPacketOf` 照 `getAddEntityPacket(ServerEntity)` 的各个重写来拼：投射物是主人的编号，钓鱼漂是主人（玩家）的编号，下落方块是 `Block.getId(方块状态)`，监守者是 1（正在出现）或 2（正在钻地），画和展示框是朝向的三维值加方块坐标，拴绳结是 0 加方块坐标，其余 0。`Marker` 和 `EnderDragonPart` 的 `getAddEntityPacket` 抛异常，这两类不镜像。实体的标签（`Tags`）只有服务端知道，客户端的 `getTags()` 是空的 |
+| `recreateFromPacket` 的重写 | `LivingEntity`（把身子和头的转角设成包里的头部转角）、`EnderDragon`（给各个部件设编号）、`FallingBlockEntity`、`Painting`、`ItemFrame`、`Shulker`、`Warden`、`LlamaSpit`、`Projectile`（按主人的编号在关卡里找主人）、`ShulkerBullet`、`FishingHook`（主人不是玩家就把自己丢掉）、`AbstractMinecart` | 只有钓鱼漂要单独处理：它的重写会因为找不到主人而把自己丢掉，所以位置由内核直接摆（`EntityMirrors.place`，就是基类 `recreateFromPacket` 的内容）。投射物的主人、拴绳、乘坐都在全部造好之后才接上（`Mirror.link`） |
+| `ClientLevel.addEntity`、`removeEntity(int, reason)` | `addEntity` 先 `removeEntity(id, DISCARDED)` 再加进存储；`removeEntity` 调 `setRemoved` 和 `onClientRemoval` | 退出时把沙盒里没了的实体放回屏幕上：`unsetRemoved()` 之后 `addEntity` |
+| `Entity.setRemoved`、`unsetRemoved` | `setRemoved` 是 final 的（要销毁时先 `stopRiding`、让乘客下来、`levelCallback.onRemove`、`onRemoval`）；`unsetRemoved()` 是 protected 的 | `EntityAccessor` 里用 `@Invoker("unsetRemoved")` |
+| `Entity.startRiding` | `startRiding(Entity)` 是 final 的；`startRiding(Entity, boolean force, boolean emitEvent)` 设站立的姿势。`ClientPacketListener.handleSetEntityPassengersPacket`：载具没有（间接地）载着玩家时先 `ejectPassengers()`，然后每个乘客 `startRiding(载具, true, false)` | 按键时玩家骑着的东西被镜像了，屏幕上就不卸下来；沙盒的服务端把自己的玩家在传送之后 `startRiding(镜像, true, false)`，并等它说来，40 拍没等到才在屏幕上卸下来（`SandboxSession.mount`、`seeWhetherTheSandboxHasThemRiding`）。镜像之间的乘坐用同样的参数 |
+| `ServerLevel.addFreshEntity` | 经 `PersistentEntitySectionManager.addNewEntity`，UUID 重复时只警告；加进还没加载的分段里的实体，`getEntity(id)` 要等区块加载才找得到 | 自测读沙盒的服务端时要反复问，直到都在（`ServerReading`） |
+| `Leashable` | `getLeashData`、`getLeashHolder()`（在客户端上把延迟的主人编号解析成实体）、`setLeashedTo(Entity, boolean sendPacket)`、`setDelayedLeashHolderId` | 镜像记下拴着它的实体的编号，沙盒里造好之后 `setLeashedTo(镜像, false)` |
+| `LivingEntity` | `swinging`、`swingTime`、`hurtTime`、`hurtDuration`、`deathTime`、`yBodyRot`、`yBodyRotO`、`yHeadRot`、`yHeadRotO` 是公开字段，没有 `hurtDir`。`getItemBySlot`、`setItemSlot`、`getAttributes`、`getAttributeValue`、`getAttributeBaseValue`。`EquipmentSlot.values()` 依次是 MAINHAND、OFFHAND、FEET、LEGS、CHEST、HEAD、BODY、SADDLE。同步数据只有：标志、生命值、效果的粒子、是否环境效果、箭和刺的数目、睡觉的位置，**没有效果本身** | 镜像逐格记下装备和属性。沙盒里 `setItemSlot`；退出时装备放回（不一样的格才动）、属性照 `replaceFrom` 放回。药水效果不带：客户端根本不知道别的实体身上有什么效果，见下一行 |
+| **别的实体的药水效果不同步** | `ServerEntity.sendPairingData` 依次发：出生包、同步数据、属性包（表里有可同步的实例时才发）、装备、乘客、拴绳。没有效果。`ClientboundUpdateMobEffectPacket` 整个游戏里只有三处构造：`LivingEntity.sendEffectToPassengers`、`ServerPlayer`、`PlayerList`，都是说玩家自己的 | 一个真实服务器上嗑了速度药的生物，客户端只知道两件事：粒子，和属性里多出来的修饰符（属性包带着它）。镜像的 `pack()` 只带永久修饰符，所以沙盒里的那一个没有这个效果，按本来的速度走。第一版照着"效果会同步"写的复制代码，在客户端上永远读到空表（第 215 轮，临时在内核里打出来的数：马的效果表是空的，速度的值却带着药的修饰符），已经删掉。要带效果得有完整的 NBT，是第 6 阶段 |
+| **实体数据的键** | 1.21.11 的实体数据经 `ValueInput`/`ValueOutput` 读写，不少键改成了小写下划线，而且**旧键直接不读、也不报错**：属性在 `attributes`，内容是 `AttributeInstance.Packed.LIST_CODEC`，字段是 `id`、`base`、`modifiers`；装备在 `equipment`，是 `EntityEquipment.CODEC`，按槽位名（`head`、`chest`……）到物品；药水在 `active_effects`，是 `MobEffectInstance.CODEC` 的列表；还有 `sleeping_pos`、`last_hurt_by_player`、`ticks_since_last_hurt_by_mob`。`Health`、`HurtTime`、`DeathTime`、`AbsorptionAmount`、`FallFlying`、`Team`、`Brain` 这些还是原样。马在 `net.minecraft.world.entity.animal.equine`，`Owner` 经 `EntityReference.readWithOldOwnerConversion` 读，旧的 `[I;…]` 写法会被转换 | 自测里 `/summon` 的 NBT 要按新键写。`Attributes:[{Name:…,Base:…}]` 和 `ArmorItems:[…]` 写上去服务器一声不吭：第 215 轮马的速度没设上，第 216 轮骷髅类没戴上头盔、晒死了。`Tags`、`variant`（牛的变种，第 202 轮起每一轮都带着）、`Facing`、`Item` 照旧能用，都是看结果验证过的；`Tame` 没有单独验证。第 6 阶段读 Servux 发来的 NBT 时，键就是这一套 |
+| **注册表** | 分两层。`BuiltInRegistries` 里的（物品、方块、实体类型、属性、粒子、村民的类型和职业……）是游戏内置的：服务器不把它们发给客户端，同一个进程里客户端和沙盒的服务端拿到的就是**同一个对象**。随世界的数据包加载的那一层（各种变种、附魔、纹饰、生物群系、维度类型、伤害类型……）才发：`RegistrySynchronization.networkedRegistries` 取的是 WORLDGEN 层往上的，客户端照着另建一份，和沙盒服务端随自己的世界加载的那份不是同一批。而 `ByteBufCodecs` 里持有人的编码器做的是 `buf.registryAccess().lookupOrThrow(registryKey)` 之后按身份查编号（`IdMap.getIdOrThrow(holder)`），所以客户端的一个 `Holder.Reference` 交给沙盒的服务端去编码就失败：第 202 轮是牛的变种（`set_entity_data`），第 204 轮是背包里带附魔的剑（`container_set_content`）。`ItemStack` 没有现成的保存和读取方法，要用 `ItemStack.CODEC` 配 `RegistryOps<Tag>`（`HolderLookup.Provider.createSerializationContext(NbtOps.INSTANCE)`）。`ResourceKey.registry()` 返回的是 `Identifier`，`ResourceKey.createRegistryKey(Identifier)`；`HolderLookup.Provider.lookupOrThrow` 有一个原始类型的重载 | `SandboxTerms`：物品由客户端的注册表写成 NBT，再由沙盒的注册表读出来；持有人按名字到沙盒的注册表里找同一个，找不到就不带这个值。玩家的背包（`PlayerLoadout`）和实体的装备、同步数据都经它转一遍。这是第 1 到第 4 阶段一直有的缺陷：带附魔的东西从来没进过沙盒的服务端，只是以前的检查没带过。只有客户端拿到的条目可能来自另一批注册表时才要转：判断的办法是看那个注册表在不在 `BuiltInRegistries` 里 |
+| **生物的标志、幼崽、驯服、主人** | 有没有 AI 在 `Mob.DATA_MOB_FLAGS_ID` 里，那是同步的字节（1 是 NoAI，2 是左撇子，4 是激怒），`isNoAi()` 读的就是同步数据；幼崽在 `AgeableMob.DATA_BABY_ID`；驯服和坐着在 `TamableAnimal.DATA_FLAGS_ID`；主人是 `DATA_OWNERUUID_ID`，类型 `Optional<EntityReference<LivingEntity>>`，狐狸信任的人也是这个类型，序列化器是 `EntityDataSerializers.OPTIONAL_ENTITY_REFERENCE`。`EntityReference` 里是 `Either<UUID, 实体>`：`getEntity(UUIDLookup, Class)` 先用缓存着的那个实体，不看它是哪一边的，没有才按 UUID 找并缓存；找是在**调用者自己的世界**里（`OwnableEntity.getOwner()` 的默认实现传的是 `((Entity) this).level()`）。网络上传的只是 UUID | 这些都随同步数据带进沙盒，不用另管。但引用不能原样交过去：客户端一旦调过 `getOwner()`（右键宠物时 `isOwnedBy` 就会），这个对象里缓存的就是客户端的 `LocalPlayer`。第 228 轮：沙盒里狼的主人是一个客户端的对象；退出后第一拍，屏幕上猫的主人是沙盒的 `ServerPlayer`，两个方向都看到了。现在 `SandboxTerms.said` 给沙盒那边重新造一个只有 UUID 的，它在自己的世界里找到沙盒自己的玩家 |
+| **`VillagerData`** | 记录 `(Holder<VillagerType> type, Holder<VillagerProfession> profession, int level)`，是村民的同步数据，流编码器用 `ByteBufCodecs.holderRegistry(...)`，按身份查编号。序列化器是 `EntityDataSerializer.forValueType(...)`，`copy` 交回的就是原对象。NBT 键仍是 `VillagerData`。村民的类型和职业都在 `BuiltInRegistries` 里，是内置的注册表 | 原样交过去就行，不用按名字重新造：同一个进程里两边是同一个对象，沙盒的服务端写它时找得到。第 235 轮在没做任何转换的内核上按身份核对过（`sandbox-has-the-villager`：沙盒服务端上村民的类型和职业，就是沙盒自己的注册表按名字给出的那两个对象）。我原先以为它和牛的变种一样会让连接断开，写好了一个按名字重造的补丁：没有失败的检查支撑它，没有打 |
+| **`TemptGoal`、换手** | `canUse` 没有概率：`calmDown` 不大于 0 时按 `tempt_range`（默认 10）找最近的玩家，条件是 `forNonCombat().ignoreLineOfSight()`，`TargetingConditions.test` 不查无敌，创造模式的玩家也算；手里（主手或副手）拿着目标物品才跟，到 `stopDistance`（牛是 2.5）以内停。`Mob` 隔一拍评估一次没在跑的目标。`Inventory.setSelectedSlot(int)` 只改字段，包是 `MultiPlayerGameMode.tick()` 里的 `ensureHasSentCarriedItem()` 发的。`Cow` 在 `net.minecraft.world.entity.animal.cow`，目标依次是 Float、Panic（2.0）、Breed、Tempt（1.25，小麦）、FollowParent、WaterAvoidingRandomStroll、LookAtPlayer、RandomLookAround | 第 5 轮手里换上麦子，看有 AI 的牛走过来。动物一召出来就可能开始溜达，所以按键时要核对它离玩家的距离（第 228 轮） |
+| **右键自己的狗** | `Wolf.mobInteract` 在服务端：驯服的狼、手里不是食物（也不是染料和狼铠），`TamableAnimal.mobInteract` 的结果不消费时，`isOwnedBy(player)`（就是 `getOwner() == player`）为真才 `setOrderedToSit(!isOrderedToSit())`，停下、放开目标，返回 SUCCESS；不是主人就原样返回。客户端的 `MultiPlayerGameMode.interact` 不查距离，服务端的 `handleInteract` 要求目标在 `isWithinRange(player, 包围盒, 3.0)` 之内 | `pet-obeys-in-sandbox`：先用命令把狗叫到跟前，再右键它，坐着的狗站起来 |
+| **`orderedToSit`、`SitWhenOrderedToGoal`** | "被主人命令坐下"是 `TamableAnimal` 的私有字段，不同步，客户端不知道；同步的只有坐的姿势（`DATA_FLAGS_ID` 的第 1 位）。`setOrderedToSit` 只改字段；读 `isOrderedToSit` 的只有目标 `SitWhenOrderedToGoal`（占着跳和走两个标志，`canUse` 和 `canContinueToUse` 都是它，`start` 把姿势设成坐、`stop` 设成不坐）和猫、鹦鹉的几处目标。存档键是 `Sitting`，读的时候两个字段一起写。NoAI 的生物不跑目标，姿势永远不跟着字段变：`Sitting:1b` 召出来又 NoAI 的狗，右键它本来就不会站，原版服务器上也一样 | 屏幕上坐着的驯服动物，沙盒里新造的那个就当作被命令坐下（`EntityMirrors.Untold`）。不做这一步：带着坐着的狗进沙盒，右键它反而成了"命令坐下"，狗不动（第 235 轮）。自测里那条狗原先也是 NoAI 召的，换成有 AI 的才看得出 |
+| **着火** | 客户端判"着火"是 `isOnFire()`：`!fireImmune()` 且（`remainingFireTicks > 0`，或者客户端上的同步标志第 0 位）。服务端每拍在 `baseTick` 末尾按 `remainingFireTicks > 0` 重写这个标志；`remainingFireTicks` 是私有字段，不同步，客户端上恒为 0（`baseTick` 里不是 `ServerLevel` 就 `clearFire()`）。服务端上它大于 0 时每拍减 1，余数是 0 且不在岩浆里时受 1 点火伤。`Mob.aiStep` → `burnUndead()`：晒着太阳、头上没戴东西的，`igniteForSeconds(8.0F)` | 屏幕上烧着的实体，沙盒里给它 160 拍火（`igniteForTicks`），就是游戏在太阳下点着的时长。不知道的只剩真实服务器上还剩几拍。不做的话，接管后第一拍标志就被改回去，火苗在按键那一瞬间没了（第 236 轮：2 拍之后还剩 0 拍火） |
+| **`Creeper` 的膨胀** | `swell`、`oldSwell`、`maxSwell`（新造的是 30）、`explosionRadius` 都是私有字段，不同步；同步的是 `DATA_SWELL_DIR`（−1、0、1）、是否带电、是否点着。`tick()` 客户端和服务端跑的是同一份：`oldSwell = swell`，点着的把方向设为 1，`swell += swellDir`，为负归零，到 `maxSwell` 就爆炸；`swell` 为 0 而方向为正的那一播放引信的声音。`getSwelling(partialTick)` 是 `lerp(oldSwell, swell) / (maxSwell - 2)`，公开。NBT 的 `Fuse` 只在服务端读 | 屏幕自己也在数，和服务器差一拍上下：`Untold` 读屏幕上的数，经 `CreeperAccessor` 写给沙盒里新造的那个。引信多长屏幕不知道：数还没到 30 的，数到 30 就炸，和游戏造的苦力怕一样；已经超过 30 的（命令给的长引信），沙盒里从按键起再数 30 拍。不做的话，沙盒里的从 0 数起，嘶声再响一遍、炸得晚（第 237 轮：屏幕上数到 11，沙盒里 2 拍之后是 3） |
+| **点着的 TNT、插着的箭** | `PrimedTnt` 的引信在同步数据里（`DATA_FUSE_ID` 是 `Integer`，另有方块状态）；不同步的是点它的人、爆炸威力和有没有用过传送门。`AbstractArrow.tick()` 开头先看自己这一拍的位置是不是落在某个方块的碰撞箱里（自己不是穿透的），是就把速度清零、`setInGround(true)` | 都随同步数据和自己的一拍带过去，不用另管。是对着字节码核的，没有另加检查 |
+| **挂在方块上的实体** | `BlockAttachedEntity.readAdditionalSaveData` 读 `block_pos`（`BlockPos.CODEC`），为空、或离实体此刻的方块位置超过 16 格，就记一条 ERROR 并返回；`BlockAttachedEntity.setPos(x, y, z)` 不设坐标：记下这个点所在的方块（`BlockPos.containing`），按方块和朝向重算包围盒，位置取包围盒的中心；`HangingEntity.setDirection` 也只用记下的方块重算。`/summon` 是先读 NBT 再 `moveTo`，NBT 里不带 `Pos` 时实体在原点，必记这条 ERROR。画的 `facing` 用 `Direction.LEGACY_ID_CODEC_2D`，是数字（南 0、西 1、北 2、东 3），缺省是南，写单词不读，命令的反馈里有一句序列化出错；展示框的 `Facing` 是宽松的编码。画的包围盒从 `pos` 的中心朝背后的方块偏 0.46875，尺寸是偶数时再逆时针、向上各偏 0.5。`tick` 每 100 拍查一次 `survives()`，不行就丢弃。蠹虫的类型是 `endermite`，没有下划线；药水是 `minecraft:swiftness`，`speed` 是效果的名字 | 自测的召唤命令都带上 `Pos` 和 `block_pos`；画挂在墙北侧下格前面的空气里，盖住整面两乘二的墙。退出时挂着的实体按方块放回、不按坐标（`AsItStood.hangsAt`）：偶数尺寸的画，中心落在格线上，把它的坐标交回 `setPos` 就被挂到上面一格、逆时针一格，而且真实服务器不会再说它的位置（第 241 轮 `crowd-back#7`）。重写 `setPos` 的实体类（按类文件里的方法表数过）只有它、`Display`（多一次剔除范围的更新）和潜影贝：潜影贝自己贴到方块中心，方块变了就在客户端起一个 6 拍的插值。所以沙盒里挪过窝的潜影贝，退出时是滑回原处而不是跳回去。这一条是照字节码推的，大合集里没有潜影贝，没有验证 |
+
+自测里看到的原版行为（都写进了检查或测试台）：
+
+- `/kill` 照常掉落战利品。第 205 轮里被 `/kill` 的鸡掉了一根羽毛，真实服务器和沙盒里各有一份；被杀的生物 20 拍之后才移除，掉落物立刻移除。所以“按键那一刻真实服务器正在做掉的实体”有两条路：接管前已经没了的，镜像里划掉；还在的，退出时按真实服务器的包办。
+- 客户端上远处实体的 `onGround` 只是最后一个包说的。从没动过的实体没有人告诉过客户端它落地没有，一直是假（第 200 轮，`summons-arrive`）。判断“站定了”要看连续两拍位置不变。
+- 1.21.11 的附魔组件写法是 `[minecraft:enchantments={"minecraft:sharpness":5}]`，没有 `levels` 外层（第 203 轮，`player-stocked`）。
+- 会晒太阳的生物在没有遮挡的平地上真的会晒死。`/kill` 不管它们戴没戴头盔，自测的大合集里骷髅、流浪者、溺尸……与僵尸、僵尸村民一起晒，尸壳（Bogged）只有 16 点生命，16 秒就烧没了，真实服务器上它的移除包被扣到退出时才生效（第 213、216 轮 `crowd-back#7`）。幻翼也会晒死、没地方戴头盔，炽足兽在陆地上会干死，这两样不进大合集。
+- `ride @s mount @e[...]` 和 `ride @s dismount` 都可用；没有铁轨的矿车原地不动。坐在矿车里的玩家坐标比矿车低 0.4125。
+- 服务端把玩家放下矿车再杀掉矿车，玩家落到地面上（第 210 轮末尾的 `position-unchanged#6` 是测试自己先杀了矿车）。
+- 清场 `/kill` 掉的生物会掉东西，掉落物留在地上。第 211 轮 `inventory-restored#6` 失败（第一格一样，别的格子里不一样），同一轮日志里“4 个放回，其中 3 个重新加回”：最可能就是上一轮清场掉的牛掉的东西留在矿车旁边，被坐在那里的本体在真实服务器上捡了，沙盒那一侧也捡了。退出后背包里多出这一件是真实服务器的意思，内核照办；当时的检查只报第一格，这一条没有被证实。现在检查会把不一样的格子说出来，清场之后再扫三拍，把掉落物也扫掉。
+- `/summon` 带 `Sitting:1b` 的狗只是摆着坐的姿势，并不算“被主人命令坐下”，右键它也不站：那个字段不同步，姿势又只跟着 AI 目标走。自测要看“坐着的狗为主人站起来”，狗得有 AI，沙盒里还得有人告诉它被命令过（第 235 轮）。
+- 客户端自己也在数苦力怕的膨胀，和服务端差一拍上下：`getSwelling(1.0F)` 乘 28 就是拍数。`data merge entity … {ignited:1b}` 能把一只召出来的苦力怕点着，`fuse` 给长了它在真实服务器上就不炸（第 236、237 轮）。
+- 村民的类型和职业是内置注册表的条目，客户端和沙盒里是同一个对象；牛的变种不是（第 202、235 轮）。
+- 苦力怕的引信键是 `Fuse`（大写），点着的 TNT 的是 `fuse`（小写）。写错了不读也不报错，真实服务器上那只苦力怕就按新实体的 30 拍炸了（第 238、239 轮）：第 239 轮 `crowd-back#7` 说它“没原样回来”，其实是退出时补上了真实服务器的移除包，对的；第 238 轮那次还在自测世界的平地上炸出一个坑，后来从控制台补平。自测里它现在挂在半空（`NoGravity:1b`），沙盒里炸不到地面、不掉东西，`nothing-of-the-real-world-touched` 保持原样。
+
+### 9.11 Servux：真实服务器肯说完整 NBT 时核对过的位置
+
+第 24.9 节的第 6 阶段让装了 Servux 的服务器把实体和方块实体的完整数据告诉沙盒的服务端。线上格式读的是 Servux 的源码（`sakura-ryoko/servux`，0.9.3 和 0.9.7 两个标签各读了一遍，两代格式不一样）。没有跑过真的 Servux：自测里替测试服回答的是照它的源码写的 `PretendServux`，两代格式各一轮。下面是 2026-12-13 为此用 `javap` 核对过的 1.21.11 的位置。
+
+| 位置 | 1.21.11 的事实 | 用法 |
+|---|---|---|
+| `CustomPacketPayload$1` | 自定义载荷的编解码器，两个方向的自定义包共用。`decode(B buf)`：读标识符，再 `findCodec(id).decode(buf)`；`writeCap(buf, type, payload)`：写标识符，再 `findCodec(type.id()).encode(buf, payload)`。Fabric API 0.141.6 的 `CustomPayloadPacketCodecMixin` 把两处 `findCodec` 都包了，没登记的通道兜底成 `DiscardedPayload` | 读：`@WrapMethod` 包住 `decode`，原方法返回之后，是 Servux 通道的就把读过的字节抄一份，包成 `Servux.Answered`（`CustomPayloadCodecMixin`）。写：钩在 `writeCap` 的开头，是沙盒的提问就自己写标识符和现成的字节，然后取消原方法 |
+| `DiscardedPayload` | 记录，只有一个 `Identifier id`；它的编解码把剩下的字节跳过去，不留（服务端方向最多跳 32767 字节，超了抛异常） | 所以字节要自己留，见上一行。别的模组的通道照原样：`Answered` 里带着原版（或那个模组）解出来的载荷，沙盒没有在等它时就交给它 |
+| `PayloadTypeRegistry.playS2C()`、`playC2S()` | 一个标识符只许登记一次，再登记抛异常 | 不走登记表。装了 malilib 一类的模组时 `servux:entity_data` 已经被它们登记了，再去登记就冲突；钩在编解码器上，两边互不妨碍 |
+| `ServerGamePacketListenerImpl.handleCustomPayload` | 空方法，直接 `return` | 原版服务器对玩家发来的陌生自定义包不回答、不踢、不记日志。所以每次进服务器都先问一句“你说 Servux 吗”：进了世界 1 秒问，2 秒再问一次，6 秒还没有回音就算它不说（`Servux.tick`）。自测头七轮都是原版测试服：每轮问了两句，一句回音也没有，没有被踢 |
+| `NbtPredicate.getEntityTagToCompare(entity)` | 就是 `saveWithoutId`，经 `TagValueOutput`；1.21.11 里不去掉 UUID | `/data merge entity` 的做法照搬：`now = getEntityTagToCompare(entity)`，`now.merge(说的)`，`entity.load(TagValueInput.create(new ScopedCollector(entity.problemPath(), 日志), entity.registryAccess(), now))`。`Entity.load` 读到 UUID 就设，所以之后把原来的设回去 |
+| `/data merge block` | `blockEntity.loadWithComponents(TagValueInput.create(collector, level.registryAccess(), tag))`，然后 `setChanged()`，再 `level.sendBlockUpdated(pos, state, state, 3)` | 去掉最后那句：箱子四周不该因为“沙盒被告知箱子里有什么”而被吵醒 |
+| `BlockEntity.loadWithComponents` | final；先是 `loadAdditional`，再读 `components` | 回答是 `saveWithFullMetadata` 写的，带着 `components`，所以要用这个读 |
+| **按编号找实体** | `ServerLevel.getEntity(id)` 走 `LevelEntityGetterAdapter`，到 `EntityLookup`，里面只有“开始跟踪”的实体。`PersistentEntitySectionManager.addEntity` 把实体放进它所在的分段，分段的可见性跟着区块的状态走：区块没加载时分段是未跟踪的 | 第 247 轮：按键后头一两拍，沙盒的服务端已经把镜像造好，关卡却按编号找不到它们，三条回答全被丢掉（日志：“问了 64 个，听到 0 和 1”）。现在先问关卡，再问 `EntityMirrors.made`（沙盒服务端线程上造出来的那张表，不看区块），都还没有就留着，之后每一拍再看（`ToldInFull.theMirror`、`giveWhatWaits`）。第 5 阶段就知道这件事（第 9.10 节 `ServerLevel.addFreshEntity` 一行），那时只是让自测反复问 |
+| `Mob.requiresCustomPersistence()` | 1.21.11 里就是 `isPassenger()`；“留下不走”是 `isPersistenceRequired()`，字段 `persistenceRequired`，键仍是 `PersistenceRequired` | 自测第一版读的是前者，第 250 轮才查出来。是自测的错，内核没有问题 |
+| `Zombie.tick` | 开头 `isNoAi()` 为真就直接过去 | NoAI 的僵尸在沙盒里不会转化成溺尸 |
+| `Zombie` 自己的 `aiStep`、`burnsInDaylight` | 没有了：晒太阳着火在 `Mob.aiStep`，`getType().is(EntityTypeTags.BURN_IN_DAYLIGHT)` 就 `burnUndead()`，不看有没有 AI；`isSunBurnTick()` 看 `EnvironmentAttributes.MONSTERS_BURN`、亮度和能不能看见天；戴着的头盔每拍掉 0 或 1 点耐久，头盔没了才点着，一次 8 秒 | 和第 9.10 节“着火”一行是同一件事，这里记全。自测里戴皮头盔的 NoAI 僵尸在沙盒里照样掉头盔耐久 |
+
+自测里看到的原版行为：
+
+- `/kill` 掉的生物要 20 拍才移除。大合集那一轮退出之后紧接着的那一轮按键时，屏幕上还有 61 个正在死的，它们也进了沙盒，20 拍内各自消失（第 247 到 250 轮：按键时 64 个实体，其中 3 个是新召的）。接着的一轮里自测挑“新召的村民、牛、僵尸”时挑到了上一轮那三个还在死的，20 拍后它们从沙盒的服务端上消失，检查报“找不到”（第 250 轮）。现在只挑活着的。
+- 召在方块里的实体会掉血，每 10 拍 1 点，人没着火。第 252、260 轮：自测把僵尸召在测试点西边四格，那里留着以前场景放下的金块和铁块，它站在金块里、头在铁块里，按键时屏幕上它已经是 19/20，沙盒的服务端里照样每 10 拍掉 1 点。是测试世界的事，不是沙盒的：两边一个速度。自测现在召唤之前先清空那两格，并查按键时三个都是满血（`told-ones-whole`）。
