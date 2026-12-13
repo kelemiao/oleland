@@ -27,9 +27,12 @@ import net.minecraft.network.Connection;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.common.ClientboundTransferPacket;
 import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.tags.BlockTags;
+import net.minecraft.tags.ItemTags;
 import net.minecraft.tags.TagKey;
+import net.minecraft.world.item.Item;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
@@ -50,6 +53,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Collectors;
 
 /**
  * Scenario "soak": the acceptance of milestone M2. The sandbox stays open for some minutes while the
@@ -58,7 +62,10 @@ import java.util.concurrent.atomic.AtomicReference;
  *
  * <p>Before the sandbox is opened the launcher has a data pack on the test server that adds a tag of its
  * own and puts the diamond block into {@code #minecraft:dirt}. That is what tells the real server's
- * registry tags from the sandbox's, which are vanilla's.
+ * tags from the sandbox's: the sandbox's world reads the tags of the data packs the client has, and for
+ * a tag the server has it holds what the server said. The pack puts the emerald block into
+ * {@code #minecraft:planks} as well, which vanilla's recipes are read against: in the sandbox's world the
+ * crafting table is made of planks as the server understands them.
  *
  * <p>The world on the screen is the real one while the sandbox runs in it. So what the server says and
  * changes is kept, and is on the screen once the player is back. That goes for a reload of the server's
@@ -116,6 +123,14 @@ final class SoakTest implements Stage {
         TRANSFERRED
     }
 
+    /** What the sandbox's server says the planks of its crafting table's recipe are, or why it could not say. */
+    private record PlanksOnTheSandbox(Set<ResourceKey<Item>> items, String trouble) {
+        @Override
+        public String toString() {
+            return trouble == null ? "the crafting table's recipe asks for " + items.size() + " items" : trouble;
+        }
+    }
+
     /** What the launcher did on the test server while the sandbox was shown, read from the events file. */
     private record Events(int chats, int titles, int reloads, Map<BlockPos, Block> blocks, boolean chatAfter) {
         static final Events NONE = new Events(0, 0, 0, Map.of(), false);
@@ -145,6 +160,9 @@ final class SoakTest implements Stage {
     /** A holder and a tag of the game's own registry, taken before the sandbox is opened. */
     private Holder<Block> diamond;
     private HolderSet.Named<Block> dirt;
+    /** What the sandbox's server answered of the planks its world was read against, and when it was asked. */
+    private final AtomicReference<PlanksOnTheSandbox> planksOnTheSandbox = new AtomicReference<>();
+    private int planksAskedAt = -1;
     private Path serverDirectory;
     /** Whether the real server's reload was seen in the events, so that it is looked at once. */
     private boolean reloadSeen;
@@ -259,6 +277,14 @@ final class SoakTest implements Stage {
             }
             case WAIT_SANDBOX -> {
                 if (SandboxManager.state() == SandboxManager.State.ACTIVE) {
+                    if (round == 1 && planksAskedAt < 0) {
+                        planksAskedAt = partTicks;
+                        askTheSandboxWhatItReads();
+                    }
+                    if (round == 1 && planksOnTheSandbox.get() == null && partTicks - planksAskedAt < SERVER_ANSWER_TICKS) {
+                        // The answer comes a tick or two later, on the sandbox's server's own thread.
+                        return this;
+                    }
                     // The world is the real one still; only who the client talks to has changed.
                     requireInSandbox(mc, run);
                     serverDirectory = SandboxSession.current().server().directory();
@@ -269,6 +295,7 @@ final class SoakTest implements Stage {
                         // The sandbox's world was made in the background. It runs the vanilla data packs; the
                         // client's tags must still be the real server's, with what its pack adds.
                         inspectTags(run);
+                        inspectTheSandboxTags(run);
                         // It rains as it did: the sandbox's world has the weather of the screen from the
                         // moment the player was taken in, and says nothing of its own on the way in.
                         run.check("weather-unchanged", mc.level.isRaining() && Math.abs(mc.level.getRainLevel(1.0F) - rainBefore) <= RAIN_TOLERANCE,
@@ -592,6 +619,35 @@ final class SoakTest implements Stage {
                         + ", " + BlockTags.DIRT + " holds it=" + dirtHasDiamond());
         run.check("tag-objects-kept", BuiltInRegistries.BLOCK.getOrThrow(BlockTags.DIRT) == dirt, "the tag " + BlockTags.DIRT + " is another object now");
         run.check("vanilla-tag-control", Blocks.DIRT.builtInRegistryHolder().is(BlockTags.DIRT), "dirt is " + BlockTags.DIRT);
+    }
+
+    /** Asks the sandbox's server, on its own thread, what the planks of its crafting table's recipe are. */
+    private void askTheSandboxWhatItReads() {
+        SandboxServer server = SandboxSession.current().server();
+        server.execute(() -> {
+            try {
+                planksOnTheSandbox.set(new PlanksOnTheSandbox(ServerWithoutTags.planksOfTheCraftingTable(server), null));
+            } catch (RuntimeException failure) {
+                // Read as "not what was hoped": to be said by the check, not to stop the sandbox's server.
+                planksOnTheSandbox.set(new PlanksOnTheSandbox(Set.of(), "reading it threw " + failure));
+            }
+        });
+    }
+
+    /**
+     * The sandbox's world reads the tags of the data packs the client has, each one holding what the real
+     * server said of it where the server has it. So {@code #minecraft:planks} in the sandbox's world is the
+     * server's, the emerald block its pack put in included: a recipe of the sandbox asks for planks as the
+     * server understands them.
+     */
+    private void inspectTheSandboxTags(SelfTestRun run) {
+        PlanksOnTheSandbox read = planksOnTheSandbox.get();
+        Set<ResourceKey<Item>> asTheServerSaysThem = ServerWithoutTags.theServersPlanks();
+        boolean alike = read != null && read.trouble() == null && read.items().containsAll(asTheServerSaysThem)
+                && asTheServerSaysThem.contains(ServerWithoutTags.EMERALD_BLOCK);
+        run.check("sandbox-reads-the-servers-tags", alike, (read == null ? "the sandbox's server said nothing in " + SERVER_ANSWER_TICKS + " ticks" : read.toString())
+                + "; the server's " + ItemTags.PLANKS + " holds " + asTheServerSaysThem.size() + " items, the emerald block "
+                + (asTheServerSaysThem.contains(ServerWithoutTags.EMERALD_BLOCK) ? "among them" : "not among them"));
     }
 
     /**

@@ -2021,6 +2021,10 @@ final class SandboxTest implements Stage {
         if (!readyNow(mc, run, ready, "sandbox-ready-before-the-key#" + iteration)) {
             return false;
         }
+        // It was made although the server has not got tags its world was read against, and what it read
+        // stayed out of the game's registries, see ServerWithoutTags.
+        ServerWithoutTags.stillLacking(run, "tags-stay-apart-before-the-key#" + iteration);
+        ServerWithoutTags.hasWhatTheVanillaWorldNeeds(ready.server(), run, "ready-sandbox-has-what-vanilla-needs#" + iteration);
         if (waitingIn == null) {
             waitingIn = new ServerReading<>();
         }
@@ -2062,6 +2066,7 @@ final class SandboxTest implements Stage {
         if (!readyNow(mc, run, SandboxSession.parked(), "sandbox-ready-after-the-last#" + iterations)) {
             return false;
         }
+        ServerWithoutTags.stillLacking(run, "tags-stay-apart-after-the-last");
         run.check("back-to-no-sandbox", SandboxSession.current() == null && !SandboxManager.isActive(),
                 "session=" + SandboxSession.current() + ", state=" + SandboxManager.state());
         return true;
@@ -2540,6 +2545,10 @@ final class SandboxTest implements Stage {
         run.check("tags-kept" + tag(), BuiltInRegistries.BLOCK.getOrThrow(BlockTags.MINEABLE_WITH_PICKAXE) == tagBefore, "the tag "
                 + BlockTags.MINEABLE_WITH_PICKAXE + " is " + System.identityHashCode(BuiltInRegistries.BLOCK.getOrThrow(BlockTags.MINEABLE_WITH_PICKAXE))
                 + " now and was " + System.identityHashCode(tagBefore));
+        // Every tag of them is as the server said it, and those the server has not got are still not there,
+        // although the sandbox's world was read against its own: see ServerWithoutTags.
+        ServerWithoutTags.stillLacking(run, "tags-stay-apart" + tag());
+        ServerWithoutTags.hasWhatTheVanillaWorldNeeds(server, run, "sandbox-has-what-vanilla-needs" + tag());
         run.check("registries-kept" + tag(), mc.level.dimensionType() == dimensionTypeBefore && mc.level.registryAccess() == registriesBefore,
                 "the dimension type is the same=" + (mc.level.dimensionType() == dimensionTypeBefore) + ", the registries are the same="
                         + (mc.level.registryAccess() == registriesBefore));
@@ -3919,6 +3928,7 @@ final class SandboxTest implements Stage {
         run.check("position-unchanged" + tag(), unmoved, "the body was left at " + bodyPos + ", the player is at " + mc.player.position());
         run.check("tags-kept-after" + tag(), BuiltInRegistries.BLOCK.getOrThrow(BlockTags.MINEABLE_WITH_PICKAXE) == tagBefore, "the tag " + BlockTags.MINEABLE_WITH_PICKAXE
                 + (BuiltInRegistries.BLOCK.getOrThrow(BlockTags.MINEABLE_WITH_PICKAXE) == tagBefore ? " is the same object as before" : " is another object now"));
+        ServerWithoutTags.stillLacking(run, "tags-stay-apart-after" + tag());
         run.check("sandbox-server-stopped" + tag(), server.isShutdown(), "thread alive=" + !server.isShutdown());
         run.check("sandbox-world-deleted" + tag(), Files.notExists(serverDirectory), "the directory of its world " + (Files.notExists(serverDirectory) ? "is gone" : "is still there: " + serverDirectory));
         // The threads are counted before the next key is pressed, see readyForTheKey: a sandbox is made
