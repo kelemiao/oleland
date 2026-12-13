@@ -54,7 +54,7 @@ public final class OlelandClient implements ClientModInitializer {
             } else if (!SandboxManager.cancelEntry()) {
                 // The key asks for the sandbox. An entry that is still waiting for the body to come down
                 // is taken back instead; cancelEntry says so.
-                SandboxManager.enter(SandboxManager.DEFAULT_RADIUS_CHUNKS);
+                SandboxManager.enter();
             }
         }
     }

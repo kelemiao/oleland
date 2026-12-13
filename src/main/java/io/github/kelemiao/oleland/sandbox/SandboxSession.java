@@ -5,6 +5,7 @@ import io.github.kelemiao.oleland.mixin.session.ClientPacketListenerAccessor;
 import io.github.kelemiao.oleland.mixin.session.EntityAccessor;
 import io.github.kelemiao.oleland.mixin.session.LocalPlayerInputAccessor;
 import io.github.kelemiao.oleland.mixin.session.MoveEntityPacketAccessor;
+import io.github.kelemiao.oleland.mixin.session.OptionsAccessor;
 import io.github.kelemiao.oleland.mixin.session.RotateHeadPacketAccessor;
 import io.github.kelemiao.oleland.snapshot.WorldSnapshot;
 import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
@@ -166,6 +167,11 @@ public final class SandboxSession {
     private static int parkFailures;
     /** How long the way in may take once the player is held between the two servers. */
     private static final long HOLD_TIMEOUT_NANOS = 2_000_000_000L;
+    /**
+     * How many chunks past what the server lets the client see the client keeps before it drops them:
+     * {@code ClientChunkCache.calculateStorageRange} is the view distance plus this.
+     */
+    private static final int CHUNKS_KEPT_PAST_VIEW = 3;
     /** How far around the player, in chunks, the sandbox's server has at hand before the sandbox is in charge, see {@link #sayWhenSettled}. */
     private static final int SETTLED_RADIUS = 1;
     /** Why the last attempt to open a sandbox, or to leave one, failed. */
@@ -193,7 +199,6 @@ public final class SandboxSession {
     /** The real server's play listener. */
     private final ClientPacketListener real;
     private final Connection realConnection;
-    private final int radiusChunks;
     /** The id the player has on the client, which the sandbox's player is given too, see {@code SpawnedPlayerMixin}. */
     private final int playerId;
     /** What the player carried and how they were when the client logged into the sandbox; what its player is started with. */
@@ -267,10 +272,9 @@ public final class SandboxSession {
     private record Early(Packet<?> packet, Runnable show) {
     }
 
-    private SandboxSession(ClientPacketListener real, int radiusChunks, int playerId, ClientLevel level) {
+    private SandboxSession(ClientPacketListener real, int playerId, ClientLevel level) {
         this.real = real;
         this.realConnection = real.getConnection();
-        this.radiusChunks = radiusChunks;
         this.playerId = playerId;
         this.boundLevel = level;
     }
@@ -307,7 +311,7 @@ public final class SandboxSession {
      * {@link #isActive()} becomes {@code false} in the same or the next tick, and {@link #lastFailure()}
      * says why.
      */
-    static void open(int radiusChunks) {
+    static void open() {
         Minecraft mc = Minecraft.getInstance();
         if (!mc.isSameThread()) {
             throw new IllegalStateException("The sandbox must be opened on the client thread");
@@ -322,7 +326,7 @@ public final class SandboxSession {
         checkDimensionIsVanilla();
 
         SandboxSession ready = parked;
-        if (ready != null && !ready.returning && ready.radiusChunks == radiusChunks && ready.stillWanted(mc)) {
+        if (ready != null && !ready.returning && ready.stillWanted(mc)) {
             // Written in this order for whoever looks a connection up, see owning.
             current = ready;
             parked = null;
@@ -343,7 +347,7 @@ public final class SandboxSession {
             ready.advance();
             return;
         }
-        SandboxSession session = new SandboxSession(mc.getConnection(), radiusChunks, player.getId(), mc.level);
+        SandboxSession session = new SandboxSession(mc.getConnection(), player.getId(), mc.level);
         current = session;
         session.openedNanos = session.madeNanos = System.nanoTime();
         session.beginLoading(mc.level.dimension());
@@ -467,7 +471,7 @@ public final class SandboxSession {
         body = Stance.of(player);
         loadout = PlayerLoadout.of(player);
         long snapshotStarted = System.nanoTime();
-        snapshot = WorldSnapshot.capture(mc.level, player.blockPosition(), radiusChunks);
+        snapshot = WorldSnapshot.capture(mc.level, player.chunkPosition(), loadedRadius(mc));
         server.generator().retarget(snapshot);
         snapshotNanos = System.nanoTime() - snapshotStarted;
         SandboxServer started = server;
@@ -479,6 +483,18 @@ public final class SandboxSession {
         OlelandClient.LOGGER.info("Sandbox: the player is being taken in {} ms after the key; the body is left {}; "
                         + "the snapshot {} ms with {} chunks", millisSince(openedNanos), body, snapshotNanos / 1_000_000L,
                 snapshot.chunkCount());
+    }
+
+    /**
+     * How far around the player, in chunks, the snapshot reaches: as far as the real server let the client
+     * see, and {@link #CHUNKS_KEPT_PAST_VIEW} more. The client keeps chunks that far past what it is shown
+     * before it drops them, so that is what it may have; and it keeps them on the screen through the
+     * sandbox, so every one of them has to be in the sandbox too. A chunk on the screen and not in the
+     * snapshot would be ground to the eye and void underfoot (run 184: grass at five chunks, air there).
+     * What the client has not received is left out and stays void on both sides.
+     */
+    private static int loadedRadius(Minecraft mc) {
+        return Math.max(2, ((OptionsAccessor) mc.options).oleland$serverRenderDistance()) + CHUNKS_KEPT_PAST_VIEW;
     }
 
     /** What the real server hears last of the body: nothing that was in progress goes on where it cannot be finished. */
@@ -1426,7 +1442,7 @@ public final class SandboxSession {
         if (System.nanoTime() < parkNotBeforeNanos || parkFailures >= PARK_FAILURES_PER_SERVER) {
             return;
         }
-        SandboxSession session = new SandboxSession(listener, SandboxManager.DEFAULT_RADIUS_CHUNKS, mc.player.getId(), mc.level);
+        SandboxSession session = new SandboxSession(listener, mc.player.getId(), mc.level);
         try {
             session.beginLoading(mc.level.dimension());
             parked = session;

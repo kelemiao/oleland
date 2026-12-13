@@ -14,12 +14,14 @@ import io.github.kelemiao.oleland.sandbox.RemoteTransient;
 import io.github.kelemiao.oleland.sandbox.SandboxManager;
 import io.github.kelemiao.oleland.sandbox.SandboxServer;
 import io.github.kelemiao.oleland.sandbox.SandboxSession;
+import io.github.kelemiao.oleland.snapshot.WorldSnapshot;
 import io.github.kelemiao.oleland.selftest.JoinWorld.Marker;
 import io.github.kelemiao.oleland.selftest.SelfTestRun.Stage;
 import net.fabricmc.fabric.impl.networking.client.ClientNetworkingImpl;
 import net.fabricmc.fabric.impl.networking.client.ClientPlayNetworkAddon;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.multiplayer.ClientChunkCache;
 import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.client.multiplayer.MultiPlayerGameMode;
 import net.minecraft.client.player.LocalPlayer;
@@ -36,6 +38,8 @@ import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.game.ClientboundLoginPacket;
 import net.minecraft.network.protocol.game.ClientboundSetTimePacket;
 import net.minecraft.resources.ResourceKey;
+import net.minecraft.server.level.ChunkTrackingView;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.util.Mth;
@@ -47,6 +51,9 @@ import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.LevelChunkSection;
+import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.Vec3;
@@ -64,6 +71,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
@@ -202,6 +210,8 @@ final class SandboxTest implements Stage {
     /** Blocks east of the player where the real server's block lands, and how far above the ground it starts. */
     private static final int SERVER_CHANGE_AWAY = 7;
     private static final int SERVER_CHANGE_ABOVE = 24;
+    /** How many chunks away, on both axes, the block is that the sandbox is to have beyond the reach it once had. */
+    private static final int FAR_CHUNKS = 5;
 
     private enum Part {
         BASELINE,
@@ -271,6 +281,14 @@ final class SandboxTest implements Stage {
     private Vec3 bodyPos = Vec3.ZERO;
     /** What the player had before the sandbox, to have again afterwards. */
     private List<ItemStack> inventoryBefore = List.of();
+    /** A block on the ground some way off, as the client had it when the key was pressed. */
+    private BlockPos farPos;
+    private BlockState farBefore;
+    /** What the sandbox's server has there, read on its own thread once it has loaded that chunk. */
+    private ServerReading<BlockState> farState;
+    private boolean farChecked;
+    /** Whether the cost of copying a chunk at the worst was noted; once is enough. */
+    private boolean copyCostNoted;
     private int selectedBefore;
     private float healthBefore;
     private int experienceBefore;
@@ -455,7 +473,8 @@ final class SandboxTest implements Stage {
                                 + mc.levelRenderer.getSectionRenderDispatcher().getCompileQueueSize() + ", waiting to be uploaded="
                                 + mc.levelRenderer.getSectionRenderDispatcher().getToUpload() + ", light updates waiting="
                                 + ((ClientLevelAccessor) mc.level).oleland$lightUpdates().size() + ", light work="
-                                + mc.level.getChunkSource().getLightEngine().hasLightWork());
+                                + mc.level.getChunkSource().getLightEngine().hasLightWork() + ", chunks the server shows that are not on the client="
+                                + notShownYet(mc, ((OptionsAccessor) mc.options).oleland$serverRenderDistance(), null));
                     }
                     return this;
                 }
@@ -562,6 +581,27 @@ final class SandboxTest implements Stage {
                     } else if (partTicks > 100) {
                         reachAnswered = true;
                         run.check("sandbox-sees-as-far#" + iteration, false, "the sandbox's server did not say in " + partTicks + " ticks");
+                    }
+                }
+                if (!farChecked && server != null) {
+                    // The snapshot has every chunk the client had around it, as far as the server let it see, and
+                    // the sandbox's server loads what was in them. The screen keeps the client's own chunks, so
+                    // whatever is on it beyond the snapshot would be ground to the eye and void underfoot.
+                    WorldSnapshot snapshot = SandboxSession.current().snapshot();
+                    int sees = ((OptionsAccessor) mc.options).oleland$serverRenderDistance();
+                    int shown = chunksTheServerShows(sees);
+                    farState.ask(server, () -> theSandboxHas(server, farPos));
+                    BlockState onServer = farState.take();
+                    if (onServer != null || partTicks > ACTION_WAIT_TICKS) {
+                        farChecked = true;
+                        List<String> notInSnapshot = new ArrayList<>();
+                        int without = notShownYet(mc, sees, notInSnapshot);
+                        run.check("snapshot-as-wide-as-loaded#" + iteration, snapshot.radiusChunks() >= sees && without == 0 && onServer == farBefore,
+                                "the server lets the client see " + sees + " chunks far, which is " + shown + " chunks; the snapshot was taken "
+                                + snapshot.radiusChunks() + " far and has " + snapshot.chunkCount() + " chunks; " + without + " of those " + shown
+                                + " are not in it" + (notInSnapshot.isEmpty() ? "" : ": " + notInSnapshot) + "; the client had " + farBefore
+                                + " on the ground at " + farPos + " when the key was pressed, and the sandbox's server has "
+                                + (onServer == null ? "not loaded that chunk" : onServer) + " there " + partTicks + " ticks after taking over");
                     }
                 }
                 if (atOnce != null && !atOnceChecked) {
@@ -882,6 +922,50 @@ final class SandboxTest implements Stage {
                 own + " threads after " + sandboxes + " sandboxes, " + settled + " after the first (threads of shared pools not counted)");
     }
 
+    /** What the sandbox's server has at {@code pos}, or {@code null} while it has not loaded that chunk. */
+    private static BlockState theSandboxHas(SandboxServer server, BlockPos pos) {
+        ServerLevel level = (ServerLevel) server.getPlayerList().getPlayers().get(0).level();
+        return level.getChunkSource().getChunkNow(pos.getX() >> 4, pos.getZ() >> 4) == null ? null : level.getBlockState(pos);
+    }
+
+    /**
+     * Notes what copying a chunk costs at the worst: each of its sections full of blocks of more kinds
+     * than the smallest palettes hold, so that each is stored in full. The world of the test is flat, and
+     * its chunks copy almost for nothing; this is the measure for a world that is not.
+     */
+    private static void noteTheCostOfACopy(Minecraft mc, SelfTestRun run) {
+        LevelChunkSection packed = new LevelChunkSection(mc.level.palettedContainerFactory());
+        List<BlockState> states = new ArrayList<>();
+        for (Block block : BuiltInRegistries.BLOCK) {
+            for (BlockState state : block.getStateDefinition().getPossibleStates()) {
+                if (!state.isAir() && states.size() < 300) {
+                    states.add(state);
+                }
+            }
+        }
+        Random random = new Random(1);
+        for (int x = 0; x < 16; x++) {
+            for (int y = 0; y < 16; y++) {
+                for (int z = 0; z < 16; z++) {
+                    packed.setBlockState(x, y, z, states.get(random.nextInt(states.size())));
+                }
+            }
+        }
+        int sections = mc.level.getSectionsCount();
+        for (int i = 0; i < 2 * sections; i++) {
+            packed.copy();
+        }
+        long started = System.nanoTime();
+        int chunks = 20;
+        for (int i = 0; i < chunks * sections; i++) {
+            packed.copy();
+        }
+        long perChunk = (System.nanoTime() - started) / chunks;
+        int seen = 2 * 16 + 1;
+        run.note("a chunk of " + sections + " sections, each full of blocks of " + states.size() + " kinds, takes " + perChunk / 1_000 + " µs to copy:"
+                + " " + perChunk * seen * seen / 1_000_000 + " ms for the " + seen * seen + " chunks a player is shown 16 chunks around them");
+    }
+
     /** How far the server of the sandbox lets its player see, and how far it simulates: {view, simulation}. */
     private static int[] theServersReach(SandboxServer server) {
         return new int[]{server.getPlayerList().getViewDistance(), server.getPlayerList().getSimulationDistance()};
@@ -925,7 +1009,16 @@ final class SandboxTest implements Stage {
         selectedBefore = mc.player.getInventory().getSelectedSlot();
         healthBefore = mc.player.getHealth();
         experienceBefore = mc.player.experienceLevel;
-        boolean opened = SandboxManager.enter(SandboxManager.DEFAULT_RADIUS_CHUNKS);
+        // Ground five chunks off on both axes: within what the server lets the client see, and beyond the
+        // nine by nine chunks the sandbox once stopped at.
+        BlockPos farColumn = mc.player.blockPosition().offset(FAR_CHUNKS * 16, 0, FAR_CHUNKS * 16);
+        farPos = farColumn.atY(mc.level.getHeight(Heightmap.Types.MOTION_BLOCKING, farColumn.getX(), farColumn.getZ()) - 1);
+        farBefore = mc.level.getBlockState(farPos);
+        if (!copyCostNoted) {
+            copyCostNoted = true;
+            noteTheCostOfACopy(mc, run);
+        }
+        boolean opened = SandboxManager.enter();
         if (iteration == JUMP_ITERATION && !quickAgain) {
             // The body is in the air. A body that then sends nothing hovers, as far as the real server can
             // tell, and it is kicked for flying after four seconds.
@@ -1020,6 +1113,8 @@ final class SandboxTest implements Stage {
         playersPosition.ask(server, () -> thePlayersPosition(server));
         reachInCharge = new ServerReading<>();
         reachInCharge.ask(server, () -> theServersReach(server));
+        farState = new ServerReading<>();
+        farChecked = false;
         stanceAnswered = false;
         reachAnswered = false;
 
@@ -1518,7 +1613,53 @@ final class SandboxTest implements Stage {
     private static boolean worldIsStill(Minecraft mc) {
         return mc.levelRenderer.getSectionRenderDispatcher().isQueueEmpty()
                 && ((ClientLevelAccessor) mc.level).oleland$lightUpdates().isEmpty()
-                && !mc.level.getChunkSource().getLightEngine().hasLightWork();
+                && !mc.level.getChunkSource().getLightEngine().hasLightWork()
+                // Nor while the server is still sending what lies within view: a person does not build on
+                // ground that is not there yet, and the snapshot can only have what the client has.
+                && notShownYet(mc, ((OptionsAccessor) mc.options).oleland$serverRenderDistance(), null) == 0;
+    }
+
+    /**
+     * How many chunks the server shows the player. What it shows is a circle in 1.21.11,
+     * {@code ChunkTrackingView.isWithinDistance}: a chunk a good way off the centre counts as one closer on
+     * each axis.
+     */
+    private static int chunksTheServerShows(int sees) {
+        int shown = 0;
+        for (int dx = -sees; dx <= sees; dx++) {
+            for (int dz = -sees; dz <= sees; dz++) {
+                if (ChunkTrackingView.isWithinDistance(dx, dz, 0, 0, sees, false)) {
+                    shown++;
+                }
+            }
+        }
+        return shown;
+    }
+
+    /**
+     * How many of the chunks the server shows the player the client does not have yet, and, into
+     * {@code where}, where the first ones of those are, as "east/south" from the player's chunk.
+     */
+    private static int notShownYet(Minecraft mc, int sees, List<String> where) {
+        ClientChunkCache cache = mc.level.getChunkSource();
+        int centreX = mc.player.getBlockX() >> 4;
+        int centreZ = mc.player.getBlockZ() >> 4;
+        int without = 0;
+        for (int dx = -sees; dx <= sees; dx++) {
+            for (int dz = -sees; dz <= sees; dz++) {
+                if (!ChunkTrackingView.isWithinDistance(centreX + dx, centreZ + dz, centreX, centreZ, sees, false)) {
+                    continue;
+                }
+                LevelChunk chunk = cache.getChunk(centreX + dx, centreZ + dz, ChunkStatus.FULL, false);
+                if (chunk == null || chunk.isEmpty()) {
+                    without++;
+                    if (where != null && where.size() < 12) {
+                        where.add(dx + "/" + dz);
+                    }
+                }
+            }
+        }
+        return without;
     }
 
     private static long elapsedMillis(long fromNanos) {

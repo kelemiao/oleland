@@ -3,7 +3,6 @@ package io.github.kelemiao.oleland.sandbox;
 import io.github.kelemiao.oleland.OlelandClient;
 import net.minecraft.client.Minecraft;
 import net.minecraft.network.chat.Component;
-import net.minecraft.util.Mth;
 
 /**
  * What the rest of the mod talks to: opens the sandbox around the player and closes it again.
@@ -24,9 +23,6 @@ public final class SandboxManager {
         RETURNING
     }
 
-    /** How far from the player, in chunks, the sandbox reaches when nothing else is asked for. */
-    public static final int DEFAULT_RADIUS_CHUNKS = 4;
-    private static final int MAX_RADIUS_CHUNKS = 16;
     /**
      * How long the sandbox may take from being asked for to being in charge. The first time, the classes
      * of a world and a server still have to be loaded.
@@ -37,7 +33,6 @@ public final class SandboxManager {
     private static boolean returnRequested;
     /** Asked for while the body could not be left standing where it was; opened once it can, see {@link #tick()}. */
     private static boolean enterWanted;
-    private static int wantedRadius;
 
     private SandboxManager() {
     }
@@ -72,7 +67,8 @@ public final class SandboxManager {
     }
 
     /**
-     * Opens the sandbox around the player, with the given reach in chunks.
+     * Opens the sandbox around the player, of every chunk the client has around them, see
+     * {@code SandboxSession.beginTakeIn}.
      *
      * @return whether the sandbox is on its way in; if not, the player has been told why. The game goes
      *         on meanwhile, and the sandbox is in charge from the end of a tick on, see {@link #tick()}. A
@@ -80,7 +76,7 @@ public final class SandboxManager {
      *         then the sandbox is opened by {@link #tick()} as soon as it can, unless {@link #cancelEntry()}
      *         is called first
      */
-    public static boolean enter(int radiusChunks) {
+    public static boolean enter() {
         Minecraft mc = Minecraft.getInstance();
         if (state != State.IDLE) {
             feedback("oleland.message.already_open");
@@ -99,14 +95,13 @@ public final class SandboxManager {
                 feedback("oleland.message.wait_for_ground");
             }
             enterWanted = true;
-            wantedRadius = radiusChunks;
             return false;
         }
 
         SandboxSession.clearFailure();
         state = State.OPENING;
         try {
-            SandboxSession.open(Mth.clamp(radiusChunks, 0, MAX_RADIUS_CHUNKS));
+            SandboxSession.open();
         } catch (RuntimeException | Error failure) {
             SandboxSession.fail(failure);
         }
@@ -164,7 +159,7 @@ public final class SandboxManager {
             } else if (SandboxSession.bodyMayStandStill(mc.player)) {
                 // The body has come down; the player is taken into the sandbox from here.
                 enterWanted = false;
-                enter(wantedRadius);
+                enter();
             }
         }
 

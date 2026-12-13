@@ -38,6 +38,11 @@ failure and what Gradle printed so far is shown.
 .PARAMETER StaySeconds
 "smoke": how long the client stays in the world before it finishes.
 
+.PARAMETER ViewDistance
+How far, in chunks, the test server lets the player see. 6 by default. A larger one shows what the
+snapshot of all loaded chunks costs on a server that shows more; the test player is then shown that
+far too, since the test client's own render distance is 16.
+
 .PARAMETER ServerOnly
 Start the test server, check that it accepts console commands, and stop it again. The client is
 not launched.
@@ -77,6 +82,9 @@ param(
 
     [ValidateRange(30, 7200)]
     [int]$SoakSeconds = 600,
+
+    [ValidateRange(2, 32)]
+    [int]$ViewDistance = 6,
 
     [switch]$ServerOnly,
 
@@ -259,14 +267,16 @@ function Get-ClientLogErrors {
 class TestServer {
     [string]$Directory
     [int]$Port
+    [int]$ViewDistance
     [string]$LogPath
     [System.Diagnostics.Process]$Process
     hidden [System.Collections.Concurrent.ConcurrentQueue[string]]$output = [System.Collections.Concurrent.ConcurrentQueue[string]]::new()
     hidden [System.Management.Automation.PowerShell[]]$readers = @()
 
-    TestServer([string]$directory, [int]$port) {
+    TestServer([string]$directory, [int]$port, [int]$viewDistance) {
         $this.Directory = $directory
         $this.Port = $port
+        $this.ViewDistance = $viewDistance
         $this.LogPath = Join-Path $directory 'logs\latest.log'
     }
 
@@ -293,8 +303,8 @@ class TestServer {
             'spawn-monsters=false',
             'spawn-npcs=false',
             'spawn-protection=0',
-            'view-distance=6',
-            'simulation-distance=6',
+            "view-distance=$($this.ViewDistance)",
+            "simulation-distance=$([Math]::Min(6, $this.ViewDistance))",
             'max-players=5',
             # The "soak" scenario ends with a transfer, which the server must accept.
             'accepts-transfers=true',
@@ -364,7 +374,7 @@ class TestServer {
 
 function Start-TestServer {
     param([string]$ServerJarPath, [string]$JavaPath)
-    $server = [TestServer]::new($serverDir, (Get-FreeTcpPort))
+    $server = [TestServer]::new($serverDir, (Get-FreeTcpPort), $ViewDistance)
     Write-Log "Starting the test server on 127.0.0.1:$($server.Port) with $JavaPath"
     try {
         $server.Start($JavaPath, $ServerJarPath)

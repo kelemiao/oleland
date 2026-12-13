@@ -230,7 +230,7 @@ final class SoakTest implements Stage {
             }
             case ENTERING -> {
                 JoinWorld.requireInWorld(mc, run);
-                boolean opened = SandboxManager.enter(SandboxManager.DEFAULT_RADIUS_CHUNKS);
+                boolean opened = SandboxManager.enter();
                 run.check(round == 1 ? "sandbox-opens" : "sandbox-opens-again#" + round,
                         opened, SandboxSession.lastFailure() == null ? "nothing held the game up" : SandboxSession.lastFailure().toString());
                 return advance(Part.WAIT_SANDBOX);
