@@ -556,6 +556,8 @@ final class SandboxTest implements Stage {
         VERIFY_REAL,
         /** Once, after the last sandbox: the key at once, while the next one is still being made ready. */
         QUICK,
+        /** Once, after QUICK: the key itself, held down, let go of, and pressed again. */
+        KEY,
         WAIT_LAUNCHER
     }
 
@@ -845,6 +847,32 @@ final class SandboxTest implements Stage {
     private boolean beingMadeHadServer;
     /** Whether the one entry that comes while the next sandbox is still being made ready has been made. */
     private boolean quickAgain;
+    /** Ticks KEY may let the sandbox take to be in charge, or gone, with the key held down. */
+    private static final int KEY_WAIT_TICKS = 120;
+    /** How long the key is held down on end, in the sandbox and out of it. */
+    private static final int KEY_HOLD_TICKS = 10;
+    /** How many ticks after the key is pressed again the sandbox may take to be left. */
+    private static final int KEY_LEAVES_WITHIN_TICKS = 3;
+    /** Where the part KEY is with the key: down or up, and in the sandbox or out of it. */
+    private enum KeyAt {
+        /** Held down since before the key was struck: on the way in. */
+        DOWN_GOING_IN,
+        DOWN_IN,
+        UP_IN,
+        /** Pressed again, and held: on the way out. */
+        DOWN_GOING_OUT,
+        DOWN_OUT,
+        UP_OUT,
+        DOWN_GOING_IN_AGAIN,
+        DOWN_IN_AGAIN,
+        UP_IN_AGAIN,
+        PLAIN_LEAVING
+    }
+    private KeyAt keyAt = KeyAt.DOWN_GOING_IN;
+    /** Ticks since the part KEY came to where it is. */
+    private int keyTicks;
+    /** Whether the part KEY has been gone through. */
+    private boolean keyTried;
     /** How far the server of the sandbox made ready lets its player see and simulates, read on its own thread. */
     private ServerReading<int[]> waitingReach;
     /** The same for the sandbox in charge. */
@@ -1890,13 +1918,26 @@ final class SandboxTest implements Stage {
                     iteration++;
                     return advance(Part.QUICK);
                 }
-                run.note("opened " + iterations + " sandboxes, and once more while the next was still being made ready; each of the "
-                        + iterations + " was in charge " + openMillisTotal / iterations + " ms after the key on"
-                        + " average (the first " + firstOpenMillis + " ms), and leaving took " + exitMillisTotal / iterations + " ms in the tick"
-                        + " on average; the longest the screen went without a new frame was at the most " + entryPauseTotal / iterations
-                        + " ms around entering and " + exitPauseTotal / iterations + " ms around leaving, on average");
-                run.state("SANDBOX_DONE", "iterations", Integer.toString(iterations));
-                return advance(Part.WAIT_LAUNCHER);
+                if (!keyTried) {
+                    // Last the key itself, as a finger is with it: see KEY.
+                    keyTried = true;
+                    return advance(Part.KEY);
+                }
+                return sandboxesDone(run);
+            }
+            case KEY -> {
+                JoinWorld.requireInWorld(mc, run);
+                // The key is held down from before the sandbox is in charge until after it is left, let
+                // go of, and pressed again: see theKey. The first tick is left alone, so that a key struck
+                // for the check of the part before has been seen to.
+                if (partTicks == 1) {
+                    return this;
+                }
+                if (partTicks == 2) {
+                    SelfTest.holdSandboxKey();
+                    return this;
+                }
+                return theKey(run);
             }
             case QUICK -> {
                 JoinWorld.requireInWorld(mc, run);
@@ -2124,6 +2165,145 @@ final class SandboxTest implements Stage {
     private static Connection addonConnection() {
         ClientPlayNetworkAddon addon = ClientNetworkingImpl.getClientPlayAddon();
         return addon == null ? null : ((FabricAddonAccessor) (Object) addon).oleland$connection();
+    }
+
+    /** The last sandbox is over: what was measured is summed up for the launcher to read. */
+    private Stage sandboxesDone(SelfTestRun run) {
+        run.note("opened " + iterations + " sandboxes, and once more while the next was still being made ready; each of the "
+                + iterations + " was in charge " + openMillisTotal / iterations + " ms after the key on"
+                + " average (the first " + firstOpenMillis + " ms), and leaving took " + exitMillisTotal / iterations + " ms in the tick"
+                + " on average; the longest the screen went without a new frame was at the most " + entryPauseTotal / iterations
+                + " ms around entering and " + exitPauseTotal / iterations + " ms around leaving, on average");
+        run.state("SANDBOX_DONE", "iterations", Integer.toString(iteration));
+        return advance(Part.WAIT_LAUNCHER);
+    }
+
+    /**
+     * The part KEY, one tick. The key is held down on the way in: that is not to take the entry back.
+     * Held down in the sandbox: that is not to leave it. Let go of, and pressed again: that leaves it,
+     * and held down after that, it is not to ask for the sandbox again. Let go of, and pressed once
+     * more: it opens the sandbox as at first.
+     *
+     * <p>Found by hand on 2026-12-13, and by no run before it: the key was held a moment while the
+     * sandbox was still on its way in; every repeat of it asked for the sandbox and took it back, and
+     * the player was told four times over that the sandbox could not be opened, "unknown reason".
+     */
+    private Stage theKey(SelfTestRun run) {
+        keyTicks++;
+        SandboxManager.State state = SandboxManager.state();
+        boolean in = state == SandboxManager.State.ACTIVE;
+        boolean out = state == SandboxManager.State.IDLE;
+        String how = "the state is " + state + ", the failure " + SandboxSession.lastFailure();
+        switch (keyAt) {
+            case DOWN_GOING_IN -> {
+                if (in) {
+                    run.check("key-held-opens", true, "the sandbox was in charge " + keyTicks + " ticks after the key went down, and has been held ever since");
+                    keyAt = KeyAt.DOWN_IN;
+                    keyTicks = 0;
+                } else if (out || keyTicks > KEY_WAIT_TICKS) {
+                    keyDoesNot(run, "key-held-opens", (out ? "the entry is gone " : "nothing was in charge ") + keyTicks
+                            + " ticks after the key went down, and held ever since; " + how);
+                }
+            }
+            case DOWN_IN -> {
+                if (!in) {
+                    keyDoesNot(run, "key-held-stays-in", "the sandbox is not in charge " + keyTicks + " ticks after it came to be, the key held ever since; " + how);
+                } else if (keyTicks >= KEY_HOLD_TICKS) {
+                    run.check("key-held-stays-in", true, "still in charge " + keyTicks + " ticks after it came to be, the key held down all the while");
+                    SelfTest.releaseHeldKey();
+                    keyAt = KeyAt.UP_IN;
+                    keyTicks = 0;
+                }
+            }
+            case UP_IN -> {
+                if (!in) {
+                    keyDoesNot(run, "key-let-go-stays-in", "the sandbox is not in charge " + keyTicks + " ticks after the key was let go of; " + how);
+                } else if (keyTicks >= 2) {
+                    run.check("key-let-go-stays-in", true, "still in charge " + keyTicks + " ticks after the key was let go of");
+                    SelfTest.holdSandboxKey();
+                    keyAt = KeyAt.DOWN_GOING_OUT;
+                    keyTicks = 0;
+                }
+            }
+            case DOWN_GOING_OUT -> {
+                if (out) {
+                    run.check("key-held-leaves", keyTicks <= KEY_LEAVES_WITHIN_TICKS,
+                            "the sandbox was left " + keyTicks + " ticks after the key was pressed again, and held since; " + how);
+                    keyAt = KeyAt.DOWN_OUT;
+                    keyTicks = 0;
+                } else if (keyTicks > KEY_LEAVES_WITHIN_TICKS + KEY_WAIT_TICKS) {
+                    keyDoesNot(run, "key-held-leaves", "not left " + keyTicks + " ticks after the key was pressed again, and held since; " + how);
+                }
+            }
+            case DOWN_OUT -> {
+                if (!out) {
+                    keyDoesNot(run, "key-held-stays-out", "not out " + keyTicks + " ticks after the sandbox was left, the key held down all the while; " + how);
+                } else if (keyTicks >= KEY_HOLD_TICKS) {
+                    run.check("key-held-stays-out", true, "still out " + keyTicks + " ticks after the sandbox was left, the key held down all the while");
+                    SelfTest.releaseHeldKey();
+                    keyAt = KeyAt.UP_OUT;
+                    keyTicks = 0;
+                }
+            }
+            case UP_OUT -> {
+                if (!out) {
+                    keyDoesNot(run, "key-let-go-stays-out", "not out " + keyTicks + " ticks after the key was let go of; " + how);
+                } else if (keyTicks >= 2) {
+                    run.check("key-let-go-stays-out", true, "still out " + keyTicks + " ticks after the key was let go of");
+                    SelfTest.holdSandboxKey();
+                    keyAt = KeyAt.DOWN_GOING_IN_AGAIN;
+                    keyTicks = 0;
+                }
+            }
+            case DOWN_GOING_IN_AGAIN -> {
+                if (in) {
+                    run.check("key-pressed-again-opens", true, "the sandbox was in charge " + keyTicks + " ticks after the key went down again");
+                    keyAt = KeyAt.DOWN_IN_AGAIN;
+                    keyTicks = 0;
+                } else if (out || keyTicks > KEY_WAIT_TICKS) {
+                    keyDoesNot(run, "key-pressed-again-opens", (out ? "nothing was asked for " : "nothing was in charge ") + keyTicks
+                            + " ticks after the key went down again; " + how);
+                }
+            }
+            case DOWN_IN_AGAIN -> {
+                if (!in) {
+                    keyDoesNot(run, "key-pressed-again-stays-in", "the sandbox is not in charge " + keyTicks + " ticks after it came to be again, the key held ever since; " + how);
+                } else if (keyTicks >= 3) {
+                    run.check("key-pressed-again-stays-in", true, "still in charge " + keyTicks + " ticks after it came to be again");
+                    SelfTest.releaseHeldKey();
+                    keyAt = KeyAt.UP_IN_AGAIN;
+                    keyTicks = 0;
+                }
+            }
+            case UP_IN_AGAIN -> {
+                if (!in) {
+                    keyDoesNot(run, "key-let-go-stays-in-again", "the sandbox is not in charge " + keyTicks + " ticks after the key was let go of again; " + how);
+                } else if (keyTicks >= 2) {
+                    run.check("key-let-go-stays-in-again", true, "still in charge " + keyTicks + " ticks after the key was let go of again");
+                    SandboxManager.requestReturn();
+                    keyAt = KeyAt.PLAIN_LEAVING;
+                    keyTicks = 0;
+                }
+            }
+            case PLAIN_LEAVING -> {
+                if (out) {
+                    run.check("key-then-plain-leave", keyTicks <= KEY_LEAVES_WITHIN_TICKS, "the sandbox was left " + keyTicks
+                            + " ticks after it was asked for without the key, which had let go of it; " + how);
+                    run.note("the key: held down it opened the sandbox and kept it; pressed again and held it left the sandbox and kept it left;"
+                            + " let go of, it opened the sandbox again");
+                    return sandboxesDone(run);
+                } else if (keyTicks > KEY_LEAVES_WITHIN_TICKS + KEY_WAIT_TICKS) {
+                    keyDoesNot(run, "key-then-plain-leave", "not left " + keyTicks + " ticks after it was asked for without the key; " + how);
+                }
+            }
+        }
+        return this;
+    }
+
+    /** What the part KEY found not as it should be: the key is let go of, and the check says so. */
+    private static void keyDoesNot(SelfTestRun run, String check, String how) {
+        SelfTest.releaseHeldKey();
+        run.check(check, false, how);
     }
 
     /** The key is pressed. The game goes on; the sandbox is in charge from the end of some later tick. */

@@ -20,11 +20,13 @@ import org.slf4j.LoggerFactory;
 public final class OlelandClient implements ClientModInitializer {
 
     public static final String MOD_ID = "oleland";
-    public static final String VERSION = /*$ mod_version*/"0.1.0";
+    public static final String VERSION = /*$ mod_version*/"0.1.1";
     public static final String MINECRAFT_VERSION = /*$ minecraft*/"1.21.11";
     public static final Logger LOGGER = LoggerFactory.getLogger("Oleland");
 
     private static KeyMapping toggleSandbox;
+    /** Whether the key was down at the end of the tick before: a key held down goes on being struck, and is one press. */
+    private static boolean keyWasDown;
 
     @Override
     public void onInitializeClient() {
@@ -35,7 +37,8 @@ public final class OlelandClient implements ClientModInitializer {
             LOGGER.info("Removed {} world(s) of sandboxes that an earlier run of the game left behind", removed);
         }
 
-        // Unbound by default. Pressing it opens the sandbox, or leaves it again while it is open.
+        // Unbound by default. Pressing it opens the sandbox, or leaves it again while it is open. Held down,
+        // it is one press; while the sandbox is on its way in or out it is not answered.
         KeyMapping.Category category = KeyMapping.Category.register(Identifier.fromNamespaceAndPath(MOD_ID, "main"));
         toggleSandbox = KeyBindingHelper.registerKeyBinding(new KeyMapping(
                 "key.oleland.enter_sandbox", InputConstants.Type.KEYSYM, InputConstants.UNKNOWN.getValue(), category));
@@ -48,15 +51,28 @@ public final class OlelandClient implements ClientModInitializer {
     }
 
     private static void handleKeyPress() {
+        boolean struck = toggleSandbox.consumeClick();
         while (toggleSandbox.consumeClick()) {
-            if (SandboxManager.isActive()) {
-                SandboxManager.requestReturn();
-            } else if (!SandboxManager.cancelEntry()) {
-                // The key asks for the sandbox. An entry that is still waiting for the body to come down
-                // is taken back instead; cancelEntry says so.
-                SandboxManager.enter();
-            }
+            // The keyboard repeats a key that is held down, and vanilla clicks the mapping on every repeat
+            // (KeyboardHandler.keyPress): one press is one press, however long it is held.
         }
+        boolean down = toggleSandbox.isDown();
+        boolean pressed = struck && !keyWasDown;
+        keyWasDown = down;
+        if (!pressed) {
+            return;
+        }
+        SandboxManager.State state = SandboxManager.state();
+        if (state == SandboxManager.State.ACTIVE) {
+            SandboxManager.requestReturn();
+        } else if (state == SandboxManager.State.IDLE && !SandboxManager.cancelEntry()) {
+            // The key asks for the sandbox. An entry that is still waiting for the body to come down
+            // is taken back instead; cancelEntry says so.
+            SandboxManager.enter();
+        }
+        // On its way in or out the key is not answered: the sandbox is in charge within moments, and to
+        // leave it the key is pressed again then. A press that took an entry back left the player with
+        // nothing, told as a failure: found by hand on 2026-12-13, with the key held a moment.
     }
 
     /**
