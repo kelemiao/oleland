@@ -130,6 +130,8 @@ final class SoakTest implements Stage {
     private Part part = Part.BASELINE;
     private int partTicks;
     private List<Marker> markers = List.of();
+    /** Where the player stood when the marker was taken down. */
+    private BlockPos markersFrom;
     /** Which sandbox is open: the soak's, the one for the transfer, or the one for the kick. */
     private int round = 1;
 
@@ -217,6 +219,7 @@ final class SoakTest implements Stage {
 
     /** The markers of this scenario: only the gold one, which every scenario starts with. */
     List<Marker> markers(Minecraft mc, SelfTestRun run) {
+        markersFrom = mc.player.blockPosition().immutable();
         markers = List.of(JoinWorld.goldMarker(mc, run));
         return markers;
     }
@@ -228,6 +231,9 @@ final class SoakTest implements Stage {
             case BASELINE -> {
                 JoinWorld.requireInWorld(mc, run);
                 if (partTicks == 1) {
+                    // The launcher has had the player stand on the test spot since the marker was taken down, round
+                    // wherever they stood when they came into the world, and moved it by the difference.
+                    markers = JoinWorld.movedTo(markers, markersFrom, mc);
                     // It rains before the sandbox is opened, and is to go on raining in it for the whole
                     // stay: the sandbox's world has the weather of the screen, and does not change it on its own.
                     mc.player.connection.sendCommand("weather rain");

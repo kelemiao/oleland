@@ -66,7 +66,7 @@ record PlayerState(List<ItemStack> inventory, int selectedSlot, ItemStack carrie
                 player.getHealth(), player.getAbsorptionAmount(), player.getFoodData().getFoodLevel(),
                 player.getFoodData().getSaturationLevel(), player.getAirSupply(), player.fallDistance,
                 player.experienceLevel, player.experienceProgress, player.totalExperience,
-                List.copyOf(effects), List.copyOf(player.getEntityData().getNonDefaultValues()),
+                List.copyOf(effects), List.copyOf(EntityMirrors.everyValue(player.getEntityData())),
                 mc.gameMode.getPlayerMode(), abilities, cooldownsOf(player),
                 mc.getCameraEntity(), player.getVehicle(), List.copyOf(chat.oleland$allMessages()),
                 List.copyOf(chat.oleland$recentChat()));

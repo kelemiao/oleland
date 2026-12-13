@@ -1,6 +1,7 @@
 package io.github.kelemiao.oleland.sandbox;
 
 import net.minecraft.client.player.LocalPlayer;
+import net.minecraft.core.HolderLookup;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.entity.player.Inventory;
@@ -25,9 +26,11 @@ import java.util.List;
  * @param items the player's slots as {@link Inventory} numbers them: 0 to 35 carried, 36 to 39 worn,
  *              from the boots up, 40 in the off hand
  * @param effects the potion effects the player is under, as the client has them
+ * @param registries the real server's registries, as the client has them
  */
 record PlayerLoadout(List<ItemStack> items, int selectedSlot, float health, float absorption, int food, float saturation,
-                     int air, int experienceLevel, float experienceProgress, int totalExperience, List<MobEffectInstance> effects) {
+                     int air, int experienceLevel, float experienceProgress, int totalExperience, List<MobEffectInstance> effects,
+                     HolderLookup.Provider registries) {
     /** How many slots an inventory has: what is carried, what is worn, and the off hand. */
     private static final int CARRIED = 36;
     private static final int WORN = 4;
@@ -45,14 +48,18 @@ record PlayerLoadout(List<ItemStack> items, int selectedSlot, float health, floa
         }
         return new PlayerLoadout(List.copyOf(items), inventory.getSelectedSlot(), player.getHealth(), player.getAbsorptionAmount(),
                 player.getFoodData().getFoodLevel(), player.getFoodData().getSaturationLevel(), player.getAirSupply(),
-                player.experienceLevel, player.experienceProgress, player.totalExperience, List.copyOf(effects));
+                player.experienceLevel, player.experienceProgress, player.totalExperience, List.copyOf(effects),
+                player.level().registryAccess());
     }
 
     /** On the sandbox server's thread, before the server tells the client anything about the player. */
     void applyTo(ServerPlayer player) {
         Inventory inventory = player.getInventory();
+        // In the terms of the sandbox's registries: what an item has of enchantments and the like are entries
+        // of registries, and the server cannot write an entry of the client's into a packet.
+        SandboxTerms terms = new SandboxTerms(registries, player.level().registryAccess());
         for (int i = 0; i < items.size() && i < inventory.getContainerSize(); i++) {
-            inventory.setItem(i, items.get(i).copy());
+            inventory.setItem(i, terms.stack(items.get(i)));
         }
         inventory.setSelectedSlot(selectedSlot);
         player.setHealth(health);

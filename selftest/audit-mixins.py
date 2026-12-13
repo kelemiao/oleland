@@ -146,6 +146,12 @@ for file_name in files:
             if field not in fields:
                 fail("NO FIELD", file_name, "@Accessor(\"%s\") on %s" % (field, simple))
 
+    for _, block in blocks(source, "Invoker"):
+        for method in strings(block):
+            checked += 1
+            if method not in methods:
+                fail("NO METHOD", file_name, "@Invoker(\"%s\") on %s" % (method, simple))
+
     for match in re.finditer(r"@Shadow(?:\s*@\w+)*\s+(?:public |private |protected )?(?:static )?(?:final )?[\w<>\[\], .?]+ (\w+)\s*(\(|;)", source):
         checked += 1
         member = match.group(1)

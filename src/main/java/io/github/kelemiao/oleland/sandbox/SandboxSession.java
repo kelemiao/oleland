@@ -84,6 +84,7 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.player.Input;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.ChunkPos;
@@ -253,6 +254,12 @@ public final class SandboxSession {
     /** The tick at which the real server's kept word of the time came; {@code -1} while there is none. */
     private long timeKeptAtTick = -1;
     private volatile ClientLevel levelAtSnapshot;
+    /** The entities of the real world as the screen had them at the key: what the sandbox's server is given as it takes the player in, and what the screen's own objects are put back to on leaving. */
+    private volatile EntityMirrors mirrors;
+    /** The player rode one of them at the key and is left riding on the screen: so until the sandbox's server says its player rides it too. */
+    private boolean awaitingMount;
+    /** How many ticks to wait for that before the player is taken off on the screen. */
+    private static final long MOUNT_WAIT_TICKS = 40;
     /** The world the client was in when this sandbox was begun, and that its listener is bound to: a sandbox made ready is good for that world only. */
     private volatile ClientLevel boundLevel;
     private volatile GameType sandboxMode;
@@ -524,6 +531,8 @@ public final class SandboxSession {
         snapshot = WorldSnapshot.capture(mc.level, player.chunkPosition(), loadedRadius(mc));
         server.generator().retarget(snapshot);
         snapshotNanos = System.nanoTime() - snapshotStarted;
+        // Taken down before anything is kept, so that it is what the screen shows until the sandbox is in charge.
+        mirrors = EntityMirrors.capture(mc.level, player);
         SandboxServer started = server;
         started.execute(() -> takeThePlayerIn(started));
         tookInNanos = System.nanoTime();
@@ -531,8 +540,8 @@ public final class SandboxSession {
         holding = true;
         holdingSinceNanos = tookInNanos;
         OlelandClient.LOGGER.info("Sandbox: the player is being taken in {} ms after the key; the body is left {}; "
-                        + "the snapshot {} ms with {} chunks", millisSince(openedNanos), body, snapshotNanos / 1_000_000L,
-                snapshot.chunkCount());
+                        + "the snapshot {} ms with {} chunks, and {} entities of the real world are to be in the sandbox",
+                millisSince(openedNanos), body, snapshotNanos / 1_000_000L, snapshot.chunkCount(), mirrors.size());
     }
 
     /**
@@ -593,6 +602,16 @@ public final class SandboxSession {
             // anyone who changes dimension, see PlayerList.sendLevelInfo.
             world.applyTo(started, started.sandboxLevel());
         }
+        EntityMirrors entities = mirrors;
+        if (entities != null && entities.size() > 0) {
+            // Before the teleport, so that the entities are the level's by the time there is anyone there to
+            // be told of them. Without them the sandbox is a world without its mobs, which is what it was.
+            try {
+                entities.putOn(started.sandboxLevel(), player);
+            } catch (RuntimeException | Error failure) {
+                OlelandClient.LOGGER.error("Sandbox: its server could not be given the entities of the real world", failure);
+            }
+        }
         // How far the real server let the player see and be simulated. While the player waited there was
         // no need for more than a little of the waiting dimension.
         started.takeIn();
@@ -602,6 +621,18 @@ public final class SandboxSession {
         player.setOnGround(stance.onGround());
         // From here the server takes the client's word for where the player is, as after any teleport.
         player.connection.resetPosition();
+        if (entities != null) {
+            entities.mount(player);
+        }
+    }
+
+    /** The one player the sandbox's server has; it has none, or more than one, when this throws. */
+    private static ServerPlayer theSandboxPlayer(SandboxServer started) {
+        List<ServerPlayer> players = started.getPlayerList().getPlayers();
+        if (players.size() != 1) {
+            throw new IllegalStateException("The sandbox's server has " + players.size() + " player(s)");
+        }
+        return players.get(0);
     }
 
     /**
@@ -684,10 +715,40 @@ public final class SandboxSession {
         // their entities cannot be mistaken for the real server's.
         int floor = highest + ID_MARGIN;
         EntityAccessor.oleland$entityCounter().updateAndGet(value -> Math.max(value, floor));
+        EntityMirrors entities = mirrors;
+        if (entities != null) {
+            // The real server went on until this moment, and the screen shows what it did. An entity it did
+            // away with is not the sandbox's either, and one it made meanwhile is: their mirrors follow.
+            List<Integer> gone = entities.catchUp(mc.level, player);
+            boolean late = entities.hasLateOnes();
+            if (!gone.isEmpty() || late) {
+                SandboxServer started = server;
+                started.execute(() -> {
+                    ServerLevel its = started.sandboxLevel();
+                    for (int id : gone) {
+                        Entity stray = its.getEntity(id);
+                        if (stray != null) {
+                            stray.discard();
+                        }
+                    }
+                    if (late) {
+                        entities.putTheLateOnesOn(its, theSandboxPlayer(started));
+                    }
+                });
+            }
+        }
 
         active = true;
-        if (player.isPassenger()) {            // The sandbox has nothing to ride in; the real server keeps the body where it sits.
+        Entity riding = player.getVehicle();
+        if (riding != null && (mirrors == null || !mirrors.has(riding.getId()))) {
+            // What the player rode could not be taken into the sandbox: the sandbox has nothing to ride in.
+            // The real server keeps the body where it sits.
             player.stopRiding();
+        } else if (riding != null) {
+            // Still in it on the screen, as the body is on the real server. The sandbox's player is put in
+            // it too, and the server says so, see saysThePlayerRides. If it never does, the player is taken
+            // off, see seeWhetherTheSandboxHasThemRiding.
+            awaitingMount = true;
         }
         // What the client sent since the key was kept. It was meant for the world on the screen, and
         // the sandbox is the server of that world from now on.
@@ -858,6 +919,9 @@ public final class SandboxSession {
         if (packet instanceof ClientboundGameEventPacket event && SESSION_EVENTS.contains(event.getEvent())) {
             return;
         }
+        if (awaitingMount && packet instanceof ClientboundSetPassengersPacket passengers && saysThePlayerRides(passengers)) {
+            awaitingMount = false;
+        }
         if (packet instanceof ClientboundChangeDifficultyPacket difficulty) {
             // By the real listener: vanilla's handler writes to the listener's own data of the world,
             // and this listener's is the sandbox's. The screen's is the real listener's.
@@ -889,6 +953,11 @@ public final class SandboxSession {
             return;
         }
         if (packet instanceof ClientboundAddEntityPacket added) {
+            if (mirrors != null && mirrors.has(added.getId())) {
+                // The sandbox's server spawns an entity of the real world: the screen has had it all along,
+                // and what the server says it is like was the screen's to begin with.
+                return;
+            }
             undo.entityAdded(added.getId(), added.getType());
         } else if (touchesEntity(packet)) {
             foreignTouches++;
@@ -896,10 +965,14 @@ public final class SandboxSession {
         show.run();
     }
 
-    /** Whether the packet speaks of an entity that was there before the sandbox; if so it is counted. */
+    /** Whether the packet speaks of an entity that was there before the sandbox and is not one the sandbox was given; if so it is counted. */
     private boolean touchesEntity(Packet<?> packet) {
         int id = entityIdOf(packet);
         if (id < 0 || id == body.entityId() || !entitiesBefore.contains(id)) {
+            return false;
+        }
+        if (mirrors != null && mirrors.has(id)) {
+            // The sandbox's word about an entity it was given is of the world on the screen.
             return false;
         }
         OlelandClient.LOGGER.warn("Sandbox: {} speaks of the real server's entity {}", packet.getClass().getSimpleName(), id);
@@ -1441,6 +1514,15 @@ public final class SandboxSession {
                 }
                 mc.gameMode.stopDestroyBlock();
                 undo.restore();
+                EntityMirrors given = mirrors;
+                mirrors = null;
+                if (given != null) {
+                    // The entities of the real world as the screen had them when the sandbox took over, before
+                    // the player is put back in one of them: being put back among the level's takes them out of what they rode.
+                    int back = given.restore(mc.level);
+                    OlelandClient.LOGGER.info("Sandbox: {} put back as they were on leaving{}, {} ms after leaving was asked for",
+                            given.size(), back == 0 ? "" : ", " + back + " of them back among the level's", millisSince(exitStarted));
+                }
                 playerState.restore(mc);
                 if (screenState != null) {
                     // The weather and the difficulty of the screen are what they were when the sandbox took
@@ -1531,12 +1613,46 @@ public final class SandboxSession {
      * Drives the sandbox that is asked for, and the one being made ready; sees to the servers of
      * sandboxes that stop in the background; and sees to it that there is one made ready.
      */
+    /** Whether the list of what a vehicle carries has the player among it, riding what they ride on the screen. */
+    private boolean saysThePlayerRides(ClientboundSetPassengersPacket passengers) {
+        LocalPlayer player = Minecraft.getInstance().player;
+        Entity vehicle = player == null ? null : player.getVehicle();
+        if (vehicle == null || passengers.getVehicle() != vehicle.getId()) {
+            return false;
+        }
+        for (int passenger : passengers.getPassengers()) {
+            if (passenger == player.getId()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * The sandbox's server did not say in {@link #MOUNT_WAIT_TICKS} that its player rides what the player
+     * rides on the screen: on that server nobody is riding, and nothing would ever move them. They are
+     * taken off there too then.
+     */
+    private void seeWhetherTheSandboxHasThemRiding() {
+        if (!awaitingMount || ticks - ticksAtTakeOver < MOUNT_WAIT_TICKS) {
+            return;
+        }
+        awaitingMount = false;
+        LocalPlayer player = Minecraft.getInstance().player;
+        if (player != null && player.isPassenger()) {
+            OlelandClient.LOGGER.warn("Sandbox: its server did not say in {} ticks that its player rides {}; the player is taken off on the screen",
+                    MOUNT_WAIT_TICKS, player.getVehicle());
+            player.stopRiding();
+        }
+    }
+
     public static void tick() {
         watchTheWeather();
         SandboxSession session = current;
         if (session != null && !session.returning) {
             session.ticks++;
             session.advance();
+            session.seeWhetherTheSandboxHasThemRiding();
         }
         SandboxSession ready = parked;
         if (ready != null && !ready.returning) {
@@ -1879,6 +1995,11 @@ public final class SandboxSession {
 
     public int addedEntities() {
         return undo == null ? 0 : undo.addedEntities();
+    }
+
+    /** The kinds of entity the sandbox's server created, each with how many. */
+    public Map<EntityType<?>, Integer> createdEntities() {
+        return undo == null ? Map.of() : undo.createdEntities();
     }
 
     public int missingChunks() {

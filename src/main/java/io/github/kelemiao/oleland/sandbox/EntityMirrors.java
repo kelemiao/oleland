@@ -1,0 +1,594 @@
+package io.github.kelemiao.oleland.sandbox;
+
+import io.github.kelemiao.oleland.OlelandClient;
+import io.github.kelemiao.oleland.mixin.session.CreeperAccessor;
+import io.github.kelemiao.oleland.mixin.session.EntityAccessor;
+import io.github.kelemiao.oleland.mixin.session.SynchedEntityDataAccessor;
+import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
+import it.unimi.dsi.fastutil.ints.IntSet;
+import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Holder;
+import net.minecraft.core.HolderLookup;
+import net.minecraft.network.protocol.game.ClientboundAddEntityPacket;
+import net.minecraft.network.syncher.SynchedEntityData;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntitySpawnReason;
+import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.EquipmentSlot;
+import net.minecraft.world.entity.Leashable;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.Marker;
+import net.minecraft.world.entity.Pose;
+import net.minecraft.world.entity.TamableAnimal;
+import net.minecraft.world.entity.ai.attributes.Attribute;
+import net.minecraft.world.entity.ai.attributes.AttributeInstance;
+import net.minecraft.world.entity.ai.attributes.AttributeMap;
+import net.minecraft.world.entity.boss.enderdragon.EnderDragonPart;
+import net.minecraft.world.entity.decoration.BlockAttachedEntity;
+import net.minecraft.world.entity.decoration.HangingEntity;
+import net.minecraft.world.entity.item.FallingBlockEntity;
+import net.minecraft.world.entity.monster.Creeper;
+import net.minecraft.world.entity.monster.warden.Warden;
+import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.entity.projectile.FishingHook;
+import net.minecraft.world.entity.projectile.Projectile;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.phys.Vec3;
+
+import java.util.ArrayList;
+import java.util.EnumMap;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * The entities of the real world as the screen has them when the sandbox takes over.
+ *
+ * <p>The screen keeps its own objects for them all through the sandbox. The sandbox's server is given
+ * one of each, by the same id, made from what the client has: every value of its synced data, what a
+ * living one has in each slot, its attributes as far as the real server told the client of them, what
+ * it rides and what it is leashed to. From then on the server's word about them reaches the client's
+ * objects as any server's would, for it speaks of the ids they have. The one thing not shown is the
+ * server's spawning them, see {@code SandboxSession.show}: the screen has them already.
+ *
+ * <p>What the client is not told stays unknown, and the mirror has what a fresh entity has: what a
+ * villager has for sale, whom a mob is after, whether a mob is to stay when far away, and what it is
+ * under the effect of, for of another entity the client is told only the particles and what they do to
+ * its attributes. An attribute the real server never touched is not told either, and there the fresh
+ * one's is the same. Only what the server sends is here, and it sends its own selection of what an
+ * entity is. Of what is not told, three things are shown all the same, and are read off the screen as
+ * the game reads them off what it saves: {@link Untold}.
+ *
+ * <p>On leaving, the client's objects are put back as they were taken down: the sandbox's changes to
+ * them are not the real server's, and what the real server said of them in the meantime comes after.
+ *
+ * <p>Players other than the player are left out: the sandbox's server has no one to be them, and their
+ * images stand still on the screen.
+ */
+final class EntityMirrors {
+    /** How the game writes "no entity" as the owner in a spawn packet. */
+    private static final int NO_ENTITY = 0;
+
+    private final List<Mirror> mirrors;
+    /** Taken down as the sandbox took over: what the real server made between the key and then, see {@link #catchUp}. Put back like the rest on leaving. */
+    private final List<Mirror> late = new ArrayList<>();
+    private final IntSet ids;
+    /** What the player rode at the key, if that is one of them, else {@link #NO_ENTITY}. */
+    private int playersVehicle = NO_ENTITY;
+    /** What was made on the sandbox server's thread, by id: only that thread touches it. */
+    private final Map<Integer, Entity> made = new HashMap<>();
+    /** The registries as the client has them, which are the real server's: what was taken down is said in their terms. */
+    private final HolderLookup.Provider clientRegistries;
+
+    private EntityMirrors(List<Mirror> mirrors, HolderLookup.Provider clientRegistries) {
+        this.mirrors = mirrors;
+        this.clientRegistries = clientRegistries;
+        this.ids = new IntOpenHashSet(mirrors.size());
+        for (Mirror mirror : mirrors) {
+            ids.add(mirror.id());
+        }
+    }
+
+    /**
+     * Takes down every entity of the level but the player and the other players, as they are now. One
+     * that cannot be is left as the screen has it, and is not in the sandbox.
+     */
+    static EntityMirrors capture(ClientLevel level, Entity player) {
+        List<Mirror> found = new ArrayList<>();
+        for (Entity entity : level.entitiesForRendering()) {
+            if (entity instanceof Player || entity instanceof EnderDragonPart || entity instanceof Marker) {
+                // The dragon's parts are not the server's entities but the dragon's own.
+                continue;
+            }
+            try {
+                found.add(Mirror.of(entity));
+            } catch (RuntimeException failure) {
+                OlelandClient.LOGGER.warn("Sandbox: the {} with id {} is left as the screen has it, and is not in the sandbox",
+                        entity.getType(), entity.getId(), failure);
+            }
+        }
+        EntityMirrors mirrors = new EntityMirrors(found, level.registryAccess());
+        Entity vehicle = player.getVehicle();
+        if (vehicle != null && mirrors.has(vehicle.getId())) {
+            mirrors.playersVehicle = vehicle.getId();
+        }
+        return mirrors;
+    }
+
+    /**
+     * On the sandbox server's thread, once its player is where the body was, and last: a teleport takes
+     * a player out of what they rode. The player was in one of them when the key was pressed, and on the
+     * screen is in it still; the sandbox's player is too then, and the server says so.
+     */
+    void mount(Entity sandboxPlayer) {
+        Entity vehicle = made.get(playersVehicle);
+        if (vehicle != null) {
+            sandboxPlayer.startRiding(vehicle, true, false);
+        }
+    }
+
+    /** How many entities were taken down, at the key or as the sandbox took over. */
+    int size() {
+        return mirrors.size() + late.size();
+    }
+
+    /** Whether the entity with this id is one of them. */
+    boolean has(int id) {
+        return ids.contains(id);
+    }
+
+    /**
+     * On the client's thread, as the sandbox takes over. The real server went on until this moment, and
+     * the screen shows what it did: an entity it did away with is not the sandbox's either, and is
+     * taken off the list; one it made meanwhile is taken down like the rest, see {@link #putTheLateOnesOn}.
+     * The ids of the ones done away with are returned, for their mirrors to be too. Without this an
+     * entity the real server removed in the few ticks of the way in would be put back on leaving, and
+     * the server would not have it (run 205).
+     */
+    List<Integer> catchUp(ClientLevel level, Entity player) {
+        List<Integer> gone = new ArrayList<>();
+        mirrors.removeIf(mirror -> {
+            boolean removed = mirror.onScreen().isRemoved();
+            if (removed) {
+                // The id stays among them: whatever the sandbox's server still says of it is of that entity, and counts for nothing.
+                gone.add(mirror.id());
+            }
+            return removed;
+        });
+        for (Entity entity : level.entitiesForRendering()) {
+            if (ids.contains(entity.getId()) || entity instanceof Player || entity instanceof EnderDragonPart
+                    || entity instanceof Marker || entity.isRemoved()) {
+                continue;
+            }
+            try {
+                Mirror mirror = Mirror.of(entity);
+                late.add(mirror);
+                ids.add(mirror.id());
+            } catch (RuntimeException failure) {
+                OlelandClient.LOGGER.warn("Sandbox: the {} with id {} is left as the screen has it, and is not in the sandbox",
+                        entity.getType(), entity.getId(), failure);
+            }
+        }
+        return gone;
+    }
+
+    boolean hasLateOnes() {
+        return !late.isEmpty();
+    }
+
+    /**
+     * On the sandbox server's thread: makes each of them there, by its own id, and puts it in the level.
+     * What one is to another, who threw what and what rides what, is set once they all are. One that
+     * cannot be made is gone without, and said of.
+     */
+    void putOn(ServerLevel level, Entity sandboxPlayer) {
+        putOn(mirrors, level, sandboxPlayer);
+    }
+
+    /** On the sandbox server's thread, as the sandbox takes over: those the real server made in the meantime, see {@link #catchUp}. */
+    void putTheLateOnesOn(ServerLevel level, Entity sandboxPlayer) {
+        putOn(late, level, sandboxPlayer);
+    }
+
+    private void putOn(List<Mirror> which, ServerLevel level, Entity sandboxPlayer) {
+        // In the terms of the sandbox's own registries, or its server cannot write a word of what was taken down.
+        SandboxTerms terms = new SandboxTerms(clientRegistries, level.registryAccess());
+        Map<Integer, Entity> made = new HashMap<>();
+        List<Entity> fresh = new ArrayList<>(which.size());
+        for (Mirror mirror : which) {
+            try {
+                Entity entity = mirror.make(level, terms);
+                made.put(mirror.id(), entity);
+                fresh.add(entity);
+            } catch (RuntimeException failure) {
+                OlelandClient.LOGGER.warn("Sandbox: the sandbox's server has no {} with id {}: {}", mirror.type(), mirror.id(),
+                        failure.toString());
+            }
+        }
+        // What was made before is among them too: one the real server made in the meantime may ride one
+        // of the first, or be tied to it.
+        Map<Integer, Entity> known = new HashMap<>(this.made);
+        known.putAll(made);
+        for (Mirror mirror : which) {
+            Entity entity = made.get(mirror.id());
+            if (entity != null) {
+                mirror.link(entity, known, sandboxPlayer);
+            }
+        }
+        for (Entity entity : fresh) {
+            level.addFreshEntity(entity);
+        }
+        this.made.putAll(made);
+    }
+
+    /**
+     * On the client's thread, on leaving: each object is where it was and as it was when the sandbox
+     * took over. One the sandbox did away with is among the level's again, for the real server did not.
+     * How many were is returned.
+     */
+    int restore(ClientLevel level) {
+        int back = 0;
+        List<Mirror> all = new ArrayList<>(mirrors.size() + late.size());
+        all.addAll(mirrors);
+        all.addAll(late);
+        for (Mirror mirror : all) {
+            Entity entity = mirror.onScreen();
+            if (entity.isRemoved()) {
+                ((EntityAccessor) entity).oleland$unsetRemoved();
+                level.addEntity(entity);
+                back++;
+            }
+            entity.getEntityData().assignValues(mirror.data());
+            if (entity instanceof LivingEntity living) {
+                mirror.living().takeBack(living);
+                // However far it had got with dying or with being hurt in the sandbox, it was not.
+                living.deathTime = 0;
+                living.hurtTime = 0;
+                living.hurtDuration = 0;
+            }
+            mirror.stood().putBack(entity);
+        }
+        // Last, for being put back among the level's is being taken out of what it rode.
+        for (Mirror mirror : all) {
+            Entity entity = mirror.onScreen();
+            Entity vehicle = level.getEntity(mirror.vehicleId());
+            if (vehicle != null && vehicle != entity && entity.getVehicle() != vehicle) {
+                entity.startRiding(vehicle, true, false);
+            }
+        }
+        return back;
+    }
+
+    /**
+     * Every value the synced data holds, the default ones among them, in the order they are defined.
+     * {@code getNonDefaultValues} leaves out what is the default: given to another entity's data, that
+     * entity keeps whatever it has of its own there.
+     */
+    static List<SynchedEntityData.DataValue<?>> everyValue(SynchedEntityData data) {
+        SynchedEntityData.DataItem<?>[] items = ((SynchedEntityDataAccessor) data).oleland$items();
+        List<SynchedEntityData.DataValue<?>> values = new ArrayList<>(items.length);
+        for (SynchedEntityData.DataItem<?> item : items) {
+            if (item != null) {
+                SynchedEntityData.DataValue<?> value = item.value();
+                // A stack is copied, as what a living one has in a slot is: what is held here is what was on the
+                // screen at the key, whatever is made of it since.
+                values.add(value.value() instanceof ItemStack stack ? withACopyOf(value, stack) : value);
+            }
+        }
+        return values;
+    }
+
+    /** The value with a copy of the stack in it, said by the same serializer. */
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private static SynchedEntityData.DataValue<?> withACopyOf(SynchedEntityData.DataValue<?> value, ItemStack stack) {
+        return new SynchedEntityData.DataValue(value.id(), value.serializer(), stack.copy());
+    }
+
+    /** The values of an entity's synced data as the sandbox's server can write them; one it has nothing by the name of is left out. */
+    private static List<SynchedEntityData.DataValue<?>> saidIn(List<SynchedEntityData.DataValue<?>> values, SandboxTerms terms) {
+        List<SynchedEntityData.DataValue<?>> said = new ArrayList<>(values.size());
+        for (SynchedEntityData.DataValue<?> value : values) {
+            SynchedEntityData.DataValue<?> inItsTerms = saidIn(value, terms);
+            if (inItsTerms.value() != null) {
+                said.add(inItsTerms);
+            }
+        }
+        return said;
+    }
+
+    private static <T> SynchedEntityData.DataValue<T> saidIn(SynchedEntityData.DataValue<T> value, SandboxTerms terms) {
+        return new SynchedEntityData.DataValue<>(value.id(), value.serializer(), terms.said(value.value()));
+    }
+
+    /** Where an entity is put as it stands, without its subclass taking a hand in: what {@code Entity.recreateFromPacket} does. */
+    private static void place(Entity entity, ClientboundAddEntityPacket spawn) {
+        entity.syncPacketPositionCodec(spawn.getX(), spawn.getY(), spawn.getZ());
+        entity.snapTo(spawn.getX(), spawn.getY(), spawn.getZ(), spawn.getYRot(), spawn.getXRot());
+        entity.setId(spawn.getId());
+        entity.setUUID(spawn.getUUID());
+        entity.setDeltaMovement(spawn.getMovement());
+    }
+
+    /**
+     * An entity as it stood: where, which way, how it was on its way, and all of that a tick earlier,
+     * from which the screen works out where to draw it. Of one that hangs on a block, the block too: its
+     * place is worked out from the block, and not every point can be given back to it.
+     */
+    private record AsItStood(double x, double y, double z, double xo, double yo, double zo, double xOld, double yOld, double zOld,
+                             float yRot, float xRot, float yRotO, float xRotO,
+                             float yHeadRot, float yHeadRotO, float yBodyRot, float yBodyRotO,
+                             Vec3 movement, boolean onGround, BlockPos hangsAt) {
+        static AsItStood of(Entity entity) {
+            boolean living = entity instanceof LivingEntity;
+            LivingEntity that = living ? (LivingEntity) entity : null;
+            return new AsItStood(entity.getX(), entity.getY(), entity.getZ(), entity.xo, entity.yo, entity.zo,
+                    entity.xOld, entity.yOld, entity.zOld, entity.getYRot(), entity.getXRot(), entity.yRotO, entity.xRotO,
+                    living ? that.yHeadRot : 0.0F, living ? that.yHeadRotO : 0.0F, living ? that.yBodyRot : 0.0F,
+                    living ? that.yBodyRotO : 0.0F, entity.getDeltaMovement(), entity.onGround(),
+                    entity instanceof BlockAttachedEntity hanging ? hanging.getPos() : null);
+        }
+
+        /** Puts the entity back there. Where it looks is set apart from where it stands: the game's own way of both at once takes the angle round. */
+        void putBack(Entity entity) {
+            if (hangsAt != null && entity instanceof BlockAttachedEntity hanging) {
+                // By the block, and not by the point: of a painting of even size the point lies on the edge between two blocks,
+                // and given that it is hung in the next block up and the next one round (run 241).
+                hanging.setPos(hangsAt.getX() + 0.5, hangsAt.getY() + 0.5, hangsAt.getZ() + 0.5);
+            } else {
+                entity.absSnapTo(x, y, z);
+            }
+            entity.setYRot(yRot);
+            entity.setXRot(xRot);
+            entity.xo = xo;
+            entity.yo = yo;
+            entity.zo = zo;
+            entity.xOld = xOld;
+            entity.yOld = yOld;
+            entity.zOld = zOld;
+            entity.yRotO = yRotO;
+            entity.xRotO = xRotO;
+            if (entity instanceof LivingEntity living) {
+                living.yHeadRot = yHeadRot;
+                living.yHeadRotO = yHeadRotO;
+                living.yBodyRot = yBodyRot;
+                living.yBodyRotO = yBodyRotO;
+            }
+            entity.setDeltaMovement(movement);
+            entity.setOnGround(onGround);
+        }
+    }
+
+    /**
+     * What a living one is besides its synced data: how its body was turned, its attributes as the client
+     * had them, each a copy with every modifier, and what it wore and held in each slot.
+     */
+    private record Living(float yBodyRot, Map<Holder<Attribute>, AttributeInstance> attributes, Map<EquipmentSlot, ItemStack> equipment) {
+        static Living of(LivingEntity entity) {
+            Map<Holder<Attribute>, AttributeInstance> asTheyWere = new HashMap<>();
+            for (AttributeInstance.Packed packed : entity.getAttributes().pack()) {
+                AttributeInstance copy = new AttributeInstance(packed.attribute(), instance -> {
+                });
+                copy.replaceFrom(entity.getAttributes().getInstance(packed.attribute()));
+                asTheyWere.put(packed.attribute(), copy);
+            }
+            Map<EquipmentSlot, ItemStack> worn = new EnumMap<>(EquipmentSlot.class);
+            for (EquipmentSlot slot : EquipmentSlot.values()) {
+                ItemStack stack = entity.getItemBySlot(slot);
+                if (!stack.isEmpty()) {
+                    worn.put(slot, stack.copy());
+                }
+            }
+            return new Living(entity.yBodyRot, Map.copyOf(asTheyWere), worn);
+        }
+
+        /**
+         * On the sandbox server's thread, to the entity just made. What it holds is said in the terms of
+         * the sandbox's registries. Of each attribute the base and what is permanent: what an effect did
+         * to it on the real server is the effect's, and of that the client is not told.
+         */
+        void giveTo(LivingEntity entity, SandboxTerms terms) {
+            AttributeMap target = entity.getAttributes();
+            for (AttributeInstance copy : attributes.values()) {
+                if (target.hasAttribute(copy.getAttribute())) {
+                    AttributeInstance instance = target.getInstance(copy.getAttribute());
+                    instance.removeModifiers();
+                    instance.apply(copy.pack());
+                }
+            }
+            for (Map.Entry<EquipmentSlot, ItemStack> slot : equipment.entrySet()) {
+                entity.setItemSlot(slot.getKey(), terms.stack(slot.getValue()));
+            }
+        }
+
+        /** On the client's thread, to the screen's object: all of it as it was, down to every modifier. */
+        void takeBack(LivingEntity entity) {
+            AttributeMap target = entity.getAttributes();
+            for (AttributeInstance copy : attributes.values()) {
+                AttributeInstance instance = target.getInstance(copy.getAttribute());
+                if (instance != null) {
+                    instance.replaceFrom(copy);
+                }
+            }
+            for (EquipmentSlot slot : EquipmentSlot.values()) {
+                ItemStack asItWas = equipment.getOrDefault(slot, ItemStack.EMPTY);
+                if (!ItemStack.matches(entity.getItemBySlot(slot), asItWas)) {
+                    entity.setItemSlot(slot, asItWas.copy());
+                }
+            }
+        }
+    }
+
+    /**
+     * What the screen shows of what is not told of an entity, read off it as the game reads the like off what
+     * it saves of one. What is not read here is not known, and the mirror has what a fresh one has.
+     *
+     * @param toldToSit a tamed animal sits: one sits as it was told to, and stands again for its owner only if it was
+     * @param burning it is shown on fire. For how long is not told, and it burns for as long as the game lights one up in the sun
+     * @param swelling how far a creeper's swelling had gone, in ticks, as the screen counts it along with the server
+     */
+    private record Untold(boolean toldToSit, boolean burning, int swelling) {
+        /** How long a creeper made by the game takes from lighting to bursting, and so the most of one the screen ever sees. */
+        private static final int A_CREEPER_TAKES = 30;
+        /** How long the game lights an undead one up for in the sun, and so as long as any seen burning may be given. */
+        private static final int ON_FIRE_FOR = 160;
+
+        static Untold of(Entity entity) {
+            Creeper lit = entity instanceof Creeper one ? one : null;
+            return new Untold(entity instanceof TamableAnimal tamed && tamed.isInSittingPose(), entity.isOnFire(),
+                    lit == null ? 0 : Math.round(lit.getSwelling(1.0F) * (A_CREEPER_TAKES - 2)));
+        }
+
+        /** On the sandbox server's thread, to the entity just made, which has what was told of it already. */
+        void giveTo(Entity entity) {
+            if (toldToSit && entity instanceof TamableAnimal tamed) {
+                // That it was told to sit is said to no client, only that it sits; and only one that was told to stands again
+                // when its owner uses it. Of one that sits the game itself says so, loading it from "Sitting".
+                tamed.setOrderedToSit(true);
+            }
+            if (burning) {
+                // That it burns is told, as a flag; how much fire is left on it is not, and the flag would go out as it ticked.
+                entity.igniteForTicks(ON_FIRE_FOR);
+            }
+            if (entity instanceof Creeper made) {
+                CreeperAccessor creeper = (CreeperAccessor) made;
+                creeper.oleland$setSwell(swelling);
+                creeper.oleland$setOldSwell(swelling);
+                // A creeper bursts when its swelling is full. How long the fuse is is not told, and one the screen had seen swell
+                // further than a creeper made by the game ever gets has a longer one: it is given the game's own from here.
+                creeper.oleland$setMaxSwell(Math.max(A_CREEPER_TAKES, swelling + A_CREEPER_TAKES));
+            }
+        }
+    }
+
+    /**
+     * One entity of the real world as the screen has it.
+     *
+     * @param onScreen the client's object. Only looked at on the client's thread
+     * @param spawn what the real server would have said to spawn it with, made here
+     * @param data every value of its synced data as the client's own data held it, stacks among them as copies, which is what it is put back to
+     * @param vehicleId what it rides, if that is one of them too, else {@link #NO_ENTITY}
+     * @param leashHolderId what it is leashed to, else {@link #NO_ENTITY}
+     * @param ownerId who threw or shot or hooked it, else {@link #NO_ENTITY}
+     * @param untold what the screen shows of what is not told, see {@link Untold}
+     */
+    private record Mirror(int id, EntityType<?> type, Entity onScreen, ClientboundAddEntityPacket spawn,
+                          List<SynchedEntityData.DataValue<?>> data,
+                          Living living, int vehicleId, int leashHolderId, int ownerId, AsItStood stood, Untold untold) {
+        static Mirror of(Entity entity) {
+            ClientboundAddEntityPacket spawn = spawnPacketOf(entity);
+            List<SynchedEntityData.DataValue<?>> data = everyValue(entity.getEntityData());
+            Living living = entity instanceof LivingEntity livingEntity ? Living.of(livingEntity) : null;
+            Entity vehicle = entity.getVehicle();
+            Entity holder = entity instanceof Leashable leashed ? leashed.getLeashHolder() : null;
+            Entity owner = ownerOf(entity);
+            return new Mirror(entity.getId(), entity.getType(), entity, spawn, data, living,
+                    vehicle == null ? NO_ENTITY : vehicle.getId(), holder == null ? NO_ENTITY : holder.getId(),
+                    owner == null ? NO_ENTITY : owner.getId(), AsItStood.of(entity), Untold.of(entity));
+        }
+
+        /** What the server sends to spawn one: where and which way, and the number each kind gives a meaning. */
+        private static ClientboundAddEntityPacket spawnPacketOf(Entity entity) {
+            if (entity instanceof HangingEntity hanging) {
+                // Hanging on a block: by the block and by which way it faces, from which the entity finds its own place.
+                return new ClientboundAddEntityPacket(entity, hanging.getDirection().get3DDataValue(), hanging.getPos());
+            }
+            return new ClientboundAddEntityPacket(entity.getId(), entity.getUUID(), entity.getX(), entity.getY(), entity.getZ(),
+                    entity.getXRot(), entity.getYRot(), entity.getType(), spawnDataOf(entity), entity.getDeltaMovement(),
+                    entity.getYHeadRot());
+        }
+
+        /** The number a spawn packet carries besides the place, as the game's own {@code getAddEntityPacket} of each kind fills it in. */
+        private static int spawnDataOf(Entity entity) {
+            if (entity instanceof FishingHook hook) {
+                Entity player = hook.getPlayerOwner();
+                return player == null ? NO_ENTITY : player.getId();
+            }
+            if (entity instanceof Projectile projectile) {
+                Entity owner = projectile.getOwner();
+                return owner == null ? NO_ENTITY : owner.getId();
+            }
+            if (entity instanceof FallingBlockEntity falling) {
+                return Block.getId(falling.getBlockState());
+            }
+            if (entity instanceof Warden warden) {
+                if (warden.hasPose(Pose.EMERGING)) {
+                    return 1;
+                }
+                return warden.hasPose(Pose.DIGGING) ? 2 : 0;
+            }
+            return 0;
+        }
+
+        /** Who a projectile is owed to, as the client knows. */
+        private static Entity ownerOf(Entity entity) {
+            if (entity instanceof FishingHook hook) {
+                return hook.getPlayerOwner();
+            }
+            return entity instanceof Projectile projectile ? projectile.getOwner() : null;
+        }
+
+        /** On the sandbox server's thread: the entity as the server would have it, not yet in the level nor on anything. */
+        Entity make(ServerLevel level, SandboxTerms terms) {
+            Entity entity = type.create(level, EntitySpawnReason.LOAD);
+            if (entity == null) {
+                throw new IllegalStateException("it cannot be made");
+            }
+            if (onScreen instanceof FishingHook) {
+                // Recreated from a spawn packet, a fishing hook is thrown away at once unless its owner is found in
+                // the level, and is a player. The owner is found for it below instead.
+                place(entity, spawn);
+            } else {
+                // As the client does with what the server sends: the place, the look, the id, and what the kind makes of the data.
+                entity.recreateFromPacket(spawn);
+            }
+            if (living != null) {
+                // From the packet a living entity's body is turned as its head is, as it is to the eye on spawning.
+                ((LivingEntity) entity).yBodyRot = living.yBodyRot();
+                living.giveTo((LivingEntity) entity, terms);
+            }
+            entity.getEntityData().assignValues(saidIn(data, terms));
+            untold.giveTo(entity);
+            entity.setOnGround(stood.onGround());
+            // From here, not from the tick before the key: the server is to see nothing moved until something does.
+            entity.setOldPosAndRot();
+            if (entity instanceof LivingEntity livingEntity) {
+                livingEntity.yHeadRotO = livingEntity.yHeadRot;
+                livingEntity.yBodyRotO = livingEntity.yBodyRot;
+            }
+            return entity;
+        }
+
+        /** Between the entities made: who threw what, what is leashed to what, and what rides what. */
+        void link(Entity entity, Map<Integer, Entity> made, Entity sandboxPlayer) {
+            Entity owner = among(made, sandboxPlayer, ownerId);
+            if (owner != null && entity instanceof Projectile projectile) {
+                projectile.setOwner(owner);
+            }
+            Entity holder = among(made, sandboxPlayer, leashHolderId);
+            if (holder != null && entity instanceof Leashable leashed) {
+                // Without a packet: the client has the leash already.
+                leashed.setLeashedTo(holder, false);
+            }
+            Entity vehicle = made.get(vehicleId);
+            if (vehicle != null && vehicle != entity) {
+                entity.startRiding(vehicle, true, false);
+            }
+        }
+
+        private static Entity among(Map<Integer, Entity> made, Entity sandboxPlayer, int id) {
+            if (id == NO_ENTITY) {
+                return null;
+            }
+            Entity entity = made.get(id);
+            return entity != null ? entity : sandboxPlayer.getId() == id ? sandboxPlayer : null;
+        }
+    }
+
+    @Override
+    public String toString() {
+        return size() + " entities of the real world";
+    }
+}

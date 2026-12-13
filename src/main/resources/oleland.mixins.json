@@ -17,6 +17,7 @@
     "session.ClientPacketListenerMixin",
     "session.ConnectionMixin",
     "session.ConnectionStateMixin",
+    "session.CreeperAccessor",
     "session.EntityAccessor",
     "session.FabricAddonAccessor",
     "session.FabricNetworkingMixin",
@@ -38,6 +39,7 @@
     "session.SectionBlocksUpdatePacketAccessor",
     "session.ServerDisconnectMixin",
     "session.SpawnedPlayerMixin",
+    "session.SynchedEntityDataAccessor",
     "session.ViewAreaAccessor",
     "session.WorldLoaderMixin"
   ],

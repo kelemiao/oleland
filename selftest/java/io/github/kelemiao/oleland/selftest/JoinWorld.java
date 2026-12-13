@@ -10,6 +10,7 @@ import net.minecraft.client.multiplayer.ServerData;
 import net.minecraft.client.multiplayer.resolver.ServerAddress;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Vec3i;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
@@ -74,6 +75,8 @@ final class JoinWorld implements Stage {
     private Part part = Part.WAIT_FOR_CLIENT;
     private int partTicks;
     private List<Marker> placed = List.of();
+    /** Where the player stood when the marker spots were reported; the spots are kept as offsets from it, see WAIT_FOR_MARKERS. */
+    private BlockPos reportedFrom = BlockPos.ZERO;
     /** How many chunks the client had when last looked, and how many ticks ago that number changed. */
     private int loadedChunks = -1;
     private int arrivedTicks;
@@ -161,16 +164,22 @@ final class JoinWorld implements Stage {
             }
             case WAIT_FOR_MARKERS -> {
                 requireInWorld(mc, run);
+                // Round where the player stands now, not where they stood when the spots were reported: the
+                // launcher has them stand on the test spot, and moves everything that was reported by the
+                // difference. After a run that was stopped short the two are not the same (run 207).
+                BlockPos from = mc.player.blockPosition();
+                List<Marker> expected = new ArrayList<>(placed.size());
                 boolean allArrived = true;
                 for (Marker marker : placed) {
-                    if (mc.level.getBlockState(marker.pos()).is(marker.block())) {
+                    Marker where = new Marker(marker.name(), marker.block(), from.offset(marker.pos().subtract(reportedFrom)));
+                    expected.add(where);
+                    if (mc.level.getBlockState(where.pos()).is(where.block())) {
                         continue;
                     }
                     allArrived = false;
-                    break;
                 }
                 if (allArrived) {
-                    for (Marker marker : placed) {
+                    for (Marker marker : expected) {
                         run.check("server-to-client-block-" + marker.name(), true,
                                 marker.block() + " arrived at " + marker.pos());
                     }
@@ -253,6 +262,7 @@ final class JoinWorld implements Stage {
 
         placed = List.copyOf(markers.markers(mc, run));
         BlockPos pos = mc.player.blockPosition();
+        reportedFrom = pos.immutable();
         run.note("game mode " + mc.gameMode.getPlayerMode() + ", position " + pos + ", markers " + placed);
 
         // The launcher makes the player an operator here, because the scenario sends commands later.
@@ -271,6 +281,25 @@ final class JoinWorld implements Stage {
                     marker.name() + "Z", Integer.toString(marker.pos().getZ())));
         }
         run.state("IN_WORLD", state.toArray(String[]::new));
+    }
+
+    /**
+     * The markers a scenario took down, as they stand once the player is where the launcher has them
+     * stand, the test spot. They were taken down round wherever the player stood when they came into the
+     * world, which after a run that was stopped short is not that spot; the launcher moves every marker
+     * by the difference, and so does this. The same list if the player has not been moved.
+     */
+    static List<Marker> movedTo(List<Marker> taken, BlockPos takenFrom, Minecraft mc) {
+        BlockPos by = mc.player.blockPosition();
+        if (by.equals(takenFrom)) {
+            return taken;
+        }
+        Vec3i by_ = by.subtract(takenFrom);
+        List<Marker> moved = new ArrayList<>(taken.size());
+        for (Marker marker : taken) {
+            moved.add(new Marker(marker.name(), marker.block(), marker.pos().offset(by_)));
+        }
+        return List.copyOf(moved);
     }
 
     /** Ends the scenario if the client has left the world. */
@@ -350,10 +379,15 @@ final class JoinWorld implements Stage {
      * {@code sandbox} scenario's gold marker, which is how this was found.
      */
     static Vec3 roomToStand(Minecraft mc, LocalPlayer player) {
-        Vec3 from = player.position();
+        return roomToStand(mc, player, player.position());
+    }
+
+    /** As {@link #roomToStand(Minecraft, LocalPlayer)}, two blocks off from a place of one's choosing: where the player stands is not always it. */
+    static Vec3 roomToStand(Minecraft mc, LocalPlayer player, Vec3 from) {
         for (int[] direction : new int[][] {{2, 0}, {0, 2}, {-2, 0}, {0, -2}}) {
-            if (mc.level.noCollision(player, player.getBoundingBox().move(direction[0], 0.0, direction[1]))) {
-                return from.add(direction[0], 0.0, direction[1]);
+            Vec3 to = from.add(direction[0], 0.0, direction[1]);
+            if (mc.level.noCollision(player, player.getBoundingBox().move(to.x - player.getX(), 0.0, to.z - player.getZ()))) {
+                return to;
             }
         }
         return from.add(2.0, 0.0, 0.0);

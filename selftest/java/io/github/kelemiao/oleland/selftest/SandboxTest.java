@@ -4,6 +4,7 @@ import io.github.kelemiao.oleland.OlelandClient;
 import io.github.kelemiao.oleland.mixin.session.ChatComponentAccessor;
 import io.github.kelemiao.oleland.mixin.session.ClientLevelAccessor;
 import io.github.kelemiao.oleland.mixin.session.ClientPacketListenerAccessor;
+import io.github.kelemiao.oleland.mixin.session.CreeperAccessor;
 import io.github.kelemiao.oleland.mixin.session.FabricAddonAccessor;
 import io.github.kelemiao.oleland.mixin.session.LevelRendererAccessor;
 import io.github.kelemiao.oleland.mixin.session.MinecraftAccessor;
@@ -30,9 +31,13 @@ import net.minecraft.client.renderer.chunk.SectionMesh;
 import net.minecraft.client.renderer.chunk.SectionRenderDispatcher.RenderSection;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.core.HolderLookup;
 import net.minecraft.core.HolderSet;
+import net.minecraft.core.registries.Registries;
 import net.minecraft.core.SectionPos;
+import net.minecraft.core.Holder;
 import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.core.registries.Registries;
 import net.minecraft.network.Connection;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.game.ClientboundLoginPacket;
@@ -45,9 +50,26 @@ import net.minecraft.tags.BlockTags;
 import net.minecraft.util.Mth;
 import net.minecraft.world.Difficulty;
 import net.minecraft.world.InteractionHand;
+import net.minecraft.world.InteractionResult;
 import net.minecraft.world.effect.MobEffects;
+import net.minecraft.world.entity.ai.attributes.Attributes;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.EquipmentSlot;
+import net.minecraft.world.entity.Leashable;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.Mob;
+import net.minecraft.world.entity.TamableAnimal;
+import net.minecraft.world.entity.npc.villager.Villager;
+import net.minecraft.world.entity.npc.villager.VillagerData;
+import net.minecraft.world.entity.decoration.ArmorStand;
+import net.minecraft.world.entity.monster.Creeper;
+import net.minecraft.world.entity.decoration.ItemFrame;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.item.enchantment.Enchantment;
+import net.minecraft.world.item.enchantment.EnchantmentHelper;
+import net.minecraft.world.item.enchantment.Enchantments;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
@@ -71,6 +93,7 @@ import java.net.URL;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -79,6 +102,7 @@ import java.util.Random;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Supplier;
 import java.util.stream.Stream;
@@ -231,6 +255,205 @@ final class SandboxTest implements Stage {
     private static final int RAIN_ITERATION = 3;
     /** The iteration after it: the weather, the difficulty and the border are put back, and the key comes while the rain is still going down. */
     private static final int CLEAR_ITERATION = RAIN_ITERATION + 1;
+    /**
+     * The iteration in which the real world has a cow, an armour stand and an item frame near the player
+     * when the key is pressed. The sandbox's server is to have them too, by their own ids: a command in
+     * the sandbox moves the stand and changes the frame's item, and both show; the cow is killed and is
+     * gone. On leaving all three are as they were.
+     */
+    private static final int MOB_ITERATION = CLEAR_ITERATION + 1;
+    /** How far an entity may be from where it is expected: a client's entity arrives where the server says over a few ticks. */
+    private static final double WHERE_TOLERANCE = 0.3;
+    /** Where the armour stand is moved to by a command in the sandbox, from where it stood. Away from where the player walks later. */
+    private static final double STAND_STEP_X = 2.0;
+    private static final double STAND_STEP_Z = 1.0;
+    /**
+     * The mob iteration asks for a second cow, with a mind of its own, this many blocks south of the player, and gives the
+     * player wheat. In the sandbox the player takes the wheat in hand: the cow is to come to it, and to stop two and a half
+     * blocks off, as the game has it. It is given this long.
+     *
+     * <p>It may stroll before the key: it stood three blocks off when the key was pressed in run 228, and nearly made the
+     * check pass without its coming. It is to be at least {@link #AWAKE_COW_LEAST} from the player then, and at most
+     * {@link #AWAKE_COW_MOST}, wheat being worth following from ten blocks; when it is not, it is put back where it was
+     * asked for and waited for again.
+     */
+    private static final int AWAKE_COW_AWAY = 7;
+    private static final double AWAKE_COW_LEAST = 5.0;
+    private static final double AWAKE_COW_MOST = 9.5;
+    private static final double COME_NEAR = 3.5;
+    private static final int COME_WAIT_TICKS = 200;
+    /** How near the wolf is to be before the player uses it, and how long it is given to stand up. */
+    private static final double PET_NEAR = 3.0;
+    private static final int PET_WAIT_TICKS = 40;
+    /**
+     * The player carries a sword with this much sharpness when the key is pressed, in every iteration.
+     * An enchantment is an entry of a registry a data pack fills, and the client and the sandbox's server
+     * each have their own: the sandbox's player is to have the sword with the same enchantment.
+     */
+    private static final int ENCHANTED_LEVEL = 5;
+    /** What a player carries, not what they wear: the slots looked through for the sword. */
+    private static final int SLOTS_CARRIED = 36;
+    /**
+     * The iteration in which the player sits in a minecart when the key is pressed. On the screen they
+     * are in it still as the sandbox takes over, and the sandbox's player is in it too; the sandbox
+     * lets them off when asked; and on leaving they are in it again, where the real server kept the body.
+     */
+    private static final int RIDE_ITERATION = MOB_ITERATION + 1;
+    /** How long to wait for the sandbox to let the player off once asked. */
+    private static final int DISMOUNT_WAIT_TICKS = 60;
+    /**
+     * The iteration in which the real world has a crowd round the player when the key is pressed: of
+     * nearly every kind there is, a ring of them, some with a variety a data pack fills in, a trim or an
+     * enchantment, which are entries of registries; a painting on a wall, an item frame on a pillar, a
+     * donkey on a leash. All are the same objects after the sandbox took over, where they stood; the
+     * sandbox's server has every one of them by its id and of its kind, with the attributes the steed was
+     * made to have and what was said of the armour stand; a command in the sandbox moves those that stand; and on leaving all are
+     * where they were, whatever went on among them there, for they come to life in the sandbox.
+     */
+    private static final int CROWD_ITERATION = RIDE_ITERATION + 1;
+    /**
+     * What is summoned for the crowd, round the player: the kind, what else is said of it, and how high
+     * above the ground it is put. The animals have no mind of their own on the real server, so that they
+     * keep their places till the key.
+     */
+    private static final String[][] CROWD = {
+            // Animals, with varieties that are not the first one a world has.
+            {"cow", "{NoAI:1b,Silent:1b,variant:\"minecraft:warm\"}", "0"},
+            {"mooshroom", "{NoAI:1b,Silent:1b}", "0"},
+            {"pig", "{NoAI:1b,Silent:1b,variant:\"minecraft:cold\"}", "0"},
+            // With its mind, sitting because it was told to: one without a mind does not stand again when its owner uses it.
+            {"wolf", "{Silent:1b,variant:\"minecraft:ashy\",Owner:[I;%d,%d,%d,%d],Sitting:1b}", "0"},
+            {"cat", "{NoAI:1b,Silent:1b,variant:\"minecraft:black\",Owner:[I;%d,%d,%d,%d]}", "0"},
+            {"ocelot", "{NoAI:1b,Silent:1b}", "0"},
+            {"fox", "{NoAI:1b,Silent:1b}", "0"},
+            {"panda", "{NoAI:1b,Silent:1b}", "0"},
+            {"polar_bear", "{NoAI:1b,Silent:1b}", "0"},
+            // Quick and a high jumper: said as the 1.21.11 way of keeping attributes, under "attributes", with "id" and "base".
+            // The old way, a list under "Attributes" with "Name" and "Base", is not read at all, and nothing says so (run 215).
+            {"horse", "{NoAI:1b,Silent:1b,Tame:1b,attributes:[{id:\"minecraft:movement_speed\",base:0.4d},"
+                    + "{id:\"minecraft:jump_strength\",base:0.9d}]}", "0"},
+            {"donkey", "{NoAI:1b,Silent:1b}", "0"},
+            {"mule", "{NoAI:1b,Silent:1b}", "0"},
+            {"skeleton_horse", "{NoAI:1b,Silent:1b}", "0"},
+            {"zombie_horse", "{NoAI:1b,Silent:1b}", "0"},
+            {"camel", "{NoAI:1b,Silent:1b}", "0"},
+            {"llama", "{NoAI:1b,Silent:1b}", "0"},
+            {"trader_llama", "{NoAI:1b,Silent:1b}", "0"},
+            {"goat", "{NoAI:1b,Silent:1b}", "0"},
+            {"frog", "{NoAI:1b,Silent:1b,variant:\"minecraft:warm\"}", "0"},
+            {"armadillo", "{NoAI:1b,Silent:1b}", "0"},
+            {"sniffer", "{NoAI:1b,Silent:1b}", "0"},
+            {"bat", "{NoAI:1b,Silent:1b}", "3"},
+            {"bee", "{NoAI:1b,Silent:1b}", "2"},
+            {"allay", "{NoAI:1b,Silent:1b}", "2"},
+            {"happy_ghast", "{NoAI:1b,Silent:1b}", "5"},
+            // On fire, and one that fire cannot do away with: of fire the screen is told only that it burns, not for how long, and it
+            // is to burn on in the sandbox.
+            {"iron_golem", "{NoAI:1b,Silent:1b,Invulnerable:1b,Fire:32767s}", "0"},
+            {"copper_golem", "{NoAI:1b,Silent:1b}", "0"},
+            // With a trade: what is said of a villager is registry entries inside what is synced of it. They are the game's built-in
+            // ones, the same objects for the screen and for the sandbox in one game, so they cross as they are (run 235), unlike a cow's.
+            {"villager", "{NoAI:1b,Silent:1b,VillagerData:{type:\"minecraft:snow\",profession:\"minecraft:farmer\",level:2}}", "0"},
+            // What is hunted stands by what hunts nothing: the cat, the ocelot and the fox are round the other side,
+            // and nothing of the crowd is to be done away with before the sandbox's server has been heard of it.
+            {"chicken", "{NoAI:1b,Silent:1b,variant:\"minecraft:cold\"}", "0"},
+            {"parrot", "{NoAI:1b,Silent:1b}", "0"},
+            {"turtle", "{NoAI:1b,Silent:1b}", "0"},
+            // What is out to get a player.
+            // What burns in the sun wears a helmet, or the real server does away with it while the sandbox is open (run 213: the bogged,
+            // 16 of health, was burnt up in 16 seconds). It is said as the 1.21.11 way, under "equipment" by the slot's name; a list under
+            // "ArmorItems" is not read, and nothing says so (run 216). A phantom burns too and has no head for one, and a strider dries
+            // out on land: not asked for.
+            {"zombie", "{NoAI:1b,Silent:1b,IsBaby:1b,equipment:{head:{id:\"minecraft:leather_helmet\",count:1}}}", "0"},
+            {"husk", "{NoAI:1b,Silent:1b}", "0"},
+            {"drowned", "{NoAI:1b,Silent:1b}", "0"},
+            {"zombie_villager", "{NoAI:1b,Silent:1b,equipment:{head:{id:\"minecraft:leather_helmet\",count:1}}}", "0"},
+            {"skeleton", "{NoAI:1b,Silent:1b,equipment:{head:{id:\"minecraft:leather_helmet\",count:1}}}", "0"},
+            {"bogged", "{NoAI:1b,Silent:1b,equipment:{head:{id:\"minecraft:leather_helmet\",count:1}}}", "0"},
+            {"stray", "{NoAI:1b,Silent:1b,equipment:{head:{id:\"minecraft:leather_helmet\",count:1}}}", "0"},
+            {"wither_skeleton", "{NoAI:1b,Silent:1b}", "0"},
+            // With a long fuse, that the real server does without it neither: lit before the key, it is the sandbox's that bursts.
+            // It hangs in the air, without gravity, so that its bursting there shakes nothing loose, no block and no drop (run 238). A
+            // creeper bursts where it stands, and the fiercest of its rays go nearly five blocks: at four the ground was still reached
+            // (run 240, one block dropped); at six it is not.
+            // Its fuse is "Fuse", with a capital: written "fuse" it is not read, and the real server's burst too (run 239).
+            {"creeper", "{NoAI:1b,Silent:1b,Fuse:32767s,NoGravity:1b}", "6"},
+            {"spider", "{NoAI:1b,Silent:1b}", "0"},
+            {"cave_spider", "{NoAI:1b,Silent:1b}", "0"},
+            {"slime", "{NoAI:1b,Silent:1b,size:3}", "0"},
+            {"witch", "{NoAI:1b,Silent:1b}", "0"},
+            {"pillager", "{NoAI:1b,Silent:1b}", "0"},
+            {"vindicator", "{NoAI:1b,Silent:1b}", "0"},
+            {"evoker", "{NoAI:1b,Silent:1b}", "0"},
+            {"illusioner", "{NoAI:1b,Silent:1b}", "0"},
+            {"blaze", "{NoAI:1b,Silent:1b}", "2"},
+            {"magma_cube", "{NoAI:1b,Silent:1b,size:2}", "0"},
+            {"ghast", "{NoAI:1b,Silent:1b}", "6"},
+            // By the name the game has for it: ender_mite is no entity, and the server says nothing of it (run 228).
+            {"endermite", "{NoAI:1b,Silent:1b}", "0"},
+            {"silverfish", "{NoAI:1b,Silent:1b}", "0"},
+            {"piglin", "{NoAI:1b,Silent:1b}", "0"},
+            {"piglin_brute", "{NoAI:1b,Silent:1b}", "0"},
+            {"zombified_piglin", "{NoAI:1b,Silent:1b}", "0"},
+            {"hoglin", "{NoAI:1b,Silent:1b}", "0"},
+            {"breeze", "{NoAI:1b,Silent:1b}", "0"},
+            {"warden", "{NoAI:1b,Silent:1b}", "0"},
+            {"giant", "{NoAI:1b,Silent:1b}", "0"},
+            // What is not alive.
+            {"armor_stand", "{Small:1b,NoBasePlate:1b}", "0"},
+            {"armor_stand", "{ShowArms:1b,Invisible:1b}", "0"},
+            {"item_frame", "{Facing:1b,Item:{id:\"minecraft:diamond\",count:1}}", "0"},
+            {"item_frame", "{Facing:1b,Item:{id:\"minecraft:emerald\",count:3},ItemRotation:3b}", "0"},
+            {"item", "{Item:{id:\"minecraft:stick\",count:1}}", "0"},
+            {"item", "{Item:{id:\"minecraft:enchanted_book\",count:1,components:{\"minecraft:stored_enchantments\":{\"minecraft:efficiency\":3}}}}", "0"},
+            {"item", "{Item:{id:\"minecraft:diamond_chestplate\",count:1,components:{\"minecraft:trim\":{material:\"minecraft:redstone\",pattern:\"minecraft:bolt\"}}}}", "0"},
+            {"item", "{Item:{id:\"minecraft:player_head\",count:1}}", "0"},
+            {"oak_boat", "{}", "0"},
+            {"bamboo_raft", "{}", "0"},
+            {"oak_chest_boat", "{}", "0"},
+            {"minecart", "{}", "0"},
+            {"chest_minecart", "{}", "0"},
+            {"hopper_minecart", "{}", "0"},
+            {"tnt_minecart", "{}", "0"},
+            {"spawner_minecart", "{}", "0"},
+            {"tnt", "{fuse:32767}", "0"},
+            {"experience_orb", "{value:7}", "0"},
+            {"experience_orb", "{value:3}", "0"},
+            {"arrow", "{Motion:[0.0d,-0.05d,0.0d]}", "0.5"},
+            {"spectral_arrow", "{Motion:[0.0d,-0.05d,0.0d]}", "0.5"},
+            {"trident", "{Motion:[0.0d,-0.05d,0.0d]}", "0.5"},
+            {"area_effect_cloud", "{Radius:1.0f,Duration:1200,potion_contents:{potion:\"minecraft:swiftness\"}}", "0"},
+            {"interaction", "{width:1.0f,height:2.0f}", "0"},
+            {"block_display", "{block_state:{Name:\"minecraft:diamond_block\"}}", "0"},
+            {"item_display", "{item:{id:\"minecraft:grass_block\",count:1}}", "0"},
+            {"text_display", "{text:'\"Oleland\"',billboard:\"center\"}", "1"},
+    };
+    /** How many are put up for the crowd besides: a painting, an item frame on a pillar, a leash knot on a fence, and a donkey tied to it. */
+    private static final int CROWD_BESIDES = 4;
+    /** The rings the crowd stands on, round the player, in blocks; near and far by turns, so that they do not jostle each other. */
+    private static final int[] CROWD_RADII = {12, 18};
+    /** How many of the crowd's commands go in a tick: no more than a player with a key macro would send. */
+    private static final int CROWD_PER_TICK = 24;
+    /** How many ticks after the return what was summoned is done away with once more, for what the sweep before dropped. */
+    private static final int SWEEPS_AFTER_RETURN = 3;
+    /** How far the real server has its entities from the player for them to be taken for the crowd. */
+    private static final double CROWD_REACH = 64.0;
+    /** Ticks for the whole crowd to have come, and to stand still where the real server has put them, before the key. */
+    private static final int CROWD_WAIT_TICKS = 300;
+    /** Ticks after what was said of the steed and the armour stand, for the screen to have it. */
+    private static final int CROWD_TOLD_TICKS = 15;
+    /** Ticks in a row in which no one of the crowd has moved, before the key. */
+    private static final int CROWD_STILL_TICKS = 3;
+    /** How far into its swelling the creeper is to have been seen by the screen when the key is pressed, and how long that is waited for. */
+    private static final int CREEPER_SWOLLEN_BEFORE_KEY = 10;
+    private static final int CREEPER_LIT_WAIT_TICKS = 40;
+    /** How far an entity of the crowd may be from where it is expected. */
+    private static final double CROWD_TOLERANCE = 0.5;
+    private static final double CROWD_STEP = 1.0;
+    /** What the steed's pace and its jump were made to be, and the sharpness of the sword the armour stand was given. */
+    private static final double STEED_SPEED = 0.4;
+    private static final double STEED_JUMP = 0.9;
+    private static final int SWORD_SHARPNESS = 3;
     /** How wide the world border is made before the key in the rainy iteration: small enough to be told from the default. */
     private static final int SMALL_BORDER = 64;
     /** How long the world border is by default, as wide as a world gets. */
@@ -383,6 +606,121 @@ final class SandboxTest implements Stage {
     private boolean peaceShown;
     /** In the rainy iteration the sandbox is stayed in longer than usual; the pause around entering is read as of the usual moment. */
     private long pauseAtStay;
+    /** The three entities of the mob iteration as the client has them, and where they stood when the key was pressed. */
+    private Entity cow;
+    private Entity stand;
+    private Entity frame;
+    private Vec3 cowWhere;
+    private Vec3 standWhere;
+    private Vec3 frameWhere;
+    private boolean summoned;
+    /** Where the three stood on the tick before, to tell when they stand still; {@code null} until seen. */
+    private Vec3[] seenSpots;
+    /** What the sandbox's server has of them, read on its own thread. */
+    private ServerReading<boolean[]> entitiesOnServer;
+    private boolean entitiesAnswered;
+    private boolean standMoved;
+    private boolean frameChanged;
+    private boolean killAsked;
+    private boolean cowGone;
+    /** The slot the sword with the enchantment is in when the key is pressed, and what the sandbox's server has of the enchantment, read on its own thread. */
+    private int swordSlot;
+    private ServerReading<Integer> enchantmentOnServer;
+    private boolean enchantmentAnswered;
+    /** A dropped stick the real server is asked to do away with in the tick of the key, which it does at once, and whether it was gone when the sandbox took over. */
+    private Entity doomed;
+    private Vec3 doomedWhere;
+    /** A chicken asked after the same way, which dies first and is gone a second later. */
+    private Entity chicken;
+    private boolean doomedGoneAtTakeOver;
+    /** The second cow of the mob iteration, with a mind of its own, as the client has it, and where it stood at the key. */
+    private Entity awake;
+    private Vec3 awakeWhere;
+    /** Whether the player has taken the wheat in hand in the sandbox, and whether the cow with a mind of its own has come to it. */
+    private boolean wheatTaken;
+    private boolean cowCame;
+    /** What the screen has of the two cows' minds at the key: whether each is without one. */
+    private boolean cowMindless;
+    private boolean awakeMindless;
+    private boolean commandsSent;
+    /** What the sandbox's server said last of the entities of the mob iteration; written on its thread. */
+    private volatile boolean[] entitiesLastAnswer;
+    /** The minecart of the riding iteration as the client has it, and how far that iteration has got. */
+    private Entity cart;
+    private Vec3 riderSpot;
+    private boolean mounted;
+    private boolean rideAnswered;
+    private ServerReading<Boolean> rideOnServer;
+    private boolean letOffAsked;
+    private int letOffAskedAt;
+    private boolean letOff;
+    /** What is said for the crowd, and how much of it has been sent. */
+    private List<String> crowdCommands = List.of();
+    private int crowdSent;
+    /** Whether the crowd has come, has been told of the steed and the armour stand, and stands still; and where the player stood when it was asked for. */
+    private boolean crowdAskedFor;
+    private boolean crowdTold;
+    private int crowdToldAt;
+    private Vec3[] crowdSpots;
+    private int crowdStill;
+    private boolean crowdSettled;
+    private BlockPos crowdFrom;
+    /** Where the body stood before the player got into the minecart, and whether the real server has been asked to put it back there. */
+    private Vec3 stoodBeforeTheCart;
+    private boolean putBackAsked;
+    /** The crowd as the client has it when the key is pressed, and where each stood. */
+    private List<Entity> crowd = List.of();
+    private List<Vec3> crowdWhere = List.of();
+    private ServerReading<CrowdOnServer> crowdOnServer;
+    /** The last answer of the sandbox's server about the crowd: the one taken in the tick that gives up is of a reading just asked for. */
+    private CrowdOnServer crowdLastAnswer;
+    private boolean crowdAnswered;
+    private boolean crowdMovedAsked;
+    private boolean crowdMoved;
+    /**
+     * The steed and the baby zombie of the crowd, as the client has them; how many of the crowd are on a
+     * leash; and what was done to the two in the sandbox. For the helmet it is the zombie and not the
+     * bogged, whose helmet the sun wears down as it keeps the bogged from burning: the real server says
+     * so again meanwhile, and the helmet would come back without the sandbox's doing (run 220).
+     */
+    private LivingEntity steed;
+    private LivingEntity helmeted;
+    private int leashedOnes;
+    /** The two tamed ones of the crowd as the client has them; what the sandbox's server said last of the wolf's owner, read on its own thread; and whether it has said. */
+    private LivingEntity pet;
+    private LivingEntity kitten;
+    private ServerReading<String> petsOwnerOnServer;
+    private boolean petAnswered;
+    /** The villager of the crowd as the client has it, what is said of it by name, what the sandbox's server said of its own, read on its own thread, and whether it has said. */
+    private LivingEntity villager;
+    private String villagerSaid;
+    private ServerReading<String> villagerOnServer;
+    private boolean villagerAnswered;
+    /** The burning one and the creeper of the crowd as the client has them, and how far the creeper had swollen when the key was pressed. */
+    private LivingEntity burning;
+    private Creeper creeper;
+    private int swellingAtKey;
+    /** How the lighting of the creeper before the key has got: asked for, and when; and how many ticks the screen has counted since. */
+    private boolean creeperLit;
+    private int creeperLitAt;
+    /** What the sandbox's server has of what is not told of the two, read on its own thread, and whether it has said. */
+    private ServerReading<int[]> untoldOnServer;
+    private boolean untoldAnswered;
+    /** How far the player's use of the wolf in the sandbox has got: brought near, used, stood up. */
+    private boolean petBrought;
+    private boolean petUsed;
+    private boolean petObeyed;
+    private int petUsedAt;
+    /** What the game said on the client of the player's use of the wolf, and how the wolf is on the sandbox's server when it has not shown, read on its own thread. */
+    private InteractionResult petUsedHow;
+    private ServerReading<String> wolfOnServer;
+    private boolean crowdChangedAsked;
+    private boolean crowdChanged;
+    /** Where a command in the sandbox put every armour stand: a block east of where the player stood. */
+    private Vec3 crowdStandsAt;
+    /** Whether the return has been looked at, and how many more sweeps of what was summoned are to follow. */
+    private boolean returnLookedAt;
+    private int sweepsLeft;
     /** A tag of the game's own registry, the dimension type and the world's registries: they must be the same objects throughout. */
     private HolderSet.Named<Block> tagBefore;
     private Object dimensionTypeBefore;
@@ -401,6 +739,9 @@ final class SandboxTest implements Stage {
     /** Whether the block above the emerald marker, where a stone is placed in the sandbox, was seen to be air. */
     private boolean roomChecked;
     private boolean leftoverChecked;
+    /** Where the player stood when the markers were taken down, and whether they have been moved to where the player stands since. */
+    private BlockPos markersFrom;
+    private boolean markersMoved;
     private boolean timeRequested;
     private long timeTarget;
     /** How far the player got with what they do in the sandbox, and from which tick the answer is waited for. */
@@ -470,6 +811,7 @@ final class SandboxTest implements Stage {
     /** The markers of this scenario, placed once the client is in the world. */
     List<Marker> markers(Minecraft mc, SelfTestRun run) {
         BlockPos pos = mc.player.blockPosition();
+        markersFrom = pos.immutable();
         markers = List.of(
                 JoinWorld.goldMarker(mc, run),
                 new Marker("diamond", Blocks.DIAMOND_BLOCK, pos.west(2)),
@@ -494,6 +836,12 @@ final class SandboxTest implements Stage {
                     run.check("leftovers-swept", !there, "a world left behind where the game keeps those of sandboxes, "
                             + leftover + ", " + (there ? "is still there" : "is gone"));
                 }
+                if (!markersMoved) {
+                    // The launcher has had the player stand on the test spot since the markers were taken down, round
+                    // wherever they stood when they came into the world, and moved the markers by the difference.
+                    markersMoved = true;
+                    markers = JoinWorld.movedTo(markers, markersFrom, mc);
+                }
                 if (!roomChecked) {
                     // Above the emerald marker is where a stone is placed in the sandbox. The launcher clears
                     // it after placing the markers, for the soak leaves blocks around the player's spot and
@@ -513,22 +861,31 @@ final class SandboxTest implements Stage {
                     // The player has something to lose: what the sandbox does to the inventory has to be undone.
                     // What an earlier run left in the first slot goes first; the test world is kept between runs.
                     mc.getConnection().sendCommand("item replace entity @s hotbar.0 with minecraft:air");
+                    // What an earlier run left of the sword with the enchantment goes first.
+                    mc.getConnection().sendCommand("clear @s minecraft:diamond_sword");
                     mc.getConnection().sendCommand("give @s minecraft:stone 5");
+                    mc.getConnection().sendCommand("give @s minecraft:diamond_sword[minecraft:enchantments={\"minecraft:sharpness\":" + ENCHANTED_LEVEL + "}]");
                     // The test world is kept between runs, and an earlier one may have stopped in the rainy
-                    // iteration: the weather, the difficulty, the border and the player's effects are put back.
+                    // iteration: the weather, the difficulty, the border and the player's effects are put back,
+                    // and what the mob iteration summoned does not stay: an earlier run may have stopped in it.
                     putTheWorldBack(mc);
+                    mc.getConnection().sendCommand("kill @e[type=!minecraft:player]");
                     return advance(Part.STOCK);
                 }
             }
             case STOCK -> {
                 JoinWorld.requireInWorld(mc, run);
                 ItemStack stack = mc.player.getInventory().getItem(0);
-                if (stack.is(Blocks.STONE.asItem()) && stack.getCount() == 5) {
-                    run.note("the player carries " + stack + " in the first slot");
+                int sword = whereTheSwordIs(mc);
+                if (stack.is(Blocks.STONE.asItem()) && stack.getCount() == 5 && sword >= 0) {
+                    swordSlot = sword;
+                    run.note("the player carries " + stack + " in the first slot, and a sword with sharpness "
+                            + ENCHANTED_LEVEL + " in slot " + swordSlot);
                     return advance(Part.TURN);
                 }
                 if (partTicks > ACTION_WAIT_TICKS) {
-                    run.check("player-stocked", false, "the first slot holds " + stack + " after asking for five stones");
+                    run.check("player-stocked", false, "the first slot holds " + stack + " after asking for five stones; the sword with sharpness "
+                            + ENCHANTED_LEVEL + " is " + (sword < 0 ? "nowhere in the inventory" : "in slot " + sword));
                 }
             }
             case TURN -> {
@@ -556,6 +913,60 @@ final class SandboxTest implements Stage {
                     } else if (iteration == CLEAR_ITERATION && !quickAgain) {
                         // Asked to stop a moment ago: the key is to come while the rain is still going down.
                         putTheWorldBack(mc);
+                    } else if (mobIteration()) {
+                        // Three things of the real world near the player: an animal, something that does not
+                        // move by itself, and something hanging on a block. The frame lies on the floor where
+                        // the player stands, on the block they stand on. The cow has no mind of its own on
+                        // the real server, so that it keeps out of the player's way there.
+                        cow = null;
+                        stand = null;
+                        frame = null;
+                        doomed = null;
+                        awake = null;
+                        summoned = false;
+                        seenSpots = null;
+                        // A second cow, south of the player, with a mind of its own, and wheat in the player's pocket. In the sandbox the
+                        // player is to take the wheat in hand, and it is to come. Not in hand until then, or it would come on the real server.
+                        mc.player.connection.sendCommand("give @s minecraft:wheat 1");
+                        mc.player.connection.sendCommand("summon minecraft:cow ~ ~ ~-" + AWAKE_COW_AWAY + " {Silent:1b,Tags:[\"oleland_awake\"]}");
+                        mc.player.connection.sendCommand("summon minecraft:cow ~ ~ ~3 {NoAI:1b,Silent:1b}");
+                        mc.player.connection.sendCommand("summon minecraft:armor_stand ~2 ~ ~3");
+                        // On the floor where the player stands. What hangs in a block is summoned with the place and the block it hangs in:
+                        // the block is looked for near where the entity is as it is read, which is nowhere until it is told, and the
+                        // server puts an error in its log for it (run 230).
+                        Vec3 whereThePlayerStands = mc.player.position();
+                        mc.player.connection.sendCommand("summon minecraft:item_frame " + whereThePlayerStands.x + " " + whereThePlayerStands.y + " " + whereThePlayerStands.z
+                                + " {Pos:[" + whereThePlayerStands.x + "," + whereThePlayerStands.y + "," + whereThePlayerStands.z + "],Facing:1b,block_pos:[I;"
+                                + (int) Math.floor(whereThePlayerStands.x) + "," + (int) Math.floor(whereThePlayerStands.y) + "," + (int) Math.floor(whereThePlayerStands.z)
+                                + "],Item:{id:\"minecraft:diamond\",count:1}}");
+                        // And two the real server is asked to do away with just as the key is pressed. The stick is
+                        // gone from it at once; the chicken a second later, for it dies first, and what it drops is
+                        // made meanwhile. Whether each word comes before the sandbox takes over, which takes a few
+                        // ticks, or in the meantime is not the test's to say, and both are to end the same way:
+                        // gone after leaving, and nowhere but the screen until the word comes.
+                        chicken = null;
+                        mc.player.connection.sendCommand("summon minecraft:chicken ~-2 ~ ~3 {NoAI:1b,Silent:1b}");
+                        mc.player.connection.sendCommand("summon minecraft:item ~-3 ~ ~1 {Item:{id:\"minecraft:stick\",count:1}}");
+                    } else if (ridingIteration()) {
+                        // Something to ride in: the player gets in, and is in it when the key is pressed.
+                        cart = null;
+                        riderSpot = null;
+                        mounted = false;
+                        stoodBeforeTheCart = mc.player.position();
+                        putBackAsked = false;
+                        mc.player.connection.sendCommand("summon minecraft:minecart ~ ~ ~2");
+                        putBackAsked = false;
+                    } else if (crowdIteration()) {
+                        // A crowd round the player of nearly every kind of entity there is. Sent a few commands at a time, below.
+                        crowdCommands = theCrowdCommands(mc);
+                        crowdSent = 0;
+                        crowdAskedFor = false;
+                        crowdTold = false;
+                        crowdSpots = null;
+                        crowdStill = 0;
+                        crowdSettled = false;
+                        creeperLit = false;
+                        creeperLitAt = 0;
                     }
                     // The player looks somewhere else every time. The angle is not wrapped: it goes on past
                     // ±180° after enough turns, and the sandbox has to cope with that.
@@ -564,6 +975,12 @@ final class SandboxTest implements Stage {
                     mc.player.setYRot(lookYaw);
                     mc.player.setXRot(lookPitch);
                     return this;
+                }
+                if (crowdIteration() && crowdSent < crowdCommands.size()) {
+                    int until = Math.min(crowdSent + CROWD_PER_TICK, crowdCommands.size());
+                    for (; crowdSent < until; crowdSent++) {
+                        mc.player.connection.sendCommand(crowdCommands.get(crowdSent));
+                    }
                 }
                 // A person turns, sees where they look, and presses afterwards: the test presses once the
                 // last picture drawn shows the new look. Ticks can pass without a frame in between, so
@@ -617,6 +1034,88 @@ final class SandboxTest implements Stage {
                     return this;
                 }
                 weatherReady = true;
+                if (mobIteration() && !summoned) {
+                    // Waited for before the sandbox made ready is looked at, as the weather is.
+                    if (!summonsAreSettled(mc)) {
+                        if (partTicks > WEATHER_WAIT_TICKS) {
+                            run.check("summons-arrive#" + iteration, false, "a cow, an armour stand and an item frame were asked for "
+                                    + partTicks + " ticks ago; the client has " + (cow == null ? "no cow" : "the cow at " + cow.position())
+                                    + ", " + (stand == null ? "no armour stand" : "the armour stand at " + stand.position()) + " and "
+                                    + (frame == null ? "no item frame" : "the item frame at " + frame.position()) + " and "
+                                    + (chicken == null ? "no chicken" : "the chicken at " + chicken.position()) + " and "
+                                    + (doomed == null ? "no stick" : "the stick at " + doomed.position()) + " and "
+                                    + (awake == null ? "no second cow" : "the second cow at " + awake.position()));
+                        }
+                        return this;
+                    }
+                    double awakeAway = awake.position().distanceTo(mc.player.position());
+                    if (awakeAway < AWAKE_COW_LEAST || awakeAway > AWAKE_COW_MOST) {
+                        // It strolled. Put back where it was asked for, and waited for again: it is to come from a good way off.
+                        mc.player.connection.sendCommand("tp @e[tag=oleland_awake,limit=1] ~ ~ ~-" + AWAKE_COW_AWAY);
+                        seenSpots = null;
+                        return this;
+                    }
+                    summoned = true;
+                }
+                if (ridingIteration() && !mounted) {
+                    // Also waited for before the sandbox made ready is looked at.
+                    if (!sitsStillInIt(mc)) {
+                        if (partTicks > WEATHER_WAIT_TICKS) {
+                            run.check("sits-in-the-cart#" + iteration, false, "a minecart was summoned " + partTicks + " ticks ago; the client has "
+                                    + (cart == null ? "none" : "one at " + cart.position()) + ", and the player "
+                                    + (mc.player.getVehicle() == null ? "rides nothing" : "rides " + mc.player.getVehicle()));
+                        }
+                        return this;
+                    }
+                    mounted = true;
+                }
+                if (crowdIteration() && !crowdSettled) {
+                    if (!theCrowdHasCome(mc)) {
+                        if (partTicks > CROWD_WAIT_TICKS) {
+                            crowdSettled = true;
+                            run.check("crowd-comes#" + iteration, false, howTheCrowdStands(mc));
+                        }
+                        return this;
+                    }
+                    if (!crowdTold) {
+                        tellTheCrowd(mc);
+                        return this;
+                    }
+                    if (partTicks - crowdToldAt < CROWD_TOLD_TICKS) {
+                        return this;
+                    }
+                    if (!theCrowdStandsStill(mc)) {
+                        crowdStill = 0;
+                        if (partTicks > CROWD_WAIT_TICKS) {
+                            crowdSettled = true;
+                            run.note("the crowd does not stand still " + partTicks + " ticks after it was asked for; the key comes as it is");
+                        }
+                        return this;
+                    }
+                    if (++crowdStill < CROWD_STILL_TICKS) {
+                        return this;
+                    }
+                    crowdSettled = true;
+                }
+                if (crowdIteration() && !creeperLit) {
+                    // Lit as flint and steel lights one, a little before the key: the screen is to have seen it swelling for ten ticks,
+                    // and the sandbox's creeper is to be as far along when it takes over. Its fuse is long, so the real server does
+                    // without it neither: only the sandbox's bursts, and only as a creeper made by the game would.
+                    creeperLit = true;
+                    creeperLitAt = partTicks;
+                    mc.player.connection.sendCommand("data merge entity @e[tag=oleland_crowd,type=minecraft:creeper,limit=1] {ignited:1b}");
+                    return this;
+                }
+                if (crowdIteration() && howFarTheCreeperHasSwollen(theCreeperOnTheScreen(mc)) < CREEPER_SWOLLEN_BEFORE_KEY) {
+                    // The command takes a tick to be read, and the screen one more to hear of it.
+                    if (partTicks - creeperLitAt > CREEPER_LIT_WAIT_TICKS) {
+                        Creeper lit = theCreeperOnTheScreen(mc);
+                        run.check("creeper-lit#" + iteration, false, "the creeper was lit " + (partTicks - creeperLitAt) + " ticks ago, and the screen has "
+                                + (lit == null ? "no creeper" : "it swelling for " + howFarTheCreeperHasSwollen(lit) + " ticks, told to swell " + lit.getSwellDir()
+                                        + " ways, lit=" + lit.isIgnited()));
+                    }
+                    return this;
+                }
                 if (!readyChecked) {
                     if (!readyForTheKey(mc, run)) {
                         // A sandbox is being made ready in the background since the last one was left.
@@ -669,6 +1168,217 @@ final class SandboxTest implements Stage {
             }
             case IN_SANDBOX -> {
                 requireInSandbox(mc, run);
+                if (mobIteration() && entitiesAnswered && !commandsSent) {
+                    // Once the sandbox's server has been heard to have them where the screen had them. By commands to
+                    // the sandbox, as a player would: the stand somewhere else, another item in the frame.
+                    commandsSent = true;
+                    mc.player.connection.sendCommand("tp @e[type=minecraft:armor_stand,distance=..12] "
+                            + (standWhere.x + STAND_STEP_X) + " " + standWhere.y + " " + (standWhere.z + STAND_STEP_Z));
+                    mc.player.connection.sendCommand("data merge entity @e[type=minecraft:item_frame,limit=1] {Item:{id:\"minecraft:emerald\",count:1}}");
+                }
+                if (mobIteration() && entitiesAnswered && !wheatTaken) {
+                    // As a key of the hotbar does: the slot is chosen here, and the game mode tells the sandbox so in its next tick. To the
+                    // sandbox the player is its own, wheat in hand: the cow with a mind of its own is to come to it.
+                    wheatTaken = true;
+                    mc.player.getInventory().setSelectedSlot(theSlotWithWheat(mc));
+                }
+                if (mobIteration() && wheatTaken) {
+                    cowHasCome(mc, run);
+                }
+                if (!enchantmentAnswered && server != null) {
+                    // What the sandbox's server has of the enchantment, read on its own thread: the same sword with the
+                    // same sharpness. What it holds is said in the terms of its own registries or it cannot say it at all.
+                    enchantmentOnServer.ask(server, () -> theEnchantmentOnTheServer(server));
+                    Integer level = enchantmentOnServer.take();
+                    if (level != null) {
+                        enchantmentAnswered = true;
+                        run.check("sandbox-has-the-enchantment" + tag(), level == ENCHANTED_LEVEL, "the sandbox's server has sharpness " + level
+                                + " on the sword it has, " + partTicks + " ticks after taking over; the client had " + ENCHANTED_LEVEL + " in slot " + swordSlot);
+                    } else if (partTicks > ACTION_WAIT_TICKS) {
+                        enchantmentAnswered = true;
+                        run.check("sandbox-has-the-enchantment" + tag(), false, "the sandbox's server did not say in " + partTicks
+                                + " ticks what enchantment it has on the sword");
+                    }
+                }
+                if (mobIteration() && !entitiesAnswered && server != null) {
+                    // What the sandbox's server has of them, read on its own thread: the same entities, by the same
+                    // ids, where the screen had them; and the chicken only if the real server had not done away with
+                    // it by now. Asked anew until they are so: their chunks are still loading, and what the real server
+                    // did away with takes a moment to go from the sandbox too.
+                    entitiesOnServer.ask(server, () -> theEntitiesOnTheServer(server));
+                    boolean[] onServer = entitiesOnServer.take();
+                    if (onServer != null && onServer[0] && onServer[1] && onServer[2] && onServer[3] && onServer[4]) {
+                        entitiesAnswered = true;
+                        run.check("sandbox-has-the-entities#" + iteration, true, "the sandbox's server has the cow, the armour stand and the item frame by their ids, where the screen had them, the second cow too, and "
+                                + (doomedGoneAtTakeOver ? "no stick, the real server having done away with it before" : "the stick, which the real server had not done away with yet"));
+                        run.check("cows-keep-their-minds#" + iteration, onServer[5] && onServer[6], "the sandbox's server has the two cows with their minds as the screen has them: without one="
+                                + word(onServer, 5) + ", with one=" + word(onServer, 6));
+                    } else if (partTicks > ACTION_WAIT_TICKS) {
+                        entitiesAnswered = true;
+                        boolean[] last = entitiesLastAnswer;
+                        run.check("sandbox-has-the-entities#" + iteration, false, "the sandbox's server has the cow=" + word(last, 0) + ", the armour stand=" + word(last, 1)
+                                + ", the item frame=" + word(last, 2) + ", the second cow=" + word(last, 4) + " by their ids and where the screen had them, and the stick=" + word(last, 3)
+                                + ", which is " + (doomedGoneAtTakeOver ? "not " : "") + "to be there, " + partTicks + " ticks after taking over");
+                        run.check("cows-keep-their-minds#" + iteration, false, "the sandbox's server has the two cows with their minds as the screen has them: without one="
+                                + word(last, 5) + ", with one=" + word(last, 6));
+                    }
+                }
+                if (crowdIteration() && !crowdAnswered && server != null) {
+                    // What the sandbox's server has of the crowd, read on its own thread: every one by its id and of its kind, and what was
+                    // said of the steed and of the armour stand. Not where the screen had them: in the sandbox they have a mind of their
+                    // own and have walked off by now. Asked anew until they are all there: their chunks are still being made.
+                    crowdOnServer.ask(server, () -> theCrowdOnTheServer(server));
+                    CrowdOnServer there = crowdOnServer.take();
+                    if (there != null) {
+                        crowdLastAnswer = there;
+                    }
+                    if (there != null && there.isAllThere()) {
+                        crowdAnswered = true;
+                        run.check("sandbox-has-the-crowd#" + iteration, true, "the sandbox's server has " + crowd.size()
+                                + " entities of the crowd by their ids and of their kinds, with the steed as quick and as high a jumper as it was made, the armour stand armed and the leashed donkey tied, "
+                                + partTicks + " ticks after taking over; the sandbox was in charge " + SandboxSession.current().inChargeAfterMillis() + " ms after the key");
+                    } else if (partTicks > ACTION_WAIT_TICKS) {
+                        crowdAnswered = true;
+                        run.check("sandbox-has-the-crowd#" + iteration, false, crowdLastAnswer + ", " + partTicks + " ticks after taking over");
+                    }
+                }
+                if (crowdIteration() && !untoldAnswered && server != null) {
+                    // What the sandbox's server has of what is not told of the two, read on its own thread: the golem with fire left, and the
+                    // creeper as far into its swelling as the screen had counted at the key. Asked anew until both are there: their chunks
+                    // are still being made, and it is soon, for the creeper bursts twenty ticks after taking over.
+                    untoldOnServer.ask(server, () -> whatIsNotToldOnTheServer(server));
+                    int[] told = untoldOnServer.take();
+                    if (told != null || partTicks > ACTION_WAIT_TICKS) {
+                        untoldAnswered = true;
+                        run.check("fire-carried-into-sandbox#" + iteration, told != null && told[0] > 0, "the golem was shown burning as the key was pressed, and "
+                                + partTicks + " ticks after taking over the sandbox's server has " + (told == null ? "neither of them yet" : "it with " + told[0] + " ticks of fire left")
+                                + "; of fire the screen is told only that it burns");
+                        run.check("creeper-keeps-its-swelling#" + iteration, told != null && told[1] >= swellingAtKey && told[1] <= swellingAtKey + partTicks + 2,
+                                "the creeper had swollen for " + swellingAtKey + " ticks as the screen counted when the key was pressed, and " + partTicks
+                                        + " ticks after taking over the sandbox's server has it at " + (told == null ? "nothing yet" : told[1]));
+                    }
+                }
+                if (crowdIteration() && crowdAnswered && !villagerAnswered && server != null) {
+                    // What the sandbox's server has of the villager, read on its own thread: the same kind, trade and level as the screen, by
+                    // name, with the entries the sandbox's own registries have by those names. They are the game's built-in registries,
+                    // which the screen reads the villager by too: the same objects are to come out, as they do without a word said again
+                    // (run 235). A cow's variety is of a registry the server sends, and the screen has its own of: that is said again.
+                    villagerOnServer.ask(server, () -> theVillagerOnTheServer(server));
+                    String said = villagerOnServer.take();
+                    if (said != null || partTicks > ACTION_WAIT_TICKS) {
+                        villagerAnswered = true;
+                        run.check("sandbox-has-the-villager#" + iteration, (villagerSaid + ", said in the sandbox's own registries").equals(said),
+                                "the screen had a villager of " + villagerSaid + "; the sandbox's server has " + (said == null ? "said nothing in " + partTicks + " ticks" : said)
+                                + ", " + partTicks + " ticks after taking over");
+                    }
+                }
+                if (crowdIteration() && crowdAnswered && !petAnswered && server != null) {
+                    // Whom the sandbox's wolf has for its owner, read on its own thread. It is told by name only, and is to be the sandbox's own
+                    // player there, as it is the player on the screen: never an object of the client's. Asked anew until it has said.
+                    petsOwnerOnServer.ask(server, () -> thePetsOwnerOnTheServer(server));
+                    String owner = petsOwnerOnServer.take();
+                    if (owner != null || partTicks > ACTION_WAIT_TICKS) {
+                        petAnswered = true;
+                        String said = "the sandbox's wolf has for its owner "
+                                + (owner == null ? "nothing said in " + partTicks + " ticks" : owner.isEmpty() ? "the sandbox's own player" : owner) + ", " + partTicks
+                                + " ticks into the sandbox; on the screen it is the player's own, and the client had looked its owner up before the key";
+                        run.check("pet-knows-its-owner-in-sandbox#" + iteration, owner != null && owner.isEmpty(), said);
+                    }
+                }
+                if (crowdIteration() && petAnswered && !petBrought) {
+                    // The wolf sat when the sandbox took over. A player would not use it from across the field: it is brought near
+                    // by a command, where ~ is the player's own place.
+                    petBrought = true;
+                    mc.player.connection.sendCommand("tp @e[type=minecraft:wolf,distance=..40,limit=1] ~1.5 ~ ~-1.5");
+                }
+                if (crowdIteration() && petBrought && !petUsed && pet.position().distanceTo(mc.player.position()) < PET_NEAR) {
+                    // Used as a player does, with the hand: the sandbox's server is to know its own player as the wolf's owner,
+                    // for a wolf stands up only for its owner. The wolf on the screen is the client's own object; what the
+                    // sandbox says of it comes back to that.
+                    petUsed = true;
+                    petUsedAt = partTicks;
+                    petUsedHow = mc.gameMode.interact(mc.player, pet, InteractionHand.MAIN_HAND);
+                }
+                if (crowdIteration() && petUsed && !petObeyed) {
+                    if (!sits(pet)) {
+                        petObeyed = true;
+                        run.check("pet-obeys-in-sandbox#" + iteration, true, "the wolf sat when the sandbox took over; the player used it at " + pet.position()
+                                + ", " + petUsedAt + " ticks into the sandbox, and it stood up " + (partTicks - petUsedAt) + " ticks later");
+                    } else if (partTicks > petUsedAt + PET_WAIT_TICKS && server != null) {
+                        // What has not shown is said with how the wolf is on the sandbox's server, read on its own thread.
+                        wolfOnServer.ask(server, () -> howTheWolfIsOnTheServer(server));
+                        String how = wolfOnServer.take();
+                        if (how != null) {
+                            petObeyed = true;
+                            run.check("pet-obeys-in-sandbox#" + iteration, false, "the wolf still sits " + (partTicks - petUsedAt) + " ticks after the player used it at "
+                                    + pet.position() + " in the sandbox, " + partTicks + " ticks in, the game having said " + petUsedHow + " of the use; on the sandbox's server "
+                                    + how + "; on the screen " + howTheWolfIsOnTheScreen(pet, mc)
+                                    + ". A wolf stands up only for its owner, and the sandbox's wolf is to have the sandbox's own player for one");
+                        }
+                    }
+                }
+                if (crowdIteration() && crowdAnswered && !crowdMovedAsked) {
+                    // By a command to the sandbox, as a player would: every armour stand one block east.
+                    crowdMovedAsked = true;
+                    // With ~ in it, the place is the player's: every one of them is put a block east of where the player stands.
+                    crowdStandsAt = mc.player.position().add(CROWD_STEP, 0.0, 0.0);
+                    mc.player.connection.sendCommand("tp @e[type=minecraft:armor_stand,distance=..40] ~" + CROWD_STEP + " ~ ~");
+                }
+                if (crowdIteration() && crowdMovedAsked && !crowdMoved) {
+                    List<Entity> still = new ArrayList<>();
+                    for (int i = 0; i < crowd.size(); i++) {
+                        if (crowd.get(i) instanceof ArmorStand && crowd.get(i).position().distanceToSqr(crowdStandsAt) > CROWD_TOLERANCE * CROWD_TOLERANCE) {
+                            still.add(crowd.get(i));
+                        }
+                    }
+                    if (still.isEmpty()) {
+                        crowdMoved = true;
+                        run.check("crowd-moves#" + iteration, true, "every armour stand of the crowd is where a command in the sandbox put them, "
+                                + crowdStandsAt + ", " + partTicks + " ticks into the sandbox");
+                    } else if (partTicks > ACTION_WAIT_TICKS) {
+                        crowdMoved = true;
+                        run.check("crowd-moves#" + iteration, false, still.size() + " armour stands of the crowd are not where the command put them, "
+                                + crowdStandsAt + ": " + still);
+                    }
+                }
+                if (crowdIteration() && crowdMoved && !crowdChangedAsked) {
+                    // By commands to the sandbox, as a player would: the steed under an effect, another helmet on the baby zombie. The
+                    // screen's own objects are what the sandbox's word reaches; on leaving they are as they were.
+                    crowdChangedAsked = true;
+                    mc.player.connection.sendCommand("effect give @e[type=minecraft:horse,distance=..40,limit=1] minecraft:speed 30 0");
+                    mc.player.connection.sendCommand("item replace entity @e[type=minecraft:zombie,distance=..40,limit=1] armor.head with minecraft:golden_helmet");
+                }
+                if (crowdIteration() && crowdChangedAsked && !crowdChanged) {
+                    boolean quickened = isQuickerThanItsBase(steed);
+                    boolean rehelmed = helmeted != null && helmeted.getItemBySlot(EquipmentSlot.HEAD).is(Items.GOLDEN_HELMET);
+                    if (quickened && rehelmed) {
+                        crowdChanged = true;
+                        run.check("crowd-changes-in-sandbox#" + iteration, true, "the steed's pace is " + paceOf(steed) + " on a base of "
+                                + baseOf(steed) + " and the baby zombie wears " + helmeted.getItemBySlot(EquipmentSlot.HEAD) + ", " + partTicks + " ticks into the sandbox");
+                    } else if (partTicks > ACTION_WAIT_TICKS) {
+                        crowdChanged = true;
+                        run.check("crowd-changes-in-sandbox#" + iteration, false, howTheTwoAre(steed, helmeted) + ", " + partTicks + " ticks into the sandbox");
+                    }
+                }
+                if (ridingIteration() && !rideAnswered && server != null) {
+                    // Whether the sandbox's player rides, read on its server's own thread.
+                    rideOnServer.ask(server, () -> theRideOnTheServer(server));
+                    Boolean riding = rideOnServer.take();
+                    if (riding != null) {
+                        rideAnswered = true;
+                        run.check("sandbox-player-rides#" + iteration, riding, "the sandbox's player " + (riding ? "rides the minecart" : "is on foot")
+                                + " " + partTicks + " ticks after taking over, the player having been in it when the key was pressed");
+                    } else if (partTicks > ACTION_WAIT_TICKS) {
+                        rideAnswered = true;
+                        run.check("sandbox-player-rides#" + iteration, false, "the sandbox's server did not say in " + partTicks + " ticks whether its player rides");
+                    }
+                }
+                if (ridingIteration() && rideAnswered && !letOffAsked) {
+                    // As a player would who has had enough of it: the sandbox is asked to let them off, and the screen is to follow.
+                    letOffAsked = true;
+                    letOffAskedAt = partTicks;
+                    mc.player.connection.sendCommand("ride @s dismount");
+                }
                 if (!stanceAnswered) {
                     // Where the sandbox's server has its player, compared with where the body was left. The
                     // client's thread does not wait for the answer: the server may be busy with its chunks.
@@ -786,7 +1496,10 @@ final class SandboxTest implements Stage {
                     pauseAtStay = FrameClock.longestPauseMillis();
                 }
                 // The rainy iteration stays until its three commands have shown, see commandsShown.
-                boolean shown = !rainyIteration() || commandsShown(mc, run, partTicks > STAY_TICKS + WEATHER_WAIT_TICKS);
+                boolean shown = (!rainyIteration() || commandsShown(mc, run, partTicks > STAY_TICKS + WEATHER_WAIT_TICKS))
+                        && (!mobIteration() || mobsActed(mc, run, partTicks > STAY_TICKS + WEATHER_WAIT_TICKS))
+                        && (!ridingIteration() || letOff(mc, run))
+                        && (!crowdIteration() || crowdAnswered && crowdMoved && crowdChanged && petObeyed);
                 if (partTicks >= STAY_TICKS && (iteration != 1 || changeChecked) && shown) {
                     if (iteration == 1) {
                         run.check("real-change-kept#1", changeChecked, "the real server's block was to land at " + serverChange
@@ -860,6 +1573,8 @@ final class SandboxTest implements Stage {
                     ticksAtLeaving = ticks;
                     returnStarted = System.nanoTime();
                     FrameClock.mark();
+                    returnLookedAt = false;
+                    sweepsLeft = 0;
                     SandboxManager.requestReturn();
                     return this;
                 }
@@ -889,14 +1604,53 @@ final class SandboxTest implements Stage {
                 if ((!still || !gone) && partTicks < DELETE_WAIT_TICKS) {
                     return this;
                 }
-                int redrawn = redrawnSince(meshesBefore, mc);
-                int allowed = fewRedrawn() + CHANGES_PER_ITERATION * LIGHT_NEIGHBOURHOOD;
-                run.check("few-sections-redrawn-after-return" + tag(), redrawn <= allowed,
-                        "nothing changed in most of the world, yet " + redrawn + " of " + meshesBefore.size()
-                                + " sections were drawn all over again to show the real world: " + redrawnWhich(meshesBefore, mc));
-                run.note("after leaving " + iteration + ": the sandbox's server stopped and its world was gone " + elapsedMillis(returnStarted)
-                        + " ms after leaving was asked for");
-                inspectReturned(mc, run);
+                // Looked at once. The ticks after may be taken by the sweeps, see below.
+                if (!returnLookedAt) {
+                    int redrawn = redrawnSince(meshesBefore, mc);
+                    int allowed = fewRedrawn() + CHANGES_PER_ITERATION * LIGHT_NEIGHBOURHOOD;
+                    run.check("few-sections-redrawn-after-return" + tag(), redrawn <= allowed,
+                            "nothing changed in most of the world, yet " + redrawn + " of " + meshesBefore.size()
+                                    + " sections were drawn all over again to show the real world: " + redrawnWhich(meshesBefore, mc));
+                    run.note("after leaving " + iteration + ": the sandbox's server stopped and its world was gone " + elapsedMillis(returnStarted)
+                            + " ms after leaving was asked for");
+                    inspectReturned(mc, run);
+                    returnLookedAt = true;
+                    if (crowdIteration()) {
+                        takeTheCrowdDown(mc);
+                    }
+                    if (mobIteration() || ridingIteration() || crowdIteration()) {
+                        // The test world is kept between runs: what was summoned does not stay in it, nor
+                        // what those drop when done away with. So once more each tick for a few ticks after:
+                        // what this sweep drops. In run 211 the inventory was not as it had been after
+                        // the riding iteration, with what the sweep before had dropped lying where the
+                        // body sat.
+                        mc.player.connection.sendCommand("kill @e[type=!minecraft:player]");
+                        sweepsLeft = SWEEPS_AFTER_RETURN;
+                    }
+                }
+                if (sweepsLeft > 0) {
+                    sweepsLeft--;
+                    mc.player.connection.sendCommand("kill @e[type=!minecraft:player]");
+                    return this;
+                }
+                if (stoodBeforeTheCart != null) {
+                    // The body got into the minecart before the key, two blocks off the spot the launcher had it stand
+                    // on, and is on foot there now that the cart is gone. It is put back on the spot, or the launcher
+                    // reads a move of the body that is the test's own (run 217), and the markers are round the spot.
+                    if (mc.player.position().distanceToSqr(stoodBeforeTheCart) < STILL_TOLERANCE) {
+                        stoodBeforeTheCart = null;
+                    } else {
+                        if (!putBackAsked) {
+                            putBackAsked = true;
+                            mc.player.connection.sendCommand("tp @s " + stoodBeforeTheCart.x + " " + stoodBeforeTheCart.y + " " + stoodBeforeTheCart.z);
+                        } else if (partTicks > DELETE_WAIT_TICKS) {
+                            stoodBeforeTheCart = null;
+                            run.check("body-back-on-the-spot#" + iteration, false, "the real server was asked to put the player back at "
+                                    + stoodBeforeTheCart + "; the player is at " + mc.player.position());
+                        }
+                        return this;
+                    }
+                }
                 if (iteration < iterations) {
                     iteration++;
                     return advance(Part.TURN);
@@ -1170,6 +1924,10 @@ final class SandboxTest implements Stage {
         selectedBefore = mc.player.getInventory().getSelectedSlot();
         healthBefore = mc.player.getHealth();
         experienceBefore = mc.player.experienceLevel;
+        // Taken here too, and not only in the last tick before the sandbox takes over: with one made
+        // ready that may be before the test's next tick (run 209), and then the number of the iteration
+        // before would be the one compared with.
+        chatBefore = ((ChatComponentAccessor) (Object) mc.gui.getChat()).oleland$allMessages().size();
         // Ground five chunks off on both axes: within what the server lets the client see, and beyond the
         // nine by nine chunks the sandbox once stopped at.
         BlockPos farColumn = mc.player.blockPosition().offset(FAR_CHUNKS * 16, 0, FAR_CHUNKS * 16);
@@ -1178,6 +1936,52 @@ final class SandboxTest implements Stage {
         if (!copyCostNoted) {
             copyCostNoted = true;
             noteTheCostOfACopy(mc, run);
+        }
+        if (mobIteration()) {
+            cowWhere = cow.position();
+            standWhere = stand.position();
+            frameWhere = frame.position();
+            doomedWhere = doomed.position();
+            awakeWhere = awake.position();
+            cowMindless = ((Mob) cow).isNoAi();
+            awakeMindless = ((Mob) awake).isNoAi();
+            // Said to the real server in the tick of the key. It is answered within a tick or two; whether that is before the sandbox
+            // takes over, which takes a few, or after, is not the test's to say.
+            mc.player.connection.sendCommand("kill @e[type=minecraft:chicken,distance=..8]");
+            mc.player.connection.sendCommand("kill @e[type=minecraft:item,distance=..8]");
+        }
+        if (crowdIteration()) {
+            // Every one of them as the client has it now, by id: what is to be the same after the sandbox took over, and after leaving.
+            crowd = theCrowd(mc);
+            crowdWhere = crowd.stream().map(Entity::position).toList();
+            steed = theOneOf(crowd, EntityType.HORSE);
+            helmeted = theOneOf(crowd, EntityType.ZOMBIE);
+            // The two tamed ones of the crowd. As the game does when the player uses their pet, the wolf's owner is looked up on the client here:
+            // from now on what the client holds for it is the player by object. The cat's is not looked up, so that both ways of it are seen.
+            pet = theOneOf(crowd, EntityType.WOLF);
+            kitten = theOneOf(crowd, EntityType.CAT);
+            villager = theOneOf(crowd, EntityType.VILLAGER);
+            villagerSaid = villager instanceof Villager trades ? saidOf(trades.getVillagerData()) : "no villager";
+            burning = theOneOf(crowd, EntityType.IRON_GOLEM);
+            creeper = theCreeperOnTheScreen(mc);
+            swellingAtKey = howFarTheCreeperHasSwollen(creeper);
+            run.check("screen-sees-what-is-not-told#" + iteration, burning != null && burning.isOnFire() && swellingAtKey >= CREEPER_SWOLLEN_BEFORE_KEY,
+                    "as the key is pressed the golem is shown burning=" + (burning != null && burning.isOnFire()) + ", and the creeper has swollen for "
+                            + swellingAtKey + " ticks as the screen counts it");
+            run.check("pets-are-the-players#" + iteration, isTamedByThePlayer(pet, mc) && kitten instanceof TamableAnimal cat && cat.isTame(),
+                    "the wolf is tamed and has the player for its owner=" + isTamedByThePlayer(pet, mc) + ", the cat is tamed=" + (kitten instanceof TamableAnimal cat && cat.isTame()));
+            leashedOnes = 0;
+            for (Entity one : crowd) {
+                if (one instanceof Leashable leashed && leashed.getLeashHolder() != null) {
+                    leashedOnes++;
+                }
+            }
+            run.note("the crowd: " + crowd.size() + " entities round the player when the key is pressed, " + partTicks + " ticks after it was asked for, "
+                    + leashedOnes + " of them on a leash");
+        }
+        if (ridingIteration()) {
+            run.check("pressed-while-riding#" + iteration, mc.player.getVehicle() == cart, "the player "
+                    + (mc.player.getVehicle() == null ? "rides nothing" : "rides " + mc.player.getVehicle()) + " as the key is pressed; the minecart is " + cart);
         }
         boolean opened = SandboxManager.enter();
         if (iteration == JUMP_ITERATION && !quickAgain) {
@@ -1330,6 +2134,58 @@ final class SandboxTest implements Stage {
         worldAnswered = false;
         timeShown = weatherShown = peaceShown = false;
         pauseAtStay = 0L;
+        standMoved = false;
+        frameChanged = false;
+        killAsked = false;
+        cowGone = false;
+        wheatTaken = false;
+        cowCame = false;
+        entitiesAnswered = false;
+        enchantmentAnswered = false;
+        enchantmentOnServer = new ServerReading<>();
+        if (mobIteration()) {
+            // The entities of the real world are the same objects still: nothing of them was swapped as the sandbox took over.
+            run.check("entities-kept#" + iteration, mc.level.getEntity(cow.getId()) == cow && mc.level.getEntity(stand.getId()) == stand
+                    && mc.level.getEntity(frame.getId()) == frame && mc.level.getEntity(awake.getId()) == awake,
+                    "the cow is the same object=" + (mc.level.getEntity(cow.getId()) == cow) + ", the armour stand=" + (mc.level.getEntity(stand.getId()) == stand)
+                            + ", the item frame=" + (mc.level.getEntity(frame.getId()) == frame) + ", the second cow=" + (mc.level.getEntity(awake.getId()) == awake));
+            entitiesOnServer = new ServerReading<>();
+            // Whether the real server's word about the stick came by now.
+            doomedGoneAtTakeOver = doomed.isRemoved();
+        }
+        commandsSent = false;
+        entitiesLastAnswer = null;
+        rideAnswered = false;
+        letOffAsked = false;
+        letOff = false;
+        if (crowdIteration()) {
+            // Every one of them the same object still, where it stood: the crowd is not what the taking over shows.
+            List<Entity> wrong = crowdNotAsTheyWere(mc, crowd, crowdWhere, CROWD_TOLERANCE, false);
+            run.check("crowd-kept#" + iteration, wrong.isEmpty(), wrong.size() + " of " + crowd.size() + " are not the same objects where they stood: " + wrong);
+            crowdOnServer = new ServerReading<>();
+            crowdAnswered = false;
+            crowdMovedAsked = false;
+            crowdMoved = false;
+            crowdChangedAsked = false;
+            crowdChanged = false;
+            petsOwnerOnServer = new ServerReading<>();
+            petAnswered = false;
+            villagerOnServer = new ServerReading<>();
+            villagerAnswered = false;
+            untoldOnServer = new ServerReading<>();
+            untoldAnswered = false;
+            petBrought = false;
+            petUsed = false;
+            petObeyed = false;
+            wolfOnServer = new ServerReading<>();
+        }
+        if (ridingIteration()) {
+            // Nothing of the player's being in the minecart changed as the sandbox took over.
+            run.check("still-riding#" + iteration, mc.player.getVehicle() == cart && mc.level.getEntity(cart.getId()) == cart, "the player "
+                    + (mc.player.getVehicle() == null ? "rides nothing" : "rides " + mc.player.getVehicle()) + " as the sandbox took over; the minecart is "
+                    + (mc.level.getEntity(cart.getId()) == cart ? "the same object" : "not on the screen as it was"));
+            rideOnServer = new ServerReading<>();
+        }
         if (iteration == 1) {
             firstOpenMillis = session.inChargeAfterMillis();
         }
@@ -1372,7 +2228,11 @@ final class SandboxTest implements Stage {
             actWaitFrom = partTicks;
             run.check("place-by-hand" + tag(), true, "a stone was placed on the emerald marker by hand");
             // And then the player walks off and turns, to a place with room for them.
-            Vec3 stepTo = JoinWorld.roomToStand(mc, player);
+            // Two blocks off from where the key was pressed, and not from wherever the player has got to: the wolf of the crowd has
+            // been on its feet since it was used, and shoves the player about meanwhile (run 242: shoved 0.9 blocks off, and two
+            // blocks on from there were not two from where the key was pressed). The height is the player's now: at the key they sat
+            // in the minecart, 0.4125 above their feet (run 243).
+            Vec3 stepTo = JoinWorld.roomToStand(mc, player, new Vec3(pressedAt.x, player.getY(), pressedAt.z));
             this.stepTo = stepTo;
             player.setPos(stepTo.x, stepTo.y, stepTo.z);
             player.setYRot(lookYaw + 90.0f);
@@ -1395,9 +2255,10 @@ final class SandboxTest implements Stage {
                 + ", and is at " + now + "; the block at their feet there is " + mc.level.getBlockState(BlockPos.containing(stepTo)));
         run.check("moves-reach-the-sandbox" + tag(), there, "the player is at " + player.position() + " in the sandbox and its server has them at "
                 + onServer);
-        run.check("nothing-of-the-real-world-touched" + tag(), session.foreignTouches() == 0 && session.addedEntities() == 0,
+        // In the mob iteration the cow is killed in the sandbox: what it drops, and the experience, are the sandbox's.
+        run.check("nothing-of-the-real-world-touched" + tag(), session.foreignTouches() == 0 && (mobIteration() || session.addedEntities() == 0),
                 session.foreignTouches() + " packets of the sandbox spoke of an entity that was there before it, and it created "
-                        + session.addedEntities() + " entities");
+                        + session.addedEntities() + " entities " + session.createdEntities());
         run.check("few-chunks-changed" + tag(), session.changedChunks() <= 3 && session.missingChunks() == 0, session.changedChunks()
                 + " chunks changed, " + session.missingChunks() + " of them not loaded");
         return true;
@@ -1409,6 +2270,672 @@ final class SandboxTest implements Stage {
         return "step " + actStep + ": the diamond marker is " + mc.level.getBlockState(diamond) + ", the first slot holds "
                 + mc.player.getInventory().getItem(0) + ", above the emerald marker is " + mc.level.getBlockState(above) + "; the sandbox's server is "
                 + (server == null ? "gone" : "up with " + server.getPlayerCount() + " player(s)");
+    }
+
+    /** The iteration in which the real world has entities near the player and the sandbox acts on them; never the one after the last. */
+    private boolean mobIteration() {
+        return iteration == MOB_ITERATION && !quickAgain;
+    }
+
+    /**
+     * Whether the three entities summoned for the mob iteration have arrived at the client and stand still:
+     * where they are is taken down when the key is pressed. Standing still is that they are where they were
+     * the tick before, and not the client's word of whether they are on the ground: of a remote entity that
+     * is only what a packet last said, and an entity that never moved has said nothing (run 200). Takes
+     * them down as they arrive.
+     */
+    private boolean summonsAreSettled(Minecraft mc) {
+        for (Entity entity : mc.level.entitiesForRendering()) {
+            if (entity.getType() == EntityType.COW && cow != null && entity != cow) {
+                // The cow with a mind of its own is whichever cow is not the other one, wherever it has strolled to by now
+                // (run 231: sought within eight blocks and south of the player, it was nowhere to be found). It is put back
+                // where it was asked for before the key when that is not a good way off.
+                awake = entity;
+                continue;
+            }
+            if (entity.distanceToSqr(mc.player) > 64.0) {
+                continue;
+            }
+            if (entity.getType() == EntityType.COW) {
+                // The one north of the player has no mind of its own, and stays where it was asked for.
+                if (cow == null && entity.getZ() > mc.player.getZ()) {
+                    cow = entity;
+                }
+            } else if (stand == null && entity.getType() == EntityType.ARMOR_STAND) {
+                stand = entity;
+            } else if (frame == null && entity.getType() == EntityType.ITEM_FRAME) {
+                frame = entity;
+            } else if (chicken == null && entity.getType() == EntityType.CHICKEN) {
+                chicken = entity;
+            } else if (doomed == null && entity.getType() == EntityType.ITEM) {
+                doomed = entity;
+            }
+        }
+        if (cow == null || stand == null || frame == null || chicken == null || doomed == null || awake == null) {
+            seenSpots = null;
+            return false;
+        }
+        Vec3[] now = new Vec3[]{cow.position(), stand.position(), frame.position(), chicken.position(), doomed.position(), awake.position()};
+        boolean still = seenSpots != null;
+        for (int i = 0; i < now.length && still; i++) {
+            still = seenSpots[i].distanceToSqr(now[i]) < 1.0e-8;
+        }
+        seenSpots = now;
+        return still;
+    }
+
+    /** The inventory slot holding a diamond sword with the enchantment, or -1. */
+    private static int whereTheSwordIs(Minecraft mc) {
+        Holder<Enchantment> sharpness = sharpnessOf(mc.level.registryAccess());
+        for (int i = 0; i < SLOTS_CARRIED; i++) {
+            ItemStack stack = mc.player.getInventory().getItem(i);
+            if (stack.is(Items.DIAMOND_SWORD) && EnchantmentHelper.getItemEnchantmentLevel(sharpness, stack) == ENCHANTED_LEVEL) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private static Holder<Enchantment> sharpnessOf(HolderLookup.Provider registries) {
+        return registries.lookupOrThrow(Registries.ENCHANTMENT).getOrThrow(Enchantments.SHARPNESS);
+    }
+
+    /** The sandbox's one player; it has none, or more than one, when this throws. */
+    private static ServerPlayer theSandboxPlayer(SandboxServer server) {
+        List<ServerPlayer> players = server.getPlayerList().getPlayers();
+        if (players.size() != 1) {
+            throw new IllegalStateException("the sandbox's server has " + players.size() + " player(s)");
+        }
+        return players.get(0);
+    }
+
+    /** The sharpness on a diamond sword the sandbox's player carries, at its most; 0 when there is no such sword. Read on its own thread. */
+    private static int theEnchantmentOnTheServer(SandboxServer server) {
+        ServerPlayer player = theSandboxPlayer(server);
+        Holder<Enchantment> sharpness = sharpnessOf(player.level().registryAccess());
+        int level = 0;
+        for (int i = 0; i < SLOTS_CARRIED; i++) {
+            ItemStack stack = player.getInventory().getItem(i);
+            if (stack.is(Items.DIAMOND_SWORD)) {
+                level = Math.max(level, EnchantmentHelper.getItemEnchantmentLevel(sharpness, stack));
+            }
+        }
+        return level;
+    }
+
+    /**
+     * What the sandbox's server has of the mob iteration's entities: whether each is there, of its kind, where the screen had
+     * it; and whether the two cows are without a mind of its own, and with one, as the screen had them at the key. Read on its own thread.
+     */
+    private boolean[] theEntitiesOnTheServer(SandboxServer server) {
+        ServerLevel level = theSandboxPlayer(server).level();
+        boolean[] has = new boolean[]{isWhereTheServerHas(level, cow, cowWhere), isWhereTheServerHas(level, stand, standWhere),
+                isWhereTheServerHas(level, frame, frameWhere), isWhereTheServerHas(level, doomed, doomedWhere) == !doomedGoneAtTakeOver,
+                isWhereTheServerHas(level, awake, awakeWhere), hasItsMindAsTheScreenHas(level, cow, cowMindless),
+                hasItsMindAsTheScreenHas(level, awake, awakeMindless)};
+        entitiesLastAnswer = has;
+        return has;
+    }
+
+    /** Whether what the sandbox's server has of a mob is without a mind of its own, or with one, as the screen had it at the key. Read on the server's thread. */
+    private static boolean hasItsMindAsTheScreenHas(ServerLevel level, Entity onScreen, boolean mindless) {
+        Entity onServer = level.getEntity(onScreen.getId());
+        return onServer instanceof Mob mob && mob.isNoAi() == mindless;
+    }
+
+    /** The hotbar slot with the wheat in it; the first, if it is nowhere. */
+    private static int theSlotWithWheat(Minecraft mc) {
+        for (int slot = 0; slot < 9; slot++) {
+            if (mc.player.getInventory().getItem(slot).is(Items.WHEAT)) {
+                return slot;
+            }
+        }
+        return 0;
+    }
+
+    /**
+     * Whether the cow with a mind of its own has come to the wheat in the player's hand, and the one without has stayed where
+     * it stood. Says so when it has, and once when it has not in {@link #COME_WAIT_TICKS} ticks.
+     */
+    private boolean cowHasCome(Minecraft mc, SelfTestRun run) {
+        if (cowCame) {
+            return true;
+        }
+        boolean come = awake.position().distanceTo(mc.player.position()) < COME_NEAR;
+        boolean stayed = cow.position().distanceToSqr(cowWhere) < WHERE_TOLERANCE * WHERE_TOLERANCE;
+        if (come && stayed) {
+            // And the hand back to the slot it had at the key: what is done by hand later in the sandbox is done with a stone in it (run 226).
+            mc.player.getInventory().setSelectedSlot(selectedBefore);
+            run.check("cow-comes-in-sandbox#" + iteration, true, "the cow with a mind of its own came from " + awakeWhere + " to " + awake.position() + ", "
+                    + partTicks + " ticks into the sandbox, to the wheat in the player's hand; the one without stayed at " + cow.position());
+        } else if (partTicks > COME_WAIT_TICKS) {
+            mc.player.getInventory().setSelectedSlot(selectedBefore);
+            run.check("cow-comes-in-sandbox#" + iteration, false, "the cow with a mind of its own is at " + awake.position() + ", was at " + awakeWhere
+                    + ", and the player holds " + mc.player.getMainHandItem() + ", " + partTicks + " ticks into the sandbox; the one without a mind is at "
+                    + cow.position() + ", was at " + cowWhere);
+        } else {
+            return false;
+        }
+        cowCame = true;
+        return true;
+    }
+
+    private static String word(boolean[] answer, int i) {
+        return answer == null ? "?" : String.valueOf(answer[i]);
+    }
+
+    /** The iteration in which the real world has a crowd round the player at the key; never the one after the last. */
+    private boolean crowdIteration() {
+        return iteration == CROWD_ITERATION && !quickAgain;
+    }
+
+    /** What the sandbox's server has of the crowd, read on its own thread. */
+    private record CrowdOnServer(int there, int of, List<Entity> missing, boolean steed, boolean armed, boolean tied, String said) {
+        boolean isAllThere() {
+            return of > 0 && there == of && steed && armed && tied;
+        }
+
+        @Override
+        public String toString() {
+            return "the sandbox's server has " + there + " of " + of + ", not there: " + missing + "; the steed is quick and jumps high=" + steed
+                    + ", the armour stand is armed=" + armed + ", what is on a leash is tied=" + tied + (said.isEmpty() ? "" : "; " + said);
+        }
+    }
+
+    /**
+     * Whom the sandbox's wolf of the crowd has for its owner, read on the server's thread: an empty string when it is the
+     * sandbox's own player, and what else it is when not.
+     */
+    private String thePetsOwnerOnTheServer(SandboxServer server) {
+        ServerPlayer player = theSandboxPlayer(server);
+        if (!(player.level().getEntity(pet.getId()) instanceof TamableAnimal wolf)) {
+            return "no wolf there";
+        }
+        return howTheOwnerIs(wolf, player);
+    }
+
+    /** What is said of a villager: its kind, its trade and its level, the entries by name. */
+    private static String saidOf(VillagerData data) {
+        return named(data.type()) + " " + named(data.profession()) + " " + data.level();
+    }
+
+    private static String named(Holder<?> entry) {
+        return entry.unwrapKey().map(key -> key.identifier().toString()).orElse("?");
+    }
+
+    /**
+     * What the sandbox's server has of the villager, read on the server's thread: as what is said of it on the screen when it is
+     * as the screen had it, and whether its kind and trade are the entries the sandbox's own registries have by those names.
+     * Those are the game's built-in registries, which the screen reads the villager by as well.
+     */
+    private String theVillagerOnTheServer(SandboxServer server) {
+        ServerPlayer player = theSandboxPlayer(server);
+        if (!(player.level().getEntity(villager.getId()) instanceof Villager trades)) {
+            return "no villager";
+        }
+        VillagerData data = trades.getVillagerData();
+        HolderLookup.Provider registries = player.level().registryAccess();
+        boolean itsKind = data.type().unwrapKey().flatMap(key -> registries.lookupOrThrow(Registries.VILLAGER_TYPE).get(key)).map(kind -> kind == data.type()).orElse(false);
+        boolean itsTrade = data.profession().unwrapKey().flatMap(key -> registries.lookupOrThrow(Registries.VILLAGER_PROFESSION).get(key)).map(trade -> trade == data.profession()).orElse(false);
+        return saidOf(data) + (itsKind && itsTrade ? ", said in the sandbox's own registries" : ", the screen's own entries");
+    }
+
+    /** How the wolf is on the sandbox's server: tamed, owned by the sandbox's player, sitting, and what the player holds there. Read on the server's thread. */
+    private String howTheWolfIsOnTheServer(SandboxServer server) {
+        ServerPlayer player = theSandboxPlayer(server);
+        if (!(player.level().getEntity(pet.getId()) instanceof TamableAnimal wolf)) {
+            return "there is no wolf";
+        }
+        return "the wolf is tamed=" + wolf.isTame() + ", owned by the sandbox's player=" + wolf.isOwnedBy(player) + ", sitting=" + wolf.isInSittingPose()
+                + ", and the player holds " + player.getMainHandItem();
+    }
+
+    /** How the wolf is on the screen: tamed, owned by the player, sitting. */
+    private static String howTheWolfIsOnTheScreen(Entity animal, Minecraft mc) {
+        if (!(animal instanceof TamableAnimal wolf)) {
+            return "not there as a tamed animal";
+        }
+        return "the wolf is tamed=" + wolf.isTame() + ", owned by the player=" + wolf.isOwnedBy(mc.player) + ", sitting=" + wolf.isInSittingPose();
+    }
+
+    /** The creeper near the player on the screen, or {@code null}. */
+    private static Creeper theCreeperOnTheScreen(Minecraft mc) {
+        for (Entity entity : mc.level.entitiesForRendering()) {
+            if (entity instanceof Creeper lit && entity.distanceToSqr(mc.player) <= CROWD_REACH * CROWD_REACH) {
+                return lit;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * How far the creeper's swelling has gone on the screen, in ticks: the screen counts it along with the server, and shows the
+     * part of thirty less two that it has got to. {@code -1} when there is no creeper.
+     */
+    private static int howFarTheCreeperHasSwollen(Creeper lit) {
+        return lit == null ? -1 : Math.round(lit.getSwelling(1.0F) * (30 - 2));
+    }
+
+    /**
+     * What the sandbox's server has of what is not told of the two, read on the server's thread: the ticks of fire the golem has
+     * left, and how far the creeper's swelling has gone. {@code null} until both are there: their chunks are still being made.
+     */
+    private int[] whatIsNotToldOnTheServer(SandboxServer server) {
+        ServerLevel level = theSandboxPlayer(server).level();
+        Entity golem = level.getEntity(burning.getId());
+        Entity lit = level.getEntity(creeper.getId());
+        if (golem == null || lit == null) {
+            return null;
+        }
+        return new int[]{golem.getRemainingFireTicks(), lit instanceof Creeper one ? ((CreeperAccessor) one).oleland$swell() : -1};
+    }
+
+    /** Whether the tamed animal on the screen is sitting, as its synced data says. */
+    private static boolean sits(Entity animal) {
+        return animal instanceof TamableAnimal tamed && tamed.isInSittingPose();
+    }
+
+    /** Whether the tamed animal on the screen is tamed and has the player for its owner, looked up as the game does when the player uses it. */
+    private static boolean isTamedByThePlayer(Entity animal, Minecraft mc) {
+        return animal instanceof TamableAnimal tamed && tamed.isTame() && tamed.getOwner() == mc.player;
+    }
+
+    /** Whom a tamed animal has for its owner, for a message: the one given, nobody, or another object, and whether that is in a level of the client's. */
+    private static String howTheOwnerIs(TamableAnimal animal, Entity theOne) {
+        LivingEntity owner = animal.getOwner();
+        return owner == null ? "nobody" : owner == theOne ? "" : "another object (" + owner.getClass().getSimpleName() + " " + owner.getName().getString()
+                + ") in a level that is on the client side=" + owner.level().isClientSide();
+    }
+
+    /** The one of the crowd of that kind, or {@code null}. */
+    private static LivingEntity theOneOf(List<Entity> crowd, EntityType<?> type) {
+        for (Entity one : crowd) {
+            if (one.getType() == type && one instanceof LivingEntity living) {
+                return living;
+            }
+        }
+        return null;
+    }
+
+    private static double baseOf(LivingEntity living) {
+        return living == null ? 0.0 : living.getAttributeBaseValue(Attributes.MOVEMENT_SPEED);
+    }
+
+    private static double paceOf(LivingEntity living) {
+        return living == null ? 0.0 : living.getAttributeValue(Attributes.MOVEMENT_SPEED);
+    }
+
+    /** Whether the living one's pace is well above the base of it: an effect on it, as far as the screen can tell. */
+    private static boolean isQuickerThanItsBase(LivingEntity living) {
+        return living != null && paceOf(living) > baseOf(living) * 1.1;
+    }
+
+    /** How the steed's pace and the baby zombie's helmet are; for a message. */
+    private static String howTheTwoAre(LivingEntity steed, LivingEntity helmeted) {
+        return (steed == null ? "there is no steed" : "the steed's pace is " + paceOf(steed) + " on a base of " + baseOf(steed)) + " and the baby zombie wears "
+                + (helmeted == null ? "nothing, there being no baby zombie" : String.valueOf(helmeted.getItemBySlot(EquipmentSlot.HEAD)));
+    }
+
+    /** All that is said for the crowd, in the order it is to be sent: the crowd itself on two rings round the player, and what goes up for some of it. */
+    private List<String> theCrowdCommands(Minecraft mc) {
+        List<String> commands = new ArrayList<>();
+        int x = mc.player.getBlockX();
+        int y = mc.player.getBlockY();
+        int z = mc.player.getBlockZ();
+        crowdFrom = new BlockPos(x, y, z);
+        UUID owner = mc.player.getUUID();
+        for (int i = 0; i < CROWD.length; i++) {
+            String[] one = CROWD[i];
+            double angle = Math.PI * 2 * i / CROWD.length;
+            int radius = CROWD_RADII[i % CROWD_RADII.length];
+            double toX = round(Math.cos(angle) * radius);
+            double toZ = round(Math.sin(angle) * radius);
+            String spot = "~" + toX + " ~" + one[2] + " ~" + toZ;
+            // The wolf and the cat are the player's own: their owner is said as four ints.
+            String said = one[1].formatted((int) (owner.getMostSignificantBits() >> 32), (int) owner.getMostSignificantBits(),
+                    (int) (owner.getLeastSignificantBits() >> 32), (int) owner.getLeastSignificantBits());
+            String tag = one[0].equals("horse") ? "oleland_steed" : one[1].contains("NoBasePlate") ? "oleland_stand" : "";
+            if (one[0].equals("item_frame")) {
+                // It lies on the floor there: the block it hangs in is the one it is summoned at. That is said too, and the place
+                // with it, as with the one under the player's feet.
+                Vec3 at = mc.player.position().add(toX, Double.parseDouble(one[2]), toZ);
+                said = said.substring(0, said.length() - 1) + ",Pos:[" + at.x + "," + at.y + "," + at.z + "],block_pos:[I;"
+                        + (int) Math.floor(at.x) + "," + (int) Math.floor(at.y) + "," + (int) Math.floor(at.z) + "]}";
+            }
+            commands.add(summon(one[0], spot, said, tag));
+        }
+        // A wall with a painting on it, to the east; a pillar with an item frame on it, to the west; and a fence with a leash on
+        // it, to the south, that a donkey is tied to. The leash is said as the place of the fence.
+        commands.add("setblock " + (x + 5) + " " + y + " " + (z - 1) + " minecraft:stone");
+        commands.add("setblock " + (x + 5) + " " + y + " " + (z - 2) + " minecraft:stone");
+        commands.add("setblock " + (x + 5) + " " + (y + 1) + " " + (z - 1) + " minecraft:stone");
+        commands.add("setblock " + (x + 5) + " " + (y + 1) + " " + (z - 2) + " minecraft:stone");
+        commands.add("setblock " + (x - 5) + " " + y + " " + (z - 1) + " minecraft:stone");
+        commands.add("setblock " + (x - 1) + " " + y + " " + (z + 5) + " minecraft:oak_fence");
+        // The painting hangs in the block before the wall's north bottom block: the game works the box of a painting out from
+        // the block it hangs in, and one of even size covers that block and the ones counter-clockwise of it and above, so this
+        // one covers the wall, two by two (hung a block higher it had a wall only half behind it, and was done away with: run 230).
+        // A painting's facing is the game's old number, west being 1; as a word it is not read, and the server says so. The frame
+        // hangs in the block before the pillar and looks north; the pillar is to its south.
+        commands.add(summon("painting", (x + 4.5) + " " + (y + 0.5) + " " + (z - 1.5),
+                "{Pos:[" + (x + 4.5) + "," + (y + 0.5) + "," + (z - 1.5) + "],facing:1b,block_pos:[I;" + (x + 4) + "," + y + "," + (z - 2)
+                        + "],variant:\"minecraft:bust\"}", ""));
+        commands.add(summon("item_frame", (x - 4.5) + " " + (y + 0.5) + " " + (z - 1.5),
+                "{Pos:[" + (x - 4.5) + "," + (y + 0.5) + "," + (z - 1.5) + "],Facing:2b,block_pos:[I;" + (x - 5) + "," + y + "," + (z - 2)
+                        + "],Item:{id:\"minecraft:clock\",count:1}}", ""));
+        commands.add(summon("leash_knot", (x - 1) + " " + y + " " + (z + 5), "{}", ""));
+        // Tied to the fence, as the 1.21.11 way of keeping a leash says it: under "leash", the knot's place. The old way, a "Leash" compound
+        // with X, Y and Z, is not read, and nothing says so (run 219: nothing of the crowd was on a leash).
+        commands.add(summon("donkey", "~-2 ~ ~5", "{NoAI:1b,Silent:1b,leash:[I;" + (x - 1) + "," + y + "," + (z + 5) + "]}", ""));
+        return commands;
+    }
+
+    /** A summon with what else is said of it. Tags are the server's alone: the client is not told of them. */
+    private static String summon(String kind, String spot, String said, String tag) {
+        String tags = "\"oleland_crowd\"" + (tag.isEmpty() ? "" : ",\"" + tag + "\"");
+        return "summon minecraft:" + kind + " " + spot + " " + said.substring(0, said.length() - 1) + (said.length() > 2 ? "," : "") + "Tags:[" + tags + "]}";
+    }
+
+    private static double round(double value) {
+        return Math.round(value * 10.0) / 10.0;
+    }
+
+    /** The crowd as the client has it: every entity but players within the reach of the player, by id. */
+    private static List<Entity> theCrowd(Minecraft mc) {
+        List<Entity> found = new ArrayList<>();
+        for (Entity entity : mc.level.entitiesForRendering()) {
+            if (!(entity instanceof net.minecraft.world.entity.player.Player) && entity.distanceToSqr(mc.player) <= CROWD_REACH * CROWD_REACH) {
+                found.add(entity);
+            }
+        }
+        found.sort(Comparator.comparingInt(Entity::getId));
+        return List.copyOf(found);
+    }
+
+    private static Vec3[] theCrowdSpots(Minecraft mc) {
+        List<Entity> ones = theCrowd(mc);
+        Vec3[] spots = new Vec3[ones.size()];
+        for (int i = 0; i < spots.length; i++) {
+            spots[i] = ones.get(i).position();
+        }
+        return spots;
+    }
+
+    /** Whether the whole crowd has come to the client. */
+    private boolean theCrowdHasCome(Minecraft mc) {
+        if (crowdAskedFor) {
+            // Every kind asked for is to be there, and as many as were asked for: a count by itself is made up of anything
+            // that happens to be near the player (run 228: the endermite was never summoned, and nothing said so).
+            return theCrowdLacks(mc).isEmpty() && theCrowd(mc).size() >= CROWD.length + CROWD_BESIDES;
+        }
+        crowdAskedFor = true;
+        return false;
+    }
+
+    /** Which kinds asked for are not near the player, a word said of a name that is no entity's. */
+    private static List<String> theCrowdLacks(Minecraft mc) {
+        Set<EntityType<?>> kinds = new HashSet<>();
+        for (Entity entity : theCrowd(mc)) {
+            kinds.add(entity.getType());
+        }
+        List<String> missing = new ArrayList<>();
+        for (String[] one : CROWD) {
+            String kind = one[0];
+            EntityType<?> type = EntityType.byString("minecraft:" + kind).orElse(null);
+            if (type == null || !kinds.contains(type)) {
+                missing.add(kind + (type == null ? " (no such kind)" : ""));
+            }
+        }
+        for (String kind : new String[]{"painting", "leash_knot"}) {
+            if (!kinds.contains(EntityType.byString("minecraft:" + kind).orElseThrow())) {
+                missing.add(kind);
+            }
+        }
+        return missing;
+    }
+
+    /** Whether no one of the crowd has moved since the tick before: what is taken down at the key is to be still then. */
+    private boolean theCrowdStandsStill(Minecraft mc) {
+        Vec3[] now = theCrowdSpots(mc);
+        boolean still = crowdSpots != null && crowdSpots.length == now.length;
+        for (int i = 0; i < now.length && still; i++) {
+            still = now[i].distanceToSqr(crowdSpots[i]) < 1.0e-8;
+        }
+        crowdSpots = now;
+        return still;
+    }
+
+    /** Says of the armour stand what it wears and holds, as a player would by commands. The steed was made quick and a high jumper when it was summoned. */
+    private void tellTheCrowd(Minecraft mc) {
+        crowdTold = true;
+        crowdToldAt = partTicks;
+        mc.player.connection.sendCommand("item replace entity @e[tag=oleland_stand,limit=1] armor.head with minecraft:diamond_helmet");
+        mc.player.connection.sendCommand("item replace entity @e[tag=oleland_stand,limit=1] armor.chest with minecraft:iron_chestplate");
+        mc.player.connection.sendCommand("item replace entity @e[tag=oleland_stand,limit=1] weapon.mainhand with minecraft:diamond_sword[minecraft:enchantments={\"minecraft:sharpness\":" + SWORD_SHARPNESS + "}]");
+        mc.player.connection.sendCommand("item replace entity @e[tag=oleland_stand,limit=1] weapon.offhand with minecraft:shield");
+    }
+
+    /** How many of the crowd the client has, and which kinds are not there; for when it does not come. */
+    private String howTheCrowdStands(Minecraft mc) {
+        return "the client has " + theCrowd(mc).size() + " entities near the player, of " + (CROWD.length + CROWD_BESIDES) + " asked for, " + partTicks
+                + " ticks after they were asked for; not there: " + theCrowdLacks(mc);
+    }
+
+    /**
+     * What the sandbox's server has of the crowd, read on its own thread: every one by its id and of its
+     * kind; and, read from the sandbox's own copy of them, what was said of the steed and of the armour stand.
+     */
+    private CrowdOnServer theCrowdOnTheServer(SandboxServer server) {
+        ServerLevel level = theSandboxPlayer(server).level();
+        List<Entity> missing = new ArrayList<>();
+        int there = 0;
+        boolean steed = false;
+        boolean armed = false;
+        // Nothing on a leash on the screen would make this true by itself: so it is false until something on the screen is tied.
+        boolean tied = leashedOnes > 0;
+        String said = "";
+        for (Entity onScreen : crowd) {
+            Entity onServer = level.getEntity(onScreen.getId());
+            if (onServer == null || onServer.getType() != onScreen.getType()) {
+                missing.add(onScreen);
+                continue;
+            }
+            there++;
+            if (onScreen.getType() == EntityType.HORSE && onServer instanceof LivingEntity living) {
+                // The base, and not the value: an attribute's value has the modifiers in it, and what the sandbox's world
+                // does to the steed's by then is its own.
+                double pace = living.getAttributeBaseValue(Attributes.MOVEMENT_SPEED);
+                double jump = living.getAttributeBaseValue(Attributes.JUMP_STRENGTH);
+                boolean asMade = Math.abs(pace - STEED_SPEED) < 1.0e-9 && Math.abs(jump - STEED_JUMP) < 1.0e-9;
+                steed |= asMade;
+                said += "the steed's pace is " + pace + " and its jump " + jump + "; ";
+            }
+            if (onScreen instanceof Leashable leashed && leashed.getLeashHolder() != null) {
+                // What it is tied to came with it: a donkey on a leash, knotted to a fence.
+                Entity holder = onServer instanceof Leashable onTheLeash ? onTheLeash.getLeashHolder() : null;
+                boolean toTheSame = holder != null && holder.getId() == leashed.getLeashHolder().getId();
+                said += "the leashed " + onScreen.getType().toShortString() + " is tied to "
+                        + (holder == null ? "nothing" : holder.getType().toShortString() + " " + holder.getId()) + ", on the screen to "
+                        + leashed.getLeashHolder().getId() + "; ";
+                tied &= toTheSame;
+            }
+            if (onScreen.getType() == EntityType.BOGGED && onServer instanceof LivingEntity living) {
+                // What a mob of the crowd wears came with it: the bogged's helmet, without which it burns up in the sun.
+                ItemStack wears = living.getItemBySlot(EquipmentSlot.HEAD);
+                boolean helmet = wears.is(Items.LEATHER_HELMET);
+                said += "the bogged wears " + wears + "; ";
+                if (!helmet) {
+                    return new CrowdOnServer(there, crowd.size(), missing, steed, armed, tied, said);
+                }
+            }
+            if (onScreen instanceof ArmorStand stand && stand.isSmall() && onServer instanceof LivingEntity living) {
+                ItemStack holds = living.getItemBySlot(EquipmentSlot.MAINHAND);
+                ItemStack wears = living.getItemBySlot(EquipmentSlot.HEAD);
+                boolean sword = holds.is(Items.DIAMOND_SWORD)
+                        && EnchantmentHelper.getItemEnchantmentLevel(sharpnessOf(level.registryAccess()), holds) == SWORD_SHARPNESS;
+                boolean helmet = wears.is(Items.DIAMOND_HELMET);
+                armed |= sword && helmet;
+                said += "the armour stand wears " + wears + " and holds " + holds + "; ";
+            }
+        }
+        return new CrowdOnServer(there, crowd.size(), missing, steed, armed, tied, said);
+    }
+
+    /**
+     * Those of a list of entities that are not the same objects on the screen now, where each of them
+     * stood, within {@code tolerance}. The orbs are left out of the place when {@code orbsDrift} is set.
+     */
+    private static List<Entity> crowdNotAsTheyWere(Minecraft mc, List<Entity> ones, List<Vec3> where, double tolerance, boolean orbsDrift) {
+        List<Entity> wrong = new ArrayList<>();
+        for (int i = 0; i < ones.size(); i++) {
+            Entity entity = ones.get(i);
+            Entity now = mc.level.getEntity(entity.getId());
+            boolean place = orbsDrift && entity.getType() == EntityType.EXPERIENCE_ORB
+                    || now != null && now.position().distanceToSqr(where.get(i)) <= tolerance * tolerance;
+            if (now != entity || !place) {
+                wrong.add(entity);
+            }
+        }
+        return wrong;
+    }
+
+    /** How those of a list of entities that are not the same objects where each of them stood differ from as they were, for a message. */
+    private static List<String> howTheyDiffer(Minecraft mc, List<Entity> ones, List<Vec3> where, List<Entity> wrong) {
+        List<String> said = new ArrayList<>();
+        for (Entity entity : wrong) {
+            int i = ones.indexOf(entity);
+            Entity now = mc.level.getEntity(entity.getId());
+            String which = entity.getType().toShortString() + " " + entity.getId();
+            if (now == null) {
+                said.add(which + " is out of the level, " + (entity.isRemoved() ? "removed=" + entity.getRemovalReason() : "not removed") + ", last at " + entity.position());
+            } else if (now != entity) {
+                said.add(which + " is another object now, at " + now.position() + "; the old one is at " + entity.position()
+                        + (entity.isRemoved() ? ", removed=" + entity.getRemovalReason() : ", not removed"));
+            } else {
+                said.add(which + " is at " + now.position() + ", was at " + (i < 0 ? "?" : where.get(i)));
+            }
+        }
+        return said;
+    }
+
+    /** What went up for the crowd goes down again, with what hung on it: the test world is kept between runs. */
+    private void takeTheCrowdDown(Minecraft mc) {
+        int x = crowdFrom.getX();
+        int y = crowdFrom.getY();
+        int z = crowdFrom.getZ();
+        mc.player.connection.sendCommand("fill " + (x + 5) + " " + y + " " + (z - 2) + " " + (x + 5) + " " + (y + 1) + " " + (z - 1) + " minecraft:air");
+        mc.player.connection.sendCommand("setblock " + (x - 5) + " " + y + " " + (z - 1) + " minecraft:air");
+        mc.player.connection.sendCommand("setblock " + (x - 1) + " " + y + " " + (z + 5) + " minecraft:air");
+    }
+
+    /** The iteration in which the player is in a minecart at the key; never the one after the last. */
+    private boolean ridingIteration() {
+        return iteration == RIDE_ITERATION && !quickAgain;
+    }
+
+    /**
+     * Whether the player is in the minecart and sits still. As the client comes to see the minecart, the
+     * real server is asked, as a player asks who has no mouse, to put them in it; then it is waited for
+     * the screen to show them there, where they do not move.
+     */
+    private boolean sitsStillInIt(Minecraft mc) {
+        if (cart == null) {
+            for (Entity entity : mc.level.entitiesForRendering()) {
+                if (entity.getType() == EntityType.MINECART && entity.distanceToSqr(mc.player) < 64.0) {
+                    cart = entity;
+                    break;
+                }
+            }
+            if (cart == null) {
+                return false;
+            }
+            mc.player.connection.sendCommand("ride @s mount @e[type=minecraft:minecart,limit=1,distance=..5]");
+            return false;
+        }
+        if (mc.player.getVehicle() != cart) {
+            return false;
+        }
+        Vec3 where = mc.player.position();
+        boolean still = riderSpot != null && riderSpot.distanceToSqr(where) < 1.0e-8;
+        riderSpot = where;
+        return still;
+    }
+
+    /** Whether the sandbox's player rides the minecart, read on its server's own thread. */
+    private boolean theRideOnTheServer(SandboxServer server) {
+        Entity vehicle = theSandboxPlayer(server).getVehicle();
+        return vehicle != null && vehicle.getId() == cart.getId();
+    }
+
+    /** Whether the sandbox has let the player off once asked; says so once it has, and once it has not after {@link #DISMOUNT_WAIT_TICKS}. */
+    private boolean letOff(Minecraft mc, SelfTestRun run) {
+        if (letOff) {
+            return true;
+        }
+        int waited = partTicks - letOffAskedAt;
+        Entity riding = mc.player.getVehicle();
+        if (riding == null) {
+            letOff = true;
+            run.check("let-off-by-the-sandbox#" + iteration, true, "the player is on foot " + partTicks + " ticks into the sandbox, " + waited
+                    + " ticks after asking the sandbox to let them off");
+        } else if (waited > DISMOUNT_WAIT_TICKS) {
+            letOff = true;
+            run.check("let-off-by-the-sandbox#" + iteration, false, "the player is still on " + riding + " " + waited + " ticks after asking the sandbox to let them off");
+        }
+        return letOff;
+    }
+
+    private static boolean isWhereTheServerHas(ServerLevel level, Entity onScreen, Vec3 where) {
+        Entity onServer = level.getEntity(onScreen.getId());
+        return onServer != null && onServer.getType() == onScreen.getType()
+                && onServer.position().distanceToSqr(where) < WHERE_TOLERANCE * WHERE_TOLERANCE;
+    }
+
+    /**
+     * Whether what was done to the entities in the sandbox has shown on the screen: the stand where the
+     * command put it, another item in the frame, and the cow gone once it was killed. Says so once each
+     * has, and once when {@code givenUp} and one has not.
+     */
+    private boolean mobsActed(Minecraft mc, SelfTestRun run, boolean givenUp) {
+        if (!standMoved && stand.position().distanceToSqr(new Vec3(standWhere.x + STAND_STEP_X, standWhere.y, standWhere.z + STAND_STEP_Z))
+                < WHERE_TOLERANCE * WHERE_TOLERANCE) {
+            standMoved = true;
+            run.check("entity-moves-on-screen#" + MOB_ITERATION, true, "the armour stand is at " + stand.position() + ", where a command in the sandbox put it, " + partTicks + " ticks in");
+        }
+        if (!frameChanged && ((ItemFrame) frame).getItem().is(Items.EMERALD)) {
+            frameChanged = true;
+            run.check("frame-item-shows#" + MOB_ITERATION, true, "the item frame holds " + ((ItemFrame) frame).getItem() + ", merged into it by a command in the sandbox, " + partTicks + " ticks in");
+        }
+        // Last, once the cow with a mind of its own has come: both cows then.
+        if (standMoved && frameChanged && cowCame && !killAsked) {
+            killAsked = true;
+            mc.player.connection.sendCommand("kill @e[type=minecraft:cow]");
+        }
+        if (killAsked && !cowGone && mc.level.getEntity(cow.getId()) == null) {
+            cowGone = true;
+            run.check("cow-gone-in-sandbox#" + MOB_ITERATION, true, "the cow is gone from the screen " + partTicks + " ticks in, killed by a command in the sandbox");
+        }
+        if (givenUp) {
+            if (!standMoved) {
+                standMoved = true;
+                run.check("entity-moves-on-screen#" + MOB_ITERATION, false, "the armour stand is at " + stand.position() + " " + partTicks + " ticks into the sandbox; a command in the sandbox was to put it at "
+                        + (standWhere.x + STAND_STEP_X) + " " + standWhere.y + " " + (standWhere.z + STAND_STEP_Z));
+            }
+            if (!frameChanged) {
+                frameChanged = true;
+                run.check("frame-item-shows#" + MOB_ITERATION, false, "the item frame holds " + ((ItemFrame) frame).getItem() + " " + partTicks + " ticks into the sandbox; an emerald was merged into it by a command in the first");
+            }
+            if (!killAsked) {
+                killAsked = true;
+                mc.player.connection.sendCommand("kill @e[type=minecraft:cow]");
+            }
+            if (!cowGone) {
+                cowGone = true;
+                run.check("cow-gone-in-sandbox#" + MOB_ITERATION, false, "the cow is still on the screen " + partTicks + " ticks into the sandbox after being killed by a command");
+            }
+            return true;
+        }
+        return standMoved && frameChanged && cowGone;
     }
 
     /** The iteration in which it rains at the key and the sandbox's world is changed by commands; never the one after the last. */
@@ -1587,7 +3114,8 @@ final class SandboxTest implements Stage {
                     + " while the sandbox was open; the screen shows " + landed + " now");
         }
         run.check("inventory-restored" + tag(), sameInventory(player, inventoryBefore) && player.getInventory().getSelectedSlot() == selectedBefore,
-                "the first slot holds " + player.getInventory().getItem(0) + ", before " + (inventoryBefore.isEmpty() ? "?" : inventoryBefore.get(0)));
+                "the first slot holds " + player.getInventory().getItem(0) + ", before " + (inventoryBefore.isEmpty() ? "?" : inventoryBefore.get(0))
+                        + whatChangedInTheInventory(player));
         run.check("health-and-experience-restored" + tag(), player.getHealth() == healthBefore && player.experienceLevel == experienceBefore,
                 "health " + player.getHealth() + " (before " + healthBefore + "), experience level " + player.experienceLevel + " (before "
                         + experienceBefore + ")");
@@ -1610,6 +3138,60 @@ final class SandboxTest implements Stage {
             run.check("time-does-not-step-back" + tag(), -TIME_STEP_BACK_LIMIT <= sinceTheSandbox && sinceTheSandbox <= TIME_STEP_ON_LIMIT,
                     "day time was " + screenAtLeaving.dayTime() + " in the last tick of the sandbox and is " + mc.level.getDayTime()
                             + " in the first tick back in the real world: " + sinceTheSandbox);
+        }
+        if (mobIteration()) {
+            // The stand was moved and the frame's item changed in the sandbox, and the cow was killed there: all three
+            // are the same objects still, where they were and as they were when the sandbox took over.
+            Entity cowNow = mc.level.getEntity(cow.getId());
+            Entity standNow = mc.level.getEntity(stand.getId());
+            Entity frameNow = mc.level.getEntity(frame.getId());
+            Entity awakeNow = mc.level.getEntity(awake.getId());
+            // The second cow walked off to the wheat in the sandbox, and was killed there with the first: it is where it stood too.
+            run.check("entities-back#" + iteration, cowNow == cow && cow.position().distanceToSqr(cowWhere) < WHERE_TOLERANCE * WHERE_TOLERANCE
+                            && standNow == stand && stand.position().distanceToSqr(standWhere) < WHERE_TOLERANCE * WHERE_TOLERANCE
+                            && frameNow == frame && ((ItemFrame) frame).getItem().is(Items.DIAMOND)
+                            && frameNow.position().distanceToSqr(frameWhere) < WHERE_TOLERANCE * WHERE_TOLERANCE
+                            && awakeNow == awake && awake.position().distanceToSqr(awakeWhere) < WHERE_TOLERANCE * WHERE_TOLERANCE,
+                    "the cow with a mind of its own " + (awakeNow == null ? "is gone" : (awakeNow == awake ? "" : "is another object, ") + "is at " + awakeNow.position())
+                            + ", was at " + awakeWhere + "; the cow " + (cowNow == null ? "is gone" : (cowNow == cow ? "" : "is another object, ") + "is at " + cowNow.position()) + ", was at " + cowWhere
+                            + "; the armour stand " + (standNow == null ? "is gone" : (standNow == stand ? "" : "is another object, ") + "is at " + standNow.position())
+                            + ", was at " + standWhere + "; the item frame " + (frameNow == null ? "is gone" : (frameNow == frame ? "" : "is another object, ") + "holds "
+                            + ((ItemFrame) frameNow).getItem()) + ", held a diamond");
+        }
+        if (crowdIteration()) {
+            // What went on among them in the sandbox is not the real server's doing: every one is the same object still, and where it stood
+            // but the orbs, which are where the real server has them by now.
+            List<Entity> wrong = crowdNotAsTheyWere(mc, crowd, crowdWhere, WHERE_TOLERANCE, true);
+            run.check("crowd-back#" + iteration, wrong.isEmpty(), wrong.size() + " of " + crowd.size() + " are not back as they were: " + howTheyDiffer(mc, crowd, crowdWhere, wrong));
+            // And as they were in what the sandbox changed in them: the steed not quicker than its base any more, the baby zombie's own helmet back.
+            boolean asTheyWere = !isQuickerThanItsBase(steed) && helmeted != null && helmeted.getItemBySlot(EquipmentSlot.HEAD).is(Items.LEATHER_HELMET);
+            run.check("crowd-as-it-was#" + iteration, asTheyWere, howTheTwoAre(steed, helmeted)
+                    + " in the first tick back in the real world; in the sandbox the steed was made quicker and the baby zombie given a golden helmet");
+            // And whose they are on the screen again. What the sandbox's server found by the name of the cat's owner it found first in its own
+            // level; none of that is to be what the screen holds now.
+            String wolvesOwner = pet instanceof TamableAnimal wolf ? howTheOwnerIs(wolf, mc.player) : "no wolf";
+            String catsOwner = kitten instanceof TamableAnimal cat ? howTheOwnerIs(cat, mc.player) : "no cat";
+            // And the wolf sits again, as it did at the key.
+            boolean sittingAgain = pet instanceof TamableAnimal wolf && wolf.isInSittingPose();
+            run.check("pets-still-the-players#" + iteration, wolvesOwner.isEmpty() && catsOwner.isEmpty() && sittingAgain, "in the first tick back in the real world the wolf's owner on the screen is "
+                    + (wolvesOwner.isEmpty() ? "the player" : wolvesOwner) + " and the cat's is " + (catsOwner.isEmpty() ? "the player" : catsOwner) + "; the wolf sits again=" + sittingAgain
+                    + "; both are the player's own and the wolf sat at the key");
+        }
+        if (mobIteration()) {
+            // The real server did away with the stick and the chicken, before the sandbox took over or in the meantime: the screen has them no longer.
+            run.check("killed-ones-gone#" + iteration, mc.level.getEntity(doomed.getId()) == null && mc.level.getEntity(chicken.getId()) == null, "the stick is "
+                    + (mc.level.getEntity(doomed.getId()) == null ? "gone" : "still on the screen") + " and the chicken "
+                    + (mc.level.getEntity(chicken.getId()) == null ? "is gone" : "is still on the screen") + " in the first tick back in the real world; the real server was asked to do away with them"
+                    + " in the tick of the key, and the stick was " + (doomedGoneAtTakeOver ? "gone" : "still there") + " when the sandbox took over");
+        }
+        if (ridingIteration()) {
+            // The real server has had the body in the minecart all along: the player is in it again on the screen.
+            run.check("riding-again#" + iteration, mc.player.getVehicle() == cart, "the player "
+                    + (mc.player.getVehicle() == null ? "rides nothing" : "rides " + mc.player.getVehicle()) + " in the first tick back in the real world; the minecart is "
+                    + (mc.level.getEntity(cart.getId()) == cart ? "the same object" : "gone"));
+            // The minecart is done away with what else was summoned, in VERIFY_REAL, after the player has been
+            // looked at where the body stood: done away with here it would let them down to the ground first
+            // (run 210), which is what the real server does to whom it takes out from under.
         }
         if (iteration == CLEAR_ITERATION && !quickAgain) {
             // The rain was going down when the key came, and went on going down in the sandbox at the same
@@ -1788,6 +3370,21 @@ final class SandboxTest implements Stage {
             items.add(player.getInventory().getItem(i).copy());
         }
         return items;
+    }
+
+    /** Which slots of the inventory are not what they were, and the selected slot if it is not; empty when all is as it was. */
+    private String whatChangedInTheInventory(LocalPlayer player) {
+        String said = "";
+        for (int i = 0; i < inventoryBefore.size(); i++) {
+            ItemStack now = player.getInventory().getItem(i);
+            if (!ItemStack.isSameItemSameComponents(now, inventoryBefore.get(i)) || now.getCount() != inventoryBefore.get(i).getCount()) {
+                said += "; slot " + i + " holds " + now + ", before " + inventoryBefore.get(i);
+            }
+        }
+        if (player.getInventory().getSelectedSlot() != selectedBefore) {
+            said += "; the selected slot is " + player.getInventory().getSelectedSlot() + ", before " + selectedBefore;
+        }
+        return said;
     }
 
     private static boolean sameInventory(LocalPlayer player, List<ItemStack> before) {

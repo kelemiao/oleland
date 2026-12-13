@@ -663,6 +663,27 @@ function Invoke-Client {
                     # The test player stands on the same spot in every run. Where they were left depends on
                     # what went on in earlier runs (the world is used again), and what the picture does at the
                     # edge of the view depends on where the player stands.
+                    #
+                    # Where they stood when the client said where the markers go is not always that spot: a
+                    # run that was stopped short leaves them wherever they were, in a minecart two blocks
+                    # off with their feet a little low (run 207), and the markers went into the ground the
+                    # next time, which was then carved out to be cleared for them. The markers are wanted
+                    # round the spot: all the client said is moved by the difference, and the client looks
+                    # for them round wherever it stands by then, see JoinWorld.
+                    $stood = (Get-ServerPlayerPosition $Server).Position
+                    $spotParts = $testSpot.Split(' ')
+                    $shiftX = [int][Math]::Floor([double]$spotParts[0]) - [int][Math]::Floor($stood.X)
+                    $shiftY = [int][Math]::Floor([double]$spotParts[1]) - [int][Math]::Floor($stood.Y)
+                    $shiftZ = [int][Math]::Floor([double]$spotParts[2]) - [int][Math]::Floor($stood.Z)
+                    $marker.X += $shiftX
+                    $marker.Y += $shiftY
+                    $marker.Z += $shiftZ
+                    if ($null -ne $markerSpots) {
+                        $markerSpots.MinX += $shiftX
+                        $markerSpots.MaxX += $shiftX
+                        $markerSpots.Y += $shiftY
+                        $markerSpots.Z += $shiftZ
+                    }
                     $Server.Send("tp $playerName $testSpot")
                     [void]$Server.WaitForOutput('Teleported', 30)
 
@@ -689,13 +710,13 @@ function Invoke-Client {
                     # Otherwise that answer could pass for the confirmation of the command that follows.
                     foreach ($name in @('diamond', 'emerald')) {
                         if ($line -match (' {0}X=(-?\d+) {0}Y=(-?\d+) {0}Z=(-?\d+)' -f $name)) {
+                            $spotX = [int]$Matches[1] + $shiftX
+                            $spotY = [int]$Matches[2] + $shiftY
+                            $spotZ = [int]$Matches[3] + $shiftZ
                             if ($name -eq 'diamond') {
                                 # Looked at on the server again after the sandboxes, see SANDBOX_DONE.
-                                $diamondMarker = @{ X = [int]$Matches[1]; Y = [int]$Matches[2]; Z = [int]$Matches[3] }
+                                $diamondMarker = @{ X = $spotX; Y = $spotY; Z = $spotZ }
                             }
-                            $spotX = [int]$Matches[1]
-                            $spotY = [int]$Matches[2]
-                            $spotZ = [int]$Matches[3]
                             $Server.Send("setblock $spotX $spotY $spotZ minecraft:air")
                             $serverLines += $Server.WaitForOutput('Changed the block at|Could not set the block|attempting to set that block', 30)
                             $Server.Send("setblock $spotX $spotY $spotZ minecraft:${name}_block")

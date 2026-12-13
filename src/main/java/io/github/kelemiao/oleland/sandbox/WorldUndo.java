@@ -103,6 +103,11 @@ final class WorldUndo {
         return addedEntities.size();
     }
 
+    /** The kinds of entity the sandbox's server created, each with how many, for a message. */
+    Map<EntityType<?>, Integer> createdEntities() {
+        return Map.copyOf(created);
+    }
+
     /** Chunks of which the client had none when the sandbox first changed them. */
     int missingChunks() {
         return missingChunks;
