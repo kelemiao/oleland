@@ -47,7 +47,8 @@ Copy-Item -LiteralPath $Jar -Destination $mods
 $properties = Join-Path $repo 'run-selftest\server\server.properties'
 if (-not (Test-Path -LiteralPath $properties)) { throw "no $properties : run selftest\run-selftest.ps1 -ServerOnly once; it writes the file" }
 $port = [int]((Select-String -LiteralPath $properties -Pattern '^server-port=(\d+)').Matches[0].Groups[1].Value)
-$listening = (netstat -ano | Select-String -Pattern (":{0}\s" -f $port) | Measure-Object).Count
+# Only a listener counts: the other end of an earlier connection may still be in TIME_WAIT on this port.
+$listening = (netstat -ano | Select-String -Pattern ("127\.0\.0\.1:{0}\s+.*LISTENING" -f $port) | Measure-Object).Count
 if ($listening -eq 0) { throw "nothing listens on port $port : the local test server is not running (start-server.ps1)" }
 
 $result = Join-Path $Dest ("results\result-{0}.txt" -f $Run)
