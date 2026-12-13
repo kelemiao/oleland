@@ -185,6 +185,12 @@ public final class SandboxSession {
     private static final long PARK_AFTER_JOIN_NANOS = 3_000_000_000L;
     /** How long to wait after a sandbox that was being made ready was given up. */
     private static final long PARK_AFTER_FAILURE_NANOS = 10_000_000_000L;
+    /**
+     * How long after a sandbox took over before the next one is made ready in the background meanwhile.
+     * A player who leaves and comes straight back is not to wait for one; the first moments of a sandbox
+     * are the player's, see {@link #keepOneParked}.
+     */
+    private static final long PARK_AFTER_TAKE_OVER_NANOS = 300_000_000L;
     /** How often making one ready may come to nothing for one server before it is left alone. */
     private static final int PARK_FAILURES_PER_SERVER = 3;
     private static volatile long parkNotBeforeNanos;
@@ -827,6 +833,11 @@ public final class SandboxSession {
     /** Whether this sandbox was made ready before the key was pressed, and so could take over at once. */
     public boolean wasReady() {
         return readyNanos != 0 && readyNanos <= openedNanos;
+    }
+
+    /** When the client was logged into the sandbox, in nanoseconds of {@link System#nanoTime()}; 0 if it never was. */
+    public long madeReadyNanos() {
+        return readyNanos;
     }
 
     /** Whether the player is on the way in: kept between the two servers since the key. */
@@ -1769,7 +1780,9 @@ public final class SandboxSession {
      * Sees to it that one sandbox is made ready while the player is on a server, and that none is kept
      * for a server or a world the player has left. Call once per client tick. A sandbox is ready some
      * little while after the player joined, see {@link #PARK_AFTER_JOIN_NANOS}: until then the world
-     * is still arriving and has the first claim on the machine.
+     * is still arriving and has the first claim on the machine. While one is in charge the next is made
+     * ready too, see {@link #PARK_AFTER_TAKE_OVER_NANOS}: leaving and coming straight back is then as quick
+     * as the first entry.
      */
     private static void keepOneParked() {
         Minecraft mc = Minecraft.getInstance();
@@ -1792,11 +1805,15 @@ public final class SandboxSession {
         if (listener == null || mc.player == null || mc.level == null || mc.hasSingleplayerServer() || !mc.isRunning()) {
             return;
         }
-        if (current != null) {
-            // One is on its way in or in charge, and it is not one made ready, or it would have been taken:
-            // its server is being made from the key on and has the first claim on the machine. Another is
-            // made ready once that one is left.
-            return;
+        SandboxSession inUse = current;
+        if (inUse != null) {
+            // One is on its way in, and it is not one made ready, or it would have been taken: its server is
+            // being made from the key on and has the first claim on the machine. No other is started beside it.
+            if (!inUse.inCharge() || System.nanoTime() - inUse.activeNanos < PARK_AFTER_TAKE_OVER_NANOS) {
+                return;
+            }
+            // In charge, and the first moments over: the next one is made ready meanwhile, in the background.
+            // A player who leaves and comes straight back finds it ready.
         }
         if (System.nanoTime() < parkNotBeforeNanos || parkFailures >= PARK_FAILURES_PER_SERVER) {
             return;

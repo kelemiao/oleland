@@ -847,6 +847,14 @@ final class SandboxTest implements Stage {
     private boolean beingMadeHadServer;
     /** Whether the one entry that comes while the next sandbox is still being made ready has been made. */
     private boolean quickAgain;
+    /** Whether the second of the two quick entries has been made, see QUICK. */
+    private boolean quickSecond;
+    /** When leaving the last sandbox was asked for, in nanoseconds of the game's clock; the next one is to be made ready before that. */
+    private long lastLeftNanos;
+    /** How long the first of the two quick entries stays in the sandbox. */
+    private static final int SHORT_STAY_TICKS = 3;
+    /** The longest the screen went without a new frame from the entry read to leaving. */
+    private long stayPause;
     /** Ticks KEY may let the sandbox take to be in charge, or gone, with the key held down. */
     private static final int KEY_WAIT_TICKS = 120;
     /** How long the key is held down on end, in the sandbox and out of it. */
@@ -1316,6 +1324,14 @@ final class SandboxTest implements Stage {
             }
             case IN_SANDBOX -> {
                 requireInSandbox(mc, run);
+                if (quickAgain && !quickSecond) {
+                    // The first of the two quick entries: it was taken at once, and is left again after a few
+                    // ticks, so that the one after it is still being made when the key comes again, see QUICK.
+                    if (partTicks < SHORT_STAY_TICKS) {
+                        return this;
+                    }
+                    return advance(Part.LEAVING);
+                }
                 if (toldIteration() && pretend != null) {
                     // The server answers what was asked of it, through the game's own reading of what comes. Most was answered on the way in, see
                     // PREPARING: a server that is not on this machine would take as long as the way in does.
@@ -1752,6 +1768,9 @@ final class SandboxTest implements Stage {
                     run.note("entry " + iteration + ": in charge " + session.inChargeAfterMillis() + " ms after the key, its server started after "
                             + session.serverUpAfterMillis() + " ms; " + partTicks + " ticks later the longest pause between frames was "
                             + entryPause + " ms; " + session.snapshot().chunkCount() + " chunks in the snapshot");
+                    // From here to leaving: whether what goes on in the sandbox, and the next one being made
+                    // ready in the background meanwhile, holds a frame back, see stayPause.
+                    FrameClock.mark();
                     if (!quickAgain) {
                         openMillisTotal += session.inChargeAfterMillis();
                     }
@@ -1797,6 +1816,13 @@ final class SandboxTest implements Stage {
                     screenAtLeaving = WorldOnScreen.of(mc.level);
                     ticksAtLeaving = ticks;
                     returnStarted = System.nanoTime();
+                    lastLeftNanos = returnStarted;
+                    stayPause = FrameClock.longestPauseMillis();
+                    // The next sandbox is made ready in the background meanwhile, see SandboxSession.keepOneParked:
+                    // nothing of it is to hold a frame back.
+                    run.check("no-stutter-while-in" + tag(), stayPause <= FRAME_LIMIT_MILLIS, "the longest the screen went without a new frame"
+                            + " from the entry read to leaving, after " + (ticks - ticksAtTakeOver) + " ticks in the sandbox: " + stayPause
+                            + " ms; at most " + FRAME_LIMIT_MILLIS + " ms");
                     FrameClock.mark();
                     returnLookedAt = false;
                     sweepsLeft = 0;
@@ -1912,10 +1938,16 @@ final class SandboxTest implements Stage {
                     return advance(Part.TURN);
                 }
                 if (!quickAgain) {
-                    // A player who leaves and comes straight back finds the next sandbox still being made.
-                    // That is tried once, here, while it is: see QUICK.
+                    // A player who leaves and comes straight back. Two entries follow the last one: the
+                    // next sandbox was made ready while the last was in use, so the first is taken at once
+                    // and left again after a few ticks; the one after that is still being made when the key
+                    // comes again, and the player is not to wait for a second server beside it. See QUICK.
                     quickAgain = true;
                     iteration++;
+                    return advance(Part.QUICK);
+                }
+                if (!quickSecond) {
+                    quickSecond = true;
                     return advance(Part.QUICK);
                 }
                 if (!keyTried) {
@@ -1941,13 +1973,27 @@ final class SandboxTest implements Stage {
             }
             case QUICK -> {
                 JoinWorld.requireInWorld(mc, run);
-                // The last sandbox was left a few ticks ago, and another has been being made ready since.
-                // The key is pressed at once, while that one is still being made: the player is not to
-                // wait for a second server to be started beside it.
+                // Two entries one after the other, after the last sandbox was left. The first comes at once:
+                // the next sandbox was made ready while the last one was in use, and is taken as it is. It is
+                // left again after a few ticks, see IN_SANDBOX. The second comes at once after that: the one
+                // after it has been being made ready only since that leaving, and is waited for: the player is
+                // not to wait for a second server to be started beside it.
                 if (partTicks == 1) {
                     beingMade = SandboxSession.parked();
                     pressedWithOneReady = false;
                     return this;
+                }
+                if (!quickSecond) {
+                    if (beingMade == null && partTicks < QUICK_WAIT_TICKS) {
+                        return this;
+                    }
+                    boolean ready = beingMade != null && beingMade == SandboxSession.parked() && beingMade.isReady();
+                    run.check("pressed-with-the-next-ready", ready, beingMade == null ? "no sandbox was made ready " + partTicks
+                            + " ticks after the last one was left" : "the sandbox made for the next time is " + (beingMade.isReady() ? "ready" : "still being made")
+                            + ", " + partTicks + " ticks after leaving");
+                    pressedWithOneReady = ready;
+                    beingMadeHadServer = beingMade != null && beingMade.server() != null;
+                    return press(mc, run);
                 }
                 if (beingMade == null && partTicks < QUICK_WAIT_TICKS) {
                     return this;
@@ -2461,6 +2507,15 @@ final class SandboxTest implements Stage {
             run.check("in-charge-at-once" + tag(), afterKey <= AT_ONCE_MILLIS, "the sandbox was in charge " + afterKey
                     + " ms after the key, " + partTicks + " ticks after the end of the one in which it was pressed; at most "
                     + AT_ONCE_MILLIS + " ms");
+            if (lastLeftNanos != 0) {
+                // Made ready while the last one was still in use, and not only once it was left: a player
+                // who leaves and comes straight back is not to wait for it.
+                long madeReady = session.madeReadyNanos();
+                boolean before = madeReady != 0 && madeReady < lastLeftNanos;
+                run.check("made-ready-before-leaving" + tag(), before, "the sandbox was made ready " + (madeReady == 0 ? "never"
+                        : Math.abs(madeReady - lastLeftNanos) / 1_000_000L + " ms " + (before ? "before" : "after") + " leaving the last one"
+                        + " was asked for"));
+            }
         } else if (quickAgain) {
             // Asked for while this very sandbox was still being made ready, see QUICK. It is the one in
             // charge, and no other server was started beside it; what it took is the rest of its making ready.
