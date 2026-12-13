@@ -13,12 +13,23 @@ import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.client.multiplayer.ServerData;
 import net.minecraft.client.multiplayer.resolver.ServerAddress;
 import net.minecraft.client.player.LocalPlayer;
+import net.minecraft.server.level.ChunkHolder;
+import net.minecraft.server.level.ChunkMap;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.level.ChunkPos;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.stream.Collectors;
 
 /**
- * A sandbox made ready, taken and left once, on a server that has not got tags the vanilla world is
- * read against, in a game that no launcher started: for a release jar, which is to be tried as a
- * player runs it and not only in the development client. The first jar given to a player could not
- * make a sandbox on their server, and no run in the development client had shown it.
+ * A sandbox made ready, taken, left, and the next one taken and left, on a server that has not got tags
+ * the vanilla world is read against, in a game that no launcher started: for a release jar, which is to
+ * be tried as a player runs it and not only in the development client. The first jar given to a player
+ * could not make a sandbox on their server, and no run in the development client had shown it; and the
+ * first jar that made the next sandbox ready while one was in use had it come to nothing with the
+ * player's own mods (run 327: Xaero's library throws as a second server starts), which showed only once
+ * the sandbox was stayed in long enough for that to begin, see {@link #FIRST_STAY_TICKS}.
  *
  * <p>Nothing of what the launcher does for the other scenarios is wanted: the game is started by hand
  * with {@link SelfTest#PROPERTIES_FILE} in its directory, {@code scenario=release} and {@code port} of
@@ -33,16 +44,27 @@ import net.minecraft.client.player.LocalPlayer;
 final class ReleaseTest implements Stage {
     /** Ticks before the game is asked to connect: mods open screens and reload resources of their own first. */
     private static final int GAME_READY_TICKS = 60;
-    /** Ticks in the world before the sandbox is waited for: the world is still arriving, and has the first claim on the machine. */
-    private static final int SETTLE_TICKS = 40;
-    /** Ticks the sandbox may take to be made ready: three seconds after the join it is begun, and the first one is slow. */
+    /** Ticks the first sandbox may take to be made ready: three seconds after the join it is begun, and the first one is slow. */
     private static final int READY_WAIT_TICKS = 60 * 20;
-    /** Ticks the sandbox may take from the key to being in charge. */
-    private static final int OPEN_WAIT_TICKS = 30 * 20;
+    /**
+     * Ticks the first sandbox is stayed in at least. The next one is begun 0.3 s after this one took
+     * charge, its world's data takes half a second to load with a few mods and over a second with two
+     * hundred, and its server starts after that: stayed in for ten ticks, none of it happened (runs 293
+     * and 325). Stayed in longer where {@link #stayTicks} says so.
+     */
+    private static final int FIRST_STAY_TICKS = 80;
+    /** Ticks the chunks the client has loaded must be the same in number before the world counts as arrived, see the part SETTLE. */
+    private static final int CHUNKS_QUIET_TICKS = 60;
+    /** Ticks past {@link #stayTicks} at the most that the world is waited for, should its chunks never stop coming. */
+    private static final int SETTLE_AT_MOST_TICKS = 20 * 20;
+    /** Ticks into the first stay from which it is looked whether two servers of sandboxes run at once. */
+    private static final int LOOK_FOR_TWO_FROM_TICKS = 10;
     private static final int IN_SANDBOX_TICKS = 10;
+    /** Ticks into the first stay at which it is looked how many chunks the sandbox's server has made ticking, see {@link #countTickingChunks}. */
+    private static final Set<Integer> LOOK_AT_CHUNKS = Set.of(1, 2, 3, 5, 10, 20, 40, 80, 160, 320, 640);
     private static final int LEAVE_WAIT_TICKS = 30 * 20;
-    private static final int BACK_TICKS = 20;
-    private static final long PART_TIMEOUT_MILLIS = 240_000L;
+    private static final int BACK_TICKS = 40;
+    private static final long PART_TIMEOUT_MILLIS = 300_000L;
 
     private enum Part {
         WAIT_FOR_GAME,
@@ -52,21 +74,45 @@ final class ReleaseTest implements Stage {
         ENTERING,
         IN_SANDBOX,
         LEAVING,
+        /** Once, after the first is left: the next one is made ready, beside the first or only after it. */
+        WAIT_FOR_NEXT,
         BACK
     }
 
     private final String host;
     private final int port;
+    /**
+     * Ticks the world is let arrive before the sandbox is waited for, and the first sandbox is stayed in:
+     * {@code stayTicks} of the properties, which is the {@code smoke} scenario's time in the world, and at
+     * least {@link #FIRST_STAY_TICKS}. On real terrain and with a wide view the chunks come long after the
+     * player does, and what has not come is in no snapshot.
+     */
+    private final int stayTicks;
     private Part part = Part.WAIT_FOR_GAME;
     private int partTicks;
+    /** Which entry it is: the first with the sandbox made ready after the join, the second with the one made since. */
+    private int entry = 1;
     private ClientPacketListener realListener;
     private LocalPlayer realPlayer;
     private ClientLevel realLevel;
     private long askedAt;
+    /** Whether two servers of sandboxes were seen running at once while the first sandbox was in charge. */
+    private boolean twoBeside;
+    private long dayTimeWhenBack;
+    /** How many chunks ticked in the sandbox's server at some ticks of the first stay, by ticks after the key; said once at the end of the stay. */
+    private final Map<Integer, Integer> tickingChunks = new TreeMap<>();
+    /** The chunks the client had loaded when it was last looked, and the tick of the part SETTLE at which their number last changed. */
+    private int chunksLoaded = -1;
+    private int chunksQuietSince;
+    /** Ticks the part SETTLE took. */
+    private int settledTicks;
+    /** Ticks after the settle began at which a sandbox was first seen ready; -1 until then. */
+    private int readyAfter = -1;
 
     ReleaseTest(SelfTestProperties properties) {
         this.host = properties.host();
         this.port = properties.port();
+        this.stayTicks = Math.max(FIRST_STAY_TICKS, properties.stayTicks());
     }
 
     @Override
@@ -109,7 +155,20 @@ final class ReleaseTest implements Stage {
             }
             case SETTLE -> {
                 JoinWorld.requireInWorld(mc, run);
-                if (partTicks >= SETTLE_TICKS) {
+                if (readyAfter < 0 && SandboxSession.parked() instanceof SandboxSession made && made.isReady()) {
+                    readyAfter = partTicks;
+                }
+                // The world is let arrive: on real terrain and with a wide view its chunks come long after the player does.
+                int loaded = mc.level.getChunkSource().getLoadedChunksCount();
+                if (loaded != chunksLoaded) {
+                    chunksLoaded = loaded;
+                    chunksQuietSince = partTicks;
+                }
+                boolean quiet = partTicks - chunksQuietSince >= CHUNKS_QUIET_TICKS;
+                if ((partTicks >= stayTicks && quiet) || partTicks >= stayTicks + SETTLE_AT_MOST_TICKS) {
+                    run.note("the world was let arrive for " + partTicks + " ticks: the client has " + loaded + " chunks loaded, their number "
+                            + (quiet ? "the same for " + CHUNKS_QUIET_TICKS + " ticks" : "still changing"));
+                    settledTicks = partTicks;
                     part = Part.WAIT_FOR_READY;
                     partTicks = 0;
                 }
@@ -117,6 +176,9 @@ final class ReleaseTest implements Stage {
             case WAIT_FOR_READY -> {
                 JoinWorld.requireInWorld(mc, run);
                 SandboxSession ready = SandboxSession.parked();
+                if (readyAfter < 0 && ready != null && ready.isReady()) {
+                    readyAfter = settledTicks + partTicks;
+                }
                 if (ready == null || !ready.isReady()) {
                     if (partTicks > READY_WAIT_TICKS) {
                         run.check("sandbox-made-ready", false, "no sandbox was made ready in " + partTicks + " ticks: "
@@ -126,41 +188,74 @@ final class ReleaseTest implements Stage {
                     }
                     break;
                 }
-                run.check("sandbox-made-ready", true, "one has been made ready " + partTicks + " ticks after the join, although the server has not got "
+                run.check("sandbox-made-ready", true, "one has been made ready " + readyAfter + " ticks after the join, although the server has not got "
                         + String.join(", ", "the tags the vanilla world is read against") + "; its server is up with " + ready.server().getPlayerCount()
                         + " player(s)");
                 ServerWithoutTags.stillLacking(run, "tags-stay-apart-when-ready");
                 ServerWithoutTags.hasWhatTheVanillaWorldNeeds(ready.server(), run, "sandbox-has-what-vanilla-needs-when-ready");
+                run.note("the next sandbox is " + (SandboxSession.oneServerAtATime()
+                        ? "made ready with its server started only once those of the others have ended: a mod that does not take two servers at once is installed, or was found out"
+                        : "made ready beside the one in charge, as with Fabric API alone"));
                 part = Part.ENTERING;
                 partTicks = 0;
             }
             case ENTERING -> {
                 JoinWorld.requireInWorld(mc, run);
+                String suffix = entry == 1 ? "" : "-again";
                 if (partTicks == 1) {
                     boolean asked = SandboxManager.enter();
-                    run.check("sandbox-asked-for", asked || SandboxManager.isEntryWaiting(),
+                    run.check("sandbox-asked-for" + suffix, asked || SandboxManager.isEntryWaiting(),
                             "asked for " + (asked ? "" : "and waiting for the body to stand; ") + "the failure noted: " + SandboxSession.lastFailure());
                     askedAt = System.nanoTime();
                 }
                 if (!SandboxManager.isActive()) {
-                    run.check("sandbox-opens", false, "nothing is on its way " + partTicks + " ticks after the key: " + SandboxSession.lastFailure());
+                    run.check("sandbox-opens" + suffix, false, "nothing is on its way " + partTicks + " ticks after the key: " + SandboxSession.lastFailure());
                 }
                 if (SandboxManager.state() == SandboxManager.State.ACTIVE) {
-                    run.check("sandbox-opens", true, "the sandbox is in charge " + (System.nanoTime() - askedAt) / 1_000_000L + " ms after the key");
+                    run.check("sandbox-opens" + suffix, true, "the sandbox is in charge " + (System.nanoTime() - askedAt) / 1_000_000L + " ms after the key");
                     part = Part.IN_SANDBOX;
                     partTicks = 0;
                 }
             }
             case IN_SANDBOX -> {
-                if (partTicks < IN_SANDBOX_TICKS) {
+                if (entry == 1 && LOOK_AT_CHUNKS.contains(partTicks)) {
+                    tickingChunks.put(partTicks, countTickingChunks(mc));
+                }
+                if (entry == 1 && partTicks >= LOOK_FOR_TWO_FROM_TICKS && sandboxServersRunning() > 1) {
+                    twoBeside = true;
+                }
+                if (partTicks < (entry == 1 ? stayTicks : IN_SANDBOX_TICKS)) {
                     break;
                 }
                 SandboxServer server = SandboxSession.current().server();
-                run.check("same-world", mc.level == realLevel && mc.player == realPlayer && mc.getConnection() == realListener
+                String suffix = entry == 1 ? "" : "-again";
+                run.check("same-world" + suffix, mc.level == realLevel && mc.player == realPlayer && mc.getConnection() == realListener
                         && mc.getSingleplayerServer() == null && mc.screen == null, "level is the real one=" + (mc.level == realLevel)
                         + ", player=" + (mc.player == realPlayer) + ", listener=" + (mc.getConnection() == realListener) + ", screen=" + mc.screen);
-                ServerWithoutTags.stillLacking(run, "tags-stay-apart-in-charge");
-                ServerWithoutTags.hasWhatTheVanillaWorldNeeds(server, run, "sandbox-has-what-vanilla-needs-in-charge");
+                ServerWithoutTags.stillLacking(run, "tags-stay-apart-in-charge" + suffix);
+                ServerWithoutTags.hasWhatTheVanillaWorldNeeds(server, run, "sandbox-has-what-vanilla-needs-in-charge" + suffix);
+                if (entry == 1) {
+                    run.note("chunks ticking in the sandbox's server, by ticks after the key: " + tickingChunks.entrySet().stream()
+                            .map(at -> at.getKey() + " -> " + at.getValue()).collect(Collectors.joining("; ")) + "; the snapshot has "
+                            + SandboxSession.current().snapshot().chunkCount() + " chunks, " + SandboxSession.current().snapshot().radiusChunks()
+                            + " chunks around, and the client has " + mc.level.getChunkSource().getLoadedChunksCount() + " loaded");
+                    // How the next sandbox is made ready is told by the mods of this installation, see SandboxSession.oneServerAtATime.
+                    SandboxSession next = SandboxSession.parked();
+                    if (!SandboxSession.oneServerAtATime()) {
+                        boolean ready = next != null && next.isReady();
+                        run.check("next-made-ready-beside", ready, ready ? "the next sandbox was made ready while this one was in charge: its server is up with "
+                                + next.server().getPlayerCount() + " player(s)"
+                                : "no sandbox is ready beside the one in charge " + partTicks + " ticks after the key: "
+                                + (next == null ? "none is being made" : "one is, and its server is "
+                                + (next.server() == null ? "not started yet" : "started")) + "; " + SandboxSession.lastParkingFailure());
+                    } else {
+                        boolean waiting = next != null && next.server() == null;
+                        int running = sandboxServersRunning();
+                        run.check("no-server-beside", !twoBeside && waiting && running == 1, (twoBeside ? "two servers of sandboxes were seen running at once; " : "")
+                                + running + " server(s) of sandboxes running " + partTicks + " ticks after the key, and the next one's server "
+                                + (next == null ? "?" : next.server() == null ? "not started: it waits for this one to end" : "started beside it"));
+                    }
+                }
                 SandboxManager.requestReturn();
                 part = Part.LEAVING;
                 partTicks = 0;
@@ -168,14 +263,32 @@ final class ReleaseTest implements Stage {
             case LEAVING -> {
                 JoinWorld.requireInWorld(mc, run);
                 if (!SandboxManager.isActive()) {
-                    part = Part.BACK;
+                    part = entry == 1 ? Part.WAIT_FOR_NEXT : Part.BACK;
                     partTicks = 0;
                 } else if (partTicks > LEAVE_WAIT_TICKS) {
                     run.check("sandbox-leaves", false, "still in the sandbox " + partTicks + " ticks after leaving was asked for: " + SandboxSession.lastFailure());
                 }
             }
+            case WAIT_FOR_NEXT -> {
+                JoinWorld.requireInWorld(mc, run);
+                SandboxSession next = SandboxSession.parked();
+                boolean ready = next != null && next.isReady();
+                if (!ready && partTicks <= READY_WAIT_TICKS) {
+                    break;
+                }
+                run.check("next-ready-after-leaving", ready, ready ? "the next sandbox is ready " + partTicks + " ticks after the first was left"
+                        : "no sandbox is ready " + partTicks + " ticks after the first was left: "
+                        + (next == null ? "none is being made" : "one is, and its server is "
+                        + (next.server() == null ? "not started yet" : "started")) + "; " + SandboxSession.lastParkingFailure());
+                entry = 2;
+                part = Part.ENTERING;
+                partTicks = 0;
+            }
             case BACK -> {
                 JoinWorld.requireInWorld(mc, run);
+                if (partTicks == 1) {
+                    dayTimeWhenBack = mc.level.getDayTime();
+                }
                 if (partTicks < BACK_TICKS) {
                     break;
                 }
@@ -184,10 +297,56 @@ final class ReleaseTest implements Stage {
                         + (mc.level == realLevel) + ", player=" + (mc.player == realPlayer) + ", listener=" + (mc.getConnection() == realListener)
                         + ", screen=" + mc.screen + ", state=" + SandboxManager.state());
                 ServerWithoutTags.stillLacking(run, "tags-stay-apart-after");
-                run.note("the sandbox was made, taken and left in " + partTicks + " ticks of the last part; the failure noted: " + SandboxSession.lastFailure());
+                // The real server's words go on arriving: its clock is on the screen as it goes.
+                long gone = mc.level.getDayTime() - dayTimeWhenBack;
+                run.check("real-world-goes-on", gone >= BACK_TICKS / 2, "the day time on the screen went on by " + gone + " in " + partTicks
+                        + " ticks after the last return; " + (realListener.getConnection().isConnected() ? "connected" : "not connected"));
+                run.note("two sandboxes were made, taken and left; the failure noted: " + SandboxSession.lastFailure());
                 return null;
             }
         }
         return this;
+    }
+
+    /**
+     * How many chunks around the sandbox's player its server has made ticking by now: asked chunk by
+     * chunk, as far around as the snapshot reaches, on the client's thread while the server goes on
+     * loading, so that a chunk is a moment late in being seen. On the flat test world it is a few ticks'
+     * work; on real terrain it is what takes the server its time.
+     */
+    private static int countTickingChunks(Minecraft mc) {
+        SandboxServer server = SandboxSession.current().server();
+        if (server == null || server.getPlayerList().getPlayers().isEmpty()) {
+            return 0;
+        }
+        ServerLevel level = server.getPlayerList().getPlayers().get(0).level();
+        ChunkMap chunks = level.getChunkSource().chunkMap;
+        int around = SandboxSession.current().snapshot().radiusChunks();
+        int centreX = mc.player.chunkPosition().x;
+        int centreZ = mc.player.chunkPosition().z;
+        int ticking = 0;
+        for (int x = -around; x <= around; x++) {
+            for (int z = -around; z <= around; z++) {
+                ChunkHolder held = chunks.getUpdatingChunkIfPresent(ChunkPos.asLong(centreX + x, centreZ + z));
+                if (held != null && held.getTickingChunk() != null) {
+                    ticking++;
+                }
+            }
+        }
+        return ticking;
+    }
+
+    /**
+     * The servers of sandboxes that run at this moment. Their threads are the only ones named as a
+     * server's in a game that is on a server: no integrated one is there.
+     */
+    private static int sandboxServersRunning() {
+        int running = 0;
+        for (Thread thread : Thread.getAllStackTraces().keySet()) {
+            if (thread.getName().equals("Server thread")) {
+                running++;
+            }
+        }
+        return running;
     }
 }

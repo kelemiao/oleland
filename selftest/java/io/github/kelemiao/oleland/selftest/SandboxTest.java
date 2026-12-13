@@ -22,8 +22,11 @@ import io.github.kelemiao.oleland.selftest.JoinWorld.Marker;
 import io.github.kelemiao.oleland.selftest.SelfTestRun.Stage;
 import net.fabricmc.fabric.impl.networking.client.ClientConfigurationNetworkAddon;
 import net.fabricmc.fabric.impl.networking.client.ClientNetworkingImpl;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.fabricmc.fabric.api.networking.v1.ServerConfigurationConnectionEvents;
 import net.fabricmc.fabric.impl.networking.client.ClientPlayNetworkAddon;
+import net.minecraft.client.GuiMessage;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.multiplayer.ClientChunkCache;
@@ -47,6 +50,7 @@ import net.minecraft.nbt.DoubleTag;
 import net.minecraft.nbt.ListTag;
 import net.minecraft.nbt.NbtOps;
 import net.minecraft.network.Connection;
+import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.common.ServerboundCustomPayloadPacket;
 import net.minecraft.network.protocol.configuration.ServerConfigurationPacketListener;
@@ -126,6 +130,8 @@ import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 import java.util.stream.Stream;
 import java.util.zip.ZipEntry;
@@ -569,6 +575,10 @@ final class SandboxTest implements Stage {
         KEY,
         /** Once, after KEY: the sandbox made ready meanwhile is kept from letting the client in, and is to be given up in time; then another is made ready. */
         STUCK_LOGIN,
+        /** Once, after STUCK_LOGIN: the server of the sandbox in charge is crashed on purpose, and the player is to be back in the real world with nothing left behind. */
+        SERVER_CRASH,
+        /** Once, after SERVER_CRASH: a server is made not to start beside a sandbox in charge, as with Xaero's mods; from then on no server beside another's, and the next one still ready soon after leaving. */
+        ONE_AT_A_TIME,
         WAIT_LAUNCHER
     }
 
@@ -2125,6 +2135,14 @@ final class SandboxTest implements Stage {
                 JoinWorld.requireInWorld(mc, run);
                 return stuckLogin(run);
             }
+            case SERVER_CRASH -> {
+                JoinWorld.requireInWorld(mc, run);
+                return serverCrash(mc, run);
+            }
+            case ONE_AT_A_TIME -> {
+                JoinWorld.requireInWorld(mc, run);
+                return oneAtATime(mc, run);
+            }
             case QUICK -> {
                 JoinWorld.requireInWorld(mc, run);
                 // Two entries one after the other, after the last sandbox was left. The first comes at once:
@@ -2536,7 +2554,7 @@ final class SandboxTest implements Stage {
                         ? "another sandbox is made ready " + stuckTicks + " ticks after the stuck one was given up"
                         : "no sandbox is made ready " + stuckTicks + " ticks after the stuck one was given up: "
                                 + (next == null ? "none is being made" : "the one being made is not ready"));
-                return sandboxesDone(run);
+                return advance(Part.SERVER_CRASH);
             }
         }
         return this;
@@ -4566,6 +4584,544 @@ final class SandboxTest implements Stage {
             }
         }
         return packets;
+    }
+
+    // ---------------------------------------------------------------- a crash of the sandbox's server, and two servers at once
+
+    /** Where the part SERVER_CRASH is. */
+    private enum Crash {
+        /** A sandbox made ready is entered. */
+        ENTERING,
+        /** In charge: some ticks in, its server is crashed on purpose. */
+        IN,
+        /** The player is to be back in the real world by themselves. */
+        AFTER,
+        /** The crashed server's thread is to end, its world to be gone, and no report to be in the game's folder. */
+        AFTER_GONE,
+        /** Another is made ready and entered: the sandbox is as it was after the crash. */
+        AGAIN,
+        /** ...and left again. */
+        AGAIN_LEFT
+    }
+
+    private Crash crash = Crash.ENTERING;
+    private int crashTicks;
+    /** Ticks the sandbox is in charge before its server is crashed: the next one's making begins meanwhile. */
+    private static final int CRASH_AFTER_TICKS = 12;
+    /** Ticks the part SERVER_CRASH waits for the player to be back: the connection closes at once, and a tick or two later they go back. */
+    private static final int CRASH_BACK_TICKS = 40;
+    /** Ticks the part SERVER_CRASH waits for the crashed server's thread to end and its world to be gone. */
+    private static final int CRASH_GONE_TICKS = 120;
+    /** The server that is crashed on purpose in the part SERVER_CRASH, and the world it was put in charge of. */
+    private volatile SandboxServer serverToCrash;
+    private SandboxServer crashedServer;
+    private Vec3 whereCrashed;
+    private float yawCrashed;
+    private float pitchCrashed;
+    /** What Oleland says of a crash of the sandbox's server with the player in it: the launcher is told to expect it in the log. */
+    private static final String CRASH_WHILE_IN_IT = "The sandbox server crashed while the player was in it.";
+
+    /** Where the part ONE_AT_A_TIME is. */
+    private enum Turns {
+        /** A sandbox made ready is entered; the next one's server is to be made not to start beside it. */
+        ENTERING,
+        /** In charge: that server is made not to start, and the sandbox in charge is to go on as if nothing had happened. */
+        BESIDE,
+        /** Left: the next one's server is to start only now, and to be ready soon after the leaving. */
+        LEFT,
+        /** In again with that one: no other server is to run beside it while it is in charge, though the next one is being made. */
+        IN_AGAIN,
+        /** Left again: the next one is to be made ready after it too. */
+        LAST,
+        /** In once more with that one, and out. */
+        LAST_IN,
+        LAST_LEFT
+    }
+
+    private Turns turns = Turns.ENTERING;
+    private int turnsTicks;
+    /** Ticks the part ONE_AT_A_TIME waits for the server made not to start beside one in charge to have been found out. */
+    private static final int TURNS_FOUND_TICKS = 100;
+    /** Ticks the part ONE_AT_A_TIME waits for a sandbox to be made ready after a leaving. */
+    private static final int TURNS_READY_TICKS = 60;
+    /** Ticks the sandbox is in charge in the part IN_AGAIN before it is looked whether a server was started beside it: long after the next one's making began. */
+    private static final int TURNS_BESIDE_TICKS = 40;
+    /**
+     * Ticks the sandbox is in charge in the part IN_AGAIN before it is looked once more: much longer than
+     * the next one's world takes to load, and than any limit on the waiting for its server would be. A
+     * sandbox in charge is no fault to wait out: the player may stay in it as long as they like, and the
+     * next one's server is not started meanwhile. Fourteen seconds.
+     */
+    private static final int TURNS_LONG_TICKS = 280;
+    /** Whether a server that starts beside a sandbox in charge is made not to start, as Xaero's library makes one (run 327); see {@link #listenToServers}. */
+    private volatile boolean crashTheNextBeside;
+    /** The server that was made not to start, see {@link #crashTheNextBeside}; {@code null} until one was. */
+    private volatile MinecraftServer crashedBeside;
+    /** Whether Fabric's events of servers are listened for, for the parts SERVER_CRASH and ONE_AT_A_TIME. */
+    private boolean listeningToServers;
+    /** For each sandbox server, how often the mods were told that it is stopping and that it is stopped. */
+    private final Map<MinecraftServer, AtomicInteger[]> toldOfTheEnd = new ConcurrentHashMap<>();
+    /** How many files the game's crash-reports folder had before a sandbox's server was crashed on purpose. */
+    private int crashReportsBefore;
+    /** The servers of the sandboxes of the part ONE_AT_A_TIME that were left, to wait for their ends. */
+    private SandboxServer turnsServer;
+    private Throwable failureBeforeTurns;
+    /** Ticks after the leaving at which the sandbox made ready then was ready, see {@link #oneAtATime}. */
+    private int readyAfterLeavingTicks = -1;
+    private int readyAfterTheEndTicks = -1;
+    /** Whether two servers of sandboxes were seen running at once from the first leaving in the part ONE_AT_A_TIME on, and what was seen. */
+    private boolean twoSeen;
+    private String twoSeenDetail = "";
+    /** Whether the server of a sandbox made ready after a leaving was started before the one before it had ended. */
+    private boolean startedBeforeTheEnd;
+    /** Whether the check that the sandbox of the part ONE_AT_A_TIME is in charge was made. */
+    private boolean turnsInChargeSaid;
+    /** Whether the check that the sandbox entered after the crash is in charge was made, and the same for the third entry of the part ONE_AT_A_TIME. */
+    private boolean againInChargeSaid;
+    private boolean thirdInChargeSaid;
+    /** Whether, as the first sandbox of the part ONE_AT_A_TIME was left, the server of the next one was started already. */
+    private boolean startedBeside;
+
+    /** How many files are in the game's crash-reports folder. */
+    private static int filesInCrashReports() {
+        Path folder = Minecraft.getInstance().gameDirectory.toPath().resolve("crash-reports");
+        if (!Files.isDirectory(folder)) {
+            return 0;
+        }
+        try (var files = Files.list(folder)) {
+            return (int) files.count();
+        } catch (IOException failure) {
+            return -1;
+        }
+    }
+
+    /** The servers of sandboxes that run at this moment: the client has no other thread of that name while it is on a server. */
+    private static int sandboxServersRunning() {
+        return countNamed(threadNames(), List.of("Server thread"));
+    }
+
+    /**
+     * Listens for what Fabric says of servers from now on. A sandbox's server is crashed on purpose when
+     * {@link #serverToCrash} names it, at the start of one of its ticks, as a mod's handler would. A server
+     * that starts beside a sandbox in charge while {@link #crashTheNextBeside} is set is made not to start
+     * at all: that is what Xaero's minimimap and world map do, whose library throws "Multiple servers
+     * running at once is not supported!" (run 327). And every sandbox server is counted when the mods are
+     * told that it is stopping and that it is stopped.
+     */
+    private void listenToServers() {
+        if (listeningToServers) {
+            return;
+        }
+        listeningToServers = true;
+        ServerLifecycleEvents.SERVER_STARTING.register(server -> {
+            SandboxSession inUse = SandboxSession.current();
+            if (crashTheNextBeside && inUse != null && inUse.inCharge() && inUse.server() != server) {
+                crashedBeside = server;
+                throw new IllegalStateException("Self-test: this installation does not take two servers at once");
+            }
+        });
+        ServerLifecycleEvents.SERVER_STOPPING.register(server -> toldOfTheEnd(server)[0].incrementAndGet());
+        ServerLifecycleEvents.SERVER_STOPPED.register(server -> toldOfTheEnd(server)[1].incrementAndGet());
+        ServerTickEvents.START_SERVER_TICK.register(server -> {
+            if (server == serverToCrash) {
+                serverToCrash = null;
+                throw new IllegalStateException("Self-test: a crash of the sandbox's server on purpose");
+            }
+        });
+    }
+
+    private AtomicInteger[] toldOfTheEnd(MinecraftServer server) {
+        return toldOfTheEnd.computeIfAbsent(server, key -> new AtomicInteger[] { new AtomicInteger(), new AtomicInteger() });
+    }
+
+    /** Says whether the mods were told once that {@code server} is stopping and once that it is stopped; for the self-test's checks. */
+    private String theEndTold(MinecraftServer server) {
+        AtomicInteger[] told = toldOfTheEnd.get(server);
+        return told == null ? "never" : "stopping " + told[0].get() + " time(s), stopped " + told[1].get() + " time(s)";
+    }
+
+    /**
+     * The part SERVER_CRASH, one tick. The server of the sandbox in charge crashes: a mod's handler throws
+     * at the start of one of its ticks. Vanilla would hand the report to the client, which would crash too,
+     * and write it into the game's crash-reports folder. Here the player is to go back to the real world by
+     * themselves, with the connection to the real server as it was and nothing left behind: the server's
+     * thread ended, its world gone, no report in the game's folder. What the mods made for that server is
+     * unmade: they are told that it is stopping and that it is stopped, as for any server. Then the
+     * sandbox is to work as before.
+     */
+    private Stage serverCrash(Minecraft mc, SelfTestRun run) {
+        crashTicks++;
+        switch (crash) {
+            case ENTERING -> {
+                if (crashTicks == 1) {
+                    listenToServers();
+                    crashReportsBefore = filesInCrashReports();
+                }
+                SandboxSession ready = SandboxSession.parked();
+                if (ready == null || !ready.isReady()) {
+                    if (crashTicks < READY_WAIT_TICKS) {
+                        return this;
+                    }
+                    run.check("crash-enters", false, "no sandbox was made ready in " + crashTicks + " ticks: "
+                            + (ready == null ? "none is being made" : "one is, and its server is "
+                            + (ready.server() == null ? "not started yet" : "started")));
+                }
+                whereCrashed = mc.player.position();
+                yawCrashed = mc.player.getYRot();
+                pitchCrashed = mc.player.getXRot();
+                SandboxManager.enter();
+                crash = Crash.IN;
+                crashTicks = 0;
+            }
+            case IN -> {
+                SandboxSession session = SandboxSession.current();
+                if (session == null || !session.inCharge()) {
+                    if (crashTicks < COLLISION_WAIT_TICKS) {
+                        return this;
+                    }
+                    run.check("crash-enters", false, "nothing is in charge " + crashTicks + " ticks after the key: " + SandboxSession.lastFailure());
+                }
+                requireInSandbox(mc, run);
+                if (crashTicks < CRASH_AFTER_TICKS) {
+                    return this;
+                }
+                run.check("crash-enters", true, "the sandbox is in charge " + session.inChargeAfterMillis() + " ms after the key, and is "
+                        + crashTicks + " ticks later, " + sandboxServersRunning() + " sandbox server(s) running");
+                crashedServer = session.server();
+                run.expectedError(CRASH_WHILE_IN_IT);
+                // From the next tick of that server on, its tick loop ends on an exception, as on a mod's.
+                serverToCrash = crashedServer;
+                crash = Crash.AFTER;
+                crashTicks = 0;
+            }
+            case AFTER -> {
+                if (SandboxManager.state() != SandboxManager.State.IDLE || mc.screen != null) {
+                    if (crashTicks < CRASH_BACK_TICKS) {
+                        return this;
+                    }
+                    run.check("back-after-the-crash", false, "the player is not back in the real world " + crashTicks
+                            + " ticks after the sandbox's server crashed: state=" + SandboxManager.state() + ", screen=" + mc.screen
+                            + ", failure=" + SandboxSession.lastFailure());
+                }
+                run.check("back-after-the-crash", true, "back in the real world " + crashTicks
+                        + " ticks after the sandbox's server crashed; the failure noted: " + SandboxSession.lastFailure());
+                List<GuiMessage> chat = ((ChatComponentAccessor) (Object) mc.gui.getChat()).oleland$allMessages();
+                // The chat keeps its newest line first.
+                String newest = chat.isEmpty() ? "" : chat.get(0).content().getString();
+                String told = Component.translatable("oleland.message.local_connection_lost",
+                        Component.translatable("oleland.message.sandbox_server_crashed")).getString();
+                run.check("crash-told-to-the-player", newest.equals(told), "the newest line of the chat is '" + newest + "'");
+                run.check("real-world-after-the-crash", mc.level == realLevel && mc.player == realPlayer && mc.getConnection() == realListener
+                        && realListener.getConnection().isConnected(), "level is the real one=" + (mc.level == realLevel) + ", player="
+                        + (mc.player == realPlayer) + ", listener is the real one=" + (mc.getConnection() == realListener) + ", connected="
+                        + realListener.getConnection().isConnected());
+                boolean there = mc.player.position().distanceTo(whereCrashed) < 1.0e-6 && Math.abs(mc.player.getYRot() - yawCrashed) < 1.0e-6
+                        && Math.abs(mc.player.getXRot() - pitchCrashed) < 1.0e-6;
+                run.check("back-at-the-body-after-the-crash", there, "the player was at " + whereCrashed + " looking " + yawCrashed + "° / "
+                        + pitchCrashed + "° as the key came, and is at " + mc.player.position() + " looking " + mc.player.getYRot() + "° / "
+                        + mc.player.getXRot() + "°");
+                BlockState gold = mc.level.getBlockState(markers.get(0).pos());
+                BlockState diamond = mc.level.getBlockState(markers.get(1).pos());
+                BlockState above = mc.level.getBlockState(markers.get(2).pos().above());
+                run.check("world-unchanged-by-the-crash", gold.is(Blocks.GOLD_BLOCK) && diamond.is(Blocks.DIAMOND_BLOCK) && above.isAir(),
+                        "gold marker: " + gold + ", diamond marker: " + diamond + ", above the emerald marker: " + above);
+                crash = Crash.AFTER_GONE;
+                crashTicks = 0;
+            }
+            case AFTER_GONE -> {
+                boolean ended = crashedServer.isShutdown();
+                if (!ended && crashTicks < CRASH_GONE_TICKS) {
+                    return this;
+                }
+                run.check("crashed-server-ended", ended, ended ? "the crashed server's thread has ended " + crashTicks
+                        + " ticks after the crash" : "the crashed server's thread is alive " + crashTicks + " ticks after the crash");
+                Path directory = crashedServer.directory();
+                boolean gone = !Files.exists(directory);
+                if (!gone && crashTicks < CRASH_GONE_TICKS) {
+                    return this;
+                }
+                run.check("crashed-world-removed", gone, gone ? "the crashed server's world is gone " + crashTicks + " ticks after the crash"
+                        : "the crashed server's world is still at " + directory + " " + crashTicks + " ticks after the crash");
+                run.check("mods-told-of-the-end", "stopping 1 time(s), stopped 1 time(s)".equals(theEndTold(crashedServer)),
+                        "for the crashed server the mods were told " + theEndTold(crashedServer));
+                int reports = filesInCrashReports();
+                run.check("no-crash-report-in-the-game", reports == crashReportsBefore, "the game's crash-reports folder holds " + reports
+                        + " file(s), as it did before: " + crashReportsBefore);
+                // The launcher leaves the line out of the log's errors as expected, see SelfTestRun.expectedError: that it is
+                // there at all is looked for here.
+                String log;
+                try {
+                    log = Files.readString(mc.gameDirectory.toPath().resolve("logs").resolve("latest.log"));
+                } catch (IOException failure) {
+                    log = "";
+                }
+                boolean said = log.contains(CRASH_WHILE_IN_IT);
+                run.check("crash-said-in-the-log", said, "the client's log " + (said ? "has" : "has not") + " what Oleland says of a crash of the sandbox's"
+                        + " server with the player in it");
+                crash = Crash.AGAIN;
+                crashTicks = 0;
+            }
+            case AGAIN -> {
+                SandboxSession ready = SandboxSession.parked();
+                if (!SandboxManager.isActive() && SandboxSession.current() == null && (ready == null || !ready.isReady())) {
+                    if (crashTicks < TURNS_READY_TICKS) {
+                        return this;
+                    }
+                    run.check("made-ready-after-the-crash", false, "no sandbox was made ready " + crashTicks
+                            + " ticks after the crashed server's world was gone: " + (ready == null ? "none is being made" : "one is being made"));
+                }
+                if (!SandboxManager.isActive() && SandboxSession.current() == null) {
+                    run.check("made-ready-after-the-crash", true, "another sandbox is made ready " + crashTicks
+                            + " ticks after the crashed server's world was gone");
+                    againInChargeSaid = false;
+                    SandboxManager.enter();
+                    return this;
+                }
+                SandboxSession session = SandboxSession.current();
+                if (session == null || !session.inCharge()) {
+                    if (crashTicks < COLLISION_WAIT_TICKS) {
+                        return this;
+                    }
+                    run.check("enters-again-after-the-crash", false, "nothing is in charge " + crashTicks + " ticks after the key: "
+                            + SandboxSession.lastFailure());
+                }
+                requireInSandbox(mc, run);
+                if (!againInChargeSaid) {
+                    againInChargeSaid = true;
+                    run.check("enters-again-after-the-crash", true, "in charge " + session.inChargeAfterMillis()
+                            + " ms after the key, in the sandbox made ready after the crash");
+                }
+                if (crashTicks < CRASH_AFTER_TICKS) {
+                    return this;
+                }
+                SandboxManager.requestReturn();
+                crash = Crash.AGAIN_LEFT;
+                crashTicks = 0;
+            }
+            case AGAIN_LEFT -> {
+                if (SandboxManager.state() != SandboxManager.State.IDLE && crashTicks < COLLISION_WAIT_TICKS) {
+                    return this;
+                }
+                run.check("leaves-again-after-the-crash", SandboxManager.state() == SandboxManager.State.IDLE && mc.screen == null,
+                        "state=" + SandboxManager.state() + ", screen=" + mc.screen + ", " + crashTicks + " ticks after leaving was asked for");
+                return advance(Part.ONE_AT_A_TIME);
+            }
+        }
+        return this;
+    }
+
+    /**
+     * Looks, once a tick of the part ONE_AT_A_TIME from the first leaving on, whether two servers of
+     * sandboxes are running at once, and whether the server of the sandbox made ready after a leaving was
+     * started before the one before it had ended. What is seen is kept for the checks.
+     */
+    private void lookForTwoBeside() {
+        int running = sandboxServersRunning();
+        SandboxSession next = SandboxSession.parked();
+        if (running > 1) {
+            twoSeen = true;
+            twoSeenDetail = running + " sandbox servers are running after the first leaving in this part, the next one's server "
+                    + (next == null ? "?" : next.server() == null ? "not started" : "started");
+        }
+        if (!turnsServer.isShutdown() && next != null && next.server() != null) {
+            startedBeforeTheEnd = true;
+        }
+        if (turnsServer.isShutdown() && readyAfterTheEndTicks < 0) {
+            readyAfterTheEndTicks = Math.max(1, turnsTicks);
+        }
+    }
+
+    /**
+     * The part ONE_AT_A_TIME, one tick. With ninety-three mods, among them Xaero's minimap and world map,
+     * no sandbox made ready beside one in charge ever came to anything: a second server starting made
+     * Xaero's library throw "Multiple servers running at once is not supported!" (run 327), three came to
+     * nothing, and none was made ready again for that server. A sandbox is entered, and the next one's
+     * server is made not to start beside it in the same way. That is to be found out at once, from then on
+     * no server is to be started beside another's, and the next one is still made ready soon after
+     * leaving: its world's data is loaded meanwhile, and only its server waits for the one in charge to end.
+     */
+    private Stage oneAtATime(Minecraft mc, SelfTestRun run) {
+        turnsTicks++;
+        switch (turns) {
+            case ENTERING -> {
+                if (turnsTicks == 1) {
+                    listenToServers();
+                    crashReportsBefore = filesInCrashReports();
+                    failureBeforeTurns = SandboxSession.lastFailure();
+                    run.check("two-servers-taken-so-far", !SandboxSession.oneServerAtATime(), "the servers of sandboxes are "
+                            + (SandboxSession.oneServerAtATime() ? "already" : "not yet") + " started only one beside the other");
+                }
+                SandboxSession ready = SandboxSession.parked();
+                if (ready == null || !ready.isReady()) {
+                    if (turnsTicks < READY_WAIT_TICKS) {
+                        return this;
+                    }
+                    run.check("turns-enters", false, "no sandbox was made ready in " + turnsTicks + " ticks");
+                }
+                crashTheNextBeside = true;
+                SandboxManager.enter();
+                turns = Turns.BESIDE;
+                turnsTicks = 0;
+            }
+            case BESIDE -> {
+                SandboxSession session = SandboxSession.current();
+                if (session == null || !session.inCharge()) {
+                    if (turnsTicks < COLLISION_WAIT_TICKS) {
+                        return this;
+                    }
+                    run.check("turns-enters", false, "nothing is in charge " + turnsTicks + " ticks after the key: " + SandboxSession.lastFailure());
+                }
+                requireInSandbox(mc, run);
+                if (!turnsInChargeSaid) {
+                    turnsInChargeSaid = true;
+                    run.check("turns-enters", true, "the sandbox is in charge " + session.inChargeAfterMillis() + " ms after the key");
+                }
+                MinecraftServer beside = crashedBeside;
+                if (!SandboxSession.oneServerAtATime()) {
+                    if (turnsTicks < TURNS_FOUND_TICKS) {
+                        return this;
+                    }
+                    run.check("one-at-a-time-found", false, "a server " + (beside == null ? "was never started" : "was started and made not to start")
+                            + " beside the sandbox in charge, and " + turnsTicks + " ticks after the key the servers are still started one beside the other; the failure noted: "
+                            + SandboxSession.lastParkingFailure());
+                }
+                run.check("one-at-a-time-found", true, "a server was started beside the sandbox in charge and made not to start; "
+                        + turnsTicks + " ticks after the key it is said that from now on no server of a sandbox is started beside another's; the failure noted: "
+                        + SandboxSession.lastParkingFailure());
+                crashTheNextBeside = false;
+                run.check("undisturbed-by-the-next", SandboxManager.state() == SandboxManager.State.ACTIVE && mc.screen == null
+                        && SandboxSession.lastFailure() == failureBeforeTurns, "state=" + SandboxManager.state() + ", screen=" + mc.screen
+                        + ", the failure noted: " + SandboxSession.lastFailure());
+                if (!beside.isShutdown() && turnsTicks < TURNS_FOUND_TICKS) {
+                    return this;
+                }
+                run.check("server-beside-ended", beside.isShutdown(), "the server made not to start has " + (beside.isShutdown() ? "ended" : "its thread alive")
+                        + " " + turnsTicks + " ticks after the key");
+                int reports = filesInCrashReports();
+                run.check("no-crash-report-in-the-game", reports == crashReportsBefore, "the game's crash-reports folder holds " + reports
+                        + " file(s), as it did before: " + crashReportsBefore);
+                run.check("mods-told-of-the-end", "stopping 1 time(s), stopped 1 time(s)".equals(theEndTold(beside)),
+                        "for the server made not to start the mods were told " + theEndTold(beside));
+                SandboxSession nextReady = SandboxSession.parked();
+                startedBeside = nextReady != null && nextReady.server() != null;
+                turnsServer = session.server();
+                SandboxManager.requestReturn();
+                turns = Turns.LEFT;
+                turnsTicks = 0;
+                readyAfterLeavingTicks = -1;
+                readyAfterTheEndTicks = -1;
+                startedBeforeTheEnd = false;
+            }
+            case LEFT -> {
+                lookForTwoBeside();
+                SandboxSession next = SandboxSession.parked();
+                boolean ready = next != null && next.isReady();
+                if (ready && readyAfterLeavingTicks < 0) {
+                    readyAfterLeavingTicks = turnsTicks;
+                }
+                if (!ready && turnsTicks < TURNS_READY_TICKS) {
+                    return this;
+                }
+                run.check("next-ready-after-leaving", ready, ready ? "the next sandbox is ready " + turnsTicks + " ticks after leaving was asked for; the one before had ended by tick "
+                        + readyAfterTheEndTicks
+                        : "no sandbox is ready " + turnsTicks + " ticks after leaving was asked for: "
+                        + (next == null ? "none is being made" : "the one being made is " + (next.server() == null ? "waiting for the way to be clear" : "logging in")));
+                run.check("the-nexts-server-waited", !startedBeside && !startedBeforeTheEnd, startedBeside
+                        ? "the server of the next sandbox was started before the leaving"
+                        : startedBeforeTheEnd ? "the server of the next sandbox was started before the one before it had ended"
+                                : "the next sandbox's server was not started before the leaving, nor before the one before it had ended");
+                SandboxManager.enter();
+                turns = Turns.IN_AGAIN;
+                turnsTicks = 0;
+            }
+            case IN_AGAIN -> {
+                SandboxSession session = SandboxSession.current();
+                if (session == null || !session.inCharge()) {
+                    if (turnsTicks < COLLISION_WAIT_TICKS) {
+                        return this;
+                    }
+                    run.check("comes-straight-back", false, "nothing is in charge " + turnsTicks + " ticks after the key: " + SandboxSession.lastFailure());
+                }
+                requireInSandbox(mc, run);
+                if (turnsTicks == 1) {
+                    run.check("comes-straight-back", session.inChargeAfterMillis() <= 300, "in charge " + session.inChargeAfterMillis()
+                            + " ms after the key, with the sandbox made ready after the leaving");
+                }
+                lookForTwoBeside();
+                if (turnsTicks < TURNS_LONG_TICKS) {
+                    // Stayed in for much longer still, and meanwhile the next one's server is not started, however long the player stays.
+                    if (turnsTicks == TURNS_BESIDE_TICKS) {
+                        SandboxSession next = SandboxSession.parked();
+                        int running = sandboxServersRunning();
+                        run.check("one-being-made-beside", next != null, next == null ? "no sandbox is being made ready " + turnsTicks
+                                + " ticks after the sandbox took charge" : "a sandbox is being made ready beside the one in charge, its server "
+                                + (next.server() == null ? "not started" : "started"));
+                        run.check("one-server-at-a-time", !twoSeen && running == 1 && next != null && next.server() == null, twoSeen ? twoSeenDetail
+                                : running + " sandbox server(s) running " + turnsTicks + " ticks after the key, and the next one's server "
+                                + (next == null ? "?" : next.server() == null ? "not started: it waits for this one to end" : "started beside it"));
+                    }
+                    return this;
+                }
+                SandboxSession next = SandboxSession.parked();
+                run.check("still-one-server-later", !twoSeen && sandboxServersRunning() == 1 && next != null && next.server() == null, twoSeen ? twoSeenDetail
+                        : "the sandbox is in charge " + turnsTicks + " ticks after the key, " + sandboxServersRunning() + " sandbox server(s) running, and the next one's server "
+                        + (next == null ? "?" : next.server() == null ? "not started: it waits for this one to end" : "started beside it"));
+                turnsServer = session.server();
+                SandboxManager.requestReturn();
+                turns = Turns.LAST;
+                turnsTicks = 0;
+                readyAfterLeavingTicks = -1;
+                readyAfterTheEndTicks = -1;
+            }
+            case LAST -> {
+                lookForTwoBeside();
+                SandboxSession next = SandboxSession.parked();
+                boolean ready = next != null && next.isReady();
+                if (ready && readyAfterLeavingTicks < 0) {
+                    readyAfterLeavingTicks = turnsTicks;
+                }
+                if (!ready && turnsTicks < TURNS_READY_TICKS) {
+                    return this;
+                }
+                run.check("ready-after-leaving-again", ready, ready ? "the next sandbox is ready " + turnsTicks + " ticks after leaving was asked for; the one before had ended by tick "
+                        + readyAfterTheEndTicks : "no sandbox is ready " + turnsTicks + " ticks after leaving was asked for");
+                run.check("never-two-servers", !twoSeen, twoSeen ? twoSeenDetail : "from the first leaving in this part on, never two servers of sandboxes at once");
+                thirdInChargeSaid = false;
+                SandboxManager.enter();
+                turns = Turns.LAST_IN;
+                turnsTicks = 0;
+            }
+            case LAST_IN -> {
+                SandboxSession session = SandboxSession.current();
+                if (session == null || !session.inCharge()) {
+                    if (turnsTicks < COLLISION_WAIT_TICKS) {
+                        return this;
+                    }
+                    run.check("in-a-third-time", false, "nothing is in charge " + turnsTicks + " ticks after the key: " + SandboxSession.lastFailure());
+                }
+                requireInSandbox(mc, run);
+                if (!thirdInChargeSaid) {
+                    thirdInChargeSaid = true;
+                    run.check("in-a-third-time", session.inChargeAfterMillis() <= 300, "in charge " + session.inChargeAfterMillis()
+                            + " ms after the key, with the sandbox made ready after the second leaving");
+                }
+                if (turnsTicks < CRASH_AFTER_TICKS) {
+                    return this;
+                }
+                SandboxManager.requestReturn();
+                turns = Turns.LAST_LEFT;
+                turnsTicks = 0;
+            }
+            case LAST_LEFT -> {
+                if (SandboxManager.state() != SandboxManager.State.IDLE && turnsTicks < COLLISION_WAIT_TICKS) {
+                    return this;
+                }
+                run.check("leaves-a-third-time", SandboxManager.state() == SandboxManager.State.IDLE && mc.screen == null,
+                        "state=" + SandboxManager.state() + ", screen=" + mc.screen + ", " + turnsTicks + " ticks after leaving was asked for");
+                return sandboxesDone(run);
+            }
+        }
+        return this;
     }
 
     private Stage advance(Part next) {

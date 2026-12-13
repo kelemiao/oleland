@@ -170,6 +170,16 @@ final class SelfTestRun {
         }
     }
 
+    /**
+     * Says that an error is to be in the client's log because the self-test provoked it on purpose, and
+     * that its being there is what the self-test checked. The launcher leaves lines of the log that hold
+     * {@code text} out when it looks for errors, see {@code run-selftest.ps1}.
+     */
+    void expectedError(String text) {
+        report.add("EXPECTED ERROR " + text);
+        LOGGER.info("[selftest] EXPECTED ERROR {}", text);
+    }
+
     /** Adds a line to the report without judging anything. */
     void note(String text) {
         report.add("INFO " + text);

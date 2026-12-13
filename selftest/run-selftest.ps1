@@ -250,16 +250,27 @@ function Get-NewCrashReports {
 }
 
 # The lines of the client's log of this run that came from Oleland at ERROR level, or from anything at
-# FATAL level. Each client start writes a new latest.log, so the file holds this run only.
+# FATAL level. Each client start writes a new latest.log, so the file holds this run only. Left out are
+# the lines the self-test says it provoked on purpose, each a line "EXPECTED ERROR <text>" of the result
+# file: that such a line is in the log is what the self-test checked there.
 function Get-ClientLogErrors {
-    param([string[]]$Paths)
+    param([string[]]$Paths, [string[]]$Expected = @())
     $errors = @()
     foreach ($path in $Paths) {
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
         $errors += @(Get-Content -LiteralPath $path -Encoding UTF8 |
             Where-Object { $_ -match '/FATAL\]' -or $_ -match '/ERROR\] \((Oleland|OlelandSelfTest)[)/]' })
     }
+    foreach ($text in $Expected) {
+        $errors = @($errors | Where-Object { -not $_.Contains($text) })
+    }
     return $errors
+}
+
+# What the self-test says it provoked on purpose and is to find in the client's log, see Get-ClientLogErrors.
+function Get-ExpectedErrors {
+    param([string[]]$ResultLines)
+    return @($ResultLines | Where-Object { $_.StartsWith('EXPECTED ERROR ') } | ForEach-Object { $_.Substring('EXPECTED ERROR '.Length) })
 }
 
 # A vanilla dedicated server, driven through its standard input. Its console output is read as it is
@@ -872,7 +883,8 @@ function Invoke-Client {
     # Wrapped in @() so that they can be counted when there are none or exactly one.
     $crashReports = @(Get-NewCrashReports $launchTime)
     $clientLog = Join-Path $clientDir 'logs\latest.log'
-    $logErrors = @(Get-ClientLogErrors @($clientLog))
+    $expectedErrors = @(Get-ExpectedErrors $resultLines)
+    $logErrors = @(Get-ClientLogErrors @($clientLog) $expectedErrors)
     # Vanilla says this when a disconnect is handed to it a second time. It does so on every tick that
     # the game goes on after the real server went away, which in the sandbox is as long as the player
     # stays. One line is vanilla's own; more mean the sandbox does not keep that to itself.
@@ -884,6 +896,7 @@ function Invoke-Client {
         TimedOut = $timedOut
         CrashReports = $crashReports
         LogErrors = $logErrors
+        ExpectedErrors = $expectedErrors
         DisconnectWarnings = $disconnectWarnings
         ServerLog = $serverLines
         PositionBefore = $positionBefore
@@ -935,6 +948,9 @@ try {
         }
         foreach ($line in $client.LogErrors) {
             Write-Warning "Error in the client log: $line"
+        }
+        foreach ($text in $client.ExpectedErrors) {
+            Write-Log "An error the self-test provoked on purpose and looked for is in the client log: $text"
         }
         Write-Log "Result file: $($client.ResultFile)"
         Write-Log "Client log:  $($client.ClientLog)"
