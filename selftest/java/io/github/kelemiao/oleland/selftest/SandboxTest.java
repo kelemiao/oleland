@@ -214,6 +214,8 @@ final class SandboxTest implements Stage {
      * ticks leave room for a machine that is busy with other things.
      */
     private static final long AT_ONCE_MILLIS = 300L;
+    /** How long the client's thread may be busy with the server of a sandbox being started for it. */
+    private static final long SERVER_STARTED_APART_MILLIS = 5L;
     /** Ticks the test waits for a sandbox to be made ready in the background before it says so. */
     private static final int READY_WAIT_TICKS = 200;
     /** Where the stone of {@code acts-at-once} is put: over the player's head, out of the way of everything else. */
@@ -879,6 +881,8 @@ final class SandboxTest implements Stage {
     private KeyAt keyAt = KeyAt.DOWN_GOING_IN;
     /** Ticks since the part KEY came to where it is. */
     private int keyTicks;
+    /** The sandbox made ready in the background while the first of the part KEY was in charge, as it was left. */
+    private SandboxSession nextWhenLeft;
     /** Whether the part KEY has been gone through. */
     private boolean keyTried;
     /** How far the server of the sandbox made ready lets its player see and simulates, read on its own thread. */
@@ -2254,11 +2258,20 @@ final class SandboxTest implements Stage {
             case DOWN_IN -> {
                 if (!in) {
                     keyDoesNot(run, "key-held-stays-in", "the sandbox is not in charge " + keyTicks + " ticks after it came to be, the key held ever since; " + how);
-                } else if (keyTicks >= KEY_HOLD_TICKS) {
-                    run.check("key-held-stays-in", true, "still in charge " + keyTicks + " ticks after it came to be, the key held down all the while");
+                }
+                // Let go of the key three ticks or so after the next sandbox began logging in, and the sandbox is left then:
+                // leaving while another logs in is what did for that other in run 275, see next-survives-leaving.
+                SandboxSession next = SandboxSession.parked();
+                boolean loggingIn = next != null && next.isLoggingIn();
+                if (loggingIn && keyTicks >= KEY_HOLD_TICKS) {
+                    run.check("key-held-stays-in", true, "still in charge " + keyTicks + " ticks after it came to be, the key held down all the while;"
+                            + " the next sandbox began logging in " + keyTicks + " ticks after it came to be");
                     SelfTest.releaseHeldKey();
                     keyAt = KeyAt.UP_IN;
                     keyTicks = 0;
+                } else if (keyTicks > KEY_WAIT_TICKS) {
+                    keyDoesNot(run, "key-held-stays-in", "the next sandbox " + (next == null ? "was not begun" : next.server() == null ? "got no server"
+                            : "did not begin logging in") + " within " + keyTicks + " ticks, so the key was not let go of; " + how);
                 }
             }
             case UP_IN -> {
@@ -2275,6 +2288,12 @@ final class SandboxTest implements Stage {
                 if (out) {
                     run.check("key-held-leaves", keyTicks <= KEY_LEAVES_WITHIN_TICKS,
                             "the sandbox was left " + keyTicks + " ticks after the key was pressed again, and held since; " + how);
+                    // The next sandbox was made ready in the background meanwhile. Leaving is not to do for it: in run 275
+                    // the one that was logging in at that very moment lost its connection, and nothing said so.
+                    nextWhenLeft = SandboxSession.parked();
+                    run.check("next-made-in-the-meantime", nextWhenLeft != null && nextWhenLeft.server() != null, nextWhenLeft == null
+                            ? "no sandbox was being made ready while the one before was in charge for " + keyTicks + " ticks and more"
+                            : "the next sandbox was made in the meantime, its server " + (nextWhenLeft.isReady() ? "ready already" : "started"));
                     keyAt = KeyAt.DOWN_OUT;
                     keyTicks = 0;
                 } else if (keyTicks > KEY_LEAVES_WITHIN_TICKS + KEY_WAIT_TICKS) {
@@ -2286,6 +2305,9 @@ final class SandboxTest implements Stage {
                     keyDoesNot(run, "key-held-stays-out", "not out " + keyTicks + " ticks after the sandbox was left, the key held down all the while; " + how);
                 } else if (keyTicks >= KEY_HOLD_TICKS) {
                     run.check("key-held-stays-out", true, "still out " + keyTicks + " ticks after the sandbox was left, the key held down all the while");
+                    run.check("next-survives-leaving", SandboxSession.parked() == nextWhenLeft, "the sandbox made in the meantime is "
+                            + (SandboxSession.parked() == nextWhenLeft ? "still the one waiting for the key" : "gone: " + SandboxSession.parked()
+                                    + " is there now, and the one that was made in the meantime is " + nextWhenLeft));
                     SelfTest.releaseHeldKey();
                     keyAt = KeyAt.UP_OUT;
                     keyTicks = 0;
@@ -2503,6 +2525,12 @@ final class SandboxTest implements Stage {
         run.check("made-ready-first" + tag(), session.wasReady() == pressedWithOneReady, "the sandbox was made ready before the key="
                 + session.wasReady() + ", the key was pressed with one made ready=" + pressedWithOneReady + "; it was in charge "
                 + afterKey + " ms after the key");
+        // Starting a server is done in the background: on the client's thread it held a frame back each time a
+        // sandbox was prepared, 8 to 19 ms (runs 267 and 272), and most of all when the next one was prepared
+        // while one was in charge.
+        long onTheClient = session.tookTheServerNanos() / 1_000_000L;
+        run.check("server-started-apart" + tag(), onTheClient <= SERVER_STARTED_APART_MILLIS, "the client's thread was busy " + onTheClient
+                + " ms with the server of the sandbox being started and taken; at most " + SERVER_STARTED_APART_MILLIS + " ms");
         if (pressedWithOneReady) {
             run.check("in-charge-at-once" + tag(), afterKey <= AT_ONCE_MILLIS, "the sandbox was in charge " + afterKey
                     + " ms after the key, " + partTicks + " ticks after the end of the one in which it was pressed; at most "

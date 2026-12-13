@@ -316,6 +316,8 @@ public final class SandboxSession {
     private volatile Runnable keptTransfer;
     /** How long the steps of the entry took on the client's thread; for the log. */
     private volatile long launchNanos;
+    /** How long the client's thread was busy taking over the server that the loading thread started, see {@link #advance}. */
+    private volatile long takingNanos;
     private volatile long snapshotNanos;
     private volatile long loginNanos;
     /** What the sandbox said before it was in charge, shown in its turn once it is. */
@@ -450,14 +452,17 @@ public final class SandboxSession {
             if (!loading.isDone()) {
                 return;
             }
-            // From here the load is launch's: it leaves nothing behind when it fails.
+            // The loading thread has started the server, and left nothing behind if it could not. Here it
+            // is only taken: starting it used to be done on this thread, and held a frame back.
             pending = null;
-            long launchStarted = System.nanoTime();
-            SandboxServer started = SandboxServer.launch(loading);
+            long takingStarted = System.nanoTime();
+            SandboxServer started = loading.take();
             server = started;
             serverUpNanos = System.nanoTime();
-            launchNanos = serverUpNanos - launchStarted;
-            OlelandClient.LOGGER.info("Sandbox: its server is starting {} ms after the sandbox was begun", millisSince(madeNanos));
+            launchNanos = loading.launchNanos();
+            takingNanos = serverUpNanos - takingStarted;
+            OlelandClient.LOGGER.info("Sandbox: its server is starting {} ms after the sandbox was begun; starting it took {} ms in the background",
+                    millisSince(madeNanos), launchNanos / 1_000_000L);
             return;
         }
         SandboxServer started = server;
@@ -468,6 +473,14 @@ public final class SandboxSession {
             return;
         }
         if (!isReady()) {
+            Connection local = localConnection;
+            if (local != null && !local.isConnected() && !local.isConnecting()) {
+                // Nothing ticks the listener of a connection that is not the client's, so nobody else would say that it
+                // closed: its server may have crashed, or its registration with its server failed (run 275).
+                DisconnectionDetails details = local.getDisconnectionDetails();
+                throw new IllegalStateException("The connection to the sandbox closed while it was being made ready: "
+                        + (details == null ? "closed" : details.reason().getString()));
+            }
             if (localConnection == null) {
                 if (mc.getConnection() != real || mc.player == null || mc.level == null) {
                     throw new IllegalStateException("The client left the real server while the sandbox was prepared");
@@ -828,6 +841,11 @@ public final class SandboxSession {
     private boolean stillWanted(Minecraft mc) {
         return mc.getConnection() == real && realConnection.isConnected() && mc.level == boundLevel
                 && !mc.hasSingleplayerServer() && mc.player != null && mc.player.getId() == playerId;
+    }
+
+    /** Whether the client has begun logging into the sandbox and its server has not let it in yet. */
+    public boolean isLoggingIn() {
+        return localConnection != null && !loggedIn;
     }
 
     /** Whether this sandbox was made ready before the key was pressed, and so could take over at once. */
@@ -1527,7 +1545,16 @@ public final class SandboxSession {
             stopping.add(new Stopping(started, System.nanoTime()));
             started.stopTicking();
         } else if (loading != null) {
-            abandoning.add(loading);
+            // Its server may have been started on the loading thread already: then it is stopped as any
+            // other's. If not, none is started for it any more.
+            loading.giveUp();
+            SandboxServer startedMeanwhile = loading.started();
+            if (startedMeanwhile != null) {
+                stopping.add(new Stopping(startedMeanwhile, System.nanoTime()));
+                startedMeanwhile.stopTicking();
+            } else {
+                abandoning.add(loading);
+            }
         }
         if (current == this) {
             FabricNetworking.restore(real);
@@ -1862,7 +1889,15 @@ public final class SandboxSession {
         while (loads.hasNext()) {
             SandboxServer.Pending loading = loads.next();
             if (loading.isDone()) {
-                attempt(() -> SandboxServer.discard(loading), "remove the world of a sandbox that was given up");
+                SandboxServer startedMeanwhile = loading.started();
+                if (startedMeanwhile == null) {
+                    attempt(() -> SandboxServer.discard(loading), "remove the world of a sandbox that was given up");
+                } else {
+                    // Its server was started on the loading thread in the very moment the sandbox was given
+                    // up, after this one looked: it is stopped as any other's.
+                    stopping.add(new Stopping(startedMeanwhile, System.nanoTime()));
+                    startedMeanwhile.stopTicking();
+                }
                 loads.remove();
             }
         }
@@ -1969,15 +2004,42 @@ public final class SandboxSession {
         SandboxSession ready = parked;
         parked = null;
         boolean clean = true;
+        boolean aWorldMayBeLeft = false;
+        for (SandboxServer.Pending loading : abandoning) {
+            aWorldMayBeLeft |= !letGoOfTheLoad(loading);
+        }
+        abandoning.clear();
         for (SandboxSession open : new SandboxSession[] {session, ready}) {
             if (open != null) {
                 clean &= close(open);
+                aWorldMayBeLeft |= open.pending != null && !open.pending.isDone();
             }
         }
-        if (!clean || !abandoning.isEmpty() || (session != null && session.pending != null)
-                || (ready != null && ready.pending != null)) {
+        if (!clean || aWorldMayBeLeft) {
             OlelandClient.LOGGER.error("A sandbox was not closed cleanly; a world may be left in {}", SandboxServer.root());
         }
+    }
+
+    /**
+     * A sandbox was given up while its world was still loading, and nobody will look after it any more: the
+     * loading thread starts no server for it from now on, and the one it started in that very moment is
+     * stopped here and now.
+     *
+     * @return whether nothing of its world can be left behind
+     */
+    private static boolean letGoOfTheLoad(SandboxServer.Pending loading) {
+        loading.giveUp();
+        SandboxServer startedMeanwhile = loading.started();
+        if (startedMeanwhile == null) {
+            return loading.isDone();
+        }
+        boolean stopped = attempt(() -> {
+            startedMeanwhile.halt(true);
+            if (startedMeanwhile.isShutdown()) {
+                SandboxServer.deleteDirectory(startedMeanwhile.directory());
+            }
+        }, "stop the server of a sandbox that was being started as the game closes");
+        return stopped && startedMeanwhile.isShutdown();
     }
 
     /** Nothing more is asked of the real server in full; what was heard is said for the log. */
@@ -1999,7 +2061,12 @@ public final class SandboxSession {
         session.endAsking();
         session.releaseTheHold(true);
         SandboxServer server = session.server;
+        SandboxServer.Pending loading = session.pending;
         Connection local = session.localConnection;
+        if (loading != null) {
+            // No server is started for it any more, or the one started in that very moment is stopped now.
+            letGoOfTheLoad(loading);
+        }
         boolean clean = attempt(() -> {
             if (local != null) {
                 local.disconnect(Component.literal("Client closing"));
@@ -2030,6 +2097,11 @@ public final class SandboxSession {
      */
     public long serverUpAfterMillis() {
         return serverUpNanos == 0 ? -1L : Math.max(0L, (serverUpNanos - openedNanos) / 1_000_000L);
+    }
+
+    /** How long the client's thread was busy with getting the server of this sandbox started and in hand, in nanoseconds. */
+    public long tookTheServerNanos() {
+        return takingNanos;
     }
 
     /** How long after the key the sandbox was in charge, in milliseconds, or {@code -1} until then. */
