@@ -30,6 +30,7 @@ import net.minecraft.core.Holder;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.network.chat.LastSeenMessages;
 import net.minecraft.network.protocol.common.ClientboundCustomPayloadPacket;
+import net.minecraft.network.protocol.common.custom.DiscardedPayload;
 import net.minecraft.network.protocol.common.ClientboundKeepAlivePacket;
 import net.minecraft.network.protocol.common.ClientboundPingPacket;
 import net.minecraft.network.protocol.common.ClientboundTransferPacket;
@@ -157,6 +158,20 @@ public final class SandboxSession {
         }
     }
 
+    /**
+     * How much the real server was asked in full while the sandbox was open, and how much it has been
+     * heard. Nothing of either when it does not tell. For the self-test and the log.
+     *
+     * @param askedOfEntities how many entities were asked of
+     * @param askedOfBlocks how many block entities were asked of
+     * @param toldOfEntities of how many entities the server has been heard, and the sandbox given what it said
+     * @param toldOfBlocks the same of block entities
+     * @param notRead answers that could not be read, or that were of something else than the sandbox's
+     * @param waiting answers still waiting for the entity or the chunk they were said of
+     */
+    public record InFull(int askedOfEntities, int askedOfBlocks, int toldOfEntities, int toldOfBlocks, int notRead, int waiting) {
+    }
+
     /** How far above every id the real server has used the ids of the sandbox's entities start. */
     private static final int ID_MARGIN = 10_000;
     private static volatile SandboxSession current;
@@ -256,6 +271,8 @@ public final class SandboxSession {
     private volatile ClientLevel levelAtSnapshot;
     /** The entities of the real world as the screen had them at the key: what the sandbox's server is given as it takes the player in, and what the screen's own objects are put back to on leaving. */
     private volatile EntityMirrors mirrors;
+    /** What the real server is asked in full of the entities and the block entities round, when it tells; {@code null} otherwise. */
+    private volatile ToldInFull told;
     /** The player rode one of them at the key and is left riding on the screen: so until the sandbox's server says its player rides it too. */
     private boolean awaitingMount;
     /** How many ticks to wait for that before the player is taken off on the screen. */
@@ -533,6 +550,7 @@ public final class SandboxSession {
         snapshotNanos = System.nanoTime() - snapshotStarted;
         // Taken down before anything is kept, so that it is what the screen shows until the sandbox is in charge.
         mirrors = EntityMirrors.capture(mc.level, player);
+        told = ToldInFull.ask(mirrors, mc.level, player, loadedRadius(mc), this);
         SandboxServer started = server;
         started.execute(() -> takeThePlayerIn(started));
         tookInNanos = System.nanoTime();
@@ -540,8 +558,9 @@ public final class SandboxSession {
         holding = true;
         holdingSinceNanos = tookInNanos;
         OlelandClient.LOGGER.info("Sandbox: the player is being taken in {} ms after the key; the body is left {}; "
-                        + "the snapshot {} ms with {} chunks, and {} entities of the real world are to be in the sandbox",
-                millisSince(openedNanos), body, snapshotNanos / 1_000_000L, snapshot.chunkCount(), mirrors.size());
+                        + "the snapshot {} ms with {} chunks, and {} entities of the real world are to be in the sandbox{}",
+                millisSince(openedNanos), body, snapshotNanos / 1_000_000L, snapshot.chunkCount(), mirrors.size(),
+                told == null ? "" : ", each asked of in full");
     }
 
     /**
@@ -552,7 +571,7 @@ public final class SandboxSession {
      * snapshot would be ground to the eye and void underfoot (run 184: grass at five chunks, air there).
      * What the client has not received is left out and stays void on both sides.
      */
-    private static int loadedRadius(Minecraft mc) {
+    static int loadedRadius(Minecraft mc) {
         return Math.max(2, ((OptionsAccessor) mc.options).oleland$serverRenderDistance()) + CHUNKS_KEPT_PAST_VIEW;
     }
 
@@ -1069,6 +1088,15 @@ public final class SandboxSession {
         deferred.keep(packet);
     }
 
+    /** An answer of the real server to a question in full: the sandbox's from the moment it is asked, and never handed over. */
+    boolean hearServux(Servux.Answered answered) {
+        ToldInFull asking = told;
+        if (asking != null) {
+            asking.hear(answered.bytes());
+        }
+        return true;
+    }
+
     /** What is noted of a packet of the real server while it goes straight to the client: the largest id of an entity, and whether its day goes on. */
     private static void noteId(Packet<?> packet) {
         if (packet instanceof ClientboundAddEntityPacket added) {
@@ -1103,6 +1131,17 @@ public final class SandboxSession {
      * the members of a bundle included.
      */
     public static void dispatch(PacketListener listener, Packet<?> packet, Runnable show) {
+        if (packet instanceof ClientboundCustomPayloadPacket custom && custom.payload() instanceof Servux.Answered answered) {
+            // Of Servux's channel, see Servux. Whether it is dealt with here is said there.
+            if (Servux.hear(listener, answered)) {
+                return;
+            }
+            if (!(answered.theirs() instanceof DiscardedPayload)) {
+                // Nobody here asked for it: what the game or another mod made of it on the way in is handed on as it was.
+                ((Packet) new ClientboundCustomPayloadPacket(answered.theirs())).handle(listener);
+            }
+            return;
+        }
         Connection owner = ownerOf(listener);
         SandboxSession byConnection = owner == null ? null : owning(owner);
         if (byConnection != null) {
@@ -1212,6 +1251,10 @@ public final class SandboxSession {
         if (session == null || session.realConnection != connection || answersTheProtocol(packet)) {
             return false;
         }
+        if (session.told != null && Servux.isAQuestion(packet)) {
+            // Asked of the real server while the sandbox is being entered or is on: the sandbox has nothing to say in full.
+            return false;
+        }
         if (!session.inCharge()) {
             if (!session.holding) {
                 return false;
@@ -1232,6 +1275,11 @@ public final class SandboxSession {
         }
         local.send(packet);
         return true;
+    }
+
+    /** Sends a question for the real server on the real connection, past the hold and past the sandbox, see {@link #toTheSandbox}. */
+    void askTheRealServer(Packet<?> packet) {
+        real.send(packet);
     }
 
     /**
@@ -1453,6 +1501,7 @@ public final class SandboxSession {
      */
     private void giveUp() {
         returning = true;
+        endAsking();
         releaseTheHold(true);
         SandboxServer started = server;
         server = null;
@@ -1500,6 +1549,7 @@ public final class SandboxSession {
         }
         long exitStarted = System.nanoTime();
         returning = true;
+        endAsking();
         boolean clean = true;
         long restored = exitStarted;
         try {
@@ -1648,11 +1698,16 @@ public final class SandboxSession {
 
     public static void tick() {
         watchTheWeather();
+        Servux.tick();
         SandboxSession session = current;
         if (session != null && !session.returning) {
             session.ticks++;
             session.advance();
             session.seeWhetherTheSandboxHasThemRiding();
+            ToldInFull asking = session.told;
+            if (asking != null) {
+                asking.askOn();
+            }
         }
         SandboxSession ready = parked;
         if (ready != null && !ready.returning) {
@@ -1676,8 +1731,16 @@ public final class SandboxSession {
      */
     public static void serverTicked(MinecraftServer server) {
         SandboxSession session = ofServer(server);
-        if (session != null && session.holding && !session.wordSaid && !session.returning) {
+        if (session == null) {
+            return;
+        }
+        if (session.holding && !session.wordSaid && !session.returning) {
             session.sayWhenSettled();
+        }
+        ToldInFull asking = session.told;
+        SandboxServer started = session.server;
+        if (asking != null && started != null) {
+            asking.giveWhatWaits(started.sandboxLevel());
         }
     }
 
@@ -1900,9 +1963,23 @@ public final class SandboxSession {
         }
     }
 
+    /** Nothing more is asked of the real server in full; what was heard is said for the log. */
+    private void endAsking() {
+        ToldInFull asking = told;
+        told = null;
+        if (asking != null) {
+            InFull count = asking.count();
+            OlelandClient.LOGGER.info("Sandbox: asked in full of {} entities and {} block entities, and heard of {} and {}; {} answers not read{}, {} ms after the key",
+                    count.askedOfEntities(), count.askedOfBlocks(), count.toldOfEntities(), count.toldOfBlocks(), count.notRead(),
+                    count.waiting() == 0 ? "" : ", " + count.waiting() + " waiting still for what they were said of", millisSince(openedNanos));
+            asking.end();
+        }
+    }
+
     /** Stops one sandbox, open or made ready, as fast as can be; whether nothing is left behind. */
     private static boolean close(SandboxSession session) {
         session.returning = true;
+        session.endAsking();
         session.releaseTheHold(true);
         SandboxServer server = session.server;
         Connection local = session.localConnection;
@@ -2000,6 +2077,12 @@ public final class SandboxSession {
     /** The kinds of entity the sandbox's server created, each with how many. */
     public Map<EntityType<?>, Integer> createdEntities() {
         return undo == null ? Map.of() : undo.createdEntities();
+    }
+
+    /** What the real server has been asked in full while this sandbox is open, and what it has said; nothing when it does not tell. */
+    public InFull inFull() {
+        ToldInFull asking = told;
+        return asking == null ? new InFull(0, 0, 0, 0, 0, 0) : asking.count();
     }
 
     public int missingChunks() {

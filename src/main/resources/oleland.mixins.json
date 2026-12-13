@@ -18,6 +18,7 @@
     "session.ConnectionMixin",
     "session.ConnectionStateMixin",
     "session.CreeperAccessor",
+    "session.CustomPayloadCodecMixin",
     "session.EntityAccessor",
     "session.FabricAddonAccessor",
     "session.FabricNetworkingMixin",

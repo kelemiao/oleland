@@ -15,6 +15,7 @@ import io.github.kelemiao.oleland.sandbox.RemoteTransient;
 import io.github.kelemiao.oleland.sandbox.SandboxManager;
 import io.github.kelemiao.oleland.sandbox.SandboxServer;
 import io.github.kelemiao.oleland.sandbox.SandboxSession;
+import io.github.kelemiao.oleland.sandbox.Servux;
 import io.github.kelemiao.oleland.snapshot.WorldSnapshot;
 import io.github.kelemiao.oleland.selftest.JoinWorld.Marker;
 import io.github.kelemiao.oleland.selftest.SelfTestRun.Stage;
@@ -38,19 +39,27 @@ import net.minecraft.core.SectionPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.DoubleTag;
+import net.minecraft.nbt.ListTag;
+import net.minecraft.nbt.NbtOps;
 import net.minecraft.network.Connection;
 import net.minecraft.network.protocol.Packet;
+import net.minecraft.network.protocol.common.ServerboundCustomPayloadPacket;
 import net.minecraft.network.protocol.game.ClientboundLoginPacket;
 import net.minecraft.network.protocol.game.ClientboundSetTimePacket;
+import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.level.ChunkTrackingView;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.util.Mth;
+import net.minecraft.world.Container;
 import net.minecraft.world.Difficulty;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
+import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.world.entity.Entity;
@@ -67,13 +76,19 @@ import net.minecraft.world.entity.monster.Creeper;
 import net.minecraft.world.entity.decoration.ItemFrame;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.item.trading.ItemCost;
+import net.minecraft.world.item.trading.MerchantOffer;
+import net.minecraft.world.item.trading.MerchantOffers;
 import net.minecraft.world.item.enchantment.Enchantment;
 import net.minecraft.world.item.enchantment.EnchantmentHelper;
 import net.minecraft.world.item.enchantment.Enchantments;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
+import net.minecraft.world.inventory.ChestMenu;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.entity.BlockEntityType;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
@@ -92,7 +107,9 @@ import java.net.URISyntaxException;
 import java.net.URL;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -214,6 +231,9 @@ final class SandboxTest implements Stage {
     private static final double STILL_TOLERANCE = 1.0e-10;
     /** How far the sandbox's server may have its player from where the client has them: it goes by what arrived last. */
     private static final double SERVER_TOLERANCE = 1.0e-3;
+    /** How many ticks back the client's positions are kept, to find the one the sandbox's server speaks of; and how long to wait for it to speak of any. */
+    private static final int POSITIONS_KEPT = 12;
+    private static final int SERVER_WAIT_TICKS = 40;
     /**
      * How long the screen may go without a new frame around the sandbox taking over, or around leaving.
      * A hundredth of a second is a dropped frame or two, which nobody sees; the first time, the classes
@@ -311,6 +331,32 @@ final class SandboxTest implements Stage {
      * where they were, whatever went on among them there, for they come to life in the sandbox.
      */
     private static final int CROWD_ITERATION = RIDE_ITERATION + 1;
+    /**
+     * The iterations in which the server tells in full, as one with Servux does: the one after the
+     * crowd in the second generation of its protocol, the one after that in the first. What the screen
+     * is not told of three standing round the player and of a chest, the server says, as the test has
+     * it say, and the sandbox's server is to have it: a trade, an effect, how hard one hits, what the
+     * chest holds. And it is to keep what it knows better, where one is and how whole, against what
+     * the answer says of that. The real server has no Servux, and hears the questions without a word:
+     * a server without it takes no offence either.
+     */
+    private static final int TOLD_ITERATION = CROWD_ITERATION + 1;
+    private static final int TOLD_FIRST_GENERATION = TOLD_ITERATION + 1;
+    /** How far from the player the three stand, and where the chest is, to the east and to the south. */
+    private static final int TOLD_AWAY = 4;
+    private static final int CHEST_EAST = 3;
+    private static final int CHEST_SOUTH = 1;
+    /** What the cow is told to be: quick for this long, and with so much taken in over its health. */
+    private static final int QUICK_FOR = 1200;
+    private static final float ABSORPTION_TOLD = 7.0F;
+    /** How hard the zombie is told to hit, where one made by the game hits for three. */
+    private static final double DAMAGE_TOLD = 9.5;
+    /** The experience the villager is told to have made. */
+    private static final int TRADES_XP = 5;
+    /** Ticks after the last question was written before the asking is taken to be over. */
+    private static final int ASKING_QUIET_TICKS = 3;
+    /** The answers that are not the sandbox's to make anything of: one cut short, one of another kind, one of what was never asked. */
+    private static final int NOT_THE_SANDBOXS = 3;
     /**
      * What is summoned for the crowd, round the player: the kind, what else is said of it, and how high
      * above the ground it is put. The animals have no mind of their own on the real server, so that they
@@ -703,6 +749,37 @@ final class SandboxTest implements Stage {
     /** How the lighting of the creeper before the key has got: asked for, and when; and how many ticks the screen has counted since. */
     private boolean creeperLit;
     private int creeperLitAt;
+    /** The server that answers for the real one in the told iterations; {@code null} in the others. */
+    private PretendServux pretend;
+    /** The villager, the cow and the zombie of the told iterations as the client has them, and where the chest is. */
+    private Entity trader;
+    private Entity toldCow;
+    private Entity hitter;
+    private BlockPos chest;
+    /** Where the three stood when the key was pressed. */
+    private List<Vec3> toldWhere = List.of();
+    /** How whole the three were as the key was pressed, for a message. */
+    private String toldWholeAtKey = "";
+    private boolean toldOnesCome;
+    /** What the sandbox's server has of what it was told in full, read on its own thread; what it said last, and whether both of it has been seen. */
+    private ServerReading<ToldOnServer> toldOnServer;
+    private ToldOnServer toldLast;
+    /** The tick of the sandbox at which its server last had all four, the reading of then, and the tick at which it first had not all of them. */
+    private int toldAllThereTick;
+    private ToldOnServer toldAllThereLast;
+    private int toldMissingTick;
+    private boolean toldSeen;
+    private boolean keptSeen;
+    /** Whether the questions were seen to be as the server's generation has them, and to pass the hold the sandbox keeps. */
+    private boolean questionsLookedAt;
+    /** Whether the sandbox's hold was seen to let a question through to the real server and nothing else. */
+    private boolean theHoldLookedAt;
+    /** How many questions the client's connection had written when the key was pressed. */
+    private int questionsAtKey;
+    /** Whether the chest of the real world was opened after leaving, when, and whether it was seen into. */
+    private boolean realChestOpened;
+    private int realChestOpenedAt;
+    private boolean realChestChecked;
     /** What the sandbox's server has of what is not told of the two, read on its own thread, and whether it has said. */
     private ServerReading<int[]> untoldOnServer;
     private boolean untoldAnswered;
@@ -749,6 +826,8 @@ final class SandboxTest implements Stage {
     private int actWaitFrom;
     /** Where the player was put when they walked off: two blocks away, where there is room to stand. */
     private Vec3 stepTo = Vec3.ZERO;
+    /** Where the client has had its player these last ticks since walking off, the oldest first. */
+    private final Deque<Vec3> positionsHad = new ArrayDeque<>();
     /** Whether the key was pressed with a sandbox made ready, as is so from the second iteration on. */
     private boolean pressedWithOneReady;
     /** Whether what has to be so before the key was seen to be, once per iteration; see {@link #readyForTheKey}. */
@@ -967,6 +1046,27 @@ final class SandboxTest implements Stage {
                         crowdSettled = false;
                         creeperLit = false;
                         creeperLitAt = 0;
+                    } else if (toldIteration()) {
+                        // Three standing round the player, and a chest with something in it on the real server's word alone: what the screen
+                        // is not told of them the sandbox's server is told, see theServerTellsInFull.
+                        trader = null;
+                        toldCow = null;
+                        hitter = null;
+                        chest = null;
+                        toldOnesCome = false;
+                        pretend = null;
+                        realChestOpened = false;
+                        realChestChecked = false;
+                        mc.player.connection.sendCommand("setblock ~" + CHEST_EAST + " ~ ~" + CHEST_SOUTH + " minecraft:chest");
+                        // Where the zombie is to stand is cleared first: the world is used again between runs, and in run 252 the zombie
+                        // stood in a gold block with an iron block at its head, left there by another scenario four blocks west.
+                        mc.player.connection.sendCommand("setblock ~-" + TOLD_AWAY + " ~ ~ minecraft:air");
+                        mc.player.connection.sendCommand("setblock ~-" + TOLD_AWAY + " ~1 ~ minecraft:air");
+                        mc.player.connection.sendCommand("summon minecraft:villager ~ ~ ~-" + TOLD_AWAY + " {NoAI:1b,Silent:1b}");
+                        mc.player.connection.sendCommand("summon minecraft:cow ~ ~ ~" + TOLD_AWAY + " {NoAI:1b,Silent:1b}");
+                        // With a helmet, that the sun does not do away with it before the key.
+                        mc.player.connection.sendCommand("summon minecraft:zombie ~-" + TOLD_AWAY + " ~ ~ {NoAI:1b,Silent:1b,"
+                                + "equipment:{head:{id:\"minecraft:leather_helmet\",count:1}}}");
                     }
                     // The player looks somewhere else every time. The angle is not wrapped: it goes on past
                     // ±180° after enough turns, and the sandbox has to cope with that.
@@ -1116,6 +1216,22 @@ final class SandboxTest implements Stage {
                     }
                     return this;
                 }
+                if (toldIteration() && !toldOnesCome) {
+                    // Waited for before the sandbox made ready is looked at, as the others are.
+                    if (!theToldOnesHaveCome(mc)) {
+                        if (partTicks > WEATHER_WAIT_TICKS) {
+                            run.check("told-ones-come#" + iteration, false, "a villager, a cow, a zombie and a chest were asked for " + partTicks
+                                    + " ticks ago; the client has " + (trader == null ? "no villager" : "the villager at " + trader.position()) + ", "
+                                    + (toldCow == null ? "no cow" : "the cow at " + toldCow.position()) + ", "
+                                    + (hitter == null ? "no zombie" : "the zombie at " + hitter.position()) + ", and at " + chest + " "
+                                    + mc.level.getBlockState(chest));
+                        }
+                        return this;
+                    }
+                    toldOnesCome = true;
+                    theServerTellsInFull(mc, run);
+                    return this;
+                }
                 if (!readyChecked) {
                     if (!readyForTheKey(mc, run)) {
                         // A sandbox is being made ready in the background since the last one was left.
@@ -1138,6 +1254,10 @@ final class SandboxTest implements Stage {
             }
             case PREPARING -> {
                 JoinWorld.requireInWorld(mc, run);
+                if (toldIteration() && pretend != null) {
+                    // The server answers what was asked of it while the player is on the way in: the questions go out from the tick after the key.
+                    pretend.answer();
+                }
                 if (!SandboxManager.isActive()) {
                     // Asked for in the air: the sandbox is opened once the body has something to stand on.
                     if (iteration == JUMP_ITERATION && !quickAgain && partTicks < LANDING_WAIT_TICKS) {
@@ -1168,6 +1288,79 @@ final class SandboxTest implements Stage {
             }
             case IN_SANDBOX -> {
                 requireInSandbox(mc, run);
+                if (toldIteration() && pretend != null) {
+                    // The server answers what was asked of it, through the game's own reading of what comes. Most was answered on the way in, see
+                    // PREPARING: a server that is not on this machine would take as long as the way in does.
+                    pretend.answer();
+                }
+                if (toldIteration() && !questionsLookedAt && pretend != null) {
+                    // Looked at once the asking is over, or once it has had long enough to be.
+                    boolean allAsked = pretend.quietTicks() >= ASKING_QUIET_TICKS && pretend.askedOf(trader.getId()) && pretend.askedOf(toldCow.getId())
+                            && pretend.askedOf(hitter.getId()) && pretend.askedAt(chest);
+                    if (allAsked || partTicks > ACTION_WAIT_TICKS) {
+                        questionsLookedAt = true;
+                        SandboxSession.InFull inFull = SandboxSession.current().inFull();
+                        run.check("questions-in-the-servers-words#" + iteration, allAsked && pretend.malformed() == 0 && inFull.askedOfEntities() == pretend.entitiesAsked()
+                                        && inFull.askedOfBlocks() == pretend.blocksAsked(),
+                                "protocol " + Servux.version() + ": the sandbox asked of " + inFull.askedOfEntities() + " entities and " + inFull.askedOfBlocks()
+                                        + " block entities, and the server read " + pretend.entitiesAsked() + " and " + pretend.blocksAsked() + " of its questions"
+                                        + (pretend.malformed() == 0 ? ", each as its generation has them" : "; " + pretend.malformed() + " of them not as its generation has them")
+                                        + ", " + partTicks + " ticks into the sandbox");
+                    }
+                }
+                if (toldIteration() && questionsLookedAt && !theHoldLookedAt) {
+                    theHoldLookedAt = true;
+                    // While the sandbox is on, what the client sends is kept from the real server. A question for it is not, and nothing else is not.
+                    Connection toTheRealServer = realListener.getConnection();
+                    boolean questionKept = SandboxSession.toTheSandbox(toTheRealServer,
+                            new ServerboundCustomPayloadPacket(new Servux.Question(Servux.ofAnEntity(1, Servux.version()), false)));
+                    boolean elseKept = SandboxSession.toTheSandbox(toTheRealServer, new ServerboundMovePlayerPacket.StatusOnly(mc.player.onGround(), false));
+                    run.check("questions-pass-the-hold#" + iteration, !questionKept && elseKept, "while the sandbox is in charge, a question for the real server is "
+                            + (questionKept ? "kept from it" : "let through to it") + ", and another packet of the client's " + (elseKept ? "is kept from it" : "goes to it too"));
+                }
+                if (toldIteration() && !(toldSeen && keptSeen) && server != null) {
+                    // What the sandbox's server has of what the screen was not told, read on its own thread. Asked anew until all of it is there: an
+                    // answer comes a tick or two after its question, and one for a block may wait for the sandbox to have its chunk.
+                    toldOnServer.ask(server, () -> whatWasToldOnTheServer(server));
+                    ToldOnServer there = toldOnServer.take();
+                    if (there != null) {
+                        toldLast = there;
+                        // For a message, when all four were last to be found, what was read then, and when one first was not.
+                        if (there.allThere()) {
+                            toldAllThereTick = partTicks;
+                            toldAllThereLast = there;
+                        } else if (toldMissingTick < 0) {
+                            toldMissingTick = partTicks;
+                        }
+                        if (!toldSeen && there.told()) {
+                            toldSeen = true;
+                            run.check("told-in-full#" + iteration, true, there.how() + ", " + partTicks + " ticks into the sandbox; the server speaks protocol "
+                                    + Servux.version());
+                        }
+                        if (!keptSeen && there.keptApart()) {
+                            keptSeen = true;
+                            run.check("what-the-sandbox-knows-better#" + iteration, true, there.howKept() + ", " + partTicks
+                                    + " ticks into the sandbox, though the answer said otherwise");
+                        }
+                    }
+                    if (partTicks > ACTION_WAIT_TICKS) {
+                        if (!toldSeen) {
+                            toldSeen = true;
+                            String why = toldLast == null ? "the sandbox's server has said nothing in " + partTicks + " ticks" : toldLast.how();
+                            if (toldLast != null && !toldLast.allThere()) {
+                                why += "; all four were last found at tick " + toldAllThereTick + ", one first not at " + toldMissingTick
+                                        + ", and then it was: " + (toldAllThereLast == null ? "nothing read" : toldAllThereLast.how());
+                            }
+                            run.check("told-in-full#" + iteration, false, why + ", " + partTicks + " ticks into the sandbox; the server speaks protocol "
+                                    + Servux.version());
+                        }
+                        if (!keptSeen) {
+                            keptSeen = true;
+                            run.check("what-the-sandbox-knows-better#" + iteration, false, "not kept as it was " + partTicks + " ticks into the sandbox: "
+                                    + (toldLast == null ? "nothing said" : toldLast.howKept()));
+                        }
+                    }
+                }
                 if (mobIteration() && entitiesAnswered && !commandsSent) {
                     // Once the sandbox's server has been heard to have them where the screen had them. By commands to
                     // the sandbox, as a player would: the stand somewhere else, another item in the frame.
@@ -1499,7 +1692,8 @@ final class SandboxTest implements Stage {
                 boolean shown = (!rainyIteration() || commandsShown(mc, run, partTicks > STAY_TICKS + WEATHER_WAIT_TICKS))
                         && (!mobIteration() || mobsActed(mc, run, partTicks > STAY_TICKS + WEATHER_WAIT_TICKS))
                         && (!ridingIteration() || letOff(mc, run))
-                        && (!crowdIteration() || crowdAnswered && crowdMoved && crowdChanged && petObeyed);
+                        && (!crowdIteration() || crowdAnswered && crowdMoved && crowdChanged && petObeyed)
+                        && (!toldIteration() || toldSeen && keptSeen && questionsLookedAt);
                 if (partTicks >= STAY_TICKS && (iteration != 1 || changeChecked) && shown) {
                     if (iteration == 1) {
                         run.check("real-change-kept#1", changeChecked, "the real server's block was to land at " + serverChange
@@ -1569,6 +1763,9 @@ final class SandboxTest implements Stage {
                 if (partTicks == 1) {
                     requireInSandbox(mc, run);
                     whatTheSandboxSent(run);
+                    if (toldIteration()) {
+                        run.note("told, iteration " + iteration + ": " + toldWholeAtKey + "; the sandbox lasted " + (ticks - ticksAtTakeOver) + " ticks");
+                    }
                     screenAtLeaving = WorldOnScreen.of(mc.level);
                     ticksAtLeaving = ticks;
                     returnStarted = System.nanoTime();
@@ -1618,7 +1815,7 @@ final class SandboxTest implements Stage {
                     if (crowdIteration()) {
                         takeTheCrowdDown(mc);
                     }
-                    if (mobIteration() || ridingIteration() || crowdIteration()) {
+                    if (mobIteration() || ridingIteration() || crowdIteration() || toldIteration()) {
                         // The test world is kept between runs: what was summoned does not stay in it, nor
                         // what those drop when done away with. So once more each tick for a few ticks after:
                         // what this sweep drops. In run 211 the inventory was not as it had been after
@@ -1631,6 +1828,37 @@ final class SandboxTest implements Stage {
                 if (sweepsLeft > 0) {
                     sweepsLeft--;
                     mc.player.connection.sendCommand("kill @e[type=!minecraft:player]");
+                    return this;
+                }
+                if (toldIteration() && !realChestChecked) {
+                    if (!realChestOpened) {
+                        // As a player does once they are back: the hand on the chest in the real world. What is in it there is the real server's
+                        // to say, and nothing the sandbox was told is to have got to it.
+                        realChestOpened = true;
+                        realChestOpenedAt = partTicks;
+                        mc.gameMode.useItemOn(mc.player, InteractionHand.MAIN_HAND, new BlockHitResult(Vec3.atCenterOf(chest), Direction.UP, chest, false));
+                        return this;
+                    }
+                    if (mc.player.containerMenu instanceof ChestMenu opened) {
+                        Container container = opened.getContainer();
+                        List<String> inIt = new ArrayList<>();
+                        for (int i = 0; i < container.getContainerSize(); i++) {
+                            if (!container.getItem(i).isEmpty()) {
+                                inIt.add(container.getItem(i).toString());
+                            }
+                        }
+                        mc.player.closeContainer();
+                        realChestChecked = true;
+                        run.check("real-chest-untouched#" + iteration, container.getContainerSize() == 27 && inIt.isEmpty(), "the chest at " + chest
+                                + " in the real world holds " + (inIt.isEmpty() ? "nothing" : String.join(", ", inIt)) + ", " + (partTicks - realChestOpenedAt)
+                                + " ticks after the player put their hand on it, the sandbox having been told it holds three diamonds and two emeralds");
+                        doneWithTheToldOnes(mc);
+                    } else if (partTicks > realChestOpenedAt + DELETE_WAIT_TICKS) {
+                        realChestChecked = true;
+                        run.check("real-chest-untouched#" + iteration, false, "the chest at " + chest + " was not opened " + (partTicks - realChestOpenedAt)
+                                + " ticks after the player put their hand on it in the real world; the screen is " + mc.screen);
+                        doneWithTheToldOnes(mc);
+                    }
                     return this;
                 }
                 if (stoodBeforeTheCart != null) {
@@ -1913,6 +2141,7 @@ final class SandboxTest implements Stage {
         lastDayTime = mc.level.getDayTime();
         FrameClock.mark();
         ticksAtKey = ticks;
+        questionsAtKey = Servux.questions();
         dayTimeAtKey = mc.level.getDayTime();
         difficultyAtKey = mc.level.getDifficulty();
         if (iteration == 1) {
@@ -1978,6 +2207,16 @@ final class SandboxTest implements Stage {
             }
             run.note("the crowd: " + crowd.size() + " entities round the player when the key is pressed, " + partTicks + " ticks after it was asked for, "
                     + leashedOnes + " of them on a leash");
+        }
+        if (toldIteration()) {
+            toldWhere = List.of(trader.position(), toldCow.position(), hitter.position());
+            // For a message: how whole each is as the real server has them now, and what is under and round the zombie: in run 252 it lost a
+            // point of health every ten ticks, on the real server and in the sandbox alike.
+            toldWholeAtKey = "at the key the screen had the villager " + whole(trader) + ", the cow " + whole(toldCow) + ", the zombie " + whole(hitter)
+                    + ", day time " + mc.level.getDayTime() + ", raining " + mc.level.isRaining() + "; under and round the zombie: "
+                    + roundAbout(mc, hitter.blockPosition());
+            // Whole, as they were summoned: in run 252 the zombie had lost a point already, standing in a block another scenario had left there.
+            run.check("told-ones-whole#" + iteration, atFullHealth(trader) && atFullHealth(toldCow) && atFullHealth(hitter), toldWholeAtKey);
         }
         if (ridingIteration()) {
             run.check("pressed-while-riding#" + iteration, mc.player.getVehicle() == cart, "the player "
@@ -2179,6 +2418,29 @@ final class SandboxTest implements Stage {
             petObeyed = false;
             wolfOnServer = new ServerReading<>();
         }
+        SandboxSession.InFull inFull = session.inFull();
+        // Of a server that does not tell: nothing was asked of it, and it was asked whether it tells at all. From the second iteration
+        // on it has been asked twice over: once, and once more a second later. The first may come too soon after the join for that.
+        boolean askedAright = toldIteration() ? inFull.askedOfEntities() >= 3
+                : inFull.askedOfEntities() == 0 && Servux.questions() == questionsAtKey && (iteration < 2 || Servux.registrations() >= 2);
+        run.check("asks-only-where-told" + tag(), askedAright, toldIteration() ? "the server says it tells in full; the sandbox has asked of " + inFull.askedOfEntities() + " entities by now"
+                : "the server says nothing on Servux's channel; the sandbox has asked of " + inFull.askedOfEntities() + " entities, and the client's connection wrote "
+                + (Servux.questions() - questionsAtKey) + " questions since the key, having asked " + Servux.registrations() + " times whether the server tells");
+        if (toldIteration()) {
+            // The three the same objects still, where they stood: the telling is not what the taking over shows.
+            List<Entity> told = List.of(trader, toldCow, hitter);
+            List<Entity> wrong = crowdNotAsTheyWere(mc, told, toldWhere, WHERE_TOLERANCE, false);
+            run.check("told-ones-kept#" + iteration, wrong.isEmpty(), wrong.size() + " of the three are not the same objects where they stood: " + wrong);
+            toldOnServer = new ServerReading<>();
+            toldLast = null;
+            toldSeen = false;
+            keptSeen = false;
+            toldAllThereTick = -1;
+            toldMissingTick = -1;
+            toldAllThereLast = null;
+            questionsLookedAt = false;
+            theHoldLookedAt = false;
+        }
         if (ridingIteration()) {
             // Nothing of the player's being in the minecart changed as the sandbox took over.
             run.check("still-riding#" + iteration, mc.player.getVehicle() == cart && mc.level.getEntity(cart.getId()) == cart, "the player "
@@ -2234,6 +2496,7 @@ final class SandboxTest implements Stage {
             // in the minecart, 0.4125 above their feet (run 243).
             Vec3 stepTo = JoinWorld.roomToStand(mc, player, new Vec3(pressedAt.x, player.getY(), pressedAt.z));
             this.stepTo = stepTo;
+            positionsHad.clear();
             player.setPos(stepTo.x, stepTo.y, stepTo.z);
             player.setYRot(lookYaw + 90.0f);
             player.setXRot(0.0f);
@@ -2243,24 +2506,41 @@ final class SandboxTest implements Stage {
             return false;
         }
         SandboxSession session = SandboxSession.current();
-        // Asked anew every tick until the server has said where it has its player now.
+        // Where the client has had its player these last ticks. The server's word is of a tick or two ago, and in the crowd the wolf
+        // may keep the player on the move the whole time: in run 251 the server had them 0.09 from where they stood as its word came.
+        positionsHad.addLast(player.position());
+        while (positionsHad.size() > POSITIONS_KEPT) {
+            positionsHad.removeFirst();
+        }
+        // Asked anew every tick until the server has said where it has its player now: where the client has had them lately.
         playersPosition.ask(server, () -> thePlayersPosition(server));
         Vec3 onServer = playersPosition.take();
         if (onServer == null) {
             return false;
         }
-        boolean there = onServer.distanceTo(player.position()) < SERVER_TOLERANCE;
+        boolean there = positionsHad.stream().anyMatch(had -> had.distanceTo(onServer) < SERVER_TOLERANCE);
+        if (!there && partTicks <= actWaitFrom + 10 + SERVER_WAIT_TICKS) {
+            return false;
+        }
         Vec3 now = player.position();
         run.check("walked-away" + tag(), now.distanceTo(pressedAt) > 1.9, "the player stood at " + pressedAt + ", was put at " + stepTo
                 + ", and is at " + now + "; the block at their feet there is " + mc.level.getBlockState(BlockPos.containing(stepTo)));
-        run.check("moves-reach-the-sandbox" + tag(), there, "the player is at " + player.position() + " in the sandbox and its server has them at "
-                + onServer);
+        run.check("moves-reach-the-sandbox" + tag(), there, "the player is at " + now + " in the sandbox and its server has them at " + onServer
+                + ", the client having had them at " + positionsHad + " these last " + positionsHad.size() + " ticks");
         // In the mob iteration the cow is killed in the sandbox: what it drops, and the experience, are the sandbox's.
         run.check("nothing-of-the-real-world-touched" + tag(), session.foreignTouches() == 0 && (mobIteration() || session.addedEntities() == 0),
                 session.foreignTouches() + " packets of the sandbox spoke of an entity that was there before it, and it created "
                         + session.addedEntities() + " entities " + session.createdEntities());
         run.check("few-chunks-changed" + tag(), session.changedChunks() <= 3 && session.missingChunks() == 0, session.changedChunks()
                 + " chunks changed, " + session.missingChunks() + " of them not loaded");
+        if (toldIteration()) {
+            SandboxSession.InFull inFull = session.inFull();
+            run.check("answers-are-the-sandboxs#" + iteration, inFull.toldOfEntities() == 3 && inFull.toldOfBlocks() == 1 && inFull.notRead() == NOT_THE_SANDBOXS
+                            && inFull.waiting() == 0,
+                    "asked of " + inFull.askedOfEntities() + " entities and " + inFull.askedOfBlocks() + " block entities; the sandbox was given what was said of "
+                            + inFull.toldOfEntities() + " and " + inFull.toldOfBlocks() + ", and " + inFull.notRead() + " answers were made nothing of, of "
+                            + NOT_THE_SANDBOXS + " that were not the sandbox's; " + inFull.waiting() + " were waiting still for what they were said of");
+        }
         return true;
     }
 
@@ -2270,6 +2550,232 @@ final class SandboxTest implements Stage {
         return "step " + actStep + ": the diamond marker is " + mc.level.getBlockState(diamond) + ", the first slot holds "
                 + mc.player.getInventory().getItem(0) + ", above the emerald marker is " + mc.level.getBlockState(above) + "; the sandbox's server is "
                 + (server == null ? "gone" : "up with " + server.getPlayerCount() + " player(s)");
+    }
+
+    /** The iterations in which the server tells in full through Servux; never the one after the last. */
+    private boolean toldIteration() {
+        return (iteration == TOLD_ITERATION || iteration == TOLD_FIRST_GENERATION) && !quickAgain;
+    }
+
+    /**
+     * Whether the three and the chest have come to the client. The three are taken down as they do, each the
+     * first of its kind near the player that is alive: those of the iteration before may be on their way out still,
+     * done away with once the last sandbox was left, and are gone from the sandbox twenty ticks after the key (run 250).
+     */
+    private boolean theToldOnesHaveCome(Minecraft mc) {
+        if (trader == null || toldCow == null || hitter == null) {
+            for (Entity entity : mc.level.entitiesForRendering()) {
+                if (entity.distanceTo(mc.player) > 2 * TOLD_AWAY || !entity.isAlive()) {
+                    continue;
+                }
+                if (entity.getType() == EntityType.VILLAGER && trader == null) {
+                    trader = entity;
+                }
+                if (entity.getType() == EntityType.COW && toldCow == null) {
+                    toldCow = entity;
+                }
+                if (entity.getType() == EntityType.ZOMBIE && hitter == null) {
+                    hitter = entity;
+                }
+            }
+        }
+        if (chest == null) {
+            chest = mc.player.blockPosition().east(CHEST_EAST).south(CHEST_SOUTH);
+        }
+        return trader != null && toldCow != null && hitter != null && mc.level.getBlockState(chest).is(Blocks.CHEST);
+    }
+
+    /**
+     * The server says what it is, as one with Servux does when asked: from here the sandbox asks of
+     * every entity and block entity as it is entered, and this answers.
+     */
+    private void theServerTellsInFull(Minecraft mc, SelfTestRun run) {
+        int spoken = iteration == TOLD_FIRST_GENERATION ? 1 : 2;
+        pretend = new PretendServux(spoken, mc.level.registryAccess(), realListener);
+        pretend.of(trader.getId(), traderTold());
+        // Of the cow it says first what is true of another kind, which is not the sandbox's to make anything of.
+        pretend.of(toldCow.getId(), cowAsAnotherKind(), cowTold());
+        pretend.of(hitter.getId(), hitterTold());
+        // Of the chest too it says first what is true of another kind of block entity.
+        pretend.of(chest, chestAsAnotherKind(), chestTold());
+        pretend.saysWhatItIs();
+        run.check("server-says-what-it-is#" + iteration, Servux.tells() && Servux.version() == spoken, "asked whether it tells in full, the server answered, and the client has "
+                + (Servux.tells() ? "that it tells, in the words of protocol " + Servux.version() : "nothing (" + Servux.telling() + ")"));
+    }
+
+    /** What the server says in full of the villager: one trade, an emerald for a diamond, and the experience it has made. */
+    private static CompoundTag traderTold() {
+        CompoundTag told = new CompoundTag();
+        told.putString("id", "minecraft:villager");
+        MerchantOffers offers = new MerchantOffers();
+        offers.add(new MerchantOffer(new ItemCost(Items.EMERALD), new ItemStack(Items.DIAMOND), 3, TRADES_XP, 0.0F));
+        told.put("Offers", MerchantOffers.CODEC.encodeStart(NbtOps.INSTANCE, offers).getOrThrow());
+        told.putInt("Xp", TRADES_XP);
+        return told;
+    }
+
+    /** Of the cow, but as a pig: an answer the sandbox is to make nothing of. */
+    private static CompoundTag cowAsAnotherKind() {
+        CompoundTag told = new CompoundTag();
+        told.putString("id", "minecraft:pig");
+        told.putFloat("Health", 1.0F);
+        return told;
+    }
+
+    /**
+     * What the server says in full of the cow: quick, to stay though far away, with some taken in over
+     * its health; and, of what the sandbox knows better, other than it is: elsewhere, on its way, and
+     * nearly done for.
+     */
+    private static CompoundTag cowTold() {
+        CompoundTag told = new CompoundTag();
+        told.putString("id", "minecraft:cow");
+        ListTag effects = new ListTag();
+        effects.add(MobEffectInstance.CODEC.encodeStart(NbtOps.INSTANCE, new MobEffectInstance(MobEffects.SPEED, QUICK_FOR, 1)).getOrThrow());
+        told.put("active_effects", effects);
+        told.putBoolean("PersistenceRequired", true);
+        told.putFloat("AbsorptionAmount", ABSORPTION_TOLD);
+        told.put("Pos", listOf(100.0));
+        told.put("Motion", listOf(5.0));
+        told.putFloat("Health", 1.0F);
+        return told;
+    }
+
+    private static ListTag listOf(double number) {
+        ListTag list = new ListTag();
+        for (int i = 0; i < 3; i++) {
+            list.add(DoubleTag.valueOf(number));
+        }
+        return list;
+    }
+
+    /** What the server says in full of the zombie: how hard it hits. */
+    private static CompoundTag hitterTold() {
+        CompoundTag told = new CompoundTag();
+        told.putString("id", "minecraft:zombie");
+        CompoundTag damage = new CompoundTag();
+        damage.putString("id", "minecraft:attack_damage");
+        damage.putDouble("base", DAMAGE_TOLD);
+        ListTag attributes = new ListTag();
+        attributes.add(damage);
+        told.put("attributes", attributes);
+        return told;
+    }
+
+    /** Of the chest, but as a barrel, with something in it: an answer the sandbox is to make nothing of. */
+    private static CompoundTag chestAsAnotherKind() {
+        CompoundTag told = new CompoundTag();
+        told.putString("id", "minecraft:barrel");
+        ListTag items = new ListTag();
+        items.add(inSlot(5, "minecraft:gold_ingot", 7));
+        told.put("Items", items);
+        return told;
+    }
+
+    /** What the server says in full of the chest: what it holds; and, of where it is, other than it is. */
+    private static CompoundTag chestTold() {
+        CompoundTag told = new CompoundTag();
+        told.putString("id", "minecraft:chest");
+        ListTag items = new ListTag();
+        items.add(inSlot(0, "minecraft:diamond", 3));
+        items.add(inSlot(1, "minecraft:emerald", 2));
+        told.put("Items", items);
+        told.putInt("x", 100000);
+        told.putInt("y", 100000);
+        told.putInt("z", 100000);
+        return told;
+    }
+
+    private static CompoundTag inSlot(int slot, String of, int count) {
+        CompoundTag in = new CompoundTag();
+        in.putByte("Slot", (byte) slot);
+        in.putString("id", of);
+        in.putInt("count", count);
+        return in;
+    }
+
+    /** On the sandbox server's thread: what it has of what it was told in full of the four, and whether what it knew better is as it was. */
+    private ToldOnServer whatWasToldOnTheServer(SandboxServer server) {
+        ServerLevel level = server.sandboxLevel();
+        Entity ofTheTrader = trader == null ? null : level.getEntity(trader.getId());
+        Entity ofTheCow = toldCow == null ? null : level.getEntity(toldCow.getId());
+        Entity ofTheHitter = hitter == null ? null : level.getEntity(hitter.getId());
+        BlockEntity ofTheChest = chest == null ? null : level.getBlockEntity(chest);
+        String notYet = "not all of the four are the sandbox's yet: " + howItIs("the villager", level, trader) + "; " + howItIs("the cow", level, toldCow)
+                + "; " + howItIs("the zombie", level, hitter) + "; the chest's block entity "
+                + (ofTheChest == null ? "none, the block there being " + level.getBlockState(chest) : BlockEntityType.getKey(ofTheChest.getType()))
+                + "; the player at " + level.players().getFirst().position();
+        if (!(ofTheTrader instanceof Villager trades) || !(ofTheCow instanceof Mob cow) || !(ofTheHitter instanceof LivingEntity brute) || ofTheChest == null) {
+            return new ToldOnServer(false, notYet, false, notYet, false);
+        }
+        MerchantOffers offers = trades.getOffers();
+        ItemStack sells = offers.size() == 1 ? offers.get(0).getResult() : ItemStack.EMPTY;
+        MobEffectInstance quick = cow.getEffect(MobEffects.SPEED);
+        Container container = ofTheChest instanceof Container holds ? holds : null;
+        ItemStack first = container != null && container.getContainerSize() == 27 ? container.getItem(0) : ItemStack.EMPTY;
+        ItemStack second = container != null && container.getContainerSize() == 27 ? container.getItem(1) : ItemStack.EMPTY;
+        double damage = brute.getAttributeValue(Attributes.ATTACK_DAMAGE);
+        boolean told = offers.size() == 1 && sells.is(Items.DIAMOND) && trades.getVillagerXp() == TRADES_XP
+                && quick != null && quick.getAmplifier() == 1 && quick.getDuration() <= QUICK_FOR && quick.getDuration() >= QUICK_FOR / 2
+                && cow.isPersistenceRequired() && cow.getAbsorptionAmount() == ABSORPTION_TOLD && damage == DAMAGE_TOLD
+                && container != null && first.is(Items.DIAMOND) && first.getCount() == 3 && second.is(Items.EMERALD) && second.getCount() == 2;
+        String how = "the villager has " + offers.size() + " offer(s)" + (sells.isEmpty() ? "" : ", the first selling " + sells) + ", and "
+                + trades.getVillagerXp() + " experience; the cow is " + (quick == null ? "under no effect" : "quick " + (quick.getAmplifier() + 1) + " for "
+                + quick.getDuration() + " more ticks") + ", " + (cow.isPersistenceRequired() ? "stays" : "does not stay") + " though far away, and has "
+                + cow.getAbsorptionAmount() + " taken in over its health; the zombie hits for " + damage + ", has " + brute.getHealth() + " of "
+                + brute.getMaxHealth() + ", is " + (brute.isOnFire() ? "on fire, with " + brute.getRemainingFireTicks() + " ticks of it left" : "not on fire")
+                + ", wears " + brute.getItemBySlot(EquipmentSlot.HEAD) + " on its head and stands at " + brute.position() + "; the chest is "
+                + (container == null ? "no container" : "a container of " + container.getContainerSize() + " places") + " holding " + first + " and " + second
+                + " in its first two";
+        Vec3 stood = toldWhere.size() == 3 ? toldWhere.get(1) : Vec3.ZERO;
+        boolean keptApart = ofTheCow.position().distanceToSqr(stood) <= WHERE_TOLERANCE * WHERE_TOLERANCE && cow.getHealth() == cow.getMaxHealth()
+                && ofTheChest.getBlockPos().equals(chest);
+        String howKept = "the cow is at " + ofTheCow.position() + " on the sandbox's server, and stood at " + stood + " as the key was pressed; its health is "
+                + cow.getHealth() + " of " + cow.getMaxHealth() + "; the chest's block entity is at " + ofTheChest.getBlockPos() + ", the chest being at " + chest;
+        return new ToldOnServer(told, how, keptApart, howKept, true);
+    }
+
+    /** For a message: what the sandbox's server has of an entity as the screen has it, or that it has nothing. */
+    private static String howItIs(String saidOf, ServerLevel level, Entity onScreen) {
+        if (onScreen == null) {
+            return saidOf + " is not on the screen";
+        }
+        Entity there = level.getEntity(onScreen.getId());
+        return saidOf + " with id " + onScreen.getId() + " is " + (there == null ? "not found by the level" : "found as " + there.getType()
+                + (there.isRemoved() ? ", removed" : "") + ", " + (there.isAlive() ? "alive with " + ((LivingEntity) there).getHealth() + " of "
+                + ((LivingEntity) there).getMaxHealth() : "not alive"));
+    }
+
+    /** For a message: the blocks under an entity, where it stands, at its head, and on either side of it. */
+    private static List<String> roundAbout(Minecraft mc, BlockPos at) {
+        List<String> blocks = new ArrayList<>();
+        blocks.add("below " + mc.level.getBlockState(at.below()));
+        blocks.add("feet " + mc.level.getBlockState(at));
+        blocks.add("head " + mc.level.getBlockState(at.above()));
+        for (Direction side : Direction.Plane.HORIZONTAL) {
+            blocks.add(side + " " + mc.level.getBlockState(at.relative(side)));
+        }
+        return blocks;
+    }
+
+    /** For a message: how whole a living one is, and whether it is on fire. */
+    private static String whole(Entity entity) {
+        if (!(entity instanceof LivingEntity living)) {
+            return String.valueOf(entity.isAlive());
+        }
+        return "at " + living.getHealth() + " of " + living.getMaxHealth() + (entity.isOnFire() ? ", on fire" : "");
+    }
+
+    /** Whether a living one has all the health it can have. */
+    private static boolean atFullHealth(Entity entity) {
+        return entity instanceof LivingEntity living && living.getHealth() == living.getMaxHealth();
+    }
+
+    /** The chest does not stay in the test world, and the server is asked anew whether it tells: the next iteration is to find one that says nothing. */
+    private void doneWithTheToldOnes(Minecraft mc) {
+        mc.player.connection.sendCommand("setblock " + chest.getX() + " " + chest.getY() + " " + chest.getZ() + " minecraft:air");
+        Servux.askAgain();
+        pretend = null;
     }
 
     /** The iteration in which the real world has entities near the player and the sandbox acts on them; never the one after the last. */
@@ -3071,6 +3577,16 @@ final class SandboxTest implements Stage {
     }
 
     /** The world as a level has it: the screen, or the server of the sandbox. */
+    /**
+     * What the sandbox's server has of what it was told in full, read on its own thread.
+     *
+     * @param told      whether all that the server said of the four is there
+     * @param how       what it has of each
+     * @param keptApart whether what the sandbox knew better is as it was: where the cow is and how whole, and where the chest's block entity is
+     */
+    private record ToldOnServer(boolean told, String how, boolean keptApart, String howKept, boolean allThere) {
+    }
+
     private record WorldOnScreen(float rain, boolean raining, float thunder, Difficulty difficulty, long dayTime, long gameTime,
                                  double borderX, double borderZ, double borderSize) {
         static WorldOnScreen of(ClientLevel level) {

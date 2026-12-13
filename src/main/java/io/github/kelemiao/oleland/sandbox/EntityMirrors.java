@@ -141,6 +141,15 @@ final class EntityMirrors {
     }
 
     /**
+     * On the sandbox server's thread: what was made there of the entity of the real world with this
+     * id, or {@code null} if nothing was yet, or nothing could be. Unlike the level's, this finds one
+     * whose chunk the level is not tracking yet.
+     */
+    Entity made(int id) {
+        return made.get(id);
+    }
+
+    /**
      * On the client's thread, as the sandbox takes over. The real server went on until this moment, and
      * the screen shows what it did: an entity it did away with is not the sandbox's either, and is
      * taken off the list; one it made meanwhile is taken down like the rest, see {@link #putTheLateOnesOn}.

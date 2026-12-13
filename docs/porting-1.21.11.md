@@ -513,3 +513,26 @@ M2 另外新增的、参考里没有的东西：
 - 客户端自己也在数苦力怕的膨胀，和服务端差一拍上下：`getSwelling(1.0F)` 乘 28 就是拍数。`data merge entity … {ignited:1b}` 能把一只召出来的苦力怕点着，`fuse` 给长了它在真实服务器上就不炸（第 236、237 轮）。
 - 村民的类型和职业是内置注册表的条目，客户端和沙盒里是同一个对象；牛的变种不是（第 202、235 轮）。
 - 苦力怕的引信键是 `Fuse`（大写），点着的 TNT 的是 `fuse`（小写）。写错了不读也不报错，真实服务器上那只苦力怕就按新实体的 30 拍炸了（第 238、239 轮）：第 239 轮 `crowd-back#7` 说它“没原样回来”，其实是退出时补上了真实服务器的移除包，对的；第 238 轮那次还在自测世界的平地上炸出一个坑，后来从控制台补平。自测里它现在挂在半空（`NoGravity:1b`），沙盒里炸不到地面、不掉东西，`nothing-of-the-real-world-touched` 保持原样。
+
+### 9.11 Servux：真实服务器肯说完整 NBT 时核对过的位置
+
+第 24.9 节的第 6 阶段让装了 Servux 的服务器把实体和方块实体的完整数据告诉沙盒的服务端。线上格式读的是 Servux 的源码（`sakura-ryoko/servux`，0.9.3 和 0.9.7 两个标签各读了一遍，两代格式不一样）。没有跑过真的 Servux：自测里替测试服回答的是照它的源码写的 `PretendServux`，两代格式各一轮。下面是 2026-12-13 为此用 `javap` 核对过的 1.21.11 的位置。
+
+| 位置 | 1.21.11 的事实 | 用法 |
+|---|---|---|
+| `CustomPacketPayload$1` | 自定义载荷的编解码器，两个方向的自定义包共用。`decode(B buf)`：读标识符，再 `findCodec(id).decode(buf)`；`writeCap(buf, type, payload)`：写标识符，再 `findCodec(type.id()).encode(buf, payload)`。Fabric API 0.141.6 的 `CustomPayloadPacketCodecMixin` 把两处 `findCodec` 都包了，没登记的通道兜底成 `DiscardedPayload` | 读：`@WrapMethod` 包住 `decode`，原方法返回之后，是 Servux 通道的就把读过的字节抄一份，包成 `Servux.Answered`（`CustomPayloadCodecMixin`）。写：钩在 `writeCap` 的开头，是沙盒的提问就自己写标识符和现成的字节，然后取消原方法 |
+| `DiscardedPayload` | 记录，只有一个 `Identifier id`；它的编解码把剩下的字节跳过去，不留（服务端方向最多跳 32767 字节，超了抛异常） | 所以字节要自己留，见上一行。别的模组的通道照原样：`Answered` 里带着原版（或那个模组）解出来的载荷，沙盒没有在等它时就交给它 |
+| `PayloadTypeRegistry.playS2C()`、`playC2S()` | 一个标识符只许登记一次，再登记抛异常 | 不走登记表。装了 malilib 一类的模组时 `servux:entity_data` 已经被它们登记了，再去登记就冲突；钩在编解码器上，两边互不妨碍 |
+| `ServerGamePacketListenerImpl.handleCustomPayload` | 空方法，直接 `return` | 原版服务器对玩家发来的陌生自定义包不回答、不踢、不记日志。所以每次进服务器都先问一句“你说 Servux 吗”：进了世界 1 秒问，2 秒再问一次，6 秒还没有回音就算它不说（`Servux.tick`）。自测头七轮都是原版测试服：每轮问了两句，一句回音也没有，没有被踢 |
+| `NbtPredicate.getEntityTagToCompare(entity)` | 就是 `saveWithoutId`，经 `TagValueOutput`；1.21.11 里不去掉 UUID | `/data merge entity` 的做法照搬：`now = getEntityTagToCompare(entity)`，`now.merge(说的)`，`entity.load(TagValueInput.create(new ScopedCollector(entity.problemPath(), 日志), entity.registryAccess(), now))`。`Entity.load` 读到 UUID 就设，所以之后把原来的设回去 |
+| `/data merge block` | `blockEntity.loadWithComponents(TagValueInput.create(collector, level.registryAccess(), tag))`，然后 `setChanged()`，再 `level.sendBlockUpdated(pos, state, state, 3)` | 去掉最后那句：箱子四周不该因为“沙盒被告知箱子里有什么”而被吵醒 |
+| `BlockEntity.loadWithComponents` | final；先是 `loadAdditional`，再读 `components` | 回答是 `saveWithFullMetadata` 写的，带着 `components`，所以要用这个读 |
+| **按编号找实体** | `ServerLevel.getEntity(id)` 走 `LevelEntityGetterAdapter`，到 `EntityLookup`，里面只有“开始跟踪”的实体。`PersistentEntitySectionManager.addEntity` 把实体放进它所在的分段，分段的可见性跟着区块的状态走：区块没加载时分段是未跟踪的 | 第 247 轮：按键后头一两拍，沙盒的服务端已经把镜像造好，关卡却按编号找不到它们，三条回答全被丢掉（日志：“问了 64 个，听到 0 和 1”）。现在先问关卡，再问 `EntityMirrors.made`（沙盒服务端线程上造出来的那张表，不看区块），都还没有就留着，之后每一拍再看（`ToldInFull.theMirror`、`giveWhatWaits`）。第 5 阶段就知道这件事（第 9.10 节 `ServerLevel.addFreshEntity` 一行），那时只是让自测反复问 |
+| `Mob.requiresCustomPersistence()` | 1.21.11 里就是 `isPassenger()`；“留下不走”是 `isPersistenceRequired()`，字段 `persistenceRequired`，键仍是 `PersistenceRequired` | 自测第一版读的是前者，第 250 轮才查出来。是自测的错，内核没有问题 |
+| `Zombie.tick` | 开头 `isNoAi()` 为真就直接过去 | NoAI 的僵尸在沙盒里不会转化成溺尸 |
+| `Zombie` 自己的 `aiStep`、`burnsInDaylight` | 没有了：晒太阳着火在 `Mob.aiStep`，`getType().is(EntityTypeTags.BURN_IN_DAYLIGHT)` 就 `burnUndead()`，不看有没有 AI；`isSunBurnTick()` 看 `EnvironmentAttributes.MONSTERS_BURN`、亮度和能不能看见天；戴着的头盔每拍掉 0 或 1 点耐久，头盔没了才点着，一次 8 秒 | 和第 9.10 节“着火”一行是同一件事，这里记全。自测里戴皮头盔的 NoAI 僵尸在沙盒里照样掉头盔耐久 |
+
+自测里看到的原版行为：
+
+- `/kill` 掉的生物要 20 拍才移除。大合集那一轮退出之后紧接着的那一轮按键时，屏幕上还有 61 个正在死的，它们也进了沙盒，20 拍内各自消失（第 247 到 250 轮：按键时 64 个实体，其中 3 个是新召的）。接着的一轮里自测挑“新召的村民、牛、僵尸”时挑到了上一轮那三个还在死的，20 拍后它们从沙盒的服务端上消失，检查报“找不到”（第 250 轮）。现在只挑活着的。
+- 召在方块里的实体会掉血，每 10 拍 1 点，人没着火。第 252、260 轮：自测把僵尸召在测试点西边四格，那里留着以前场景放下的金块和铁块，它站在金块里、头在铁块里，按键时屏幕上它已经是 19/20，沙盒的服务端里照样每 10 拍掉 1 点。是测试世界的事，不是沙盒的：两边一个速度。自测现在召唤之前先清空那两格，并查按键时三个都是满血（`told-ones-whole`）。
