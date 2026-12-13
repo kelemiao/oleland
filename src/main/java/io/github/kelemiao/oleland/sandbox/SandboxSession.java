@@ -295,10 +295,13 @@ public final class SandboxSession {
     /** What the player said while {@link #holding}. Used on the client thread only. */
     private final List<Said> said = new ArrayList<>();
     private volatile long holdingSinceNanos;
-    /** The sandbox's server has said once where it put its player; its saying so again means they are settled, see takeThePlayerIn. */
-    private volatile boolean firstStatementHeard;
-    /** Set on the sandbox server's thread once it said where its player is for the second time; said once only. */
+    /** Set on the sandbox server's thread once it said the word, that its player is settled; said once only, see {@link #sayWhenSettled}. */
     private volatile boolean wordSaid;
+    /**
+     * The id of the ping that is the word, see {@link #sayWhenSettled}. A ping with an id like this is
+     * nobody's but Oleland's: vanilla sends a ping in the configuration only, and then ids of its own.
+     */
+    private static final int SETTLED = 0x4F4C4E44;
     /** What kept the sandbox server's thread from saying so; then the entry is given up, see {@link #advance}. */
     private volatile Throwable wordFailed;
     /**
@@ -540,8 +543,9 @@ public final class SandboxSession {
      * The sandbox is ready and asked for: the player is taken in. The body is left where it stands on
      * the real server, the snapshot is taken, and from this moment what the client sends is kept until
      * the sandbox is in charge. The sandbox's server brings that about by moving its player from where
-     * it waited into the snapshot, at the body's feet, see {@link #takeThePlayerIn}: the packet that
-     * says so is the one the sandbox is in charge from, see {@link #show}.
+     * it waited into the snapshot, at the body's feet, see {@link #takeThePlayerIn}, and says the word
+     * once they are settled there, see {@link #sayWhenSettled}: that packet is the one the sandbox is
+     * in charge from, see {@link #fromSandbox}.
      */
     private void beginTakeIn(Minecraft mc) {
         LocalPlayer player = mc.player;
@@ -680,13 +684,18 @@ public final class SandboxSession {
     }
 
     /**
-     * On the sandbox server's thread, at the end of each of its ticks while the way in lasts: says
-     * where its player is a second time once they are settled. A player who has just been teleported is
-     * not known to the server as one who tracks the chunks around them for a tick or two, and the
-     * server says nothing of a chunk that is not ticking yet; what the player did in the sandbox in that
-     * time would be done and not told back, and their client would put back what they had broken. So
-     * the client does not take the first statement of where the player is as the sandbox being in
-     * charge, but this one.
+     * On the sandbox server's thread, at the end of each of its ticks while the way in lasts: says the
+     * word once its player is settled, a ping of the id {@link #SETTLED}. A player who has just been
+     * teleported is not known to the server as one who tracks the chunks around them for a tick or two,
+     * and the server says nothing of a chunk that is not tracked yet; what the player did in the sandbox
+     * in that time would be done and not told back, and their client would put back what they had broken.
+     * So the client does not take the sandbox to be in charge until the word comes, see fromSandbox.
+     *
+     * <p>The word is a packet of Oleland's own and not a statement of where the player is, which the
+     * server makes of its own accord: one as it moves its player into the snapshot, and another as the
+     * player mounts what they ride ({@code ServerPlayer.startRiding} says where the vehicle seats them).
+     * Taken for the word, that one had the sandbox in charge two ticks early, before the server had the
+     * chunks around a player who rode: a block set by a command in the first tick was never told (run 279).
      */
     private void sayWhenSettled() {
         SandboxServer started = server;
@@ -697,11 +706,11 @@ public final class SandboxSession {
         try {
             for (ServerPlayer player : started.getPlayerList().getPlayers()) {
                 // Only a player who is in the snapshot counts. Until the server has moved them there they
-                // wait in another dimension, settled all right, and would be taken for the word: the sandbox
+                // wait in another dimension, settled all right, and would be taken for settled: the sandbox
                 // would be in charge while its player is still on their way.
                 if (player.level() == snapshot && settled(player)) {
                     wordSaid = true;
-                    player.connection.teleport(player.getX(), player.getY(), player.getZ(), player.getYRot(), player.getXRot());
+                    player.connection.send(new ClientboundPingPacket(SETTLED));
                 }
             }
         } catch (RuntimeException | Error failure) {
@@ -730,6 +739,15 @@ public final class SandboxSession {
             }
         }
         return true;
+    }
+
+    /**
+     * Whether the sandbox's server has its player in the snapshot with the chunks around them at hand, as
+     * it has when it says the word, see {@link #sayWhenSettled}. On that server's thread; for the self-test.
+     */
+    public static boolean isSettled(SandboxServer started) {
+        ServerPlayer player = theSandboxPlayer(started);
+        return player.level() == started.sandboxLevel() && settled(player);
     }
 
     /** The sandbox's server has its player where the body is, and said so: from this packet on the sandbox is in charge. */
@@ -900,6 +918,19 @@ public final class SandboxSession {
             return;
         }
         if (!active) {
+            if (packet instanceof ClientboundPingPacket ping && ping.getId() == SETTLED) {
+                // The word: the sandbox's server has its player where the body is and the world around them
+                // at hand, see sayWhenSettled. Only vanilla's answer goes back, and the sandbox is in
+                // charge from this packet on.
+                Connection local = localConnection;
+                if (local != null) {
+                    local.send(new ServerboundPongPacket(ping.getId()));
+                }
+                if (holding) {
+                    takeOverNow(Minecraft.getInstance());
+                }
+                return;
+            }
             if (packet instanceof ClientboundKeepAlivePacket || packet instanceof ClientboundPingPacket) {
                 // The sandbox's server asks every little while, and would drop its player without an
                 // answer. The answer goes back on the sandbox's own connection.
@@ -945,34 +976,17 @@ public final class SandboxSession {
         show(packet, show);
     }
 
-    /** Whether a statement of the sandbox's server puts its player where the body stands. */
-    private boolean atTheBody(ClientboundPlayerPositionPacket position) {
-        Stance stance = body;
-        if (stance == null || !position.relatives().isEmpty()) {
-            return false;
-        }
-        return position.change().position().distanceToSqr(stance.x(), stance.y(), stance.z()) < 1.0e-9;
-    }
-
     private void show(Packet<?> packet, Runnable show) {
         if (packet instanceof ClientboundKeepAlivePacket || packet instanceof ClientboundPingPacket) {
             show.run();
             return;
         }
         if (packet instanceof ClientboundPlayerPositionPacket position && !active) {
-            // Only its question is answered; setting the player there again would cost them their speed.
+            // A statement of where the sandbox's server has its player, waiting or at the body's feet. Only
+            // its question is answered; setting the player there again would cost them their speed.
             Connection local = localConnection;
             if (local != null) {
                 local.send(new ServerboundAcceptTeleportationPacket(position.id()));
-            }
-            if (holding && firstStatementHeard) {
-                // The second statement: the sandbox's server has its player at the body's feet and the
-                // world around them at hand. It is in charge from this packet on.
-                takeOverNow(Minecraft.getInstance());
-            } else if (holding && atTheBody(position)) {
-                // The first: the sandbox's server has moved its player from where they waited to the body's
-                // feet. A statement of anywhere else is of the waiting, and only answered.
-                firstStatementHeard = true;
             }
             return;
         }

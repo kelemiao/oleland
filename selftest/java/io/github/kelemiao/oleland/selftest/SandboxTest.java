@@ -950,6 +950,10 @@ final class SandboxTest implements Stage {
     private ServerReading<int[]> reachInCharge;
     /** Whether the server in charge has said how far it sees. */
     private boolean reachAnswered;
+    /** Whether the server in charge has the chunks around its player at hand, read on its own thread in the first tick of the sandbox; see in-charge-when-settled. */
+    private ServerReading<Boolean> settledAtOnce;
+    /** Whether the server in charge has said so. */
+    private boolean settledChecked;
     /** What the sandbox's server says of where its player waits, asked on its own thread. */
     private ServerReading<ResourceKey<Level>> waitingIn;
     /** The stone put over the player's head by a command in the first tick of the sandbox, and whether it was seen. */
@@ -1737,6 +1741,25 @@ final class SandboxTest implements Stage {
                     } else if (partTicks > 100) {
                         reachAnswered = true;
                         run.check("sandbox-sees-as-far#" + iteration, false, "the sandbox's server did not say in " + partTicks + " ticks");
+                    }
+                }
+                if (!settledChecked && server != null) {
+                    // In charge, the sandbox's server has the chunks around its player at hand from the first tick
+                    // on, see SandboxSession.sayWhenSettled: what is done in them is told back from then on. A
+                    // sandbox that came to be in charge on a statement of where the player is that the server
+                    // made of its own accord, as it does as the player mounts what they ride, has not, and a block
+                    // set in the first tick is never told (run 279). Read at the first tick, before two ticks of
+                    // the server could have made it so.
+                    Boolean atHand = settledAtOnce.take();
+                    if (atHand != null) {
+                        settledChecked = true;
+                        run.check("in-charge-when-settled#" + iteration, atHand, atHand
+                                ? "the sandbox's server has the chunks around its player at hand " + partTicks + " tick(s) into the sandbox"
+                                : "the sandbox's server has not the chunks around its player at hand " + partTicks + " tick(s) into the sandbox, the sandbox having been in charge "
+                                        + SandboxSession.current().inChargeAfterMillis() + " ms after the key");
+                    } else if (partTicks > 100) {
+                        settledChecked = true;
+                        run.check("in-charge-when-settled#" + iteration, false, "the sandbox's server did not say in " + partTicks + " ticks");
                     }
                 }
                 if (!farChecked && server != null) {
@@ -2884,6 +2907,9 @@ final class SandboxTest implements Stage {
         playersPosition.ask(server, () -> thePlayersPosition(server));
         reachInCharge = new ServerReading<>();
         reachInCharge.ask(server, () -> theServersReach(server));
+        settledAtOnce = new ServerReading<>();
+        settledAtOnce.ask(server, () -> SandboxSession.isSettled(server));
+        settledChecked = false;
         farState = new ServerReading<>();
         farChecked = false;
         stanceAnswered = false;
