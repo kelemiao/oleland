@@ -410,13 +410,13 @@ M2 另外新增的、参考里没有的东西：
 | 位置 | 1.21.11 的事实 | 用法 |
 |---|---|---|
 | `IntegratedServer.tickServer` | 调完 `MinecraftServer.tickServer` 之后，**每一拍**都把视距设成 `max(2, options.renderDistance())`、模拟距离设成 `max(2, options.simulationDistance())`，每次改动打一行 `Changing view distance to {}, from {}`。这是单人游戏“视距跟着设置走”的来处 | `IntegratedServerMixin` 包住里面两次 `OptionInstance.get()`，让沙盒的服务端报自己的距离：待命时是 `PARKED_DISTANCE`，玩家接进来之后才是真实服务器的。不这样做，待命的沙盒第一拍就被拉到真实服务器的距离（第 170 轮的 `sandbox-waits-small`：要 2，实际 6），玩家在服务器上待多久，它就白保留多大的一个世界 |
-| Fabric 的 `ServerTickEvents.END_SERVER_TICK` | 在 `MinecraftServer.tickServer` 的末尾调用，这时各维度都拍过、`tickChildren` 里区块也发过了；在服务端自己的线程上 | 沙盒的服务端每一拍末尾看它的玩家安顿了没有（`SandboxSession.serverTicked`），安顿了就说第二句话。原先的做法是客户端每一拍往服务端投一个任务去问，要多等一拍；`Util.getScheduledExecutor` 在 1.21.11 里也不存在 |
+| Fabric 的 `ServerTickEvents.END_SERVER_TICK` | 在 `MinecraftServer.tickServer` 的末尾调用，这时各维度都拍过、`tickChildren` 里区块也发过了；在服务端自己的线程上 | 沙盒的服务端每一拍末尾看它的玩家安顿了没有（`SandboxSession.serverTicked`），安顿了就说一句只有 Oleland 认得的话：一个编号专属的 ping（见 9.14）。原先的做法是客户端每一拍往服务端投一个任务去问，要多等一拍；`Util.getScheduledExecutor` 在 1.21.11 里也不存在 |
 | `ChunkMap.addEntity` → `updatePlayerStatus(ServerPlayer, boolean)` | 玩家被放进一个维度时（包级私有，由 `ServerChunkCache.addEntity` 调）就把他记进 `playerMap` 和 `DistanceManager`，再把 `ChunkTrackingView` 设成以他所在区块为中心的正方形，边长是视距。之后每一拍 `updateChunkTracking` 只对一遍中心和视距有没有变 | 传送本身就是登记。玩家一进快照维度，`getPlayers(pos, false)` 就能找到他 |
 | `ChunkMap.markChunkPendingToSend(ServerPlayer, ChunkPos)` | 私有，只有 `getChunkToSend(pos)` 非空的区块才进 `pendingChunks`；区块后来才变到“可发”时，`onChunkReadyToSend` 再补一次 | 两处都不入队（9.3）。所以沙盒的玩家一登记，`isChunkTracked` 就是真 |
 | `PlayerChunkSender` | 和旧版不一样：`sendNextChunks` 由 `MinecraftServer.tickChildren` 在各维度拍完之后调；每批取 `batchQuota` 个（初值 9，客户端每确认一批就按它报的速度调）**离玩家最近**的待发区块；上一批没等到客户端的 `ServerboundChunkBatchReceivedPacket` 就不发下一批。`dropChunk` 顺手发一个 `ClientboundForgetLevelChunkPacket` | 原版服务器给刚传送到的玩家发区块是按远近、九个一批，所以最坏情况不随视距变大。沙盒的服务端不入队，这些都不发生 |
 | `ChunkHolder.getChunkToSend`、`getTickingChunk` | 前者在 `sendSync` 完成之后才返回后者，否则为空。`tickingChunkFuture` 要等票据级别到 `FullChunkStatus.BLOCK_TICKING`（32）才完成，而这要周围 3×3 的区块先生成、照亮——传送时服务端只同步加载玩家脚下那一个区块，其余的走异步的队列 | “安顿”的条件：玩家脚下 3×3 的区块 `getChunkToSend` 都非空。实测从传送到安顿：常驻的沙盒 80 到 130 毫秒，现起的一个 285 毫秒；两个服务端同时启动的那个 650 毫秒 |
 | `ChunkHolder.blockChanged(BlockPos)` | `getTickingChunk()` 为空就直接返回 false，这处改动**不记**。记下的由 `ServerChunkCache.blockChanged` 放进 `chunkHoldersToBroadcast`，下一拍 `broadcastChanges` 发给 `getPlayers(pos, false)`；名单是空的，这一段记下的改动就清掉，以后也不会再发 | 玩家刚传送过去的第一两拍里，脚下的区块可能还没 ticking：这时服务端改的方块永远到不了客户端（第 164、167、168 轮的 `acts-at-once`）。所以接管要等服务端把玩家安顿好 |
-| `ServerPlayer.teleportTo(ServerLevel, x, y, z, …)` | 见 9.3：其中那一步位置包，坐标正是传进去的 `(x, y, z)`，相对标志为空 | 客户端认“第一句话”的标准是位置包里的坐标等于本体的位置；服务端在待命维度里发的位置包不算（`atTheBody`） |
+| `ServerPlayer.teleportTo(ServerLevel, x, y, z, …)` | 见 9.3：其中那一步位置包，坐标正是传进去的 `(x, y, z)`，相对标志为空 | 接管的路上沙盒发来的位置包一律只应答、不照做（照做会把玩家的速度清掉）；接管由 ping 触发，不由任何一句位置包触发。0.1.2 及以前是“落在本体脚下的位置包算第一句，下一句算安顿”，骑着坐骑进去时被原版自己的一句位置包骗过，见下面的第四条和 9.14 |
 | `ClientPacketListener`、`Options` | 没有读取服务器视距、模拟距离的公开方法 | 用访问器：`OptionsAccessor.oleland$serverRenderDistance()`、`ClientPacketListenerAccessor.oleland$serverSimulationDistance()` |
 | `MinecraftServer.execute`、`shouldRun`、`waitUntilNextTick` | 客户端线程 `execute` 上去的任务带着当时的 `tickCount`，进 `pendingRunnables`。`pollTask` 只看队头，`shouldRun` 是 `task.getTick() + 3 < tickCount || haveTime()`。但 `waitUntilNextTick` 在等到下一拍之前一直在 `managedBlock` 里，这时 `blockingCount` 大于 0，什么任务都立刻执行；没事做就 `yield` 加 `parkNanos` 100 微秒 | 服务端只要在正常拍，客户端投过去的任务一拍之内必然执行（自测的读数 2 拍来回，含客户端自己那一拍）。**超过一两拍没执行，是服务端线程卡在某一拍里，不是队列慢**：这时该去看它的线程栈（`ThreadMXBean.getThreadInfo`，带在等哪把锁）。接人的那一步（`takeThePlayerIn`）走的也是这个队列 |
 | `MinecraftServer.synchronizeTime`、`ClientLevel.setTimeFromServer` | `tickChildren` 每逢 `tickCount % 20 == 0` 就给所有玩家发一个 `ClientboundSetTimePacket`（游戏时间、白天时间、`ADVANCE_TIME` 规则）；客户端在 `ClientPacketListener.handleSetTime` 里直接 `setTimeFromServer`，两个时间都设成服务器说的，不做平滑 | 多人游戏的客户端时间本来就每秒被服务器校正一次，差多少补多少。所以“一拍里时间不能跳”这条检查不能比 20 拍更严（第 180 轮 +6）。沙盒的服务端有自己的钟（世界时间从生成起算），它的时间包必须丢弃（`PacketRoutes`，自测 `sandbox-time-dropped`）。沙盒退出时交给客户端的是真实服务器**最后一个**时间包，照原样，最多旧 19 拍，下一次对时才补回来；第 4 阶段处理时间时改成按它等了多少拍折算 |
@@ -425,6 +425,7 @@ M2 另外新增的、参考里没有的东西：
 
 - **“安顿”要在对的维度上判断。** 换成拍末事件之后，`sayWhenSettled` 在服务端把玩家搬进快照之前就跑了一次：玩家还在待命维度的出生点上，那里当然一切都好，于是它提前说了第二句话，客户端把传送自己的那个位置包当成了第二句，立刻接管。那两拍里玩家脚下的区块还没 ticking，`setblock` 的更新就被原版丢掉了（第 167、168 轮）。现在只有身处快照维度的玩家才算数。
 - **测试按键的位置和真人不一样。** 真人按键在拍末的回调里，`SandboxManager.enter` 之后紧跟 `tick`，同一拍就开始接人；自测是在自己那一拍里直接调 `enter`，接人晚了一拍，量出来多 50 毫秒。现在 `open` 认领常驻的沙盒时当场就把人接进去，不依赖调用它的位置在拍的哪一头。- **两个读数互相错开。** 自测在按键之前向待命的服务端一次问两个问题（玩家在哪个维度、视距和模拟距离各是多少）。原先每个回答一到就被取走、下一拍重新问：两个回答只要错开一拍到达，往后就永远错开——每一拍各到一个、各被取走一个，同一拍里另一个总是刚问出去的。第 172、177 轮等了 128、77 拍碰巧对上，第 176 轮 120 秒都没对上，看上去和“服务端卡住”一模一样。按上一条结论去核对（线程活着、能停、没有一拍卡住）才想到去数：等了那么久，“一拍没回答就看线程”的诊断却一次都没触发，说明每一拍都有回答。现在回答到了先留着，凑齐再取。
+- **“第二句话”不能是一句位置包**（2026-12-14）。原版自己也会说：`ServerPlayer.startRiding` 在玩家坐上坐骑之后，先把坐骑该给他的位置摆好，再把这句话发给客户端——`PositionMoveRotation(position, Vec3.ZERO, 0, 0)` 配上 `Relative.ROTATION`，也就是只有朝向是相对的，随后的还有 `ClientboundSetPassengersPacket`。骑着矿车进沙盒，这一句紧跟在传送那一句的后面，客户端把它当成了“安顿”的话：按键后 5 到 13 毫秒就接管，比别的轮次早两拍，脚下的区块还没跟上。第一拍里用命令放的石头因此有时永远不上屏（第 279 轮的 `acts-at-once#6`），玩家在头两拍里挖掉的方块也会被原版放回去。现在服务端安顿之后发的是一个编号专属的 `ClientboundPingPacket`，客户端回一个 pong、从那个包起接管。事实见 9.14。
 
 ### 9.8 快照覆盖全部已加载区块：客户端手里有什么，服务器发了什么
 
@@ -573,3 +574,39 @@ M2 另外新增的、参考里没有的东西：
 两个 accessor 的类型要照着字段声明的写：`@Accessor` 按**名字和类型**一起找，`val$pendingTags` 声明的是 `ImmutableMap`，写成 `Map` 找不到，客户端一连服务器就报协议错误断线（第 282 轮，`InvalidAccessorException: No candidates were found matching val$pendingTags:Ljava/util/Map;`）。`audit-mixins.py` 原先只对名字，现在类型也对，重载和桥方法也逐个读。
 
 还没有覆盖的：NBT 里按名字写的标签（`HolderSetCodec`，例如物品分量、方块实体数据里的）走的是另一条路，沙盒发给客户端时没有改；原版的数据包里没有见到这样的写法，只验证过按编解码器走的那一些。
+
+### 9.14 Fabric API 的配置 addon 和服务端自己说的话：核对过的位置（2026-12-14）
+
+0.1.2 的分支上，自测有一轮在退出沙盒时把下一个正在登录的沙盒弄丢了（第 275 轮），另有骑矿车那一轮的第一拍命令不灵（第 279 轮）。两处的根因都是把原版或 Fabric API 的某一句话错当成了别的意思。下面是用 `javap` 对着 1.21.11 和 `fabric-networking-api-v1` 5.1.6 核对过的事实。
+
+| 位置 | 事实 | 用法 |
+|---|---|---|
+| `ClientHandshakePacketListenerImpl.handleLoginFinished` | 开头**没有** `ensureRunningOnSameThread`，整个在网络线程上做（本地连接是 `Netty Local IO #n`）：造 `ClientConfigurationPacketListenerImpl`，换入站协议，发 `ServerboundLoginAcknowledgedPacket`、品牌和客户端信息 | 造监听器的那一步 Fabric API 的 mixin 就把配置 addon 记成“当前的”。所以下一个沙盒的登录一开头，那个静态的 addon 就是它的 |
+| `ServerLoginPacketListenerImpl.finishLoginAndWaitForClient`、`handleLoginAcknowledgement` | 前者在处理 `ServerboundHelloPacket` 时就发 `ClientboundLoginFinishedPacket`；后者造 `ServerConfigurationPacketListenerImpl` 并调 `startClientVerification()`，都不经过服务端自己的线程 | 自测把沙盒服务端的线程顶住，登录的前几步照走不误（第 309 轮）。要让登录停住，得拦在网络线程上 |
+| `ServerConfigurationPacketListenerImplMixin.onClientReady` | 注在 `startClientVerification()` 的开头。第一次：`ServerConfigurationNetworkAddon.startConfiguration()` 见状态是 `NOT_SENT`，就发**配置阶段**的通道登记和一个固定编号的 ping，状态变 `SENT`，取消原版的调用。客户端的登记到了，状态变 `RECEIVED`，再调一次 `startClientVerification()` | 原版自己的配置任务要等客户端的登记到了才开始 |
+| `ServerConfigurationConnectionEvents.BEFORE_CONFIGURE` | 在第二次 `onClientReady` 里发，这时客户端的登记已经到了、原版和 Fabric 自己的配置任务还没开始（`preConfiguration()`，随后才是 `pollEarlyTasks()`）；在**那条连接的网络线程**上发，每个连接只发一次 | 第 275 轮那个窗口就在这里：服务端说完了配置阶段的通道，还没说游戏阶段的。自测在这里把下一个沙盒的服务端顶住（`holdTheNextsServer`），退出落在窗口里就必现 |
+| `CommonPacketsImpl$CommonRegisterConfigurationTask` | 一个原版的配置任务，`start` 时发**游戏阶段**的 `CommonRegisterPayload("play", …)`；它前面还有 Fabric 自己的版本和品牌两个任务（第 310 轮里窗口一开，头一个到的是 `c:version`） | 它说的话客户端都要用那个静态的配置 addon 去读。addon 被清掉，第一个到的包（第 310 轮是 `c:version`，第 275 轮是 `c:register`）就没人读 |
+| `ClientNetworkingImpl.lambda$clientInit$3` | 配置阶段 `c:register` 的全局接收器。第一句就是 `getClientConfigurationAddon()`——**静态**字段。阶段是 `configuration` 的交给 `addon.onCommonRegisterPacket`，是 `play` 的先比版本号（`addon.getNegotiatedVersion()`），把服务端游戏阶段的通道记为待定，再回一句客户端的。addon 是 `null` 就在这一行抛 `NullPointerException` | 所以只清“自己那条连接的 addon”还不够看：离开沙盒时 Fabric API 手里的配置 addon 是**下一个沙盒的**，一个都不能动 |
+| `AbstractChanneledNetworkAddon.handle` | 处理器抛了异常：先记一行 `Encountered exception while handling in channel with name …`，然后**原样再抛**。网络线程上的异常走到 Netty 那里，连接以 `Internal Exception: …` 断开 | 0.1.2 之后沙盒的连接在路上断了会当拍报出来，所以第 310 轮是“连接断了、备下一个失败”，而不是第 275 轮那种卡到进入超时 |
+| `ClientConfigurationNetworkAddon.handleComplete` | 注在客户端处理 `ClientboundFinishConfigurationPacket` 的开头：发 COMPLETE 和 READY 两个事件，然后把那个静态的配置 addon 清成 `null` | 正常登录里 addon 是这样被清掉的；沙盒退出时要清的是“自己那条连接的”，靠 `AbstractChanneledNetworkAddon.connection` 分辨（`FabricAddonAccessor`） |
+| `ClientNetworkingImpl.setClientPlayAddon` | `addon` 不是 `null` 而静态的配置 addon 还在，就抛 `IllegalStateException` | 另一个沙盒正在配置时，离开手上的沙盒不能顺手把游戏阶段的 addon 换回真实服务器的；好在读它的那个方法被 Oleland 的 mixin 接管了，而留下的那个会在手上的连接断开时被 Fabric 自己清掉 |
+| `ServerPlayer.startRiding(Entity, boolean, boolean)` | 见 9.7 的第四条：坐上去之后服务端自己说一句位置 | 就绪的话改成了 ping |
+| `ServerGamePacketListenerImpl` 里说位置的地方 | `teleport(x, y, z, yaw, pitch)` 只在 `handleMovePlayer` 的三处和 `updateAwaitingTeleport`（等服务端的传送确认每 20 拍再说一遍）被调；`tick()`、`tickPlayer()` 不说位置 | 骑乘时多出来的那一句不是这里来的，是 `startRiding` |
+
+还没有覆盖的：别的模组若在配置阶段做自己的握手（比如等服务端回一句话），它读的也是同一个静态 addon；这里只验证了 Fabric API 自己的那几样。
+
+### 9.15 沙盒服务端的一生和它的崩溃、不许两个服务端的模组：核对过的位置（2026-12-14）
+
+0.1.3 的正式包放进带着 93 个模组的副本里直接启动（第 327 轮），后台备着的那个沙盒的服务端一启动就崩，还把一份崩溃报告写进了游戏的 `crash-reports`；随后新加的自测又造了一次“玩家在沙盒里时服务端崩溃”，玩家并没有回到真实世界（第 328 轮）。下面是用 `javap` 对着 1.21.11、`fabric-lifecycle-events-v1` 2.6.15 和 Xaero 的 `xaerolib` 1.7.1 核对过的事实。
+
+| 位置 | 事实 | 用法 |
+|---|---|---|
+| `ServerLifecycleEvents`（Fabric 的 `MinecraftServerMixin`） | `SERVER_STARTING` 注在 `runServer` 里调 `initServer()` 之前，在 try 之中；`SERVER_STARTED` 在它之后。`SERVER_STOPPING` 注在 `MinecraftServer.stopServer()` 的开头，`SERVER_STOPPED` 注在它的结尾 | 处理器在 `SERVER_STARTING` 里抛的异常走原版的崩溃路径。`SandboxServer.stopServer()` 整个替换了那个方法又不调原版，所以 Fabric 的两个停止事件原来对沙盒的服务端一次都不发：模组在启动时为它登记的东西从不被收走。现在由 `stopServer()` 在开头和结尾自己发（`saidToTheMods`），处理器失败只记一条警告，不许它挡住停服 |
+| `MinecraftServer.runServer` 的 `catch (Throwable)` | 记一行 `Encountered an unexpected exception`，造报告、填系统信息，把它存到 `getServerDirectory()/crash-reports`，调 `onServerCrash`，把 `stopped` 置真，然后 `stopServer()`、`onServerExit()` 各一次，方法就此返回（不再抛）；外层 `finally` 只管正常的那条路 | 崩溃路径里 `stopServer()` 只调一次，所以两个停止事件各发一次 |
+| `IntegratedServer.getServerDirectory()` | 返回的是游戏的目录 | 沙盒服务端的崩溃报告原先落在游戏的 `crash-reports` 里，启动器把它当成游戏崩溃。现在 `MinecraftServerMixin` 把 `runServer` 里那一次 `CrashReport.saveToFile` 对沙盒的服务端拦下（原版随后记“无法保存”），报告的全文由 `onServerCrash` 写进日志 |
+| `IntegratedServer.onServerCrash` | `Minecraft.delayCrashRaw(report)`，客户端跟着崩 | `SandboxServer` 早已替换它；现在说的话分两种：有人在沙盒里，记 ERROR，并在那一拍里把玩家送回真实世界、聊天栏说明原因；没人在里面，记 WARN |
+| `Connection.channelInactive` | 只调 `disconnect(Component.translatable("disconnect.endOfStream"))`；`handleDisconnection()` 只有人调 `Connection.tick()` 时才会被调（连接已断、尚未处理） | 沙盒的连接没有人 tick。Oleland 靠 `handleDisconnection` 上的 mixin 知道它断了，而 `SandboxSession.advance()` 原先只在登录的路上才去看连接通不通，接管之后就不再看：服务端崩了，沙盒在客户端里还开着（第 328 轮）。现在接管期间每一拍看一次，断了就带着原因回到真实世界 |
+| `xaero.lib.common.config.server.ServerConfigManager.setServer`（`xaerolib` 1.7.1） | 在 `ServerLifecycleEvents.SERVER_STARTING` 里被调：手里已经有一个服务端、而它还在运行（`method_3806`），就抛 `IllegalStateException("Multiple servers running at once is not supported!")` | 装 Xaero 的小地图或世界地图时，“用着沙盒的时候就备下一个”永远备不成。现在装了 `xaerolib`、`xaerominimap` 或 `xaeroworldmap` 就不并着备；别的模组，第一次在沙盒接管期间启动失败就发现（`DidNotStart`，不计入三次失败）。之后下一个沙盒的世界数据照旧提前备好，只是它的服务端等前面那些都结束了才启动（`Pending.startOnlyWhere`，每 25 毫秒问一次 `SandboxSession.noServerBeside`，至多等 10 秒） |
+| `ServerCommonPacketListenerImpl` 在停服时的断开 | `PlayerList.removeAll()` 关掉每个玩家的连接 | 服务端的 tick 循环已经结束时没有人再调 `Connection.tick()`，所以服务端那边不记“lost connection”；客户端要靠自己发现连接断了 |
+
+还没有覆盖的：别的模组在 `SERVER_STOPPING`、`SERVER_STOPPED` 时做的事千差万别，带着 93 个模组的副本里只验证过“发出去没有坏事”；沙盒的服务端卡住不崩（tick 超过 `max-tick-time`）时是什么样，没有试过。

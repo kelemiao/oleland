@@ -16,6 +16,7 @@ import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.multiplayer.ClientCommonPacketListenerImpl;
 import net.minecraft.client.multiplayer.ClientHandshakePacketListenerImpl;
 import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.multiplayer.ClientConfigurationPacketListenerImpl;
 import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.client.multiplayer.LevelLoadTracker;
 import net.minecraft.client.player.LocalPlayer;
@@ -185,14 +186,46 @@ public final class SandboxSession {
     private static final long PARK_AFTER_JOIN_NANOS = 3_000_000_000L;
     /** How long to wait after a sandbox that was being made ready was given up. */
     private static final long PARK_AFTER_FAILURE_NANOS = 10_000_000_000L;
+    /**
+     * How long after a sandbox took over before the next one is made ready in the background meanwhile.
+     * A player who leaves and comes straight back is not to wait for one; the first moments of a sandbox
+     * are the player's, see {@link #keepOneParked}.
+     */
+    private static final long PARK_AFTER_TAKE_OVER_NANOS = 300_000_000L;
     /** How often making one ready may come to nothing for one server before it is left alone. */
     private static final int PARK_FAILURES_PER_SERVER = 3;
+    /**
+     * Whether the server of a sandbox is started only once those of the other sandboxes have ended, see
+     * {@link #beginLoading}. Not so by default: while one sandbox is in charge the next is made ready, and
+     * for a moment two servers run at once (runs 267 to 323, with Fabric API alone). The mods of an
+     * installation may not take that: with ninety-three mods, Xaero's minimap and world map have a library
+     * that throws "Multiple servers running at once is not supported!" as the second server starts, and no
+     * sandbox made ready beside one in charge ever came to anything (run 327). So it is told at the start
+     * for mods known not to take it, see {@code OlelandClient}, and found out by the first one whose server
+     * does not start beside one in charge, see {@link #parkingFailed}.
+     */
+    private static volatile boolean oneServerAtATime;
+    /**
+     * The servers of sandboxes that were left and have not ended, as {@link #stopping} has them. Kept apart
+     * from the deque, which only the client's thread touches: read from the loading thread by
+     * {@link #noServerBeside}.
+     */
+    private static volatile int stoppingCount;
+    /** When the last of those still stopping was told to; see {@link #noServerBeside}. */
+    private static volatile long newestStoppingNanos;
     private static volatile long parkNotBeforeNanos;
     /** The listener the failures are counted for; another one starts anew. */
     private static volatile ClientPacketListener parkedFor;
     private static int parkFailures;
+    /** Why the last sandbox made ready in the background was given up; see {@link #lastParkingFailure}. */
+    private static volatile Throwable lastParkingFailure;
     /** How long the way in may take once the player is held between the two servers. */
     private static final long HOLD_TIMEOUT_NANOS = 2_000_000_000L;
+    /**
+     * How long the client's login into a sandbox may take once begun. With ninety-three mods it takes a
+     * quarter to half a second (runs 293 and 301); one that is not over long after that is not going to be.
+     */
+    private static final long LOGIN_TIMEOUT_NANOS = 10_000_000_000L;
     /**
      * How many chunks past what the server lets the client see the client keeps before it drops them:
      * {@code ClientChunkCache.calculateStorageRange} is the view distance plus this.
@@ -288,10 +321,13 @@ public final class SandboxSession {
     /** What the player said while {@link #holding}. Used on the client thread only. */
     private final List<Said> said = new ArrayList<>();
     private volatile long holdingSinceNanos;
-    /** The sandbox's server has said once where it put its player; its saying so again means they are settled, see takeThePlayerIn. */
-    private volatile boolean firstStatementHeard;
-    /** Set on the sandbox server's thread once it said where its player is for the second time; said once only. */
+    /** Set on the sandbox server's thread once it said the word, that its player is settled; said once only, see {@link #sayWhenSettled}. */
     private volatile boolean wordSaid;
+    /**
+     * The id of the ping that is the word, see {@link #sayWhenSettled}. A ping with an id like this is
+     * nobody's but Oleland's: vanilla sends a ping in the configuration only, and then ids of its own.
+     */
+    private static final int SETTLED = 0x4F4C4E44;
     /** What kept the sandbox server's thread from saying so; then the entry is given up, see {@link #advance}. */
     private volatile Throwable wordFailed;
     /**
@@ -302,6 +338,8 @@ public final class SandboxSession {
     private volatile boolean active;
     private volatile boolean returning;
     private volatile DisconnectionDetails localFailure;
+    /** Set on its server's thread as that server crashes, see {@code SandboxServer.onServerCrash}: told to the player in its own words then, and not as a connection that closed. */
+    private volatile boolean serverCrashed;
     private volatile DisconnectionDetails remoteFailure;
     private volatile Screen remoteDisconnectScreen;
     /** What the real server asks for that replaces the world, to be done once the player is back. */
@@ -310,6 +348,8 @@ public final class SandboxSession {
     private volatile Runnable keptTransfer;
     /** How long the steps of the entry took on the client's thread; for the log. */
     private volatile long launchNanos;
+    /** How long the client's thread was busy taking over the server that the loading thread started, see {@link #advance}. */
+    private volatile long takingNanos;
     private volatile long snapshotNanos;
     private volatile long loginNanos;
     /** What the sandbox said before it was in charge, shown in its turn once it is. */
@@ -427,6 +467,56 @@ public final class SandboxSession {
     private void beginLoading(ResourceKey<Level> dimension) {
         madeNanos = System.nanoTime();
         pending = SandboxServer.startLoading(dimension);
+        if (oneServerAtATime) {
+            // Its server is started once those of the other sandboxes have ended, see oneServerAtATime. Its
+            // world's data is loaded meanwhile, as ever.
+            SandboxSession self = this;
+            pending.startOnlyWhere(() -> noServerBeside(self));
+        }
+    }
+
+    /**
+     * Whether no server of a sandbox other than {@code except}'s is running. Asked from the loading thread
+     * while a sandbox's server waits to be started, see {@link #oneServerAtATime}; all it looks at is
+     * volatile, and a server that is a moment late in being seen only makes the waiting a moment longer.
+     */
+    private static boolean noServerBeside(SandboxSession except) {
+        // Those stopping stand in the way as long as they may be meant to end still. One that was told to stop
+        // longer ago than finishStopping allows is left out: it is a fault of its own, said there, and no
+        // sandbox is to wait for it for ever. A sandbox in charge is never left out: the player may stay in
+        // it as long as they like, and the next one's server waits all the while.
+        if (stoppingCount != 0 && System.nanoTime() - newestStoppingNanos < STOPPING_WARN_NANOS) {
+            return false;
+        }
+        return !hasAServerRunning(current, except) && !hasAServerRunning(parked, except);
+    }
+
+    private static boolean hasAServerRunning(SandboxSession session, SandboxSession except) {
+        // A session that is leaving holds its server until the server is counted among those stopping.
+        SandboxServer server = session == null || session == except ? null : session.server;
+        return server != null && !server.isShutdown();
+    }
+
+    /** Whether no server of a sandbox is started beside another's, see {@link #oneServerAtATime}. */
+    public static boolean oneServerAtATime() {
+        return oneServerAtATime;
+    }
+
+    /**
+     * From now on the server of a sandbox is started only once those of the other sandboxes have ended.
+     * The next one is made ready while one is in charge as ever; only its server waits for the one in
+     * charge to end, so that leaving and coming straight back is still quick. Said once for a game; said
+     * again, nothing happens. For mods known not to take two servers at once, see {@code OlelandClient},
+     * for {@link #parkingFailed}, and for the self-test.
+     *
+     * @param why what told, for the log
+     */
+    public static void oneServerAtATime(String why) {
+        if (oneServerAtATime) {
+            return;
+        }
+        oneServerAtATime = true;
+        OlelandClient.LOGGER.info("Sandbox: from now on the server of a sandbox is started only once those of the others have ended: {}", why);
     }
 
     /**
@@ -435,7 +525,21 @@ public final class SandboxSession {
      */
     private void advance() {
         if (active) {
-            // In charge; the change of who is in charge was made once, see takeOverNow.
+            // In charge; the change of who is in charge was made once, see takeOverNow. The connection to
+            // the sandbox is looked at, though: nobody ticks it, so nobody else would say that it closed.
+            // Closed on its own, its server having crashed or come to an end, going back to the real world
+            // is all that is left to do; left as it was, the player stayed in a sandbox whose server was gone
+            // (run 328: in charge still two seconds after the crash, nothing answering).
+            Connection local = localConnection;
+            if (local != null && !local.isConnected() && !local.isConnecting()) {
+                DisconnectionDetails details = local.getDisconnectionDetails();
+                OlelandClient.LOGGER.warn("The sandbox's connection closed while it was in charge{}; the player goes back to the real world",
+                        details == null ? "" : ": " + details.reason().getString());
+                // What the server said of it, "Server closed" as a rule, is not what happened: it crashed.
+                noteLocalFailure(serverCrashed ? new DisconnectionDetails(Component.translatable("oleland.message.sandbox_server_crashed"))
+                        : details != null ? details : new DisconnectionDetails(Component.literal("closed")));
+                SandboxManager.requestReturn();
+            }
             return;
         }
         Minecraft mc = Minecraft.getInstance();
@@ -444,37 +548,54 @@ public final class SandboxSession {
             if (!loading.isDone()) {
                 return;
             }
-            // From here the load is launch's: it leaves nothing behind when it fails.
+            // The loading thread has started the server, and left nothing behind if it could not. Here it
+            // is only taken: starting it used to be done on this thread, and held a frame back.
             pending = null;
-            long launchStarted = System.nanoTime();
-            SandboxServer started = SandboxServer.launch(loading);
+            long takingStarted = System.nanoTime();
+            SandboxServer started = loading.take();
             server = started;
             serverUpNanos = System.nanoTime();
-            launchNanos = serverUpNanos - launchStarted;
-            OlelandClient.LOGGER.info("Sandbox: its server is starting {} ms after the sandbox was begun", millisSince(madeNanos));
+            launchNanos = loading.launchNanos();
+            takingNanos = serverUpNanos - takingStarted;
+            OlelandClient.LOGGER.info("Sandbox: its server is starting {} ms after the sandbox was begun; starting it took {} ms in the background",
+                    millisSince(madeNanos), launchNanos / 1_000_000L);
             return;
         }
         SandboxServer started = server;
         if (!started.isInitialized()) {
             if (started.isShutdown()) {
-                throw new IllegalStateException("The sandbox server did not start");
+                throw new DidNotStart();
             }
             return;
         }
         if (!isReady()) {
-            if (localConnection == null) {
-            if (mc.getConnection() != real || mc.player == null || mc.level == null) {
-                throw new IllegalStateException("The client left the real server while the sandbox was prepared");
+            Connection local = localConnection;
+            if (local != null && !local.isConnected() && !local.isConnecting()) {
+                // Nothing ticks the listener of a connection that is not the client's, so nobody else would say that
+                // it closed: its server may have crashed, its registration with its server failed (run 275), or the
+                // two fell out over something one said that the other could not read, a tag's name the client has
+                // not got (run 283). It would be waited out here until the entry ran out of time, a minute long.
+                DisconnectionDetails details = local.getDisconnectionDetails();
+                String why = details == null ? "" : ": " + details.reason().getString();
+                throw new IllegalStateException(holding
+                        ? "The sandbox's connection was closed as the player was being taken in" + why
+                        : current == this ? "The sandbox's connection was closed as the client was logging into it" + why
+                        : "The connection to the sandbox closed while it was being made ready" + why);
             }
-            login(mc);
-        } else if (!localConnection.isConnected() && !localConnection.isConnecting()) {
-            // The sandbox's server and the client fell out, most likely over something one said that the
-            // other could not read, a tag's name the client has not got (run 283). It would be waited out
-            // here until the entry ran out of time, a minute long.
-            throw new IllegalStateException(holding
-                    ? "The sandbox's connection was closed as the player was being taken in"
-                    : "The sandbox's connection was closed as the client was logging into it");
-        }
+            if (local != null && System.nanoTime() - loggingInNanos > LOGIN_TIMEOUT_NANOS) {
+                // Its connection is open and its login does not come to an end. Waited out, it would be the one
+                // asked for next, and waited for again until the entry ran out of time, a minute long.
+                throw new IllegalStateException(holding
+                        ? "The sandbox's server did not let the client in within " + LOGIN_TIMEOUT_NANOS / 1_000_000_000L + " s, as the player was being taken in"
+                        : current == this ? "The sandbox's server did not let the client in within " + LOGIN_TIMEOUT_NANOS / 1_000_000_000L + " s"
+                        : "The sandbox's server did not let the client in within " + LOGIN_TIMEOUT_NANOS / 1_000_000_000L + " s while it was being made ready");
+            }
+            if (localConnection == null) {
+                if (mc.getConnection() != real || mc.player == null || mc.level == null) {
+                    throw new IllegalStateException("The client left the real server while the sandbox was prepared");
+                }
+                login(mc);
+            }
             // Logging in: the sandbox's server has its part to say first, and the play listener comes
             // with it, see rememberListener.
             return;
@@ -522,8 +643,9 @@ public final class SandboxSession {
      * The sandbox is ready and asked for: the player is taken in. The body is left where it stands on
      * the real server, the snapshot is taken, and from this moment what the client sends is kept until
      * the sandbox is in charge. The sandbox's server brings that about by moving its player from where
-     * it waited into the snapshot, at the body's feet, see {@link #takeThePlayerIn}: the packet that
-     * says so is the one the sandbox is in charge from, see {@link #show}.
+     * it waited into the snapshot, at the body's feet, see {@link #takeThePlayerIn}, and says the word
+     * once they are settled there, see {@link #sayWhenSettled}: that packet is the one the sandbox is
+     * in charge from, see {@link #fromSandbox}.
      */
     private void beginTakeIn(Minecraft mc) {
         LocalPlayer player = mc.player;
@@ -662,13 +784,18 @@ public final class SandboxSession {
     }
 
     /**
-     * On the sandbox server's thread, at the end of each of its ticks while the way in lasts: says
-     * where its player is a second time once they are settled. A player who has just been teleported is
-     * not known to the server as one who tracks the chunks around them for a tick or two, and the
-     * server says nothing of a chunk that is not ticking yet; what the player did in the sandbox in that
-     * time would be done and not told back, and their client would put back what they had broken. So
-     * the client does not take the first statement of where the player is as the sandbox being in
-     * charge, but this one.
+     * On the sandbox server's thread, at the end of each of its ticks while the way in lasts: says the
+     * word once its player is settled, a ping of the id {@link #SETTLED}. A player who has just been
+     * teleported is not known to the server as one who tracks the chunks around them for a tick or two,
+     * and the server says nothing of a chunk that is not tracked yet; what the player did in the sandbox
+     * in that time would be done and not told back, and their client would put back what they had broken.
+     * So the client does not take the sandbox to be in charge until the word comes, see fromSandbox.
+     *
+     * <p>The word is a packet of Oleland's own and not a statement of where the player is, which the
+     * server makes of its own accord: one as it moves its player into the snapshot, and another as the
+     * player mounts what they ride ({@code ServerPlayer.startRiding} says where the vehicle seats them).
+     * Taken for the word, that one had the sandbox in charge two ticks early, before the server had the
+     * chunks around a player who rode: a block set by a command in the first tick was never told (run 279).
      */
     private void sayWhenSettled() {
         SandboxServer started = server;
@@ -679,11 +806,11 @@ public final class SandboxSession {
         try {
             for (ServerPlayer player : started.getPlayerList().getPlayers()) {
                 // Only a player who is in the snapshot counts. Until the server has moved them there they
-                // wait in another dimension, settled all right, and would be taken for the word: the sandbox
+                // wait in another dimension, settled all right, and would be taken for settled: the sandbox
                 // would be in charge while its player is still on their way.
                 if (player.level() == snapshot && settled(player)) {
                     wordSaid = true;
-                    player.connection.teleport(player.getX(), player.getY(), player.getZ(), player.getYRot(), player.getXRot());
+                    player.connection.send(new ClientboundPingPacket(SETTLED));
                 }
             }
         } catch (RuntimeException | Error failure) {
@@ -712,6 +839,15 @@ public final class SandboxSession {
             }
         }
         return true;
+    }
+
+    /**
+     * Whether the sandbox's server has its player in the snapshot with the chunks around them at hand, as
+     * it has when it says the word, see {@link #sayWhenSettled}. On that server's thread; for the self-test.
+     */
+    public static boolean isSettled(SandboxServer started) {
+        ServerPlayer player = theSandboxPlayer(started);
+        return player.level() == started.sandboxLevel() && settled(player);
     }
 
     /** The sandbox's server has its player where the body is, and said so: from this packet on the sandbox is in charge. */
@@ -831,9 +967,32 @@ public final class SandboxSession {
                 && !mc.hasSingleplayerServer() && mc.player != null && mc.player.getId() == playerId;
     }
 
+    /** Whether the client has begun logging into the sandbox and its server has not let it in yet. */
+    public boolean isLoggingIn() {
+        return localConnection != null && !loggedIn;
+    }
+
+    /**
+     * Whether the client's connection to the sandbox is in its configuration: the sandbox's server says
+     * what its world is made of, and the client answers. It comes first in the login and is soon over.
+     */
+    public boolean isConfiguring() {
+        return localConnection != null && localConnection.getPacketListener() instanceof ClientConfigurationPacketListenerImpl;
+    }
+
+    /** Whether the sandbox that was left last was left as Fabric API held a configuration addon, the next sandbox's in the first moment of its login; see {@link FabricNetworking#restore}. */
+    public static boolean lastLeavingFellInAConfiguration() {
+        return FabricNetworking.lastFoundConfiguration();
+    }
+
     /** Whether this sandbox was made ready before the key was pressed, and so could take over at once. */
     public boolean wasReady() {
         return readyNanos != 0 && readyNanos <= openedNanos;
+    }
+
+    /** When the client was logged into the sandbox, in nanoseconds of {@link System#nanoTime()}; 0 if it never was. */
+    public long madeReadyNanos() {
+        return readyNanos;
     }
 
     /** Whether the player is on the way in: kept between the two servers since the key. */
@@ -859,6 +1018,19 @@ public final class SandboxSession {
             return;
         }
         if (!active) {
+            if (packet instanceof ClientboundPingPacket ping && ping.getId() == SETTLED) {
+                // The word: the sandbox's server has its player where the body is and the world around them
+                // at hand, see sayWhenSettled. Only vanilla's answer goes back, and the sandbox is in
+                // charge from this packet on.
+                Connection local = localConnection;
+                if (local != null) {
+                    local.send(new ServerboundPongPacket(ping.getId()));
+                }
+                if (holding) {
+                    takeOverNow(Minecraft.getInstance());
+                }
+                return;
+            }
             if (packet instanceof ClientboundKeepAlivePacket || packet instanceof ClientboundPingPacket) {
                 // The sandbox's server asks every little while, and would drop its player without an
                 // answer. The answer goes back on the sandbox's own connection.
@@ -904,34 +1076,17 @@ public final class SandboxSession {
         show(packet, show);
     }
 
-    /** Whether a statement of the sandbox's server puts its player where the body stands. */
-    private boolean atTheBody(ClientboundPlayerPositionPacket position) {
-        Stance stance = body;
-        if (stance == null || !position.relatives().isEmpty()) {
-            return false;
-        }
-        return position.change().position().distanceToSqr(stance.x(), stance.y(), stance.z()) < 1.0e-9;
-    }
-
     private void show(Packet<?> packet, Runnable show) {
         if (packet instanceof ClientboundKeepAlivePacket || packet instanceof ClientboundPingPacket) {
             show.run();
             return;
         }
         if (packet instanceof ClientboundPlayerPositionPacket position && !active) {
-            // Only its question is answered; setting the player there again would cost them their speed.
+            // A statement of where the sandbox's server has its player, waiting or at the body's feet. Only
+            // its question is answered; setting the player there again would cost them their speed.
             Connection local = localConnection;
             if (local != null) {
                 local.send(new ServerboundAcceptTeleportationPacket(position.id()));
-            }
-            if (holding && firstStatementHeard) {
-                // The second statement: the sandbox's server has its player at the body's feet and the
-                // world around them at hand. It is in charge from this packet on.
-                takeOverNow(Minecraft.getInstance());
-            } else if (holding && atTheBody(position)) {
-                // The first: the sandbox's server has moved its player from where they waited to the body's
-                // feet. A statement of anywhere else is of the waiting, and only answered.
-                firstStatementHeard = true;
             }
             return;
         }
@@ -1511,7 +1666,11 @@ public final class SandboxSession {
         endAsking();
         releaseTheHold(true);
         SandboxServer started = server;
-        server = null;
+        if (started != null) {
+            // Counted as stopping before the session lets go of it: never a moment uncounted, see noServerBeside.
+            stopInTheBackground(started, System.nanoTime());
+            server = null;
+        }
         SandboxServer.Pending loading = pending;
         pending = null;
         Connection local = localConnection;
@@ -1520,13 +1679,21 @@ public final class SandboxSession {
             local.disconnect(Component.literal("Leaving the sandbox"));
         }
         if (started != null) {
-            stopping.add(new Stopping(started, System.nanoTime()));
             started.stopTicking();
         } else if (loading != null) {
-            abandoning.add(loading);
+            // Its server may have been started on the loading thread already: then it is stopped as any
+            // other's. If not, none is started for it any more.
+            loading.giveUp();
+            SandboxServer startedMeanwhile = loading.started();
+            if (startedMeanwhile != null) {
+                stopInTheBackground(startedMeanwhile, System.nanoTime());
+                startedMeanwhile.stopTicking();
+            } else {
+                abandoning.add(loading);
+            }
         }
         if (current == this) {
-            FabricNetworking.restore(real);
+            FabricNetworking.restore(real, local);
             current = null;
         }
     }
@@ -1606,13 +1773,15 @@ public final class SandboxSession {
             active = false;
         } finally {
             SandboxServer started = server;
+            // Counted as stopping before the session lets go of it: never a moment uncounted, see noServerBeside.
+            stopInTheBackground(started, exitStarted);
             server = null;
             Connection local = localConnection;
             localConnection = null;
-            stopping.add(new Stopping(started, exitStarted));
             started.stopTicking();
             local.disconnect(Component.literal("Leaving the sandbox"));
-            FabricNetworking.restore(real);
+            // What Fabric API holds for another sandbox, the next one logging in meanwhile, is left to it.
+            FabricNetworking.restore(real, local);
         }
         int handedOver = deferred.size();
         // The real server's last word of the time is as old as the sandbox is long since it came. Handed
@@ -1776,7 +1945,9 @@ public final class SandboxSession {
      * Sees to it that one sandbox is made ready while the player is on a server, and that none is kept
      * for a server or a world the player has left. Call once per client tick. A sandbox is ready some
      * little while after the player joined, see {@link #PARK_AFTER_JOIN_NANOS}: until then the world
-     * is still arriving and has the first claim on the machine.
+     * is still arriving and has the first claim on the machine. While one is in charge the next is made
+     * ready too, see {@link #PARK_AFTER_TAKE_OVER_NANOS}: leaving and coming straight back is then as quick
+     * as the first entry.
      */
     private static void keepOneParked() {
         Minecraft mc = Minecraft.getInstance();
@@ -1799,11 +1970,15 @@ public final class SandboxSession {
         if (listener == null || mc.player == null || mc.level == null || mc.hasSingleplayerServer() || !mc.isRunning()) {
             return;
         }
-        if (current != null) {
-            // One is on its way in or in charge, and it is not one made ready, or it would have been taken:
-            // its server is being made from the key on and has the first claim on the machine. Another is
-            // made ready once that one is left.
-            return;
+        SandboxSession inUse = current;
+        if (inUse != null) {
+            // One is on its way in, and it is not one made ready, or it would have been taken: its server is
+            // being made from the key on and has the first claim on the machine. No other is started beside it.
+            if (!inUse.inCharge() || System.nanoTime() - inUse.activeNanos < PARK_AFTER_TAKE_OVER_NANOS) {
+                return;
+            }
+            // In charge, and the first moments over: the next one is made ready meanwhile, in the background.
+            // A player who leaves and comes straight back finds it ready.
         }
         if (System.nanoTime() < parkNotBeforeNanos || parkFailures >= PARK_FAILURES_PER_SERVER) {
             return;
@@ -1817,12 +1992,46 @@ public final class SandboxSession {
         }
     }
 
-    /** Notes that making a sandbox ready came to nothing, and how long to wait before it is tried again. */
+    /**
+     * Notes that making a sandbox ready came to nothing, and how long to wait before it is tried again.
+     * A warning and not an error: the player never asked for that sandbox, and goes on without it.
+     * Another is made ready after {@link #PARK_AFTER_FAILURE_NANOS}, or, if one is asked for first, from
+     * the key.
+     */
     private static void parkingFailed(Throwable failure) {
+        SandboxSession inUse = current;
+        if (!oneServerAtATime && failure instanceof DidNotStart && inUse != null && inUse.inCharge()) {
+            // A sandbox made ready beside one in charge, and its server did not start. On its own one always
+            // has, in every self-test from the first; beside another, one did not with ninety-three mods (run
+            // 327): a mod's handler threw as the server started. The mods of this installation are not asked
+            // to take two servers again. Nothing is counted and nothing is waited for: after leaving, the
+            // next one is made ready at once.
+            OlelandClient.LOGGER.warn("A sandbox made ready beside one in charge could not get its server to start; the mods of this installation do not take two servers at once", failure);
+            lastParkingFailure = failure;
+            oneServerAtATime("one made ready beside a sandbox in charge could not get its server to start");
+            return;
+        }
         parkFailures++;
         parkNotBeforeNanos = System.nanoTime() + PARK_AFTER_FAILURE_NANOS;
-        OlelandClient.LOGGER.error("Could not make a sandbox ready in the background ({} of {} for this server)",
-                parkFailures, PARK_FAILURES_PER_SERVER, failure);
+        lastParkingFailure = failure;
+        OlelandClient.LOGGER.warn("Could not make a sandbox ready in the background ({} of {} for this server); another is tried in {} s",
+                parkFailures, PARK_FAILURES_PER_SERVER, PARK_AFTER_FAILURE_NANOS / 1_000_000_000L, failure);
+    }
+
+    /** Why the last sandbox that was being made ready in the background was given up, or {@code null} if none was; for the self-test. */
+    public static Throwable lastParkingFailure() {
+        return lastParkingFailure;
+    }
+
+    /**
+     * A sandbox's server ended before it was up: something threw as it started, a mod's handler as a rule,
+     * or its world could not be made. Told apart in {@link #parkingFailed}: beside a sandbox in charge it
+     * means that the mods of this installation do not take two servers at once.
+     */
+    static final class DidNotStart extends IllegalStateException {
+        DidNotStart() {
+            super("The sandbox server did not start");
+        }
     }
 
     /** A sandbox whose server stops, or is to stop, in the background. */
@@ -1841,6 +2050,27 @@ public final class SandboxSession {
 
     /** The servers of sandboxes that were left, in the order of leaving. Used on the client thread only. */
     private static final Deque<Stopping> stopping = new ArrayDeque<>();
+
+    /**
+     * A server stops in the background, and is counted until it has: a sandbox whose server is not to be
+     * started beside another's waits for the count to be nothing, see {@link #noServerBeside}. Call on the
+     * client thread.
+     */
+    private static void stopInTheBackground(SandboxServer server, long leftNanos) {
+        stopping.add(new Stopping(server, leftNanos));
+        countedThoseStopping();
+    }
+
+    /** Says how many servers are still stopping and when the last of them was told to. Call on the client thread, which alone touches {@link #stopping}. */
+    private static void countedThoseStopping() {
+        long newest = 0L;
+        for (Stopping left : stopping) {
+            newest = Math.max(newest, left.leftNanos);
+        }
+        stoppingCount = stopping.size();
+        newestStoppingNanos = newest;
+    }
+
     /** Worlds still loading for sandboxes that were given up. Used on the client thread only. */
     private static final Deque<SandboxServer.Pending> abandoning = new ArrayDeque<>();
     /** How long a server that was told to stop may take to have its thread ended before it is said. */
@@ -1852,7 +2082,15 @@ public final class SandboxSession {
         while (loads.hasNext()) {
             SandboxServer.Pending loading = loads.next();
             if (loading.isDone()) {
-                attempt(() -> SandboxServer.discard(loading), "remove the world of a sandbox that was given up");
+                SandboxServer startedMeanwhile = loading.started();
+                if (startedMeanwhile == null) {
+                    attempt(() -> SandboxServer.discard(loading), "remove the world of a sandbox that was given up");
+                } else {
+                    // Its server was started on the loading thread in the very moment the sandbox was given
+                    // up, after this one looked: it is stopped as any other's.
+                    stopInTheBackground(startedMeanwhile, System.nanoTime());
+                    startedMeanwhile.stopTicking();
+                }
                 loads.remove();
             }
         }
@@ -1870,6 +2108,7 @@ public final class SandboxSession {
                 OlelandClient.LOGGER.warn("The sandbox's server has not stopped {} s after the player left it", since / 1_000_000_000L);
             }
         }
+        countedThoseStopping();
     }
 
     // ---------------------------------------------------------------- connections that close
@@ -1937,6 +2176,11 @@ public final class SandboxSession {
         localFailure = details;
     }
 
+    /** Said on the server's thread: this sandbox's server crashed. What the player is told as they go back says so, see {@link #advance}. */
+    public void serverCrashed() {
+        serverCrashed = true;
+    }
+
     /** The real server disconnected while the sandbox was in charge; its screen is kept for when the player is back. */
     public void remoteDisconnected(DisconnectionDetails details, Screen screen) {
         remoteFailure = details;
@@ -1955,19 +2199,47 @@ public final class SandboxSession {
             }, "remove a sandbox world while the game closes");
         }
         stopping.clear();
+        countedThoseStopping();
         SandboxSession session = current;
         SandboxSession ready = parked;
         parked = null;
         boolean clean = true;
+        boolean aWorldMayBeLeft = false;
+        for (SandboxServer.Pending loading : abandoning) {
+            aWorldMayBeLeft |= !letGoOfTheLoad(loading);
+        }
+        abandoning.clear();
         for (SandboxSession open : new SandboxSession[] {session, ready}) {
             if (open != null) {
                 clean &= close(open);
+                aWorldMayBeLeft |= open.pending != null && !open.pending.isDone();
             }
         }
-        if (!clean || !abandoning.isEmpty() || (session != null && session.pending != null)
-                || (ready != null && ready.pending != null)) {
+        if (!clean || aWorldMayBeLeft) {
             OlelandClient.LOGGER.error("A sandbox was not closed cleanly; a world may be left in {}", SandboxServer.root());
         }
+    }
+
+    /**
+     * A sandbox was given up while its world was still loading, and nobody will look after it any more: the
+     * loading thread starts no server for it from now on, and the one it started in that very moment is
+     * stopped here and now.
+     *
+     * @return whether nothing of its world can be left behind
+     */
+    private static boolean letGoOfTheLoad(SandboxServer.Pending loading) {
+        loading.giveUp();
+        SandboxServer startedMeanwhile = loading.started();
+        if (startedMeanwhile == null) {
+            return loading.isDone();
+        }
+        boolean stopped = attempt(() -> {
+            startedMeanwhile.halt(true);
+            if (startedMeanwhile.isShutdown()) {
+                SandboxServer.deleteDirectory(startedMeanwhile.directory());
+            }
+        }, "stop the server of a sandbox that was being started as the game closes");
+        return stopped && startedMeanwhile.isShutdown();
     }
 
     /** Nothing more is asked of the real server in full; what was heard is said for the log. */
@@ -1989,7 +2261,12 @@ public final class SandboxSession {
         session.endAsking();
         session.releaseTheHold(true);
         SandboxServer server = session.server;
+        SandboxServer.Pending loading = session.pending;
         Connection local = session.localConnection;
+        if (loading != null) {
+            // No server is started for it any more, or the one started in that very moment is stopped now.
+            letGoOfTheLoad(loading);
+        }
         boolean clean = attempt(() -> {
             if (local != null) {
                 local.disconnect(Component.literal("Client closing"));
@@ -2020,6 +2297,11 @@ public final class SandboxSession {
      */
     public long serverUpAfterMillis() {
         return serverUpNanos == 0 ? -1L : Math.max(0L, (serverUpNanos - openedNanos) / 1_000_000L);
+    }
+
+    /** How long the client's thread was busy with getting the server of this sandbox started and in hand, in nanoseconds. */
+    public long tookTheServerNanos() {
+        return takingNanos;
     }
 
     /** How long after the key the sandbox was in charge, in milliseconds, or {@code -1} until then. */
