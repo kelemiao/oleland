@@ -32,6 +32,10 @@ public final class SelfTest implements ClientModInitializer {
     private static String struckKeyName;
     /** The key struck after the last tick, for as long as its check is out. */
     private KeyMapping struckKey;
+    /** The key to be held down from the end of this tick, see {@link #holdSandboxKey}. */
+    private static KeyMapping keyToHold;
+    /** The key held down: left alone by {@link #keepInputOut}, and struck again at the end of every tick. */
+    private static KeyMapping heldKey;
 
     @Override
     public void onInitializeClient() {
@@ -58,6 +62,47 @@ public final class SelfTest implements ClientModInitializer {
     public static void strikeForwardKeyLater(String name) {
         keyToStrike = Minecraft.getInstance().options.keyUp;
         struckKeyName = name;
+    }
+
+    /**
+     * Holds the sandbox key down from the end of this tick on, as a finger is that stays on it. The key is
+     * not let go of by {@link #keepInputOut}, and it is struck again at the end of every tick, as the
+     * keyboard repeats a key that is held: vanilla {@code KeyboardHandler.keyPress} clicks the mapping
+     * on a repeat as on a press. Until {@link #releaseHeldKey()}.
+     */
+    public static void holdSandboxKey() {
+        keyToHold = null;
+        for (KeyMapping keyMapping : Minecraft.getInstance().options.keyMappings) {
+            if (keyMapping.getName().equals("key.oleland.enter_sandbox")) {
+                keyToHold = keyMapping;
+            }
+        }
+        if (keyToHold == null) {
+            throw new IllegalStateException("the sandbox key is not among the game's key mappings");
+        }
+    }
+
+    /** The finger comes off the key held by {@link #holdSandboxKey}: whether one was held, or about to be. */
+    public static boolean releaseHeldKey() {
+        boolean held = heldKey != null || keyToHold != null;
+        if (heldKey != null) {
+            heldKey.setDown(false);
+        }
+        heldKey = null;
+        keyToHold = null;
+        return held;
+    }
+
+    /** The end of a tick: the key to hold is struck, and the one held is struck again. */
+    private static void strikeHeldKey() {
+        if (keyToHold != null) {
+            heldKey = keyToHold;
+            keyToHold = null;
+        }
+        if (heldKey != null) {
+            heldKey.setDown(true);
+            KeyMapping.click(heldKey.getDefaultKey());
+        }
     }
 
     private void strikeKey(Minecraft mc) {
@@ -98,6 +143,10 @@ public final class SelfTest implements ClientModInitializer {
             mc.mouseHandler.releaseMouse();
         }
         for (KeyMapping keyMapping : mc.options.keyMappings) {
+            if (keyMapping == heldKey) {
+                // The one the test holds on purpose, see holdSandboxKey.
+                continue;
+            }
             keyMapping.setDown(false);
             while (keyMapping.consumeClick()) {
                 // What the key asked for is dropped with it.
@@ -131,5 +180,7 @@ public final class SelfTest implements ClientModInitializer {
         if (keyToStrike != null) {
             strikeKey(mc);
         }
+        // After the mod's own end of tick, as a key event comes between two ticks.
+        strikeHeldKey();
     }
 }
