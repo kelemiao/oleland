@@ -338,6 +338,8 @@ public final class SandboxSession {
     private volatile boolean active;
     private volatile boolean returning;
     private volatile DisconnectionDetails localFailure;
+    /** Set on its server's thread as that server crashes, see {@code SandboxServer.onServerCrash}: told to the player in its own words then, and not as a connection that closed. */
+    private volatile boolean serverCrashed;
     private volatile DisconnectionDetails remoteFailure;
     private volatile Screen remoteDisconnectScreen;
     /** What the real server asks for that replaces the world, to be done once the player is back. */
@@ -523,7 +525,21 @@ public final class SandboxSession {
      */
     private void advance() {
         if (active) {
-            // In charge; the change of who is in charge was made once, see takeOverNow.
+            // In charge; the change of who is in charge was made once, see takeOverNow. The connection to
+            // the sandbox is looked at, though: nobody ticks it, so nobody else would say that it closed.
+            // Closed on its own, its server having crashed or come to an end, going back to the real world
+            // is all that is left to do; left as it was, the player stayed in a sandbox whose server was gone
+            // (run 328: in charge still two seconds after the crash, nothing answering).
+            Connection local = localConnection;
+            if (local != null && !local.isConnected() && !local.isConnecting()) {
+                DisconnectionDetails details = local.getDisconnectionDetails();
+                OlelandClient.LOGGER.warn("The sandbox's connection closed while it was in charge{}; the player goes back to the real world",
+                        details == null ? "" : ": " + details.reason().getString());
+                // What the server said of it, "Server closed" as a rule, is not what happened: it crashed.
+                noteLocalFailure(serverCrashed ? new DisconnectionDetails(Component.translatable("oleland.message.sandbox_server_crashed"))
+                        : details != null ? details : new DisconnectionDetails(Component.literal("closed")));
+                SandboxManager.requestReturn();
+            }
             return;
         }
         Minecraft mc = Minecraft.getInstance();
@@ -2158,6 +2174,11 @@ public final class SandboxSession {
 
     private void noteLocalFailure(DisconnectionDetails details) {
         localFailure = details;
+    }
+
+    /** Said on the server's thread: this sandbox's server crashed. What the player is told as they go back says so, see {@link #advance}. */
+    public void serverCrashed() {
+        serverCrashed = true;
     }
 
     /** The real server disconnected while the sandbox was in charge; its screen is kept for when the player is back. */

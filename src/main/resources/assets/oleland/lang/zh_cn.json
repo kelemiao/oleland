@@ -10,6 +10,7 @@
   "oleland.message.wait_for_ground": "站稳后进入沙盒：留在半空的本体会被服务器当成在飞行",
   "oleland.message.entry_cancelled": "已取消进入沙盒",
   "oleland.message.local_connection_lost": "沙盒已关闭：%s",
+  "oleland.message.sandbox_server_crashed": "它的服务端崩溃了，已经带你回到真实世界。你在沙盒里做的改动没有保留。",
   "oleland.message.remote_disconnected": "你在沙盒期间服务器断开了连接：%s",
   "oleland.message.remote_screen": "服务器想要显示：%s",
   "oleland.message.remote_reconfiguring": "服务器正在重载，真实世界正在重新加载",

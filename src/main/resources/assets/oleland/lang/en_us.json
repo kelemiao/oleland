@@ -10,6 +10,7 @@
   "oleland.message.wait_for_ground": "The sandbox opens as soon as you are standing on something. The server would take a body left in mid-air for flying.",
   "oleland.message.entry_cancelled": "The sandbox is not opened.",
   "oleland.message.local_connection_lost": "The sandbox was closed: %s",
+  "oleland.message.sandbox_server_crashed": "its server crashed, so you are back in the real world. What you did in the sandbox is not kept.",
   "oleland.message.remote_disconnected": "The server disconnected while you were in the sandbox: %s",
   "oleland.message.remote_screen": "The server wants to show: %s",
   "oleland.message.remote_reconfiguring": "The server is reloading. The real world is being loaded again.",
