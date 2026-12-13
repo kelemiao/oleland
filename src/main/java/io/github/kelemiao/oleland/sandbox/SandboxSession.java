@@ -475,11 +475,16 @@ public final class SandboxSession {
         if (!isReady()) {
             Connection local = localConnection;
             if (local != null && !local.isConnected() && !local.isConnecting()) {
-                // Nothing ticks the listener of a connection that is not the client's, so nobody else would say that it
-                // closed: its server may have crashed, or its registration with its server failed (run 275).
+                // Nothing ticks the listener of a connection that is not the client's, so nobody else would say that
+                // it closed: its server may have crashed, its registration with its server failed (run 275), or the
+                // two fell out over something one said that the other could not read, a tag's name the client has
+                // not got (run 283). It would be waited out here until the entry ran out of time, a minute long.
                 DisconnectionDetails details = local.getDisconnectionDetails();
-                throw new IllegalStateException("The connection to the sandbox closed while it was being made ready: "
-                        + (details == null ? "closed" : details.reason().getString()));
+                String why = details == null ? "" : ": " + details.reason().getString();
+                throw new IllegalStateException(holding
+                        ? "The sandbox's connection was closed as the player was being taken in" + why
+                        : current == this ? "The sandbox's connection was closed as the client was logging into it" + why
+                        : "The connection to the sandbox closed while it was being made ready" + why);
             }
             if (localConnection == null) {
                 if (mc.getConnection() != real || mc.player == null || mc.level == null) {

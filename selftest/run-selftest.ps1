@@ -469,13 +469,16 @@ function Install-SoakDataPack {
     $pack = Join-Path $serverDir 'world\datapacks\oleland-self-test'
     $own = Join-Path $pack 'data\oleland\tags\block'
     $game = Join-Path $pack 'data\minecraft\tags\block'
-    New-Item -ItemType Directory -Force -Path $own, $game | Out-Null
+    $items = Join-Path $pack 'data\minecraft\tags\item'
+    New-Item -ItemType Directory -Force -Path $own, $game, $items | Out-Null
     # Each file on one line: PowerShell does not continue a line after a backslash.
     # Since 1.21.11 a pack that says it is newer than format 81 gives a range instead of a single number.
     Set-Content -LiteralPath (Join-Path $pack 'pack.mcmeta') -Encoding Ascii -Value '{"pack": {"description": "Tags for the Oleland self-test", "min_format": 94, "max_format": 94}}'
     Set-Content -LiteralPath (Join-Path $own 'soak_test.json') -Encoding Ascii -Value '{"values": ["minecraft:diamond_block", "minecraft:emerald_block"]}'
     # Adds to a tag of the game itself, which vanilla's data packs do not have either.
     Set-Content -LiteralPath (Join-Path $game 'dirt.json') -Encoding Ascii -Value '{"replace": false, "values": ["minecraft:diamond_block"]}'
+    # A tag vanilla's recipes are read against: the sandbox's world is to read it as the server says it.
+    Set-Content -LiteralPath (Join-Path $items 'planks.json') -Encoding Ascii -Value '{"replace": false, "values": ["minecraft:emerald_block"]}'
 }
 
 function Remove-SoakDataPack {

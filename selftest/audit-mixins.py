@@ -70,6 +70,41 @@ def strings(value):
     return re.findall(r'"([^"]*)"', value)
 
 
+MODIFIERS = ("public", "private", "protected", "static", "final", "volatile", "transient")
+
+
+def without_modifiers(words):
+    while words and words[0] in MODIFIERS:
+        words = words[1:]
+    return words
+
+
+def erased(type_name):
+    """A type as the bytecode sees it: without what is in angle brackets, without its package and
+    its outer class, and without the name of what it declares."""
+    words = re.sub(r"<.*>", "", type_name.strip(), flags=re.S).split()
+    return words[-2 if len(words) > 1 else -1].split(".")[-1].split("$")[-1]
+
+
+def parameters(text):
+    """The types a parameter list names, as `erased` gives them."""
+    return [erased(part) for part in re.sub(r"<.*>", "", text, flags=re.S).split(",") if part.strip()]
+
+
+def field_type(signature):
+    """The type a field declares, as the listing gives it, with the modifiers and the name left out."""
+    return " ".join(without_modifiers(signature.rstrip(";").split())[:-1])
+
+
+def declared(source, at):
+    """What the member a mixin declares from `at` on returns, erased, and the text of its parameter list."""
+    text = re.sub(r"^(?:@[\w.]+(?:\([^)]*\))?\s*)*", "", source[at:at + 500].lstrip())
+    head, _, rest = text.partition("(")
+    name = re.findall(r"[\w.$\[\]]+", head)[-1]
+    returns = re.sub(r"^<[^>]*>\s*", "", head[:head.rfind(name)]).split()
+    return erased(" ".join(without_modifiers(returns))), rest.split(")", 1)[0]
+
+
 def fail(kind, source, detail):
     global problems
     problems += 1
@@ -94,17 +129,20 @@ for file_name in files:
     if not listing:
         fail("NO TARGET", file_name, owner)
         continue
-    methods, fields, signatures = {}, {}, {}
+    methods, fields, signatures, overloads, types, bodies = {}, {}, {}, {}, {}, {}
     for signature, body in listing:
         if "(" not in signature:
             fields[signature.rstrip(";").split()[-1]] = body
+            types[signature.rstrip(";").split()[-1]] = field_type(signature)
             continue
         if signature.split("(")[0].split()[-1].split(".")[-1] == simple:
             name = "<init>"  # a constructor: javap names it after the class
         else:
             name = signature.split("(")[0].split()[-1]
         methods[name] = body
+        bodies.setdefault(name, []).append(body)
         signatures[name] = signature
+        overloads.setdefault(name, []).append(parameters(signature.split("(", 1)[1].rsplit(")", 1)[0]))
 
     for kind in INJECTING:
         for handler_at, block in blocks(source, kind):
@@ -126,31 +164,56 @@ for file_name in files:
                 if not target:
                     continue
                 member, descriptor = target.group(1)[1:].split(";", 1)
-                body = methods[method]
                 found = False
                 # javap writes a reference as net/minecraft/X.name:(...)V, or as X.name:... when X is
-                # the class itself, which is why both forms are looked for.
+                # the class itself, which is why both forms are looked for. A method may be overloaded,
+                # and a bridge method carries the name too, so each of them is read.
                 printed = descriptor.replace("(", ":(", 1)
-                for prefix in (member.replace(".", "/") + ".", ""):
-                    if prefix + printed in body:
-                        found = True
-                if not found and not owner.startswith("net.minecraft"):
-                    # In Fabric API's own classes the game's names are the intermediary ones.
-                    found = printed.split(":", 1)[0] + ":" in body
+                for body in bodies[method]:
+                    for prefix in (member.replace(".", "/") + ".", ""):
+                        if prefix + printed in body:
+                            found = True
+                    if not found and not owner.startswith("net.minecraft"):
+                        # In Fabric API's own classes the game's names are the intermediary ones.
+                        found = printed.split(":", 1)[0] + ":" in body
+                    if found:
+                        break
                 if not found:
                     fail("NO INSTRUCTION", file_name, "in %s.%s: %s" % (simple, method, target.group(1)[:130]))
 
-    for _, block in blocks(source, "Accessor"):
+    # Mixin finds an accessor and an invoker by their name and their types together: what the mixin
+    # declares has to be what the target declares. Run 282 declared an ImmutableMap field as a Map;
+    # its name was right, and the client was disconnected as soon as the registry was touched. In
+    # Fabric API's own classes the game's names are the intermediary ones, so their types are not compared.
+    game_class = owner.startswith("net.minecraft")
+    for accessor_at, block in blocks(source, "Accessor"):
+        returns, takes = declared(source, accessor_at)
         for field in strings(block):
             checked += 1
             if field not in fields:
                 fail("NO FIELD", file_name, "@Accessor(\"%s\") on %s" % (field, simple))
+                continue
+            if not game_class:
+                continue
+            # A getter says what the field holds; a setter takes it.
+            wanted = parameters(takes) or [returns]
+            if wanted != [erased(types[field])]:
+                fail("TYPE", file_name, "@Accessor(\"%s\") on %s declares %s, the field declares %s"
+                     % (field, simple, wanted[0], types[field]))
 
-    for _, block in blocks(source, "Invoker"):
+    for invoker_at, block in blocks(source, "Invoker"):
+        _, takes = declared(source, invoker_at)
         for method in strings(block):
             checked += 1
             if method not in methods:
                 fail("NO METHOD", file_name, "@Invoker(\"%s\") on %s" % (method, simple))
+                continue
+            if not game_class:
+                continue
+            wanted = parameters(takes)
+            if wanted not in overloads[method]:
+                fail("TYPE", file_name, "@Invoker(\"%s\") on %s takes %s, the method takes %s"
+                     % (method, simple, wanted, overloads[method]))
 
     for match in re.finditer(r"@Shadow(?:\s*@\w+)*\s+(?:public |private |protected )?(?:static )?(?:final )?[\w<>\[\], .?]+ (\w+)\s*(\(|;)", source):
         checked += 1
