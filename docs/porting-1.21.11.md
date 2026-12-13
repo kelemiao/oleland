@@ -545,3 +545,31 @@ M2 另外新增的、参考里没有的东西：
 |---|---|---|
 | `KeyboardHandler.keyPress` | 没开界面的事件，不是调试键用掉的，一律 `KeyMapping.set(key, true)` 再 `KeyMapping.click(key)`：按下和键盘连发一视同仁。松开的事件是 `KeyMapping.set(key, false)`。开着界面时普通按键绑定不被点击 | 按住键超过系统的重复延迟（半秒上下），绑定每一拍都可能被“点击”好几次。现在一拍里把点击都取走，只有上一拍末键是松着的才算按下一次 |
 | `KeyMapping.click(Key)` | 给所有绑着这个键的映射的 `clickCount` 加一；`consumeClick()` 取走一次 | 自测用 `setDown(true)` 加 `KeyMapping.click` 模拟手指按下，每拍末再点一次模拟连发（`SelfTest.holdSandboxKey`）；模拟的点击要在 `keepInputOut` 之后发出，所以排在拍末、模组自己的拍末回调之后 |
+
+### 9.13 标签：沙盒的世界怎样读自己的标签，而不动真实服务器的
+
+0.1.1 第一次拿到真实服务器上试（2026-12-13 21:49），后台准备了三次都失败，按键时报“无法打开沙盒：The sandbox world's data could not be loaded”。日志里原版的四个洞窟雕刻器（`minecraft:cave`、`cave_extra_underground`、`canyon`、`nether_cave`）都读不出来：`Missing tag: 'minecraft:overworld_carver_replaceables' in 'minecraft:block'`（`nether_cave` 要的 `nether_carver_replaceables` 也是）。那台服务器没有这两个方块标签。开发客户端连的本机测试服什么标签都有，所以 1700 多项检查从没见过它。下面是为此用 `javap` 核对过的 1.21.11 的位置。
+
+| 位置 | 1.21.11 的事实 | 用法 |
+|---|---|---|
+| `WorldLoader.load` | 一开头 `TagLoader.loadTagsForExistingRegistries(resourceManager, access.getLayer(STATIC))`：给游戏自带的那层静态注册表从世界的包里读标签，交回 `List<Registry.PendingTags<?>>`。`TagLoader.buildUpdatedLookups(access, tags)` 拿它们做查找表，世界生成的注册表和维度的注册表都对着这套查找表读；`ReloadableServerResources.loadResources(..., tags, ...)` 也带着它们，配方、战利品表和附魔这些读的时候用的查找表里同样是它们 | 0.1.1 在这里对沙盒的加载交回空表。查找表于是就是注册表本身，而客户端在服务器的世界里时，注册表里绑的是**那台服务器**同步过来的标签：服务器没有的，沙盒的世界就读不出来。自测里把测试服伪装成没有这两个标签，旧代码上报的就是同一句（第 280 轮） |
+| `TagLoader.loadPendingTags`（私有） | `new TagLoader(TagLoader.ElementLookup.fromFrozenRegistry(registry), Registries.tagsDirPath(key))`，`load`、`build`、`wrapTags` 成一个 `LoadResult`；一个标签也没有的不给，否则 `registry.prepareTagReload(result)` | 不照抄这一段：沙盒照原版读，Fabric API 对标签文件的规矩（`fabric:remove`）和别的模组挂在 `TagLoader` 上的钩子都照旧生效，只对读出来的东西做文章 |
+| `MappedRegistry.prepareTagReload(LoadResult)` | 注册表得是冻结的，否则抛 `Invalid method used for tag loading`。每个标签：`frozenTags` 里有就沿用那个集合，没有就 `createTag`——一个新的 `HolderSet.Named`。集合装进一个 `ImmutableMap`，内容另装一张表，一起交给匿名的 `MappedRegistry$3` | `frozenTags`（一个 `IdentityHashMap`）里只有冻结时已经绑着的标签，和被别的标签文件引用过、经 `getOrCreateTagForRegistration` 登记过的。客户端收服务器的标签包时其余的都是新造的。所以沙盒读出来的标签集，绝大多数是**新的、没绑定的** |
+| `MappedRegistry$3`（`Registry.PendingTags`） | `lookup()` 是 `MappedRegistry$2`：拿标签键到那张 `ImmutableMap` 里取集合。`apply()` 做三件事：每个集合 `bind(pendingContents.getOrDefault(key, List.of()))`；`allTags = TagSet.fromMap(pendingTags)`；`refreshTagsInHolders()`。字段 `val$pendingTags`（声明的是 `ImmutableMap`，不是 `Map`）和 `val$pendingContents` 是包私有的 | 这三件事就是原版“把一个世界的标签写进游戏注册表”的全部。第一件要做，后两件不能做 |
+| `HolderSet.Named` | 造出来 `contents` 是 null，`isBound()` 为假；`contents()` 在 null 时抛 `IllegalStateException: Trying to access unbound tag …`。`bind(List)` 是包私有的，外面能调的只有 `HolderSet.emptyNamed` 造一个空集 | 第 285 轮故意不给新集合绑内容：接管时沙盒的连接就断了，报的正是这句（`minecraft:item / acacia_logs`）。连什么标签都有的测试服都过不去，所以新集合必须绑上。新集合没人持有，绑上它不动真实世界一根毫毛 |
+| `ReloadableServerResources.updateStaticRegistryTags()` | `postponedTags.forEach(Registry.PendingTags::apply); postponedTags.clear()`。按名字搜遍 jar，调它的只有 `WorldLoader.method_42097`（在游戏线程上）和 `MinecraftServer` 的构造函数 | 交回去的每个 `PendingTags` 外面包一层，`apply()` 什么都不做，就没有别处会写了 |
+| `ByteBufCodecs.holderSet(registryKey)`（匿名的 `ByteBufCodecs$31`） | 写：`set.unwrapKey()` 有值就写 `VarInt 0` 和标签名，否则写 `size + 1` 和每个成员。读：读到的数减 1 是 -1 就读标签名，`buf.registryAccess().lookupOrThrow(registryKey).get(tag).orElseThrow()`，注册表里没有就 `NoSuchElementException`。配方里的材料、物品 `tool` 分量里的方块集合走这个编解码器 | 原版里服务器先把标签同步给客户端，名字总找得到。沙盒的标签包客户端是丢掉的（要保住真实服务器的那一套），所以服务器没有的标签，沙盒不能按名字发，要发它装的内容。第 283 轮就是在这一步断的线：`recipe_book_add` 里的 `#minecraft:planks` |
+| `MappedRegistry.get(TagKey)` | 查 `allTags`，每次 `apply()` 都整个换掉 | “客户端有没有这个标签”查的就是这里：游戏自带的注册表，也就是真实服务器说的那一套 |
+| `MinecraftServer.registryAccess()` | 交回一个 `RegistryAccess.Frozen`，是 `ReloadableServerResources.fullRegistryHolder` 里那一份：注册表本身。带着挂起标签的查找表只交给各个监听器（`RecipeManager` 这些）去读数据，不从这里出 | 在沙盒的服务端上问“世界是按什么读出来的”，不能问它。第 294 轮这样问 `#minecraft:dirt`，答的是游戏注册表里的内容，也就是真实服务器的，和沙盒怎么读的无关。要问就从沙盒里读出来的东西问，例如配方的材料（`sandbox-reads-the-servers-tags`） |
+
+改法在 `sandbox/TagsApart`，`WorldLoaderMixin` 对沙盒的加载把原版读出来的每个 `PendingTags` 交给它：
+
+- 没绑定的集合绑上内容。内容优先取**游戏注册表里这个标签此刻装着的**：服务器告诉过客户端的标签，沙盒里装的就是服务器说的那一份，和 0.1.1 一样；服务器没有的标签才装沙盒自己的包读出来的那一份数。
+- 已经绑着的集合不动。
+- 包一层，`apply()` 什么都不做：`allTags` 不换，真实世界手里的集合还是原来那些。
+- 读出来的每个集合记进一张弱引用的身份表。`HolderSetPacketCodecMixin` 包住 `ByteBufCodecs$31.encode` 里的 `unwrapKey()`：要写的集合在这张表里、而游戏的注册表里没有这个标签，就当作不是标签的集合，原版的写法会把成员一个个写出去。
+- 接管的路上沙盒的连接断了，`SandboxSession.advance` 当拍就报“The sandbox's connection was closed …”，不再等到进入超时的一分钟（第 283 轮等了 1201 拍，第 287 轮 24 拍）。
+
+两个 accessor 的类型要照着字段声明的写：`@Accessor` 按**名字和类型**一起找，`val$pendingTags` 声明的是 `ImmutableMap`，写成 `Map` 找不到，客户端一连服务器就报协议错误断线（第 282 轮，`InvalidAccessorException: No candidates were found matching val$pendingTags:Ljava/util/Map;`）。`audit-mixins.py` 原先只对名字，现在类型也对，重载和桥方法也逐个读。
+
+还没有覆盖的：NBT 里按名字写的标签（`HolderSetCodec`，例如物品分量、方块实体数据里的）走的是另一条路，沙盒发给客户端时没有改；原版的数据包里没有见到这样的写法，只验证过按编解码器走的那一些。

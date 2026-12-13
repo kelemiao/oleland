@@ -14,6 +14,9 @@ Oleland 用全自动自测代替手工试玩。每次运行一个“场景”，
 | `java/.../selftest/SmokeTest.java` | 场景 `smoke` |
 | `java/.../selftest/SandboxTest.java` | 场景 `sandbox` |
 | `java/.../selftest/SoakTest.java` | 场景 `soak` |
+| `java/.../selftest/ReleaseTest.java` | 场景 `release`：不用启动器，由 `release/launch.ps1` 在游戏目录副本里启动 |
+| `java/.../selftest/ServerWithoutTags.java` | 把测试服扮成缺标签的服务器（`sandbox`、`soak`、`release` 共用） |
+| `release/` | 场景 `release` 的三个脚本：搭副本、启动测试服、启动客户端 |
 | `audit-mixins.py` | 不启动游戏，把每个 mixin 的注入点逐个对到游戏字节码上 |
 | `../build.gradle.kts` 里的自测接线 | 只在带 `-Poleland.selftest=<场景>` 时，把 `selftest/java` 编进开发用的模组并注入入口 |
 
@@ -118,6 +121,13 @@ python -I selftest/audit-mixins.py <游戏 jar> <解包后的 Fabric API 类目�
 
 **按键本身。** 这以前自测都是直接调 `SandboxManager.enter`，按键绑定这条路一步都没走过。最后一段把沙盒的键当成手指按着来（`SelfTest.holdSandboxKey`：按下，之后每一拍末再敲一下，因为键盘对按住的键会连发，原版对每一次连发都算一次点击）。从沙盒还在进来的路上一直按到接管之后 10 拍：进入不许被取消（`key-held-opens`），接管之后不许被退出（`key-held-stays-in`）；松开 2 拍，还在里面（`key-let-go-stays-in`）。再按住：沙盒 3 拍之内退出（`key-held-leaves`），按着的那 10 拍里不许又进去（`key-held-stays-out`）；松开 2 拍，还在外面（`key-let-go-stays-out`）。再按：又进去了（`key-pressed-again-opens`、`key-pressed-again-stays-in`）；松开，然后不用键、直接请求退出（`key-let-go-stays-in-again`、`key-then-plain-leave`）。这一段多进出两次沙盒，不计入各轮的计时。
 
+**测试服被扮成缺标签的服务器。** 你带着 0.1.1 到真实服务器上试，沙盒的世界加载不出来：那台服务器没有 `minecraft:overworld_carver_replaceables` 和 `nether_carver_replaceables` 两个方块标签，而 0.1.1 的沙盒是对着真实服务器同步来的标签读世界的（`docs/porting-1.21.11.md` 第 9.13 节）。本机的测试服什么标签都有，所以那时 1700 多项检查全过。现在 `sandbox`、`soak` 和 `release` 一进世界就把测试服扮成缺标签的（`ServerWithoutTags`；服务器同步标签那一步这时已经过去，离后台开始准备沙盒还有三秒）：按客户端接服务器标签包的同一个办法（`prepareTagReload` 再 `apply`）把方块注册表里的标签原样再绑一遍，只少那两个 carver 标签。`sandbox` 和 `release` 连物品注册表也再来一遍，少一个 `#minecraft:planks`：它是原版配方读的时候要用的物品标签，放进来是为了看沙盒的配方能不能用（`server-lacks-the-tags`）。`soak` 不缺这一个，因为它的测试服会在玩家进了沙盒之后 `/reload`，重载会重发配方书，里面写着 `#minecraft:planks`，而客户端读包比处理先到的标签包还快，连接当场就断（第 289 轮，`still-connected#73`）。真实的服务器不会点名自己没有的标签：要用到它的配方在那儿本来就加载不出来。之后每个沙盒备好时、接管时、退出后各查一遍：
+
+- 游戏的注册表里还是服务器说的那一份：每个标签还是同一个集合、装着同样的东西，缺的那些仍然没有（`tags-stay-apart`、`tags-stay-apart-before-the-key`、`tags-stay-apart-after`、`tags-stay-apart-after-the-last`）。原有的 `tags-kept` 只认 `#mineable/pickaxe` 是不是同一个对象，不够：写回去的时候最先多出来的是 `c:` 开头的一大串。
+- 沙盒的世界是完整的：四个原版的 carver 都在；工作台的配方问“木板”要到了所有的木板，而且读得出来（`sandbox-has-what-vanilla-needs`，待命的那个是 `ready-sandbox-has-what-vanilla-needs`）。没绑过内容的标签集一读就抛“unbound tag”，所以这一条同时看着新集合有没有绑上。
+
+先在旧代码上看它失败：第 280 轮，`sandbox-opens#1`，日志里和你那次一模一样的 `Missing tag`。再往修好的代码里各放一种毛病（`sabotage-tags.py B|W|N|P|none`，用法同 `sabotage6.py`）：不给新集合绑内容，接管时沙盒的连接就断了，按键后 7 拍报“unbound tag `minecraft:item / acacia_logs`”（第 285 轮）；照原版把沙盒的标签写进注册表，`tags-stay-apart#1` 报方块标签换成了别的集合、注册表里多出 `c:obsidians` 这些（第 286 轮）；服务器没有的标签仍按名字写进包里，连接在接管的路上断掉，24 拍之后报“连接已关闭”（第 287 轮）；服务器有的标签改用客户端数据包说的内容，`soak` 的 `sandbox-reads-the-servers-tags` 报沙盒里工作台配方只要 12 样木板，而服务器的 `#planks` 有 13 样（第 295 轮）。
+
 线程数的基线取自第一轮结束之后：第一次打开沙盒会让 Netty 的本地事件循环线程出现，此后它是共享的，一直留着。每轮的比较还排除四种**共享线程池**的线程（`Worker-Main-`、`ForkJoinPool.commonPool-worker-`、`IO-Worker-`、`Netty Local IO #`）：它们的多寡取决于最近一分钟里的工作量，而不是打开了多少个沙盒。其中 `Netty Local IO` 是内存通道用的事件循环组，每建立一条本地连接最多会再多启动三个线程，上限是处理器核数的两倍；所以场景最后单独检查它没有超过这个上限。默认的 20 轮在这台机器上还到不了上限（20 × 3 < 2 × 32），要把它真正跑出来用 `-Iterations 40`。进入之前的线程数会写进结果，供参考。
 
 测试服的世界在多次运行之间复用，所以 `smoke` 专门防“假通过”：标记点只放在当时不是金块的位置，否则上一轮留下的金块会让检查在服务器什么都没做的情况下通过。启动器在放金块之前先把整条候选位置清成空气，并等服务器确认已经改变了方块才继续。清理必须在玩家在线时做，因为玩家离开后服务器会卸载区块。`soak` 放下的方块也留在同一个世界里，所以这里绿宝石块上方那一格由启动器清过、客户端等到了才往下走。
@@ -126,7 +136,7 @@ python -I selftest/audit-mixins.py <游戏 jar> <解包后的 Fabric API 类目�
 
 这个场景是里程碑 M2 的验收：沙盒开着不动，测试服照常运转，看连接保不保得住、沙盒的画面是不是只有沙盒自己的东西、退出后客户端和服务器是否一致。服务器能对玩家做的两件事——要求转服、把人踢出去——也各试一次，都是在沙盒开着的时候发生。
 
-启动器在启动测试服之前往测试世界里放一个数据包，跑完删除：它加上 `oleland:soak_test` 标签（钻石块、绿宝石块），并把钻石块加进 `#minecraft:dirt`。测试服因此有了自己的标签，能和沙盒的标签（原版的）区分开。启动器确认数据包已启用；玩家上线后再在旁边放一块钻石块，用 `execute if block … #标签` 确认两个标签都生效，然后把它拆掉，并往确认文件里写 1：客户端等到它才开始，免得启动器还在玩家旁边忙的时候场景就走了。
+启动器在启动测试服之前往测试世界里放一个数据包，跑完删除：它加上 `oleland:soak_test` 标签（钻石块、绿宝石块），把钻石块加进 `#minecraft:dirt`，再把绿宝石块加进 `#minecraft:planks`。测试服因此有了自己的标签，能和沙盒的标签（原版的）区分开；`#planks` 是原版配方读的时候要用的物品标签，用来看沙盒里的配方按的是谁的标签。启动器确认数据包已启用；玩家上线后再在旁边放一块钻石块，用 `execute if block … #标签` 确认两个标签都生效，然后把它拆掉，并往确认文件里写 1：客户端等到它才开始，免得启动器还在玩家旁边忙的时候场景就走了。
 
 时间表按停留时长的百分比排：
 
@@ -142,7 +152,7 @@ python -I selftest/audit-mixins.py <游戏 jar> <解包后的 Fabric API 类目�
 每做一件事，启动器就往 `events.txt` 追加一行，客户端据此知道该去看什么。客户端这边分七步：
 
 1. **进入前**。两个标签都在（数据包生效了），Fabric API 的网络 addon 属于真实连接，世界里只有玩家。还让测试服下起雨来，等雨涨满（`rain-comes-up`）：沙盒要在雨里停 10 分钟。
-2. **接管的那一刻**。屏幕上还是真实世界，变的只是客户端在跟谁说话：Fabric API 的 addon 属于沙盒的内存连接（`addon-is-sandbox`）。沙盒的世界是后台用原版数据包做出来的，客户端的标签必须还是真实服务器的，带着它的数据包加的东西：`oleland:soak_test` 在，钻石块属于 `#minecraft:dirt`，而 `#minecraft:dirt` 还是进入前那个对象（`server-tags-kept-in-sandbox`、`tag-objects-kept`、`vanilla-tag-control`）。
+2. **接管的那一刻**。屏幕上还是真实世界，变的只是客户端在跟谁说话：Fabric API 的 addon 属于沙盒的内存连接（`addon-is-sandbox`）。客户端的标签必须还是真实服务器的，带着它的数据包加的东西：`oleland:soak_test` 在，钻石块属于 `#minecraft:dirt`，而 `#minecraft:dirt` 还是进入前那个对象（`server-tags-kept-in-sandbox`、`tag-objects-kept`、`vanilla-tag-control`）。沙盒的世界则是按自己的标签读出来的，凡服务器有的标签装的都是服务器说的那一份：向沙盒的服务端要工作台配方里的木板，是服务器的 `#planks`，比原版多一块绿宝石块（`sandbox-reads-the-servers-tags`）。
 3. **停留期间**。每 5 秒确认真实连接还连着（`still-connected`），雨还在（`rain-stays`）：沙盒的世界带着屏幕上的天气，并且不自己变天。接管那一刻雨量和按键前一样（`weather-unchanged`）。收到聊天后，沙盒的聊天栏里没有服务器说的那句话；事先在沙盒里自己说一句作对照，证明看的确实是沙盒的聊天栏（`sandbox-chat-visible`、`server-chat-hidden`）。标题、副标题、行动栏都是空的（`server-title-hidden`）。服务器每改一个方块，屏幕上那一格还是沙盒打开前显示的那个方块（`server-change-kept`）：比的是和打开前的屏幕一样，不是“不等于服务器设的那个”，因为复用的世界里可能本来就放着同一种方块。停留结束时，时间表上的事都做过了（`all-events-received`），addon 一直属于沙盒（`addon-is-sandbox-all-along`）。
 4. **服务器 `/reload`**。1.21.11 的原版服务端在这时给在线玩家重发标签和配方，但不重发世界，也不让玩家重新登录。所以它对沙盒来说和改一个方块没有分别：沙盒还在，真实连接没换，客户端的标签还是进入前那一份（`reload-kept-out-of-the-sandbox`）。
 5. **退出后**。停留时间到了，客户端报告 `STATE SOAK_DONE`，等启动器确认时间表都跑完了再离开沙盒。然后检查：还是同一条连接、位置不变、真实世界和玩家还是进入前的那些对象、服务器改过的方块客户端全都一致、标签是服务器最后发来的那一份（改过的那个，只剩绿宝石块，而不是进入前的）、addon 回到真实连接、临时目录已删（`same-connection`、`position-unchanged`、`same-objects`、`world-agrees-with-server`、`tags-restored`、`addon-is-real-server-again`、`sandbox-world-deleted`）。沙盒里说的那句话退出后不在了（`sandbox-chat-discarded`）。真实服务器响应命令（`real-server-answers`），启动器再让服务器说一句，这次必须出现在聊天栏里（`server-chat-shown-in-real-world`）：同一条命令在沙盒里没出现、在这里出现了，前面才不是假通过。
@@ -152,6 +162,36 @@ python -I selftest/audit-mixins.py <游戏 jar> <解包后的 Fabric API 类目�
 转服需要测试服开 `accepts-transfers=true`，启动器会写进 `server.properties`。
 
 调试时用 `-SoakSeconds 30` 之类把停留缩短，整次运行不到两分钟；验收用默认的 600 秒。
+
+## `release` 场景
+
+上面三个场景跑的都是开发环境里的客户端：类是 Mojang 的名字，由 Gradle 启动。玩家拿到手的 jar 不是这样：类和 mixin 的注解都换成了中间名，由启动器用玩家自己的 Java 启动，旁边还装着别的模组。0.1.0 和 0.1.1 的 jar 我只做过静态检查，第一次真跑是你带着 0.1.1 上服务器。这个场景补的就是这一步：**把打出来的 jar 放进一个照着真玩家安装搭出来的游戏目录副本里，照启动器的办法启动，进本机测试服开一次、退一次沙盒。**
+
+jar 用下面的命令打，自测的类和入口都在里面（平时打出来的 jar 没有）：
+
+```bash
+./gradlew :1.21.11:build -Poleland.selftest=release
+```
+
+脚本在 `release/` 里，都不动你的游戏目录，只读它：
+
+| 脚本 | 做什么 |
+|---|---|
+| `release/prepare-game.sh <游戏目录> <目标> <minimal\|full>`（Git Bash） | 搭副本：库、资源、原生库和版本 jar 原样复制，再照启动器的规矩写出 `classpath.txt`。`minimal` 只带 Fabric API；`full` 带那个目录里启用的每一个模组 jar、`config`、`defaultconfigs` 和 `options.txt`，Oleland 自己的 jar 不带 |
+| `release/start-server.ps1` | 在自己的控制台窗口里启动本机测试服，端口取 `run-selftest/server/server.properties` 里的 |
+| `release/launch.ps1 -Dest <副本> -Jar <jar> -Run <编号>` | 把 jar 放进副本的 `mods`，写好 `oleland-selftest.properties`，用参数文件启动 `KnotClient`（和启动器一样），等结果文件；超时只结束它自己启动的那一个进程。`-Java` 不给就用启动器给这个版本配的 Java 运行时，`-Xmx` 默认 2G；`-JvmArgsFile` 是一个文件，一行一条 JVM 参数，用来带上启动器给的那组内存和垃圾回收设置 |
+
+副本有一千多兆（资源是大头），放在仓库外面；跑完可以整个删掉。默认把 HTTP 和 HTTPS 指到一个没人听的端口：别的模组自己要去取的东西，测试里不要（`-NoProxy` 关掉这一条）。
+
+客户端里的流程不用启动器配合，一步都不等：进世界后 40 拍，等后台把沙盒备好（至多 60 秒），直接请求进入，在里面待 10 拍，请求退出，回到真实世界再查一遍就结束，自己关掉游戏。检查的是：
+
+- 进去之前：沙盒备好了（`sandbox-made-ready`），它是在开发环境之外备好的；游戏的注册表里缺的标签仍然缺，沙盒的世界里四个原版 carver 都在、工作台的配方问到了全部木板（`tags-stay-apart-when-ready`、`sandbox-has-what-vanilla-needs-when-ready`）。
+- 在里面：请求得到回应、沙盒接管了（`sandbox-asked-for`、`sandbox-opens`），还是同一个世界对象（`same-world`），注册表没被改（`tags-stay-apart-in-charge`），沙盒里的配方读得出来（`sandbox-has-what-vanilla-needs-in-charge`）。
+- 出来之后：退出成功（`sandbox-leaves`），回到真实世界（`back-in-the-real-world`），注册表还是服务器说的那一份（`tags-stay-apart-after`）。
+
+这个场景不量时间，也不放实体，那些归 `sandbox`。它回答的只有一个问题：这个 jar 在开发环境之外、在别的模组旁边，能不能开出一个沙盒来。结果文件在副本的 `results/` 里（`result-<编号>.txt`），同一次运行的 JVM 参数、标准输出和客户端日志也在那里。
+
+0.1.2 的两次：最小副本里（49 个模组，Java 25 的启动器运行时）11 项全过，进服后 45 拍沙盒备好，按键后 0.24 秒接管（第 292 轮）；带 93 个模组 jar、你的 `config` 和 `options` 的副本里（共 233 个模组，内存参数照启动器的）11 项全过，57 拍备好，按键后 0.19 秒接管，切换本身 12 毫秒，退出 2 毫秒，客户端日志里没有 mixin 失败，也没有 Oleland 的 ERROR（第 293 轮）。带着那套模组，沙盒的世界读得慢一些：第一次 1.3 秒读完并登录好（开发环境里 0.24 到 0.34 秒），第二次 0.68 秒；这都在后台，不占按键之后的时间。
 
 ## 超时与收尾
 
@@ -269,3 +309,11 @@ python -I selftest/audit-mixins.py <游戏 jar> <解包后的 Fabric API 类目�
 - **一条“卡住”，先问它前面的条件。** 第 247 到 249 轮里“徒手挖钻石”一直没发生，看着像挖不动。其实这一步排在 `told-in-full` 之后，那一条没过它就没开始。当时为它写的那段读数一次也没跑过，收掉了。
 - **七种故意放的毛病，各被一条检查抓住**（第 253 到 259 轮，每次只放一种，跑完撤掉）：关掉读回答的钩子，`server-says-what-it-is#8` 报客户端什么也没收到；让内核不提问，`asks-only-where-told#8` 报问了 0 个；让沙盒把问话也扣下，`questions-pass-the-hold#8`；不保留沙盒更准的那些键，`told-ones-kept#8` 报牛没了（回答里的假坐标把它挪到 100 格高处，掉下去死了）；第二代的 GZIP 回答当明文读，`told-in-full#8` 报村民 0 个交易、僵尸的攻击力还是 3；第一代的问话少写事务号，`questions-in-the-servers-words#9` 报 7 句都不合格式；不查方块实体的种类，`answers-are-the-sandboxs#8` 报木桶那条被算了进去。
 - **按键这条路，自测一步都没走过。** 六个阶段做完、合进 main 的当晚，你亲手在开发客户端里试了五分钟：短按的 5 次进入、退出都对；按住键稍久的那 4 次都报“无法打开沙盒：unknown reason”。对着字节码查（`docs/porting-1.21.11.md` 第 9.12 节）：`KeyboardHandler.keyPress` 对按下和键盘连发一样处理，都 `KeyMapping.set` 再 `KeyMapping.click`；按住超过半秒，绑定就一次又一次被“点击”。原先每点一次切换一次，进入途中那一下把进入取消了，还按“打开失败”报给玩家。自测一直是直接调 `SandboxManager.enter`，所以从没撞上。现在按住只算一次，进入和退出的路上按键不回应；自测加了走按键绑定的一段（见上面“按键本身”）。先在旧代码上看到它失败（第 263 轮，失败信息就是“按下去 2 拍之后进入没了，unknown reason”）；再往修好的代码里各放一种毛病：按住时在沙盒里也算按下，`key-held-stays-in` 失败（第 265 轮）；按住时在外面也算按下，`key-held-stays-out` 失败（第 266 轮）。**检查要和真人走同一条路**：绕过按键的测试量得出接管多快，量不出按键好不好使。
+- **发行包要先在开发环境之外跑一次。** 0.1.0 和 0.1.1 的 jar 我只做过静态检查（中间名对不对、mixin 在不在、没有自测的类），从没启动过；第一次真跑是你带着 0.1.1 上真实服务器。那一晚的失败和“中间名”无关，是本机测试服和你的服务器不一样（见下一条），可“发行包从没在我手里启动过”这件事本身就不对。现在有一个不用启动器的场景 `release`，把带自测的发行包在一个照着真玩家安装搭出来的副本里启动，见上面“`release` 场景”。
+- **自测的服务器要扮成出问题的那一台。** 出问题的不是我的模组和你的别的模组合不来：日志里 mixin 一个都没报错，模组初始化了，沙盒的世界也开始加载了。是 0.1.1 对“服务器有哪些标签”有一个假设——原版都有——而你的服务器少了两个。一个“在开发环境里恒真”的前提，自测再跑两百轮也看不见。能看见它的办法是把这个前提翻过来看：把测试服扮成不满足它的样子（`ServerWithoutTags`），先让检查失败，再修。
+- **accessor 的类型要照字段声明的写，审计原来只对名字。** 给 `MappedRegistry$3` 的 `val$pendingTags` 写 accessor，我看它是张表就声明成 `Map`；字段声明的是 `ImmutableMap`。Mixin 按**名字和类型**一起找，找不到，客户端一连服务器就报协议错误断线（第 282 轮，`InvalidAccessorException: No candidates were found matching val$pendingTags:Ljava/util/Map;`）。`audit-mixins.py` 那时只查名字在不在，所以放过了它。现在 accessor 和 invoker 的类型也对，重载和桥方法逐个读；把错的那一版放回去，审计报一行 `TYPE`。
+- **一个修改带出另外两个，都要对着字节码数。** 修法第一版是“读了但不写回”。可原版读出来的标签集多数是**新造的、没绑定的**，不写回就没人给它们内容，一用就抛“unbound tag”：第 285 轮故意这么做，连什么标签都有的测试服都在接管时断了线。再往下，沙盒发给客户端的包里带着服务器没有的标签名，客户端读不出来：第 283 轮。三处改动各自对着一行字节码（`MappedRegistry$3.apply` 的头一句、`ByteBufCodecs$31.encode` 的 `unwrapKey`），记在 `docs/porting-1.21.11.md` 第 9.13 节。
+- **“等下去”不是处理，断了要当拍说出来。** 第 283 轮沙盒的连接在接管的路上断了，自测等了 1201 拍，报的是一句“60 秒内没有接管”，真正的原因要到 `debug/disconnect-*.txt` 里去找。现在 `SandboxSession.advance` 一看到连接已经关了就报出来（第 287 轮：24 拍）。失败信息里要带着能接着查的那条线。
+- **启动脚本自己也要有检查。** `release/launch.ps1` 的第一版照印象写了启动器的参数，把 `net.minecraft.client.main.Main` 写成了主类：游戏起来了，画面和平时一样，可是没有经过 Fabric Loader，一个模组都没有加载。自测等了 8 分钟的结果文件，什么也没等到（第 291 轮）。对着启动器的 `LatestLaunch.bat` 抄才看到，`-DFabricMcEmu=net.minecraft.client.main.Main` 是一个系统属性，主类是 `KnotClient`。现在脚本等到日志里出现 Oleland 自己的初始化那一行才算启动成功，否则当场停掉它启动的那个进程并说明原因；第 292 轮在最小副本里通过，第 293 轮带着你的 93 个模组（共 233 个）通过。照着别的东西写命令行，要拿那个东西的原件对，不要凭印象。
+- **问“沙盒按什么读的”，要问读出来的东西。** 给 `soak` 加“服务器有的标签，沙盒里装的是服务器说的那一份”这条检查时，我先在沙盒的服务端上问 `server.registryAccess()` 里 `#minecraft:dirt` 装了什么：故意放进毛病之后它照样答“钻石块在里面、`oleland:soak_test` 也在”（第 294 轮）。那个方法交回的是注册表本身，也就是真实服务器的那一套，和沙盒读世界用的查找表无关（`docs/porting-1.21.11.md` 第 9.13 节）。改成问沙盒里读出来的工作台配方，毛病就被抓住了（第 295 轮）。一条检查要先问自己：它读的那个东西，是不是真的经过了被检查的那段路。
+- **改了版本号要跑一遍 Stonecutter 的 Reset。** `mod.version` 在 `stonecutter.properties.toml` 里，`fabric.mod.json` 跟着它走；源码里的 `OlelandClient.VERSION` 却是 Reset 写进 `src/` 的那个字面值。只改 toml 不 Reset，打出来的 jar 自己报的是旧版本号（第 292 轮的日志里写着 0.1.1）。

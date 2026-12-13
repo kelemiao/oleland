@@ -71,6 +71,9 @@ final class JoinWorld implements Stage {
     private final int port;
     private final MarkerSpots markers;
     private final Stage next;
+    /** Whether the test server is made out to lack tags the vanilla world is read against, and whether an item tag is lacked too, see {@link ServerWithoutTags}. */
+    private final boolean serverLacksTags;
+    private final boolean anItemTagToo;
 
     private Part part = Part.WAIT_FOR_CLIENT;
     private int partTicks;
@@ -85,10 +88,22 @@ final class JoinWorld implements Stage {
     private int clearTicks;
 
     JoinWorld(SelfTestProperties properties, MarkerSpots markers, Stage next) {
+        this(properties, markers, next, false, false);
+    }
+
+    /**
+     * @param serverLacksTags whether the test server is made out to lack tags the vanilla world is read
+     *                        against as soon as the client is in the world, see {@link ServerWithoutTags};
+     *                        for every scenario that opens a sandbox
+     * @param anItemTagToo     whether an item tag is lacked as well, see {@link ServerWithoutTags#make}
+     */
+    JoinWorld(SelfTestProperties properties, MarkerSpots markers, Stage next, boolean serverLacksTags, boolean anItemTagToo) {
         this.host = properties.host();
         this.port = properties.port();
         this.markers = markers;
         this.next = next;
+        this.serverLacksTags = serverLacksTags;
+        this.anItemTagToo = anItemTagToo;
     }
 
     /** Joins the world and waits for the gold marker; the given scenario follows. */
@@ -149,6 +164,10 @@ final class JoinWorld implements Stage {
             }
             case WAIT_FOR_WORLD -> {
                 if (mc.player != null && mc.level != null) {
+                    // The server's tags arrived before the player did, and no sandbox is made for another three seconds.
+                    if (serverLacksTags) {
+                        ServerWithoutTags.make(run, anItemTagToo);
+                    }
                     return advance(Part.WAIT_FOR_CHUNKS);
                 }
                 if (mc.screen instanceof DisconnectedScreen screen) {

@@ -463,11 +463,18 @@ public final class SandboxSession {
         }
         if (!isReady()) {
             if (localConnection == null) {
-                if (mc.getConnection() != real || mc.player == null || mc.level == null) {
-                    throw new IllegalStateException("The client left the real server while the sandbox was prepared");
-                }
-                login(mc);
+            if (mc.getConnection() != real || mc.player == null || mc.level == null) {
+                throw new IllegalStateException("The client left the real server while the sandbox was prepared");
             }
+            login(mc);
+        } else if (!localConnection.isConnected() && !localConnection.isConnecting()) {
+            // The sandbox's server and the client fell out, most likely over something one said that the
+            // other could not read, a tag's name the client has not got (run 283). It would be waited out
+            // here until the entry ran out of time, a minute long.
+            throw new IllegalStateException(holding
+                    ? "The sandbox's connection was closed as the player was being taken in"
+                    : "The sandbox's connection was closed as the client was logging into it");
+        }
             // Logging in: the sandbox's server has its part to say first, and the play listener comes
             // with it, see rememberListener.
             return;

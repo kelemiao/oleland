@@ -3,6 +3,7 @@ package io.github.kelemiao.oleland.mixin.session;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import io.github.kelemiao.oleland.sandbox.SandboxServer;
+import io.github.kelemiao.oleland.sandbox.TagsApart;
 import net.minecraft.core.Registry;
 import net.minecraft.core.RegistryAccess;
 import net.minecraft.server.WorldLoader;
@@ -15,15 +16,13 @@ import java.util.List;
 import java.util.concurrent.Executor;
 
 /**
- * Loading a world's data begins with the tags of the game's static registries, which are read there
- * and written into the registries once everything is loaded: the right thing for a world the client is
- * about to be in, and the wrong thing for a sandbox's. The client is in the real server's world
- * throughout, and those registries hold that server's tags, which vanilla would take the place of.
+ * Loading a world's data begins with the tags of the game's static registries, which are read from
+ * the world's packs there and written into the registries once everything is loaded. The right thing
+ * for a world the client is about to be in, and the wrong thing for a sandbox's: the client is in the
+ * real server's world throughout, and those registries are to keep that server's tags.
  *
- * <p>So a sandbox's load reads none: its server then works with the tags that are bound already, the
- * real server's, which is what the client goes by too. It has to be done here and not by leaving out
- * the writing at the end, for the server's recipes and the like are read against the tags this step
- * collects, and would find none bound.
+ * <p>So for a sandbox's load what was read is handed on wrapped, with the writing left out, and nothing
+ * else about it is changed. Why it cannot be left out altogether is told by {@link TagsApart}.
  *
  * <p>The sandbox's load is told by the factory it hands in, see {@link SandboxServer#stemFactory()}.
  */
@@ -36,9 +35,10 @@ public abstract class WorldLoaderMixin {
                                                                                  WorldLoader.WorldDataSupplier<?> supplier,
                                                                                  WorldLoader.ResultFactory<?, ?> factory,
                                                                                  Executor background, Executor game) {
-        if (factory == SandboxServer.stemFactory()) {
-            return List.of();
+        List<Registry.PendingTags<?>> tags = original.call(manager, access);
+        if (factory != SandboxServer.stemFactory()) {
+            return tags;
         }
-        return original.call(manager, access);
+        return TagsApart.ofASandbox(tags);
     }
 }
