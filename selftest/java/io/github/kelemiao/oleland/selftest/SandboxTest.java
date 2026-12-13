@@ -9,6 +9,7 @@ import io.github.kelemiao.oleland.mixin.session.FabricAddonAccessor;
 import io.github.kelemiao.oleland.mixin.session.LevelRendererAccessor;
 import io.github.kelemiao.oleland.mixin.session.MinecraftAccessor;
 import io.github.kelemiao.oleland.mixin.session.OptionsAccessor;
+import io.github.kelemiao.oleland.sandbox.FabricCurrentAddons;
 import io.github.kelemiao.oleland.sandbox.FrameClock;
 import io.github.kelemiao.oleland.sandbox.PacketRoutes;
 import io.github.kelemiao.oleland.sandbox.RemoteTransient;
@@ -19,7 +20,9 @@ import io.github.kelemiao.oleland.sandbox.Servux;
 import io.github.kelemiao.oleland.snapshot.WorldSnapshot;
 import io.github.kelemiao.oleland.selftest.JoinWorld.Marker;
 import io.github.kelemiao.oleland.selftest.SelfTestRun.Stage;
+import net.fabricmc.fabric.impl.networking.client.ClientConfigurationNetworkAddon;
 import net.fabricmc.fabric.impl.networking.client.ClientNetworkingImpl;
+import net.fabricmc.fabric.api.networking.v1.ServerConfigurationConnectionEvents;
 import net.fabricmc.fabric.impl.networking.client.ClientPlayNetworkAddon;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
@@ -46,12 +49,14 @@ import net.minecraft.nbt.NbtOps;
 import net.minecraft.network.Connection;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.common.ServerboundCustomPayloadPacket;
+import net.minecraft.network.protocol.configuration.ServerConfigurationPacketListener;
 import net.minecraft.network.protocol.game.ClientboundLoginPacket;
 import net.minecraft.network.protocol.game.ClientboundSetTimePacket;
 import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.level.ChunkTrackingView;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.util.Mth;
@@ -558,7 +563,9 @@ final class SandboxTest implements Stage {
         VERIFY_REAL,
         /** Once, after the last sandbox: the key at once, while the next one is still being made ready. */
         QUICK,
-        /** Once, after QUICK: the key itself, held down, let go of, and pressed again. */
+        /** Once, after QUICK: a sandbox is left as the next one is in its configuration, until that really comes to pass. */
+        COLLIDING,
+        /** Once, after COLLIDING: the key itself, held down, let go of, and pressed again. */
         KEY,
         WAIT_LAUNCHER
     }
@@ -885,6 +892,58 @@ final class SandboxTest implements Stage {
     private SandboxSession nextWhenLeft;
     /** Whether the part KEY has been gone through. */
     private boolean keyTried;
+    /** Whether the part COLLIDING has been gone through. */
+    private boolean collided;
+    /** How many sandboxes the part COLLIDING has entered and left, counting the one just left. */
+    private int collisions;
+    /** Ticks the part COLLIDING is where it is. */
+    private int collideTicks;
+    /** How many entries the part COLLIDING may make until its leaving falls in the next sandbox's configuration. */
+    private static final int COLLISION_TRIES = 8;
+    /** Ticks the part COLLIDING waits in a sandbox for the next one to be found in its configuration, and for one to be ready. */
+    private static final int COLLISION_WAIT_TICKS = 40;
+    /** Ticks the part COLLIDING waits for the world to be still again after a leaving. */
+    private static final int COLLISION_SETTLE_TICKS = 40;
+    /** Where the part COLLIDING is. */
+    private enum Colliding {
+        /** Out of the sandbox: the next sandbox is waited for, then the key. */
+        PRESS,
+        /** On the way in. */
+        GOING_IN,
+        /** In charge: the next sandbox is watched for its configuration, then the key again. */
+        INSIDE,
+        /** On the way out. */
+        GOING_OUT,
+        /** Out again: the world is waited for to be still before the next entry, or the end. */
+        SETTLING,
+        /** The next sandbox, left in its configuration, is waited for to be made ready. */
+        SURVIVED
+    }
+    private Colliding colliding = Colliding.PRESS;
+    /** The sandbox made ready in the background as the part COLLIDING is leaving one, and whether it was in its configuration then. */
+    private SandboxSession nextAtLeaving;
+    private boolean configuringAtLeaving;
+    /** Whether the next sandbox was in its configuration still, the moment after the sandbox was left. */
+    private boolean configuringAfterLeaving;
+    /** Fabric API's configuration addon as the key came: the next sandbox's when that one was in its configuration then. */
+    private ClientConfigurationNetworkAddon configurationAddonAtKey;
+    /** Whether the server of the sandbox made ready meanwhile was kept where run 275's window is up to a leaving, see {@link #holdTheNext}. */
+    private volatile boolean heldTheNext;
+    /** Whether a leaving of the part COLLIDING fell in the next sandbox's configuration. */
+    private boolean hit;
+    /** Whether the part COLLIDING asked to leave at the start of the tick, see {@link #tickStart}. */
+    private boolean askedAtStart;
+    /**
+     * Whether the server of the sandbox made ready meanwhile is to be kept where run 275's window is,
+     * see {@link #holdTheNext}. Written on the client's thread, read on that server's network thread.
+     */
+    private volatile boolean holdingTheNext;
+    /** The server of the sandbox made ready meanwhile whose configuration is to be kept, see {@link #holdTheNext}; {@code null} when none is. */
+    private volatile SandboxServer heldFor;
+    /** How long the server of the sandbox made ready meanwhile is kept at the most, see {@link #holdTheNext}: in case nothing lets it go on. */
+    private static final long HOLD_MILLIS = 5_000L;
+    /** Whether the event at which the server is kept is listened for, see {@link #holdTheNext}. */
+    private boolean listeningForTheNext;
     /** How far the server of the sandbox made ready lets its player see and simulates, read on its own thread. */
     private ServerReading<int[]> waitingReach;
     /** The same for the sandbox in charge. */
@@ -1954,12 +2013,21 @@ final class SandboxTest implements Stage {
                     quickSecond = true;
                     return advance(Part.QUICK);
                 }
+                if (!collided) {
+                    // A sandbox is left as the next one logs in, see COLLIDING.
+                    collided = true;
+                    return advance(Part.COLLIDING);
+                }
                 if (!keyTried) {
                     // Last the key itself, as a finger is with it: see KEY.
                     keyTried = true;
                     return advance(Part.KEY);
                 }
                 return sandboxesDone(run);
+            }
+            case COLLIDING -> {
+                JoinWorld.requireInWorld(mc, run);
+                return collide(mc, run);
             }
             case KEY -> {
                 JoinWorld.requireInWorld(mc, run);
@@ -2222,6 +2290,11 @@ final class SandboxTest implements Stage {
         return addon == null ? null : ((FabricAddonAccessor) (Object) addon).oleland$connection();
     }
 
+    /** The configuration addon Fabric API holds as the current one; {@code null} when it holds none. */
+    private static ClientConfigurationNetworkAddon fabricsConfigurationAddon() {
+        return ((FabricCurrentAddons) (Object) new ClientNetworkingImpl()).oleland$configurationAddon();
+    }
+
     /** The last sandbox is over: what was measured is summed up for the launcher to read. */
     private Stage sandboxesDone(SelfTestRun run) {
         run.note("opened " + iterations + " sandboxes, and once more while the next was still being made ready; each of the "
@@ -2231,6 +2304,232 @@ final class SandboxTest implements Stage {
                 + " ms around entering and " + exitPauseTotal / iterations + " ms around leaving, on average");
         run.state("SANDBOX_DONE", "iterations", Integer.toString(iteration));
         return advance(Part.WAIT_LAUNCHER);
+    }
+
+    /**
+     * In the part COLLIDING, in the sandbox: the next sandbox is looked for at the first moment of the
+     * tick. The one whose server is up and whose login has not begun is kept where its window will be
+     * before its login begins, at the end of this tick or of a later one, see {@link #holdTheNext}. And
+     * the key comes at once when the next sandbox is in its configuration, which lasts until its server
+     * is let go on. A leaving asked for here is made at the end of this very tick.
+     */
+    @Override
+    public void tickStart(Minecraft mc) {
+        if (part != Part.COLLIDING || colliding != Colliding.INSIDE) {
+            return;
+        }
+        nextAtLeaving = SandboxSession.parked();
+        if (nextAtLeaving != null && nextAtLeaving.server() != null && !nextAtLeaving.isLoggingIn()) {
+            holdTheNext(nextAtLeaving);
+        }
+        configuringAtLeaving = nextAtLeaving != null && nextAtLeaving.isConfiguring();
+        if (configuringAtLeaving) {
+            configurationAddonAtKey = fabricsConfigurationAddon();
+            SandboxManager.requestReturn();
+            askedAtStart = true;
+        }
+    }
+
+    /**
+     * Has the server of {@code next} kept where the window of run 275 is once its login comes there,
+     * until the leaving is made, see {@link #holdTheNextsServer}. Said before the login begins when it
+     * can be: the window is a few thread's turns from one end to the other, too short to be caught
+     * once the login is under way.
+     */
+    private void holdTheNext(SandboxSession next) {
+        SandboxServer its = next.server();
+        if (its == null) {
+            return;
+        }
+        heldFor = its;
+        holdingTheNext = true;
+        if (!listeningForTheNext) {
+            ServerConfigurationConnectionEvents.BEFORE_CONFIGURE.register(this::holdTheNextsServer);
+            listeningForTheNext = true;
+        }
+    }
+
+    /**
+     * Where the window of run 275 is, on the network thread of the sandbox made ready meanwhile. Fabric
+     * API has the server say what channels it has in the configuration as soon as the client is logged
+     * in, and the client answers; when the answer is in, this event comes, and after it the server goes
+     * on with what it has to say in the configuration: its version, its brand, the channels it has in
+     * the game. The client takes Fabric API's current configuration addon to read all of it by. Left a
+     * sandbox between the two, and the addon cleared in the place of the real server's as leaving one
+     * used to do, what came after found nobody to read it: the channels of the game in run 275
+     * ({@code getNegotiatedVersion()} on {@code null}), the version in run 310. So the server is kept
+     * here while {@link #holdingTheNext} is set, and let go once the leaving is made.
+     */
+    private void holdTheNextsServer(ServerConfigurationPacketListener handler, MinecraftServer server) {
+        SandboxServer its = heldFor;
+        if (its == null || its != server || !holdingTheNext) {
+            return;
+        }
+        heldTheNext = true;
+        long until = System.nanoTime() + HOLD_MILLIS * 1_000_000L;
+        while (holdingTheNext && System.nanoTime() < until) {
+            Thread.onSpinWait();
+        }
+    }
+
+    /** Lets the login of the sandbox made ready meanwhile go on from where it was kept, see {@link #holdTheNext}. */
+    private void letTheNextGoOn() {
+        holdingTheNext = false;
+    }
+
+    /**
+     * The part COLLIDING, one tick. A sandbox is entered, and left while the sandbox made ready
+     * meanwhile is in its configuration: the sandbox's server has said who the client is, the client has
+     * made its configuration listener, and Fabric API holds that listener's addon as the current one
+     * until the server has said what its world is made of and the two have told each other their
+     * channels. Leaving a sandbox used to clear the addon in the place of the real server's, and the
+     * next sandbox's configuration came to nothing: a packet arrived with nobody to read it (run 275).
+     * The window in which that is so is the server's turn between its two words, a few changes of
+     * thread, and a leaving made at the end of a tick does not fall in it by itself (runs 305, 307 and
+     * 309, the old clearing put back). So the next sandbox's server is kept in the window from before
+     * its login begins, see {@link #holdTheNext}, and let go as the leaving is made. Should the keeping
+     * have come too late for that, it is tried again until the leaving falls in the configuration.
+     */
+    private Stage collide(Minecraft mc, SelfTestRun run) {
+        collideTicks++;
+        SandboxManager.State state = SandboxManager.state();
+        switch (colliding) {
+            case PRESS -> {
+                SandboxSession next = SandboxSession.parked();
+                if ((next == null || !next.isReady()) && collideTicks < COLLISION_WAIT_TICKS) {
+                    return this;
+                }
+                run.check("collide-pressed-with-one-ready#" + (collisions + 1), next != null && next == SandboxSession.parked() && next.isReady(),
+                        next == null ? "no sandbox is being made ready " + collideTicks + " ticks after the last one was left"
+                                : "the sandbox made meanwhile is " + (next.isReady() ? "ready" : "still being made ready") + ", " + collideTicks
+                                + " ticks after the last one was left");
+                SandboxManager.enter();
+                colliding = Colliding.GOING_IN;
+                collideTicks = 0;
+                heldTheNext = false;
+            }
+            case GOING_IN -> {
+                if (state != SandboxManager.State.ACTIVE) {
+                    if (collideTicks < COLLISION_WAIT_TICKS) {
+                        return this;
+                    }
+                    run.check("collide-opens#" + (collisions + 1), false, "nothing is in charge " + collideTicks + " ticks after the key: "
+                            + SandboxSession.lastFailure());
+                }
+                requireInSandbox(mc, run);
+                run.check("collide-opens#" + (collisions + 1), true, "in charge " + SandboxSession.current().inChargeAfterMillis() + " ms after the key");
+                colliding = Colliding.INSIDE;
+                collideTicks = 0;
+            }
+            case INSIDE -> {
+                if (askedAtStart) {
+                    // Asked for at the start of this tick, see tickStart, and carried out at the end of
+                    // it before this: the sandbox is left by now, and the next one's server still kept.
+                    askedAtStart = false;
+                    configuringAfterLeaving = nextAtLeaving != null && nextAtLeaving.isConfiguring();
+                    letTheNextGoOn();
+                    colliding = Colliding.GOING_OUT;
+                    collideTicks = 0;
+                    return this;
+                }
+                SandboxSession next = SandboxSession.parked();
+                if (next != null && next.isLoggingIn() && !holdingTheNext) {
+                    // Begun at the end of this tick, just before, without its having been seen coming at the
+                    // start of the tick: it may be too late to keep its server in the window, and is tried.
+                    holdTheNext(next);
+                }
+                nextAtLeaving = next;
+                configuringAtLeaving = nextAtLeaving != null && nextAtLeaving.isConfiguring();
+                if (!configuringAtLeaving && collideTicks < COLLISION_WAIT_TICKS) {
+                    return this;
+                }
+                requireInSandbox(mc, run);
+                configurationAddonAtKey = fabricsConfigurationAddon();
+                SandboxManager.requestReturn();
+                colliding = Colliding.GOING_OUT;
+                collideTicks = 0;
+            }
+            case GOING_OUT -> {
+                if (state != SandboxManager.State.IDLE) {
+                    if (collideTicks < COLLISION_WAIT_TICKS / 4) {
+                        return this;
+                    }
+                    run.check("collide-leaves#" + (collisions + 1), false, "not left " + collideTicks + " ticks after the key: " + SandboxSession.lastFailure());
+                }
+                if (holdingTheNext) {
+                    // Left at the end of a tick that did not begin with the key: kept until now.
+                    configuringAfterLeaving = nextAtLeaving != null && nextAtLeaving.isConfiguring();
+                    letTheNextGoOn();
+                }
+                collisions++;
+                if (configuringAfterLeaving) {
+                    // Said while the next sandbox is still in its configuration, before anything of what its
+                    // server says after the window could show: the addon it reads by is the one it had.
+                    ClientConfigurationNetworkAddon addon = fabricsConfigurationAddon();
+                    run.check("nexts-configuration-addon-kept#" + collisions, addon != null && addon == configurationAddonAtKey, addon == null
+                            ? "Fabric API holds no configuration addon, although the next sandbox is in its configuration: the leaving cleared the one it had"
+                            : addon == configurationAddonAtKey ? "Fabric API's configuration addon is the next sandbox's own still"
+                                    : "Fabric API's configuration addon is another one than the next sandbox had as the key came");
+                }
+                // Whether it fell in the configuration or not, the sandbox made ready meanwhile is to be no worse for the leaving.
+                SandboxSession now = SandboxSession.parked();
+                run.check("next-kept-through-leaving#" + collisions, now == nextAtLeaving && now != null, now == nextAtLeaving
+                        ? "the sandbox made ready meanwhile is still the one waiting for the key, " + (nextAtLeaving.isReady() ? "ready already" : "still being made ready")
+                        : "the sandbox made ready meanwhile as the one before was left is gone: " + (now == null ? "none is waiting for the key" : "another is")
+                                + "; the failure noted: " + SandboxSession.lastFailure());
+                run.check("no-failure-of-the-next#" + collisions, SandboxSession.lastFailure() == null, "the failure noted: " + SandboxSession.lastFailure());
+                // In the window: the server of the next sandbox was kept in it, and the leaving was made meanwhile.
+                // A leaving that finds the next sandbox in its configuration without the keeping proves nothing:
+                // the window is only its server's turn, and the leaving then mostly comes after it (runs 305, 307).
+                boolean inTheWindow = heldTheNext && SandboxSession.lastLeavingFellInAConfiguration();
+                if (inTheWindow) {
+                    hit = true;
+                    run.check("left-in-the-nexts-configuration", true, "after " + collisions + " " + (collisions == 1 ? "entry" : "entries")
+                            + ": the next sandbox was " + (configuringAtLeaving ? "seen" : "not seen") + " in its configuration as the key came and was "
+                            + (configuringAfterLeaving ? "still in it" : "out of it") + " the moment after; Fabric API held its configuration addon"
+                            + " as the sandbox was left; its server was kept in the window, between what it says of the configuration and what it"
+                            + " says after the client's answer, from before the leaving until after it");
+                } else if (collisions >= COLLISION_TRIES) {
+                    run.check("left-in-the-nexts-configuration", false, "in " + collisions + " entries the leaving never fell in the window with the next sandbox's server kept in it"
+                            + (heldTheNext ? "": ": its server was never kept there in time"));
+                } else {
+                    run.note("the leaving of entry " + collisions + " did not fall in the window with the next sandbox's server kept in it"
+                            + (heldTheNext ? ": Fabric API held no configuration addon as the sandbox was left"
+                                    : SandboxSession.lastLeavingFellInAConfiguration()
+                                            ? ": its server was not kept there in time, although the next sandbox was in its configuration" : "")
+                            + "; tried again");
+                }
+                colliding = Colliding.SURVIVED;
+                collideTicks = 0;
+            }
+            case SETTLING -> {
+                // What the leaving had drawn again is to be off the renderer's hands before the next entry.
+                if (!(worldIsStill(mc) && mc.levelRenderer.getSectionRenderDispatcher().getToUpload() == 0) && collideTicks < COLLISION_SETTLE_TICKS) {
+                    return this;
+                }
+                if (hit) {
+                    keyTried = true;
+                    return advance(Part.KEY);
+                }
+                colliding = Colliding.PRESS;
+                collideTicks = 0;
+            }
+            case SURVIVED -> {
+                boolean ready = nextAtLeaving != null && nextAtLeaving == SandboxSession.parked() && nextAtLeaving.isReady();
+                if (!ready && collideTicks < COLLISION_WAIT_TICKS) {
+                    return this;
+                }
+                run.check("next-came-through#" + collisions, ready, ready ? "the sandbox made ready meanwhile is made ready, " + collideTicks
+                        + " ticks after the one before was left, and is the one waiting for the key"
+                        : "the sandbox made ready meanwhile as the one before was left is " + (nextAtLeaving == null ? "gone" : nextAtLeaving == SandboxSession.parked()
+                                ? "still not ready" : "no longer the one waiting for the key") + ", " + collideTicks + " ticks after; the failure noted: "
+                                + SandboxSession.lastFailure());
+                run.check("no-failure-of-the-next-at-the-end#" + collisions, SandboxSession.lastFailure() == null, "the failure noted: " + SandboxSession.lastFailure());
+                colliding = Colliding.SETTLING;
+                collideTicks = 0;
+            }
+        }
+        return this;
     }
 
     /**

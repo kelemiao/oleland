@@ -3,6 +3,7 @@ package io.github.kelemiao.oleland.mixin.session;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
+import io.github.kelemiao.oleland.sandbox.FabricCurrentAddons;
 import io.github.kelemiao.oleland.sandbox.FabricNetworking;
 import io.github.kelemiao.oleland.sandbox.SandboxSession;
 import net.fabricmc.fabric.impl.networking.client.ClientConfigurationNetworkAddon;
@@ -23,12 +24,22 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
  * the place of the real server's, which the client is given back then, see {@link FabricNetworking}.
  */
 @Mixin(ClientNetworkingImpl.class)
-public abstract class FabricNetworkingMixin {
+public abstract class FabricNetworkingMixin implements FabricCurrentAddons {
     @Shadow
     private static ClientPlayNetworkAddon currentPlayAddon;
 
     @Shadow
     private static ClientConfigurationNetworkAddon currentConfigurationAddon;
+
+    @Override
+    public ClientConfigurationNetworkAddon oleland$configurationAddon() {
+        return currentConfigurationAddon;
+    }
+
+    @Override
+    public ClientPlayNetworkAddon oleland$playAddon() {
+        return currentPlayAddon;
+    }
 
     /**
      * Fabric API takes the client's play addon to be the player's own listener's. The player's

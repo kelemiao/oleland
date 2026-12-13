@@ -122,8 +122,12 @@ for file_name in files:
         # that is written in full, net.minecraft.x.Y.class, is taken as it is.
         parts = by_class.group(1).split(".")
         owner = ".".join([imports[parts[0]]] + parts) if parts[0] in imports else by_class.group(1)
-    else:
+    elif by_name:
         owner = by_name.group(1)
+    else:
+        # A source file in the directory of the mixins that is not a mixin: a duck interface belongs elsewhere.
+        fail("NO @Mixin", file_name, "no @Mixin annotation in it")
+        continue
     simple = owner.split(".")[-1]
     listing = members(dump(owner))
     if not listing:

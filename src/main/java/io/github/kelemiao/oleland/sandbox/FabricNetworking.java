@@ -1,7 +1,10 @@
 package io.github.kelemiao.oleland.sandbox;
 
 import io.github.kelemiao.oleland.OlelandClient;
+import io.github.kelemiao.oleland.mixin.session.FabricAddonAccessor;
 import net.minecraft.client.Minecraft;
+import net.fabricmc.fabric.impl.networking.AbstractChanneledNetworkAddon;
+import net.fabricmc.fabric.impl.networking.client.ClientConfigurationNetworkAddon;
 import net.fabricmc.fabric.impl.networking.client.ClientNetworkingImpl;
 import net.fabricmc.fabric.impl.networking.client.ClientPlayNetworkAddon;
 import net.minecraft.client.multiplayer.ClientPacketListener;
@@ -24,6 +27,10 @@ import net.minecraft.network.Connection;
 public final class FabricNetworking {
     /** Fabric API's setters read and write a static field, and a network thread may call them. */
     private static final Object setters = new Object();
+    /** Whether Fabric API held a configuration addon as a sandbox was last left, see {@link #lastFoundConfiguration}. */
+    private static volatile boolean lastFoundConfiguration;
+    /** Fabric API's class, which the mixin has say what it holds; its constructor does nothing. */
+    private static final FabricCurrentAddons FABRIC = (FabricCurrentAddons) (Object) new ClientNetworkingImpl();
 
     private FabricNetworking() {
     }
@@ -75,17 +82,49 @@ public final class FabricNetworking {
 
     /**
      * Makes the real server's addon the client's again. Call once the sandbox's connection is closed,
-     * or on leaving a sandbox that never got that far.
+     * or on giving up a sandbox that never got that far.
+     *
+     * <p>Only what Fabric API holds for {@code own} is replaced. While one sandbox is in use the next is
+     * made ready, and it logs in meanwhile: its configuration addon is Fabric API's current one for a
+     * moment, and a play addon of its own comes after. Cleared in their place, the next sandbox's
+     * configuration would be told of a packet with nobody to read it, and its connection would close
+     * (run 275: {@code getNegotiatedVersion()} on a {@code null} addon).
      *
      * @param real the real server's play listener
+     * @param own  the connection of the sandbox that is being left or given up, {@code null} if it never had one
      */
-    public static void restore(ClientPacketListener real) {
-        // A configuration that did not come to an end may have left its addon behind.
+    public static void restore(ClientPacketListener real, Connection own) {
         synchronized (setters) {
-            ClientNetworkingImpl.setClientConfigurationAddon(null);
-            Connection connection = real.getConnection();
-            boolean playing = connection.isConnected() && connection.getPacketListener() == real;
-            ClientNetworkingImpl.setClientPlayAddon(playing ? ClientNetworkingImpl.getAddon(real) : null);
+            ClientConfigurationNetworkAddon configuration = FABRIC.oleland$configurationAddon();
+            lastFoundConfiguration = configuration != null;
+            if (configuration != null && !isOf(configuration, own)) {
+                // Another's configuration is going on: nothing of Fabric API's is this sandbox's to touch.
+                return;
+            }
+            if (configuration != null) {
+                // Its own, of a configuration that did not come to an end.
+                ClientNetworkingImpl.setClientConfigurationAddon(null);
+            }
+            ClientPlayNetworkAddon play = FABRIC.oleland$playAddon();
+            if (play == null || isOf(play, own)) {
+                Connection connection = real.getConnection();
+                boolean playing = connection.isConnected() && connection.getPacketListener() == real;
+                ClientNetworkingImpl.setClientPlayAddon(playing ? ClientNetworkingImpl.getAddon(real) : null);
+            }
         }
+    }
+
+    /**
+     * Whether Fabric API held a configuration addon as a sandbox was last left or given up: the next
+     * sandbox's, in the first moment of its login. Said as it was, whatever was done about it; the
+     * self-test tells by it whether a leaving fell in that moment.
+     */
+    public static boolean lastFoundConfiguration() {
+        return lastFoundConfiguration;
+    }
+
+    /** Whether the addon is the one of {@code connection}. */
+    private static boolean isOf(AbstractChanneledNetworkAddon<?> addon, Connection connection) {
+        return ((FabricAddonAccessor) addon).oleland$connection() == connection;
     }
 }

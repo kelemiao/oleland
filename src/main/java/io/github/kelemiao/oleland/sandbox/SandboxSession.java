@@ -16,6 +16,7 @@ import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.multiplayer.ClientCommonPacketListenerImpl;
 import net.minecraft.client.multiplayer.ClientHandshakePacketListenerImpl;
 import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.multiplayer.ClientConfigurationPacketListenerImpl;
 import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.client.multiplayer.LevelLoadTracker;
 import net.minecraft.client.player.LocalPlayer;
@@ -853,6 +854,19 @@ public final class SandboxSession {
         return localConnection != null && !loggedIn;
     }
 
+    /**
+     * Whether the client's connection to the sandbox is in its configuration: the sandbox's server says
+     * what its world is made of, and the client answers. It comes first in the login and is soon over.
+     */
+    public boolean isConfiguring() {
+        return localConnection != null && localConnection.getPacketListener() instanceof ClientConfigurationPacketListenerImpl;
+    }
+
+    /** Whether the sandbox that was left last was left as Fabric API held a configuration addon, the next sandbox's in the first moment of its login; see {@link FabricNetworking#restore}. */
+    public static boolean lastLeavingFellInAConfiguration() {
+        return FabricNetworking.lastFoundConfiguration();
+    }
+
     /** Whether this sandbox was made ready before the key was pressed, and so could take over at once. */
     public boolean wasReady() {
         return readyNanos != 0 && readyNanos <= openedNanos;
@@ -1562,7 +1576,7 @@ public final class SandboxSession {
             }
         }
         if (current == this) {
-            FabricNetworking.restore(real);
+            FabricNetworking.restore(real, local);
             current = null;
         }
     }
@@ -1648,7 +1662,8 @@ public final class SandboxSession {
             stopping.add(new Stopping(started, exitStarted));
             started.stopTicking();
             local.disconnect(Component.literal("Leaving the sandbox"));
-            FabricNetworking.restore(real);
+            // What Fabric API holds for another sandbox, the next one logging in meanwhile, is left to it.
+            FabricNetworking.restore(real, local);
         }
         int handedOver = deferred.size();
         // The real server's last word of the time is as old as the sandbox is long since it came. Handed
