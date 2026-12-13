@@ -19,7 +19,8 @@ $properties = Join-Path $serverDir 'server.properties'
 if (-not (Test-Path -LiteralPath $properties)) { throw "no $properties : run selftest\run-selftest.ps1 -ServerOnly once; it writes the file" }
 if (-not (Test-Path -LiteralPath (Join-Path $serverDir 'eula.txt'))) { throw "no eula.txt in $serverDir : run selftest\run-selftest.ps1 -ServerOnly once" }
 $port = [int]((Select-String -LiteralPath $properties -Pattern '^server-port=(\d+)').Matches[0].Groups[1].Value)
-if ((netstat -ano | Select-String -Pattern (":{0}\s" -f $port) | Measure-Object).Count -ne 0) { throw "something listens on port $port already" }
+# Only a listener counts: the other end of an earlier connection may still be in TIME_WAIT on this port.
+if ((netstat -ano | Select-String -Pattern ("127\.0\.0\.1:{0}\s+.*LISTENING" -f $port) | Measure-Object).Count -ne 0) { throw "something listens on port $port already" }
 
 if (-not $JavaExe) {
     # The same Java 21 the launcher looks for.
