@@ -43,7 +43,9 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.util.Mth;
+import net.minecraft.world.Difficulty;
 import net.minecraft.world.InteractionHand;
+import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.GameType;
@@ -53,7 +55,9 @@ import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
+import net.minecraft.world.level.border.WorldBorder;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
+import net.minecraft.world.level.gamerules.GameRules;
 import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.Vec3;
@@ -111,6 +115,12 @@ import java.util.zip.ZipInputStream;
  * the markers from the server afterwards, shows that nothing done in the sandbox reached it.
  *
  * <p>Every clientbound packet class of the game is held against the sandbox's routing table once.
+ *
+ * <p>The sandbox's server is to have the world as the screen has it, and the screen is its from the
+ * moment it takes over: in the {@link #RAIN_ITERATION}third iteration it rains, the world is hard, has
+ * a border of its own and the player is quick when the key is pressed, and the time, the weather and
+ * the difficulty are changed by commands in the sandbox; the one after comes while the rain is still
+ * going down.
  */
 final class SandboxTest implements Stage {
     private static final int SETTLE_TICKS = 20;
@@ -212,6 +222,58 @@ final class SandboxTest implements Stage {
     private static final int SERVER_CHANGE_ABOVE = 24;
     /** How many chunks away, on both axes, the block is that the sandbox is to have beyond the reach it once had. */
     private static final int FAR_CHUNKS = 5;
+    /**
+     * The iteration in which it rains when the key is pressed, and the world is hard, has a border of its
+     * own and the player is quick: the sandbox's server is to have all of that, as the screen does. In the
+     * sandbox the time, the weather and the difficulty are then changed by commands, which are to show on
+     * the screen, and not to outlast the sandbox.
+     */
+    private static final int RAIN_ITERATION = 3;
+    /** The iteration after it: the weather, the difficulty and the border are put back, and the key comes while the rain is still going down. */
+    private static final int CLEAR_ITERATION = RAIN_ITERATION + 1;
+    /** How wide the world border is made before the key in the rainy iteration: small enough to be told from the default. */
+    private static final int SMALL_BORDER = 64;
+    /** How long the world border is by default, as wide as a world gets. */
+    private static final int WHOLE_WORLD = 59999968;
+    /** For how many seconds the player is made quick before the rainy iteration: long enough for the rain to come up first. */
+    private static final int QUICK_SECONDS = 30;
+    /**
+     * Ticks the test waits for the rain to be up, or gone, once asked for: the level moves by a hundredth
+     * a tick, so five seconds for the whole way. The same again is how long the commands of the rainy
+     * iteration may take to show in the sandbox.
+     */
+    private static final int WEATHER_WAIT_TICKS = 300;
+    /**
+     * How far the rain may have moved between the last tick before the sandbox took over and its first
+     * one in charge: it goes down while it clears, by a hundredth a tick, and the way in takes a few ticks.
+     */
+    private static final float RAIN_TOLERANCE = 0.1f;
+    /** The day time asked for in the sandbox in the rainy iteration: night. */
+    private static final long NIGHT = 18000L;
+    /**
+     * Ticks after the command by which the sandbox must have told its client of the time it was asked
+     * for: it does so with its sync, every {@link #TIME_SYNC_TICKS}, see {@code MinecraftServer.tickChildren}.
+     */
+    private static final int TIME_SHOWN_TICKS = TIME_SYNC_TICKS + 5;
+    /**
+     * How far the day time may go back, and on, between the last tick of the sandbox and the first one
+     * back in the real world. The real server's last word of the time is handed over as of now, so it
+     * goes on by a tick or two; the two servers' clocks are not the client's to the tick, and a server
+     * that is not on this machine adds its latency.
+     */
+    private static final long TIME_STEP_BACK_LIMIT = 3L;
+    /**
+     * By how much the rain goes up or down in a tick, in {@code ServerLevel.advanceWeatherCycle}: a
+     * hundredth, so five seconds from dry to raining.
+     */
+    private static final float RAIN_PER_TICK = 0.01f;
+    /**
+     * How many ticks' worth of rain the sandbox's world may be behind the screen as the sandbox takes
+     * over: it was given the rain at the key, and the real server's went on until the sandbox was in
+     * charge. Measured four (run 196).
+     */
+    private static final int ADOPTION_SLACK_TICKS = 8;
+    private static final long TIME_STEP_ON_LIMIT = 25L;
 
     private enum Part {
         BASELINE,
@@ -294,6 +356,33 @@ final class SandboxTest implements Stage {
     private int experienceBefore;
     private int chatBefore;
     private float rainBefore;
+    private boolean rainingBefore;
+    /** Counts the ticks of the client, to tell how many went by between two moments. */
+    private long ticks;
+    private long ticksAtKey;
+    private long ticksAtTakeOver;
+    /** The world as the screen had it when the key was pressed. */
+    private Difficulty difficultyAtKey;
+    private long dayTimeAtKey;
+    /** The same when the sandbox took over, and in the last tick of it. */
+    private WorldOnScreen screenAtTakeOver;
+    private WorldOnScreen screenAtLeaving;
+    private long ticksAtLeaving;
+    /** What the sandbox's server has of the world, read on its own thread. */
+    private ServerReading<WorldOnServer> worldOnServer;
+    private boolean worldAnswered;
+    /** Whether the world is as this iteration wants it before the key; see {@link #theWorldIsAsAsked}. */
+    private boolean weatherReady;
+    /** Where the border was centred and how wide it was before the rainy iteration made it its own. */
+    private double[] borderBefore;
+    private double borderX;
+    private double borderZ;
+    /** Whether the three commands of the rainy iteration have shown on the screen. */
+    private boolean timeShown;
+    private boolean weatherShown;
+    private boolean peaceShown;
+    /** In the rainy iteration the sandbox is stayed in longer than usual; the pause around entering is read as of the usual moment. */
+    private long pauseAtStay;
     /** A tag of the game's own registry, the dimension type and the world's registries: they must be the same objects throughout. */
     private HolderSet.Named<Block> tagBefore;
     private Object dimensionTypeBefore;
@@ -391,6 +480,7 @@ final class SandboxTest implements Stage {
     @Override
     public Stage tick(Minecraft mc, SelfTestRun run) {
         partTicks++;
+        ticks++;
         switch (part) {
             case BASELINE -> {
                 JoinWorld.requireInWorld(mc, run);
@@ -424,6 +514,9 @@ final class SandboxTest implements Stage {
                     // What an earlier run left in the first slot goes first; the test world is kept between runs.
                     mc.getConnection().sendCommand("item replace entity @s hotbar.0 with minecraft:air");
                     mc.getConnection().sendCommand("give @s minecraft:stone 5");
+                    // The test world is kept between runs, and an earlier one may have stopped in the rainy
+                    // iteration: the weather, the difficulty, the border and the player's effects are put back.
+                    putTheWorldBack(mc);
                     return advance(Part.STOCK);
                 }
             }
@@ -445,6 +538,25 @@ final class SandboxTest implements Stage {
                     settledTicks = 0;
                     pictureTicks = 0;
                     readyChecked = false;
+                    weatherReady = false;
+                    if (rainyIteration()) {
+                        // It rains, it is hard, the world has a border of its own and the player is quick. The
+                        // rain takes five seconds to come up: the sandbox's server is to have all of that, as
+                        // the screen does, when the key is pressed.
+                        WorldBorder border = mc.level.getWorldBorder();
+                        borderBefore = new double[]{border.getCenterX(), border.getCenterZ(), border.getSize()};
+                        borderX = mc.player.getBlockX();
+                        borderZ = mc.player.getBlockZ();
+                        // With a decimal point: a whole number is taken as the middle of that block.
+                        mc.player.connection.sendCommand("worldborder center " + borderX + " " + borderZ);
+                        mc.player.connection.sendCommand("worldborder set " + SMALL_BORDER);
+                        mc.player.connection.sendCommand("difficulty hard");
+                        mc.player.connection.sendCommand("effect give @s minecraft:speed " + QUICK_SECONDS + " 0");
+                        mc.player.connection.sendCommand("weather rain");
+                    } else if (iteration == CLEAR_ITERATION && !quickAgain) {
+                        // Asked to stop a moment ago: the key is to come while the rain is still going down.
+                        putTheWorldBack(mc);
+                    }
                     // The player looks somewhere else every time. The angle is not wrapped: it goes on past
                     // ±180° after enough turns, and the sandbox has to cope with that.
                     lookYaw = yawFor(iteration);
@@ -495,6 +607,16 @@ final class SandboxTest implements Stage {
                     return this;
                 }
                 pictureTicks = 0;
+                if (!weatherReady && !theWorldIsAsAsked(mc)) {
+                    // The rain takes five seconds to come up, or to go; the rest comes at once. It is
+                    // waited for before the sandbox made ready is looked at, so that that is looked at
+                    // right before the key: another is made ready in the meantime, as after any wait.
+                    if (partTicks > WEATHER_WAIT_TICKS) {
+                        run.check("world-as-asked#" + iteration, false, howTheWorldIs(mc));
+                    }
+                    return this;
+                }
+                weatherReady = true;
                 if (!readyChecked) {
                     if (!readyForTheKey(mc, run)) {
                         // A sandbox is being made ready in the background since the last one was left.
@@ -538,6 +660,7 @@ final class SandboxTest implements Stage {
                     lastDayTime = mc.level.getDayTime();
                     lastGameTime = mc.level.getGameTime();
                     rainBefore = mc.level.getRainLevel(1.0F);
+                    rainingBefore = mc.level.isRaining();
                     chatBefore = ((ChatComponentAccessor) (Object) mc.gui.getChat()).oleland$allMessages().size();
                     return this;
                 }
@@ -557,6 +680,29 @@ final class SandboxTest implements Stage {
                     } else if (partTicks > 100) {
                         run.check("server-starts-where-the-body-is" + tag(), false, "the sandbox's server did not say in " + partTicks
                                 + " ticks where its player is; it is " + (server == null ? "gone" : "up with " + server.getPlayerCount() + " player(s)"));
+                    }
+                }
+                if (rainyIteration() && partTicks == 1) {
+                    // By commands to the sandbox, as a player would who wants to see their build at night and
+                    // dry: the screen is the sandbox's from now on, so all three are to show.
+                    mc.player.connection.sendCommand("time set " + NIGHT);
+                    mc.player.connection.sendCommand("weather clear");
+                    mc.player.connection.sendCommand("difficulty peaceful");
+                }
+                if (!worldAnswered && server != null) {
+                    // What the sandbox's server has of the world, read on its own thread: it is to be what the
+                    // screen had when the sandbox took over.
+                    worldOnServer.ask(server, () -> theWorldOnTheServer(server));
+                    WorldOnServer onServer = worldOnServer.take();
+                    if (onServer == null) {
+                        if (partTicks > ACTION_WAIT_TICKS) {
+                            worldAnswered = true;
+                            run.check("sandbox-has-the-world" + tag(), false, "the sandbox's server did not say in " + partTicks
+                                    + " ticks what it has of the world");
+                        }
+                    } else {
+                        worldAnswered = true;
+                        askTheServerChecks(mc, run, onServer);
                     }
                 }
                 if (partTicks == 1) {
@@ -636,17 +782,27 @@ final class SandboxTest implements Stage {
                     run.check("real-change-kept#1", !shown.is(Blocks.DIAMOND_BLOCK), "the real server changed " + serverChange
                             + " while the sandbox is open, and the screen shows " + shown);
                 }
-                if (partTicks >= STAY_TICKS && (iteration != 1 || changeChecked)) {
+                if (rainyIteration() && partTicks == STAY_TICKS) {
+                    pauseAtStay = FrameClock.longestPauseMillis();
+                }
+                // The rainy iteration stays until its three commands have shown, see commandsShown.
+                boolean shown = !rainyIteration() || commandsShown(mc, run, partTicks > STAY_TICKS + WEATHER_WAIT_TICKS);
+                if (partTicks >= STAY_TICKS && (iteration != 1 || changeChecked) && shown) {
                     if (iteration == 1) {
                         run.check("real-change-kept#1", changeChecked, "the real server's block was to land at " + serverChange
                                 + " while the sandbox is open");
                     }
-                    // Day time goes on as game time does: nothing of either server sets it while the sandbox is open.
-                    run.check("time-goes-on" + tag(), mc.level.getDayTime() - tookOverDayTime == mc.level.getGameTime() - tookOverGameTime,
-                            "since the sandbox took over the game time went on by " + (mc.level.getGameTime() - tookOverGameTime)
-                                    + " and the day time by " + (mc.level.getDayTime() - tookOverDayTime));
-                    // A moment after the sandbox took over: the pause between two frames around it is known by now.
-                    entryPause = FrameClock.longestPauseMillis();
+                    // Day time goes on as game time does: nothing sets one without the other while the sandbox
+                    // is open. In the rainy iteration the day time was set by a command, which is that's doing.
+                    if (!rainyIteration()) {
+                        run.check("time-goes-on" + tag(), mc.level.getDayTime() - tookOverDayTime == mc.level.getGameTime() - tookOverGameTime,
+                                "since the sandbox took over the game time went on by " + (mc.level.getGameTime() - tookOverGameTime)
+                                        + " and the day time by " + (mc.level.getDayTime() - tookOverDayTime));
+                    }
+                    // A moment after the sandbox took over: the pause between two frames around it is known by
+                    // now. In the rainy iteration it was read at that moment, see above, so that the longer
+                    // stay adds nothing to it.
+                    entryPause = pauseAtStay > 0L ? pauseAtStay : FrameClock.longestPauseMillis();
                     if (!quickAgain) {
                         // The one asked for while it was being made ready waited for its server; it is not
                         // one of the others.
@@ -700,6 +856,8 @@ final class SandboxTest implements Stage {
                 if (partTicks == 1) {
                     requireInSandbox(mc, run);
                     whatTheSandboxSent(run);
+                    screenAtLeaving = WorldOnScreen.of(mc.level);
+                    ticksAtLeaving = ticks;
                     returnStarted = System.nanoTime();
                     FrameClock.mark();
                     SandboxManager.requestReturn();
@@ -1000,6 +1158,9 @@ final class SandboxTest implements Stage {
         lastPitch = mc.player.getXRot();
         lastDayTime = mc.level.getDayTime();
         FrameClock.mark();
+        ticksAtKey = ticks;
+        dayTimeAtKey = mc.level.getDayTime();
+        difficultyAtKey = mc.level.getDifficulty();
         if (iteration == 1) {
             // Where the real server's block is to land while the sandbox is open, see IN_SANDBOX.
             BlockPos column = mc.player.blockPosition().east(SERVER_CHANGE_AWAY);
@@ -1142,8 +1303,15 @@ final class SandboxTest implements Stage {
         run.check("time-does-not-jump" + tag(), Math.abs(sinceLastTick) <= TIME_SYNC_TICKS, "day time was " + lastDayTime + " at the end of the"
                 + " last tick and is " + mc.level.getDayTime() + "; the real server may set it by up to " + TIME_SYNC_TICKS + " ticks in either way,"
                 + " the game time went from " + lastGameTime + " to " + mc.level.getGameTime());
-        run.check("weather-unchanged" + tag(), mc.level.getRainLevel(1.0F) == rainBefore, "rain level was " + rainBefore + ", is "
-                + mc.level.getRainLevel(1.0F));
+        // The sandbox's server has the weather of the screen from the moment it takes the player in, and
+        // says nothing of its own on the way in: the rain is as it was at the end of the last tick. It goes
+        // down while it clears, by a hundredth a tick, and the way in takes a few ticks.
+        float rainNow = mc.level.getRainLevel(1.0F);
+        run.check("weather-unchanged" + tag(), Math.abs(rainNow - rainBefore) <= RAIN_TOLERANCE && mc.level.isRaining() == rainingBefore,
+                "rain level was " + rainBefore + " and " + (rainingBefore ? "raining" : "not raining") + " at the end of the last tick; now "
+                + rainNow + " and " + (mc.level.isRaining() ? "raining" : "not raining"));
+        run.check("difficulty-unchanged" + tag(), mc.level.getDifficulty() == difficultyAtKey, "the difficulty was " + difficultyAtKey
+                + " when the key was pressed and is " + mc.level.getDifficulty());
 
         // The registries are the real server's: the sandbox's world did not write its own tags into them.
         run.check("tags-kept" + tag(), BuiltInRegistries.BLOCK.getOrThrow(BlockTags.MINEABLE_WITH_PICKAXE) == tagBefore, "the tag "
@@ -1156,6 +1324,12 @@ final class SandboxTest implements Stage {
         run.check("chat-kept" + tag(), chatNow == chatBefore, "the chat held " + chatBefore + " messages before and holds " + chatNow);
         tookOverDayTime = mc.level.getDayTime();
         tookOverGameTime = mc.level.getGameTime();
+        screenAtTakeOver = WorldOnScreen.of(mc.level);
+        ticksAtTakeOver = ticks;
+        worldOnServer = new ServerReading<>();
+        worldAnswered = false;
+        timeShown = weatherShown = peaceShown = false;
+        pauseAtStay = 0L;
         if (iteration == 1) {
             firstOpenMillis = session.inChargeAfterMillis();
         }
@@ -1237,6 +1411,153 @@ final class SandboxTest implements Stage {
                 + (server == null ? "gone" : "up with " + server.getPlayerCount() + " player(s)");
     }
 
+    /** The iteration in which it rains at the key and the sandbox's world is changed by commands; never the one after the last. */
+    private boolean rainyIteration() {
+        return iteration == RAIN_ITERATION && !quickAgain;
+    }
+
+    /** Puts the test world back as the iterations want it before the key: dry, normal, no border in sight, no effect on the player. */
+    private void putTheWorldBack(Minecraft mc) {
+        double x = borderBefore == null ? 0.0 : borderBefore[0];
+        double z = borderBefore == null ? 0.0 : borderBefore[1];
+        double size = borderBefore == null ? WHOLE_WORLD : borderBefore[2];
+        mc.player.connection.sendCommand("weather clear");
+        mc.player.connection.sendCommand("difficulty normal");
+        mc.player.connection.sendCommand("effect clear @s minecraft:speed");
+        mc.player.connection.sendCommand("worldborder center " + x + " " + z);
+        mc.player.connection.sendCommand("worldborder set " + (long) size);
+    }
+
+    /** Whether the real world is as this iteration wants it before the key. */
+    private boolean theWorldIsAsAsked(Minecraft mc) {
+        float rain = mc.level.getRainLevel(1.0F);
+        if (rainyIteration()) {
+            WorldBorder border = mc.level.getWorldBorder();
+            return mc.level.isRaining() && rain >= 1.0F && mc.level.getDifficulty() == Difficulty.HARD && border.getSize() == SMALL_BORDER
+                    && Math.abs(border.getCenterX() - borderX) < 1.0e-6 && Math.abs(border.getCenterZ() - borderZ) < 1.0e-6
+                    && mc.player.hasEffect(MobEffects.SPEED);
+        }
+        if (iteration == CLEAR_ITERATION && !quickAgain) {
+            // The rain was just now asked to stop, and goes down from full: nothing to wait for.
+            return mc.level.getDifficulty() == Difficulty.NORMAL;
+        }
+        return !mc.level.isRaining() && rain == 0.0F && mc.level.getDifficulty() == Difficulty.NORMAL;
+    }
+
+    private String howTheWorldIs(Minecraft mc) {
+        WorldBorder border = mc.level.getWorldBorder();
+        return "rain level " + mc.level.getRainLevel(1.0F) + " (" + (mc.level.isRaining() ? "raining" : "not raining") + "), difficulty "
+                + mc.level.getDifficulty() + ", border " + border.getSize() + " wide at " + border.getCenterX() + " / " + border.getCenterZ()
+                + ", player quick=" + mc.player.hasEffect(MobEffects.SPEED);
+    }
+
+    /**
+     * What the sandbox's server has of the world, read on its own thread once the sandbox is in charge.
+     */
+    private void askTheServerChecks(Minecraft mc, SelfTestRun run, WorldOnServer onServer) {
+        WorldOnScreen screen = screenAtTakeOver;
+        run.check("sandbox-has-the-weather" + tag(), Math.abs(onServer.rain() - screen.rain()) <= RAIN_TOLERANCE
+                && onServer.raining() == screen.raining() && Math.abs(onServer.thunder() - screen.thunder()) <= RAIN_TOLERANCE,
+                "the screen had rain level " + screen.rain() + " (" + (screen.raining() ? "raining" : "not raining") + ") and thunder "
+                        + screen.thunder() + " when the sandbox took over; its server has rain level " + onServer.rain() + " ("
+                        + (onServer.raining() ? "raining" : "not raining") + ") and thunder " + onServer.thunder());
+        run.check("sandbox-has-the-time" + tag(), Math.abs(onServer.dayTime() - screen.dayTime()) <= TIME_SYNC_TICKS
+                && Math.abs(onServer.gameTime() - screen.gameTime()) <= TIME_SYNC_TICKS && onServer.timeGoes(),
+                "the screen had day time " + screen.dayTime() + " and game time " + screen.gameTime() + " when the sandbox took over; its server has "
+                        + onServer.dayTime() + " and " + onServer.gameTime() + ", and the day time " + (onServer.timeGoes() ? "goes" : "stands"));
+        run.check("sandbox-has-the-difficulty" + tag(), onServer.difficulty() == screen.difficulty(), "the screen had difficulty "
+                + screen.difficulty() + " when the sandbox took over; its server's world is " + onServer.difficulty());
+        // The weather of the sandbox's world does not change on its own: rain would come to the screen
+        // from the sandbox's own cycle, which is not the real server's.
+        run.check("sandbox-weather-stays" + tag(), !onServer.weatherGoes(), "the weather of the sandbox's world changes on its own (rule "
+                + "advance_weather is " + onServer.weatherGoes() + ")");
+        if (rainyIteration()) {
+            run.check("sandbox-has-the-border#" + iteration, onServer.borderSize() == SMALL_BORDER
+                    && Math.abs(onServer.borderX() - screen.borderX()) < 1.0e-6 && Math.abs(onServer.borderZ() - screen.borderZ()) < 1.0e-6,
+                    "the screen had a border " + screen.borderSize() + " wide at " + screen.borderX() + " / " + screen.borderZ()
+                            + " when the sandbox took over; its server's world has one " + onServer.borderSize() + " wide at " + onServer.borderX()
+                            + " / " + onServer.borderZ());
+            run.check("sandbox-has-the-effect#" + iteration, onServer.quick(), "the player is quick on the screen; the sandbox's server's player "
+                    + (onServer.quick() ? "is" : "is not"));
+        }
+    }
+
+    /**
+     * Whether the three commands of the rainy iteration have shown on the screen. They are said to once
+     * they have, and once when {@code givenUp} and they have not.
+     */
+    private boolean commandsShown(Minecraft mc, SelfTestRun run, boolean givenUp) {
+        if (timeShown && weatherShown && peaceShown) {
+            return true;
+        }
+        long sinceNight = Math.floorMod(mc.level.getDayTime() - NIGHT, DAY_LENGTH_TICKS);
+        if (!timeShown && sinceNight <= TIME_SHOWN_TICKS) {
+            timeShown = true;
+            run.check("time-command-shows#" + RAIN_ITERATION, true, "the day time is " + mc.level.getDayTime() + ", " + NIGHT
+                    + " as asked for by a command in the sandbox, " + partTicks + " ticks in");
+        }
+        if (!peaceShown && mc.level.getDifficulty() == Difficulty.PEACEFUL) {
+            peaceShown = true;
+            run.check("difficulty-command-shows#" + RAIN_ITERATION, true, "the difficulty is " + mc.level.getDifficulty()
+                    + ", as asked for by a command in the sandbox, " + partTicks + " ticks in");
+        }
+        if (!weatherShown && !mc.level.isRaining() && mc.level.getRainLevel(1.0F) == 0.0F) {
+            weatherShown = true;
+            run.check("weather-command-shows#" + RAIN_ITERATION, true, "the rain level is " + mc.level.getRainLevel(1.0F)
+                    + ", the weather being asked to clear by a command in the sandbox, " + partTicks + " ticks in");
+        }
+        if (givenUp) {
+            if (!timeShown) {
+                timeShown = true;
+                run.check("time-command-shows#" + RAIN_ITERATION, false, "the day time is " + mc.level.getDayTime() + " " + partTicks
+                        + " ticks into the sandbox; " + NIGHT + " was asked for in the first");
+            }
+            if (!peaceShown) {
+                peaceShown = true;
+                run.check("difficulty-command-shows#" + RAIN_ITERATION, false, "the difficulty is " + mc.level.getDifficulty() + " " + partTicks
+                        + " ticks into the sandbox; peaceful was asked for in the first");
+            }
+            if (!weatherShown) {
+                weatherShown = true;
+                run.check("weather-command-shows#" + RAIN_ITERATION, false, "the rain level is " + mc.level.getRainLevel(1.0F) + " ("
+                        + (mc.level.isRaining() ? "raining" : "not raining") + ") " + partTicks + " ticks into the sandbox; the weather was asked to clear in the first");
+            }
+            return true;
+        }
+        return false;
+    }
+
+    /** What the sandbox's server has of the world; read on its own thread. */
+    private static WorldOnServer theWorldOnTheServer(SandboxServer server) {
+        List<ServerPlayer> players = server.getPlayerList().getPlayers();
+        if (players.size() != 1) {
+            throw new IllegalStateException("the sandbox's server has " + players.size() + " player(s)");
+        }
+        ServerPlayer player = players.get(0);
+        ServerLevel level = (ServerLevel) player.level();
+        GameRules rules = level.getGameRules();
+        WorldBorder border = level.getWorldBorder();
+        return new WorldOnServer(level.getRainLevel(1.0F), level.isRaining(), level.getThunderLevel(1.0F), level.getDifficulty(),
+                level.getDayTime(), level.getGameTime(), rules.get(GameRules.ADVANCE_TIME),
+                rules.get(GameRules.ADVANCE_WEATHER), border.getCenterX(), border.getCenterZ(), border.getSize(),
+                player.hasEffect(MobEffects.SPEED));
+    }
+
+    /** The world as a level has it: the screen, or the server of the sandbox. */
+    private record WorldOnScreen(float rain, boolean raining, float thunder, Difficulty difficulty, long dayTime, long gameTime,
+                                 double borderX, double borderZ, double borderSize) {
+        static WorldOnScreen of(ClientLevel level) {
+            WorldBorder border = level.getWorldBorder();
+            return new WorldOnScreen(level.getRainLevel(1.0F), level.isRaining(), level.getThunderLevel(1.0F), level.getDifficulty(),
+                    level.getDayTime(), level.getGameTime(), border.getCenterX(), border.getCenterZ(), border.getSize());
+        }
+    }
+
+    /** The same, with what only the server knows: whether its clock and its weather go on by themselves. */
+    private record WorldOnServer(float rain, boolean raining, float thunder, Difficulty difficulty, long dayTime, long gameTime,
+                                 boolean timeGoes, boolean weatherGoes, double borderX, double borderZ, double borderSize, boolean quick) {
+    }
+
     /** In the first tick after leaving was carried out: the player is the body again and the sandbox's doing is gone. */
     private void left(Minecraft mc, SelfTestRun run) {
         LocalPlayer player = mc.player;
@@ -1270,6 +1591,35 @@ final class SandboxTest implements Stage {
         run.check("health-and-experience-restored" + tag(), player.getHealth() == healthBefore && player.experienceLevel == experienceBefore,
                 "health " + player.getHealth() + " (before " + healthBefore + "), experience level " + player.experienceLevel + " (before "
                         + experienceBefore + ")");
+        // The real server's word of the world is back on the screen: its clock, as of now; and in the rainy
+        // iteration the rain, the time and the difficulty that were changed in the sandbox are undone.
+        long sinceTheSandbox = mc.level.getDayTime() - screenAtLeaving.dayTime();
+        if (rainyIteration()) {
+            long realDayTime = dayTimeAtKey + (ticks - ticksAtKey);
+            run.check("real-time-again#" + RAIN_ITERATION, Math.abs(mc.level.getDayTime() - realDayTime) <= TIME_STEP_ON_LIMIT,
+                    "the day time was set to " + NIGHT + " in the sandbox; the real server's was " + dayTimeAtKey + " when the key was pressed, "
+                            + (ticks - ticksAtKey) + " ticks ago, and the screen has " + mc.level.getDayTime());
+            run.check("real-weather-again#" + RAIN_ITERATION, mc.level.isRaining() && mc.level.getRainLevel(1.0F) >= 1.0F - RAIN_TOLERANCE,
+                    "it was made to stop raining in the sandbox, and the real server rains on; the screen has rain level "
+                            + mc.level.getRainLevel(1.0F));
+            run.check("real-difficulty-again#" + RAIN_ITERATION, mc.level.getDifficulty() == Difficulty.HARD,
+                    "it was made peaceful in the sandbox, and the real server's world is hard; the screen has " + mc.level.getDifficulty());
+        } else {
+            // The last word of the real server is up to TIME_SYNC_TICKS old when it is handed over. It is
+            // handed over as of now: the clock goes on, and does not go back.
+            run.check("time-does-not-step-back" + tag(), -TIME_STEP_BACK_LIMIT <= sinceTheSandbox && sinceTheSandbox <= TIME_STEP_ON_LIMIT,
+                    "day time was " + screenAtLeaving.dayTime() + " in the last tick of the sandbox and is " + mc.level.getDayTime()
+                            + " in the first tick back in the real world: " + sinceTheSandbox);
+        }
+        if (iteration == CLEAR_ITERATION && !quickAgain) {
+            // The rain was going down when the key came, and went on going down in the sandbox at the same
+            // pace: its world was given not only how much rain there was, but which way it was going.
+            float behind = Math.max(0.0F, ADOPTION_SLACK_TICKS * RAIN_PER_TICK - (ticksAtLeaving - ticksAtTakeOver) * RAIN_PER_TICK);
+            run.check("rain-goes-on-going-down#" + iteration, screenAtLeaving.rain() <= screenAtTakeOver.rain() + behind,
+                    "the rain level was " + screenAtTakeOver.rain() + " when the sandbox took over and is " + screenAtLeaving.rain() + " in its last tick, "
+                            + (ticksAtLeaving - ticksAtTakeOver) + " ticks later; at " + RAIN_PER_TICK + " a tick it is at most "
+                            + (screenAtTakeOver.rain() + behind));
+        }
         if (!quickAgain) {
             exitMillisTotal += SandboxSession.lastExitMillis();
         }
@@ -1328,11 +1678,12 @@ final class SandboxTest implements Stage {
             }
         }
         run.check("transient-classes-exist", transientNotPackets.isEmpty(), "named in both tables: " + transientNotPackets);
-        // The sandbox's server has a clock of its own, from the moment its world was made. The client is
-        // not to hear of it: the time on the screen goes on from the real server's, and is set by the
-        // real server only, every TIME_SYNC_TICKS.
-        run.check("sandbox-time-dropped", PacketRoutes.of(ClientboundSetTimePacket.class) == PacketRoutes.Handling.DROP,
-                "what becomes of the sandbox's time packet: " + PacketRoutes.of(ClientboundSetTimePacket.class));
+        // Once the sandbox is in charge, the time on the screen is its server's to say, as any server's is
+        // its client's: its clock was made the screen's when the player was taken in, see
+        // sandbox-has-the-time, and a /time set in the sandbox is to show. What it says on the way in is
+        // left out, see SandboxSession.fromSandbox.
+        run.check("sandbox-time-shows", PacketRoutes.of(ClientboundSetTimePacket.class) == PacketRoutes.Handling.APPLY,
+                "what becomes of the sandbox's time packet once the sandbox is in charge: " + PacketRoutes.of(ClientboundSetTimePacket.class));
     }
 
     /** Every concrete class of the game that is a clientbound packet. */

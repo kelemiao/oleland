@@ -3,6 +3,7 @@ package io.github.kelemiao.oleland.sandbox;
 import io.github.kelemiao.oleland.OlelandClient;
 import io.github.kelemiao.oleland.mixin.session.ClientPacketListenerAccessor;
 import io.github.kelemiao.oleland.mixin.session.EntityAccessor;
+import io.github.kelemiao.oleland.mixin.session.LevelAccessor;
 import io.github.kelemiao.oleland.mixin.session.LocalPlayerInputAccessor;
 import io.github.kelemiao.oleland.mixin.session.MoveEntityPacketAccessor;
 import io.github.kelemiao.oleland.mixin.session.OptionsAccessor;
@@ -35,9 +36,11 @@ import net.minecraft.network.protocol.common.ClientboundTransferPacket;
 import net.minecraft.network.protocol.game.ClientGamePacketListener;
 import net.minecraft.network.protocol.game.ClientboundAddEntityPacket;
 import net.minecraft.network.protocol.game.ClientboundBlockEntityDataPacket;
+import net.minecraft.network.protocol.game.ClientboundChangeDifficultyPacket;
 import net.minecraft.network.protocol.game.ClientboundEntityPositionSyncPacket;
 import net.minecraft.network.protocol.game.ClientboundForgetLevelChunkPacket;
 import net.minecraft.network.protocol.game.ClientboundGameEventPacket;
+import net.minecraft.network.protocol.game.ClientboundInitializeBorderPacket;
 import net.minecraft.network.protocol.game.ClientboundLightUpdatePacket;
 import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
 import net.minecraft.network.protocol.game.ClientboundLoginPacket;
@@ -49,8 +52,14 @@ import net.minecraft.network.protocol.game.ClientboundRespawnPacket;
 import net.minecraft.network.protocol.game.ClientboundRotateHeadPacket;
 import net.minecraft.network.protocol.game.ClientboundSetEntityDataPacket;
 import net.minecraft.network.protocol.game.ClientboundSetEntityLinkPacket;
+import net.minecraft.network.protocol.game.ClientboundSetBorderCenterPacket;
+import net.minecraft.network.protocol.game.ClientboundSetBorderLerpSizePacket;
+import net.minecraft.network.protocol.game.ClientboundSetBorderSizePacket;
+import net.minecraft.network.protocol.game.ClientboundSetBorderWarningDelayPacket;
+import net.minecraft.network.protocol.game.ClientboundSetBorderWarningDistancePacket;
 import net.minecraft.network.protocol.game.ClientboundSetEquipmentPacket;
 import net.minecraft.network.protocol.game.ClientboundSetPassengersPacket;
+import net.minecraft.network.protocol.game.ClientboundSetTimePacket;
 import net.minecraft.network.protocol.game.ClientboundStartConfigurationPacket;
 import net.minecraft.network.protocol.game.ClientboundTeleportEntityPacket;
 import net.minecraft.network.protocol.game.ClientboundUpdateAttributesPacket;
@@ -83,6 +92,7 @@ import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.dimension.BuiltinDimensionTypes;
 import net.minecraft.world.level.dimension.DimensionType;
+import net.minecraft.world.level.storage.ServerLevelData;
 import net.minecraft.world.phys.Vec3;
 
 import java.lang.ref.WeakReference;
@@ -183,18 +193,43 @@ public final class SandboxSession {
             Collections.synchronizedMap(new WeakHashMap<>());
     /** The largest id the real server has given an entity while the client listened. */
     private static volatile int highestRealId;
+    /**
+     * Whether the real server lets its day go on: it says so with every word of the time, and the client
+     * goes by it as well ({@code ClientLevel.tickDayTime}). The sandbox's world is to have the same rule.
+     */
+    private static volatile boolean realDayTimeGoes = true;
+    /**
+     * The rain and the thunder of the world on the screen, watched every tick, and which way each was
+     * going when it last moved: the client is told neither, see {@link #watchTheWeather}, and which
+     * way they go is what a world keeps. Used on the client thread only.
+     */
+    private static ClientLevel weatherLevel;
+    private static float screenRain;
+    private static float screenThunder;
+    private static boolean screenRainGoesUp;
+    private static boolean screenThunderGoesUp;
+    private static boolean screenRainMoved;
+    private static boolean screenThunderMoved;
     /** Set while a packet of the sandbox's connection, from before it is in charge, is handled. */
     private static int quietPackets;
 
-    /** The game events of the sandbox that are of its own session: the weather and the world's loading. */
+    /**
+     * The game events of the sandbox that are of its own session and never of the world on the screen:
+     * the world's loading, and the rules its player is told of as they log in.
+     */
     private static final Set<ClientboundGameEventPacket.Type> SESSION_EVENTS = Set.of(
             ClientboundGameEventPacket.LEVEL_CHUNKS_LOAD_START,
+            ClientboundGameEventPacket.LIMITED_CRAFTING,
+            ClientboundGameEventPacket.IMMEDIATE_RESPAWN);
+    /**
+     * The weather as the sandbox's server has it. Of the world on the screen once the sandbox is in
+     * charge, and not on the way in, see {@link #saysTheWorld}.
+     */
+    private static final Set<ClientboundGameEventPacket.Type> WEATHER_EVENTS = Set.of(
             ClientboundGameEventPacket.START_RAINING,
             ClientboundGameEventPacket.STOP_RAINING,
             ClientboundGameEventPacket.RAIN_LEVEL_CHANGE,
-            ClientboundGameEventPacket.THUNDER_LEVEL_CHANGE,
-            ClientboundGameEventPacket.LIMITED_CRAFTING,
-            ClientboundGameEventPacket.IMMEDIATE_RESPAWN);
+            ClientboundGameEventPacket.THUNDER_LEVEL_CHANGE);
 
     /** The real server's play listener. */
     private final ClientPacketListener real;
@@ -208,6 +243,15 @@ public final class SandboxSession {
     private volatile Connection localConnection;
     private volatile ClientPacketListener sandbox;
     private volatile WorldSnapshot snapshot;
+    /** The world as the screen had it at the key: what the sandbox's server is given as it takes the player in. */
+    private volatile WorldState worldState;
+    /** The world as the screen had it when the sandbox took over: what the screen is put back to on leaving. Used on the client thread only. */
+    private WorldState screenState;
+    /** The client's ticks since the key was pressed, and at which of them the sandbox took over. */
+    private long ticks;
+    private long ticksAtTakeOver;
+    /** The tick at which the real server's kept word of the time came; {@code -1} while there is none. */
+    private long timeKeptAtTick = -1;
     private volatile ClientLevel levelAtSnapshot;
     /** The world the client was in when this sandbox was begun, and that its listener is bound to: a sandbox made ready is good for that world only. */
     private volatile ClientLevel boundLevel;
@@ -470,6 +514,12 @@ public final class SandboxSession {
         leaveTheBody(mc, player);
         body = Stance.of(player);
         loadout = PlayerLoadout.of(player);
+        // Which way the rain goes: as it last moved on the screen. If it never did in this world, it is
+        // all the way up or down, and the client's word of whether it rains says which. Of thunder there
+        // is no such word: all the way up is going up, and anything else down.
+        worldState = WorldState.of(mc.level, player, realDayTimeGoes,
+                screenRainMoved ? screenRainGoesUp : mc.level.getLevelData().isRaining(),
+                screenThunderMoved ? screenThunderGoesUp : ((LevelAccessor) mc.level).oleland$thunderLevel() >= 1.0F);
         long snapshotStarted = System.nanoTime();
         snapshot = WorldSnapshot.capture(mc.level, player.chunkPosition(), loadedRadius(mc));
         server.generator().retarget(snapshot);
@@ -537,6 +587,12 @@ public final class SandboxSession {
         }
         ServerPlayer player = players.get(0);
         taken.applyTo(player);
+        WorldState world = worldState;
+        if (world != null) {
+            // Before the teleport: that is when the server says what its world is like, as it does to
+            // anyone who changes dimension, see PlayerList.sendLevelInfo.
+            world.applyTo(started, started.sandboxLevel());
+        }
         // How far the real server let the player see and be simulated. While the player waited there was
         // no need for more than a little of the waiting dimension.
         started.takeIn();
@@ -613,6 +669,8 @@ public final class SandboxSession {
         long phase = System.nanoTime();
 
         playerState = PlayerState.capture(mc);
+        screenState = WorldState.of(mc.level, player, realDayTimeGoes, screenRainGoesUp, screenThunderGoesUp);
+        ticksAtTakeOver = ticks;
         undo = new WorldUndo(mc.level, real);
         deferred = new DeferredPackets();
         entitiesBefore = new IntOpenHashSet();
@@ -645,6 +703,7 @@ public final class SandboxSession {
         }
         localConnection.send(new ServerboundPlayerLoadedPacket());
         catchUpInventory(player);
+        alignTheWorld();
         activeNanos = System.nanoTime();
         OlelandClient.LOGGER.info("Sandbox: in charge {} ms after the key, the change itself {} ms; {} packets of the sandbox kept"
                         + " for it, {} of the client kept on the way in; made ready {} ms after it was begun; starting the server {} ms,"
@@ -745,6 +804,12 @@ public final class SandboxSession {
                 // back to how they were when the sandbox was made ready.
                 return;
             }
+            if (saysTheWorld(packet)) {
+                // Left out. The sandbox's server says what its world is like as it moves its player there,
+                // as it does to anyone who changes dimension. It was given the screen's world before it
+                // did, and its word of the time is from before the few ticks the way in took.
+                return;
+            }
             // On the way in: said between the key and the sandbox being in charge, and kept for then.
             early.add(new Early(packet, show));
             return;
@@ -791,6 +856,12 @@ public final class SandboxSession {
             return;
         }
         if (packet instanceof ClientboundGameEventPacket event && SESSION_EVENTS.contains(event.getEvent())) {
+            return;
+        }
+        if (packet instanceof ClientboundChangeDifficultyPacket difficulty) {
+            // By the real listener: vanilla's handler writes to the listener's own data of the world,
+            // and this listener's is the sandbox's. The screen's is the real listener's.
+            real.handleChangeDifficulty(difficulty);
             return;
         }
         // What changes a chunk without setting a block, its block entities' data or its light, takes the
@@ -870,6 +941,11 @@ public final class SandboxSession {
 
     /** A packet of the real server. {@code show} hands it to the client as vanilla would. */
     private void fromReal(Packet<?> packet, Runnable show) {
+        if (inCharge() && packet instanceof ClientboundSetTimePacket time) {
+            // Kept for the way back, see returnToRemote: noted here when it came, and what it said of the day.
+            realDayTimeGoes = time.tickDayTime();
+            timeKeptAtTick = ticks;
+        }
         if (!inCharge()) {
             if (holding && (packet instanceof ClientboundPlayerPositionPacket
                     || packet instanceof ClientboundPlayerRotationPacket || packet instanceof ClientboundOpenScreenPacket)) {
@@ -920,10 +996,30 @@ public final class SandboxSession {
         deferred.keep(packet);
     }
 
+    /** What is noted of a packet of the real server while it goes straight to the client: the largest id of an entity, and whether its day goes on. */
     private static void noteId(Packet<?> packet) {
         if (packet instanceof ClientboundAddEntityPacket added) {
             highestRealId = Math.max(highestRealId, added.getId());
+        } else if (packet instanceof ClientboundSetTimePacket time) {
+            realDayTimeGoes = time.tickDayTime();
         }
+    }
+
+    /**
+     * Whether a packet of the sandbox is its word of what its world is like, which it says as it moves
+     * its player from where they waited into the snapshot ({@code PlayerList.sendLevelInfo}, and what
+     * goes before it): the time, the weather, the difficulty and the world border.
+     */
+    private static boolean saysTheWorld(Packet<?> packet) {
+        return packet instanceof ClientboundSetTimePacket
+                || packet instanceof ClientboundChangeDifficultyPacket
+                || packet instanceof ClientboundInitializeBorderPacket
+                || packet instanceof ClientboundSetBorderCenterPacket
+                || packet instanceof ClientboundSetBorderLerpSizePacket
+                || packet instanceof ClientboundSetBorderSizePacket
+                || packet instanceof ClientboundSetBorderWarningDelayPacket
+                || packet instanceof ClientboundSetBorderWarningDistancePacket
+                || packet instanceof ClientboundGameEventPacket event && WEATHER_EVENTS.contains(event.getEvent());
     }
 
     // ---------------------------------------------------------------- the one place packets are handed out
@@ -1196,6 +1292,63 @@ public final class SandboxSession {
     }
 
     /**
+     * The sandbox's clock and its weather are made the screen's as of now, without a word to anyone.
+     * They were given the screen's at the key; the real server's went on until the sandbox was in
+     * charge, a few ticks, and the sandbox's server would set them back with its next word. On the
+     * client's thread.
+     */
+    private void alignTheWorld() {
+        Minecraft mc = Minecraft.getInstance();
+        long gameTime = mc.level.getGameTime();
+        long dayTime = mc.level.getDayTime();
+        float rain = screenState.rain();
+        float thunder = screenState.thunder();
+        ServerLevel level = server.sandboxLevel();
+        server.execute(() -> {
+            ServerLevelData data = (ServerLevelData) level.getLevelData();
+            data.setGameTime(gameTime);
+            data.setDayTime(dayTime);
+            if (level.canHaveWeather()) {
+                level.setRainLevel(rain);
+                level.setThunderLevel(thunder);
+            }
+        });
+    }
+
+    /**
+     * Once per client tick: whether the rain and the thunder on the screen have moved, and which way.
+     * A client level is told its rain as one value ({@code Level.setRainLevel} sets what was and what
+     * is to the same), so the only way to know which way it is going is to have seen it go there.
+     */
+    private static void watchTheWeather() {
+        ClientLevel level = Minecraft.getInstance().level;
+        if (level == null) {
+            weatherLevel = null;
+            return;
+        }
+        LevelAccessor levels = (LevelAccessor) level;
+        float rain = levels.oleland$rainLevel();
+        float thunder = levels.oleland$thunderLevel();
+        if (level != weatherLevel) {
+            // Another world: nothing has been seen moving in it.
+            weatherLevel = level;
+            screenRainMoved = false;
+            screenThunderMoved = false;
+        } else {
+            if (rain != screenRain) {
+                screenRainMoved = true;
+                screenRainGoesUp = rain > screenRain;
+            }
+            if (thunder != screenThunder) {
+                screenThunderMoved = true;
+                screenThunderGoesUp = thunder > screenThunder;
+            }
+        }
+        screenRain = rain;
+        screenThunder = thunder;
+    }
+
+    /**
      * What changed in the inventory since the loadout was taken, at the key, is given to the sandbox's
      * player now, as the creative inventory gives it. The sandbox's server started its player with what
      * the client had then, and is telling the client so.
@@ -1289,6 +1442,11 @@ public final class SandboxSession {
                 mc.gameMode.stopDestroyBlock();
                 undo.restore();
                 playerState.restore(mc);
+                if (screenState != null) {
+                    // The weather and the difficulty of the screen are what they were when the sandbox took
+                    // over; what the real server said of them since comes with its kept packets, next.
+                    screenState.restore(mc.level);
+                }
                 // The body: where it stood and where it looked when the sandbox took over. The way of
                 // looking is set apart from the place: vanilla's absSnapTo with it takes the angle modulo
                 // 360°, and a player who has turned three times looks at 400°.
@@ -1318,7 +1476,27 @@ public final class SandboxSession {
             FabricNetworking.restore(real);
         }
         int handedOver = deferred.size();
-        clean &= attempt(() -> deferred.replay(packet -> ((Packet<ClientGamePacketListener>) packet).handle(real)), "hand over what the real server sent in the meantime");
+        // The real server's last word of the time is as old as the sandbox is long since it came. Handed
+        // over as it was, the clock would go back by as much and be set right only with the server's next
+        // word, up to 19 ticks later. It is handed over as of now, and the clock goes on.
+        long waited = timeKeptAtTick < 0 ? 0L : ticks - timeKeptAtTick;
+        boolean noWordOfTheTime = timeKeptAtTick < 0;
+        clean &= attempt(() -> deferred.replay(packet -> {
+            if (packet instanceof ClientboundSetTimePacket time) {
+                packet = new ClientboundSetTimePacket(time.gameTime() + waited, time.dayTime() + (time.tickDayTime() ? waited : 0L),
+                        time.tickDayTime());
+            }
+            ((Packet<ClientGamePacketListener>) packet).handle(real);
+        }), "hand over what the real server sent in the meantime");
+        if (noWordOfTheTime && screenState != null) {
+            // The sandbox was shorter than the real server's interval between its words of the time. The
+            // screen's clock is what it was as the sandbox took over, gone on since.
+            long gone = ticks - ticksAtTakeOver;
+            long gameTime = screenState.gameTime() + gone;
+            long dayTime = screenState.dayTime() + (screenState.dayTimeGoes() ? gone : 0L);
+            clean &= attempt(() -> real.handleSetTime(new ClientboundSetTimePacket(gameTime, dayTime, screenState.dayTimeGoes())),
+                    "set the clock to the real server's");
+        }
         deferred.clear();
         // Outside the tick in which the sandbox was left, and after everything else the server sent:
         // both do away with the world or the connection it belongs to.
@@ -1354,8 +1532,10 @@ public final class SandboxSession {
      * sandboxes that stop in the background; and sees to it that there is one made ready.
      */
     public static void tick() {
+        watchTheWeather();
         SandboxSession session = current;
         if (session != null && !session.returning) {
+            session.ticks++;
             session.advance();
         }
         SandboxSession ready = parked;

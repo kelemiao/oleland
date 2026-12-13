@@ -152,8 +152,10 @@ import java.util.Map;
  * is asked.
  *
  * <p>Left out is whatever would make the client act as if it had joined another server. Its world is the
- * real one and stays where it is, so the sandbox has nothing to say about time, weather, the world
- * border, the scoreboard, the tab list, who is online, chunks as a whole, or registries and recipes.
+ * real one and stays where it is, so the sandbox has nothing to say about the world border, the
+ * scoreboard, the tab list, who is online, chunks as a whole, or registries and recipes. Of the time,
+ * the weather and the difficulty it has everything to say once it is in charge, as any server has of
+ * its client's: its world was made the screen's as it took the player in, see {@code SandboxSession}.
  */
 public final class PacketRoutes {
     public enum Handling {
@@ -163,7 +165,6 @@ public final class PacketRoutes {
 
     /** Packets of the play protocol the player does not get to see. */
     private static final List<Class<?>> DROPPED_GAME = List.of(
-            ClientboundChangeDifficultyPacket.class,
             ClientboundCommandsPacket.class,
             ClientboundUpdateRecipesPacket.class,
             ClientboundPlayerInfoUpdatePacket.class,
@@ -187,7 +188,6 @@ public final class PacketRoutes {
             ClientboundCustomChatCompletionsPacket.class,
             ClientboundTrackedWaypointPacket.class,
             ClientboundTabListPacket.class,
-            ClientboundSetTimePacket.class,
             ClientboundInitializeBorderPacket.class,
             ClientboundSetBorderCenterPacket.class,
             ClientboundSetBorderLerpSizePacket.class,
@@ -232,6 +232,7 @@ public final class PacketRoutes {
             ClientboundBlockEventPacket.class,
             ClientboundBlockUpdatePacket.class,
             ClientboundBundlePacket.class,
+            ClientboundChangeDifficultyPacket.class,
             ClientboundChunkBatchFinishedPacket.class,
             ClientboundClearTitlesPacket.class,
             ClientboundCommandSuggestionsPacket.class,
@@ -292,6 +293,7 @@ public final class PacketRoutes {
             ClientboundSetHealthPacket.class,
             ClientboundSetHeldSlotPacket.class,
             ClientboundSetPassengersPacket.class,
+            ClientboundSetTimePacket.class,
             ClientboundSetPlayerInventoryPacket.class,
             ClientboundSetSubtitleTextPacket.class,
             ClientboundSetTitleTextPacket.class,

@@ -2,6 +2,7 @@ package io.github.kelemiao.oleland.sandbox;
 
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.item.ItemStack;
 
@@ -23,9 +24,10 @@ import java.util.List;
  *
  * @param items the player's slots as {@link Inventory} numbers them: 0 to 35 carried, 36 to 39 worn,
  *              from the boots up, 40 in the off hand
+ * @param effects the potion effects the player is under, as the client has them
  */
 record PlayerLoadout(List<ItemStack> items, int selectedSlot, float health, float absorption, int food, float saturation,
-                     int air, int experienceLevel, float experienceProgress, int totalExperience) {
+                     int air, int experienceLevel, float experienceProgress, int totalExperience, List<MobEffectInstance> effects) {
     /** How many slots an inventory has: what is carried, what is worn, and the off hand. */
     private static final int CARRIED = 36;
     private static final int WORN = 4;
@@ -37,9 +39,13 @@ record PlayerLoadout(List<ItemStack> items, int selectedSlot, float health, floa
         for (int i = 0; i < inventory.getContainerSize(); i++) {
             items.add(inventory.getItem(i).copy());
         }
+        List<MobEffectInstance> effects = new ArrayList<>();
+        for (MobEffectInstance effect : player.getActiveEffects()) {
+            effects.add(new MobEffectInstance(effect));
+        }
         return new PlayerLoadout(List.copyOf(items), inventory.getSelectedSlot(), player.getHealth(), player.getAbsorptionAmount(),
                 player.getFoodData().getFoodLevel(), player.getFoodData().getSaturationLevel(), player.getAirSupply(),
-                player.experienceLevel, player.experienceProgress, player.totalExperience);
+                player.experienceLevel, player.experienceProgress, player.totalExperience, List.copyOf(effects));
     }
 
     /** On the sandbox server's thread, before the server tells the client anything about the player. */
@@ -57,6 +63,11 @@ record PlayerLoadout(List<ItemStack> items, int selectedSlot, float health, floa
         player.experienceLevel = experienceLevel;
         player.experienceProgress = experienceProgress;
         player.totalExperience = totalExperience;
+        // The server tells the client of each as it is added, as of its own; the client has it already,
+        // and what it is told now says the same.
+        for (MobEffectInstance effect : effects) {
+            player.addEffect(new MobEffectInstance(effect), player);
+        }
     }
 
     /** Whether the player's slot {@code inventorySlot} still holds what it held when this was taken. */

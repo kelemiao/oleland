@@ -321,6 +321,10 @@ public final class SandboxServer extends IntegratedServer {
             // server never put there: animals would otherwise be spawned on the surface, by the biomes
             // of the snapshot, as in any world.
             rules.set(GameRules.SPAWN_MOBS, false, null);
+            // The weather of the sandbox's world does not change on its own: it is given the real world's
+            // as the player is taken in, and changes only when asked for in the sandbox. Left to its own
+            // cycle, rain would come to the screen from the sandbox and not from the real server.
+            rules.set(GameRules.ADVANCE_WEATHER, false, null);
             LevelSettings settings = new LevelSettings(WORLD_NAME, GameType.CREATIVE, false,
                     Difficulty.PEACEFUL, true, rules, context.dataConfiguration());
             PrimaryLevelData data = new PrimaryLevelData(settings, new WorldOptions(0, false, false),

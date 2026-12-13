@@ -89,6 +89,10 @@ final class SoakTest implements Stage {
     private static final int EVENT_SETTLE_TICKS = 20;
     private static final int EVENTS_READ_TICKS = 10;
     private static final int CONNECTED_CHECK_TICKS = 100;
+    /** Ticks the test waits for the rain to come up once asked for: a hundredth a tick, five seconds for the whole way. */
+    private static final int RAIN_WAIT_TICKS = 300;
+    /** How far the rain level may have moved between the tick before the key and the sandbox's first one in charge. */
+    private static final float RAIN_TOLERANCE = 0.1f;
     private static final long STAY_TIMEOUT_EXTRA_MILLIS = 180_000L;
     private static final long TRANSFER_TIMEOUT_MILLIS = 60_000L;
     private static final double POSITION_TOLERANCE = 1.0e-4;
@@ -152,6 +156,8 @@ final class SoakTest implements Stage {
     private boolean sandboxAnswerChecked;
 
     private long stayStarted;
+    /** The rain level in the last tick before the key. */
+    private float rainBefore;
     private int controlAt;
     private int chatCheckAt;
     private int chatsSeen;
@@ -221,10 +227,20 @@ final class SoakTest implements Stage {
         switch (part) {
             case BASELINE -> {
                 JoinWorld.requireInWorld(mc, run);
+                if (partTicks == 1) {
+                    // It rains before the sandbox is opened, and is to go on raining in it for the whole
+                    // stay: the sandbox's world has the weather of the screen, and does not change it on its own.
+                    mc.player.connection.sendCommand("weather rain");
+                }
+                if (partTicks > RAIN_WAIT_TICKS && !rainIsUp(mc)) {
+                    run.check("rain-comes-up", false, "the weather was asked to rain " + partTicks + " ticks ago; the rain level is "
+                            + mc.level.getRainLevel(1.0F));
+                }
                 // The launcher is still at work around the player when the markers arrive: the soak's
                 // tags among other things. Going ahead earlier left without a world to check around.
-                if (ackAtLeast(1) && partTicks >= SETTLE_TICKS) {
+                if (ackAtLeast(1) && partTicks >= SETTLE_TICKS && rainIsUp(mc)) {
                     takeBaseline(mc, run);
+                    rainBefore = mc.level.getRainLevel(1.0F);
                     return advance(Part.ENTERING);
                 }
             }
@@ -247,6 +263,11 @@ final class SoakTest implements Stage {
                         // The sandbox's world was made in the background. It runs the vanilla data packs; the
                         // client's tags must still be the real server's, with what its pack adds.
                         inspectTags(run);
+                        // It rains as it did: the sandbox's world has the weather of the screen from the
+                        // moment the player was taken in, and says nothing of its own on the way in.
+                        run.check("weather-unchanged", mc.level.isRaining() && Math.abs(mc.level.getRainLevel(1.0F) - rainBefore) <= RAIN_TOLERANCE,
+                                "rain level was " + rainBefore + " before the key and is " + mc.level.getRainLevel(1.0F) + " (" + (mc.level.isRaining() ? "raining" : "not raining")
+                                        + ") as the sandbox takes over");
                     }
                     if (round > 1) {
                         // The same sandbox as before; only what the real server does meanwhile is different.
@@ -266,6 +287,9 @@ final class SoakTest implements Stage {
                     nextConnectedCheck = partTicks + CONNECTED_CHECK_TICKS;
                     run.check("still-connected#" + (partTicks / CONNECTED_CHECK_TICKS), realConnection.isConnected(),
                             "after " + elapsedMillis(stayStarted) + " ms: connected=" + realConnection.isConnected());
+                    // Nothing changed the weather in the sandbox, and its world's does not change on its own.
+                    run.check("rain-stays#" + (partTicks / CONNECTED_CHECK_TICKS), mc.level.isRaining() && mc.level.getRainLevel(1.0F) >= 1.0F - RAIN_TOLERANCE,
+                            "after " + elapsedMillis(stayStarted) + " ms in the sandbox: rain level " + mc.level.getRainLevel(1.0F) + " (" + (mc.level.isRaining() ? "raining" : "not raining") + ")");
                 }
                 return next;
             }
@@ -526,6 +550,11 @@ final class SoakTest implements Stage {
             return advance(Part.LEAVING);
         }
         return this;
+    }
+
+    /** Whether it rains as hard as it gets: the level is all the way up. */
+    private static boolean rainIsUp(Minecraft mc) {
+        return mc.level.isRaining() && mc.level.getRainLevel(1.0F) >= 1.0F;
     }
 
     private void takeBaseline(Minecraft mc, SelfTestRun run) {

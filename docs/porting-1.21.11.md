@@ -442,3 +442,27 @@ M2 另外新增的、参考里没有的东西：
 | 命令里的 `@e` 选择器（实测，第 187 轮） | 只找得到“实体在跳”的区块里的实体，也就是模拟距离之内。模拟距离 6 的服务器上，7 个区块外的猪羊连发 80 次 `kill @e` 都是 “No entity was found” | 自测判“世界里只剩玩家”时只看模拟距离之内；更远的不会动，推不到人，记一笔就好（`JoinWorld.simulationDistance`） |
 
 取到快照之后沙盒的服务端自己要做的事没有在这里量：它按视距把圆里的区块都从快照里生成、算高度图和光照，在它的工作线程上，视距 16 时是 1000 来个区块。测试世界是平的，这件事在平地上几乎不花时间；真实地形的光照要重多少，自测量不出来。
+
+### 9.9 时间、天气、难度和边界：客户端被告知什么，服务端自己留着什么
+
+第 24.9 节的第 4 阶段让沙盒的服务端在接人那一刻采用屏幕上的世界，接管之后屏幕上的时间、天气和难度由它说了算，退出时还原成真实服务器的。下面是 2026-12-13 为此用 `javap` 核对过的位置。凡是这里写的"客户端被告知"，都是沙盒的服务端同样可以告诉它的：接人时先采用，之后照原版说，客户端就分不出差别。
+
+| 位置 | 1.21.11 的事实 | 用法 |
+|---|---|---|
+| `ClientLevel.tick` | 只要 `tickRateManager().runsNormally()`，每一拍先 `getWorldBorder().tick()`，再 `tickTime()` | 屏幕上的时钟是客户端自己一拍一拍走的，世界边界也是自己按原样移动的；沙盒不碰这两样，它们照常 |
+| `ClientLevel.tickTime`、`setTimeFromServer(long, long, boolean)` | `tickTime` 把游戏时间加一，并且只在私有的 `tickDayTime` 为真时把一天的时间加一；`setTimeFromServer` 两个都直接设，并设 `tickDayTime`。只有 `handleSetTime` 调它 | 客户端知道"时间走不走"，但这个标志是私有字段，内核读不到：真实服务器的时间包里带着同一个值（第三个参数），内核记下真实服务器最后说的那一个（`SandboxSession.realDayTimeGoes`）。时间定格的服务器上，客户端的钟自己就不走，不靠对时 |
+| `MinecraftServer.synchronizeTime(ServerLevel)` | 每 20 拍（`tickCount % 20`）给该维度的玩家发 `ClientboundSetTimePacket(gameTime, dayTime, ADVANCE_TIME 规则)` | 沙盒的服务端照原版发。接管之后这个包不再丢弃：沙盒里的 `/time set` 就是靠它在 20 拍之内到屏幕上的 |
+| `ServerLevel.tickTime`、`setDayTime(long)` | `tickTime`：游戏时间加一，跑定时事件，`ADVANCE_TIME` 为真时一天的时间加一。`setDayTime` 只设数据，不发包 | 采用时直接写 `ServerLevelData`（`ServerLevel.getLevelData()` 的类型是 `LevelData`，要转成 `ServerLevelData`）；接管时悄悄把沙盒的钟对到屏幕上的，谁也不告诉 |
+| `PlayerList.sendLevelInfo(ServerPlayer, ServerLevel)` | 依次发：`ClientboundInitializeBorderPacket`、时间包、出生点包、`isRaining()` 为真时的 `START_RAINING`、`RAIN_LEVEL_CHANGE(level.getRainLevel(1.0F))`、`THUNDER_LEVEL_CHANGE`、`LEVEL_CHUNKS_LOAD_START`，最后告诉玩家游戏的拍速。登录和跨维度传送都调它 | 沙盒把玩家从待命维度搬进快照时就说这一串。采用必须在这之前做完；这一串本身在接人的路上丢掉（`SandboxSession.saysTheWorld`），因为它说的时间是路上那几拍之前的 |
+| `ServerPlayer.teleport(TeleportTransition)` 跨维度的那一支 | 依次发 `ClientboundRespawnPacket`、`ClientboundChangeDifficultyPacket(新维度的难度, 是否锁定)`、权限等级，然后把人搬过去，再发 `ClientboundPlayerAbilitiesPacket`、`sendLevelInfo`、`sendAllPlayerInfo`、`sendActivePlayerEffects` | 同上：难度包也在接人的路上丢掉 |
+| `ClientPacketListener.handleGameEvent` | `START_RAINING`：`levelData.setRaining(true)`、`level.setRainLevel(1.0F)`；`STOP_RAINING`：`setRaining(false)`、`setRainLevel(0.0F)`；`RAIN_LEVEL_CHANGE`、`THUNDER_LEVEL_CHANGE`：`level.setRainLevel(参数)`、`setThunderLevel(参数)`；`IMMEDIATE_RESPAWN`：`player.setShowDeathScreen`；`LIMITED_CRAFTING`：`player.setDoLimitedCrafting`；`LEVEL_CHUNKS_LOAD_START`：`levelLoadTracker.loadingPacketsReceived()` | 天气的四个事件接管之后照原版交给客户端，用的是沙盒的监听器，而它的 `level` 字段指向屏幕上的世界。后三个是会话自己的，一直丢掉 |
+| `Level.setRainLevel(float)`、`getRainLevel(float)`、`getThunderLevel(float)` | 设：把 `oRainLevel` 和 `rainLevel` **都**设成 `clamp(f)`；取：`lerp(oRainLevel, rainLevel, partialTick)`；雷是 `lerp(oThunderLevel, thunderLevel, t) * getRainLevel(t)`。`rainLevel`、`thunderLevel` 是 `protected` 字段，用 `LevelAccessor` 读（雷必须读字段：`getThunderLevel` 乘了雨量） | 客户端手里没有"上一次"的值可比，每一次说的都把两个设成一样。所以雨在变大还是变小，客户端没有任何地方可读，只能每一拍看一眼屏幕上的雨量动没动（`SandboxSession.watchTheWeather`）。第一版按"两个值相减"读方向，在雨正在停的那一轮量出沙盒里的雨涨到了满（第 197 轮） |
+| `Level.isRaining()`、`isThundering()`、`canHaveWeather()` | 下雨 = 能有天气且 `rainLevel > 0.2`；打雷 = 能有天气且 `thunderLevel > 0.9`；能有天气 = 维度类型有天空光、没有顶，并且就是主世界 | 客户端的 `raining` 标志是雨涨过五分之一时才由 `START_RAINING` 设下的，落回去时由 `STOP_RAINING` 收走：雨在 0.2 以上往回落时它还是真。所以方向要看雨量的涨落；从来没见过它动（一进世界就是满的，或者是晴的）才看标志。下界和末地没有天气，采用和还原都跳过 |
+| `ClientLevel$ClientLevelData` | `isThundering()` 恒为假；`isRaining()` 就是 `raining` 字段；`difficulty`、`difficultyLocked` 有设的方法 | 还原屏幕时把 `raining` 也设回去 |
+| `ServerLevel.advanceWeatherCycle()` | 能有天气时：只有 `ADVANCE_WEATHER` 为真才走计时的那一段（决定下一次变天）；然后把 `oThunderLevel`/`oRainLevel` 设成当前值，雷和雨各朝 `isThundering()`/`isRaining()` 那一头走 0.01（夹在 0 到 1 之间）；值变了就给该维度的玩家发 `RAIN_LEVEL_CHANGE`/`THUNDER_LEVEL_CHANGE`；最后 `isRaining()` 翻转了才发 `START_RAINING` 或 `STOP_RAINING` | 沙盒的世界关掉 `ADVANCE_WEATHER`：天气只随命令变。采用时写 `ServerLevelData.setRaining/setThundering`（方向）和两个强度（半路上），沙盒的服务端就从那里照原样涨落，屏幕跟着走 |
+| `ServerLevel.tickThunder(LevelChunk)` | 由 `ServerChunkCache` 每拍调用：下着雨又在打雷时，万分之一的机会在区块里挑一个落点（避雷针之类优先），那里淋得到雨就劈一道闪电（刷怪规则允许时，还可能留下一匹骷髅马陷阱）。不看 `ADVANCE_WEATHER` | 雷暴在沙盒里也会劈闪电，和真的一样。自测只用雨，不用雷：闪电是实体，`nothing-of-the-real-world-touched` 会数进去 |
+| `GameRules` | 1.21.11 里这几条叫 `ADVANCE_TIME`、`ADVANCE_WEATHER`、`LIMITED_CRAFTING`、`IMMEDIATE_RESPAWN`。`set(规则, 值, null)` 是安全的：服务器参数只在有回调的规则上用，这三条没有 | 采用时直接设 |
+| `WorldData.setDifficulty(Difficulty)`、`setDifficultyLocked(boolean)` | 就是写数据。`MinecraftServer.setDifficulty(难度, 是否强制)` 写完再给每个玩家发 `ClientboundChangeDifficultyPacket` | 采用时写 `server.getWorldData()`；沙盒里 `/difficulty` 走原版，包照原版处理 |
+| `ClientGamePacketListener.handleSetTime`、`handleChangeDifficulty` | 没有泛泛的 `handle(包)`，每个包一个名字。`handleChangeDifficulty` 写的是**调用它的那个监听器**自己的 `levelData`，不是 `level` 的 | 沙盒的难度包要交给真实服务器的监听器处理（`real.handleChangeDifficulty`），交给沙盒自己的监听器就写错了地方 |
+| `WorldBorder` 的设值方法 | 每个 `setXxx` 都通知监听器；服务端唯一的监听器是 `PlayerList` 里的那一个，给**该维度**的玩家发包 | 采用时玩家还在待命维度，一个包也不发。边界包一直丢弃：屏幕上的边界是客户端自己的，照常移动；沙盒里 `/worldborder` 只改沙盒的服务端 |
+| `Vec2Argument.vec2()`（`worldborder center` 的参数） | 默认带"中心修正"：写整数 `-5` 取的是那一格的中心 `-5.5`，带小数点才是原数 | 自测发 `-5.0 -9.0` |
