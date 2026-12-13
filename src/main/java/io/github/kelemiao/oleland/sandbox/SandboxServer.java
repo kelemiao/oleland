@@ -66,6 +66,7 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 
 /**
  * A normal integrated server whose world is disposable: it is created around a snapshot, lives in a
@@ -215,8 +216,10 @@ public final class SandboxServer extends IntegratedServer {
 
     /**
      * A sandbox world on its way: its data loading in the background, and its server started there once
-     * they are. Nothing of it is done on the client's thread, which asks {@link #isDone()} and then takes
-     * the server: starting one there held a frame back each time a sandbox was prepared (8 to 19 ms).
+     * they are, and once the servers of the sandboxes before it have ended where that is waited for, see
+     * {@link #startOnlyWhere}. Nothing of it is done on the client's thread, which asks {@link #isDone()}
+     * and then takes the server: starting one there held a frame back each time a sandbox was prepared
+     * (8 to 19 ms).
      */
     static final class Pending {
         private final ResourceKey<Level> dimension;
@@ -236,6 +239,13 @@ public final class SandboxServer extends IntegratedServer {
         private volatile boolean givenUp;
         /** Whether the world is done away with already, by the loading thread; there is nothing left for {@link #discard} then. */
         private volatile boolean removed;
+        /**
+         * Whether no server of another sandbox is running; set on the client's thread with
+         * {@link #startOnlyWhere} where no server is to run beside another, and asked on the loading
+         * thread before the server is started, see {@link #launch}. Until the way is clear the data of the
+         * world is loaded as ever; only its server waits.
+         */
+        private volatile BooleanSupplier theWayIsClear;
 
         private Pending(ResourceKey<Level> dimension, int viewDistance, int simulationDistance, Path root) {
             this.dimension = dimension;
@@ -283,6 +293,43 @@ public final class SandboxServer extends IntegratedServer {
         /** Says that nobody will take the server: none is started for it any more, or the one started is stopped. */
         void giveUp() {
             givenUp = true;
+        }
+
+        /**
+         * The server of this world is started only while {@code clear} says that no server of another sandbox
+         * is running: where the mods of this installation do not take two servers at once, see
+         * {@code SandboxSession.oneServerAtATime}. Call on the client's thread, right after the loading
+         * began.
+         */
+        void startOnlyWhere(BooleanSupplier clear) {
+            theWayIsClear = clear;
+        }
+
+        /**
+         * On the loading thread: waits, if it was told to, until no server of another sandbox is running,
+         * see {@link #startOnlyWhere}. The waiting has no end of its own: a sandbox may be in charge for as
+         * long as the player likes, and that is no fault to wait out. A server that was told to stop and
+         * does not end is left out of what stands in the way by {@code SandboxSession.noServerBeside}.
+         *
+         * @return whether the server is to be started after all: not if the sandbox was given up meanwhile
+         */
+        private boolean awaitTheWayIsClear() {
+            BooleanSupplier clear = theWayIsClear;
+            if (clear == null || clear.getAsBoolean()) {
+                return !givenUp;
+            }
+            while (!clear.getAsBoolean()) {
+                if (givenUp) {
+                    return false;
+                }
+                try {
+                    Thread.sleep(25);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    return true;
+                }
+            }
+            return !givenUp;
         }
     }
 
@@ -390,13 +437,14 @@ public final class SandboxServer extends IntegratedServer {
      * there, and not on the client's thread, so that a frame on its way to the screen is not held back.
      *
      * @return the server, which is starting; wait for {@link #isReady()}; or {@code null} if the sandbox
-     *         was given up while the world loaded, in which case the world is done away with here
+     *         was given up while the world loaded or while it waited for the servers before it, in which
+     *         case the world is done away with here
      * @throws IllegalStateException if the world has no generator for the snapshot, or its server could
      *                               not be started; nothing is left behind then
      */
     private static SandboxServer launch(Pending pending, WorldStem loaded) {
-        if (pending.givenUp) {
-            // Given up while the world loaded: no server is started for it.
+        if (pending.givenUp || !pending.awaitTheWayIsClear()) {
+            // Given up while the world loaded or while it waited for the servers before it: none is started for it.
             discard(pending, loaded, null);
             return null;
         }

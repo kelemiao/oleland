@@ -194,6 +194,25 @@ public final class SandboxSession {
     private static final long PARK_AFTER_TAKE_OVER_NANOS = 300_000_000L;
     /** How often making one ready may come to nothing for one server before it is left alone. */
     private static final int PARK_FAILURES_PER_SERVER = 3;
+    /**
+     * Whether the server of a sandbox is started only once those of the other sandboxes have ended, see
+     * {@link #beginLoading}. Not so by default: while one sandbox is in charge the next is made ready, and
+     * for a moment two servers run at once (runs 267 to 323, with Fabric API alone). The mods of an
+     * installation may not take that: with ninety-three mods, Xaero's minimap and world map have a library
+     * that throws "Multiple servers running at once is not supported!" as the second server starts, and no
+     * sandbox made ready beside one in charge ever came to anything (run 327). So it is told at the start
+     * for mods known not to take it, see {@code OlelandClient}, and found out by the first one whose server
+     * does not start beside one in charge, see {@link #parkingFailed}.
+     */
+    private static volatile boolean oneServerAtATime;
+    /**
+     * The servers of sandboxes that were left and have not ended, as {@link #stopping} has them. Kept apart
+     * from the deque, which only the client's thread touches: read from the loading thread by
+     * {@link #noServerBeside}.
+     */
+    private static volatile int stoppingCount;
+    /** When the last of those still stopping was told to; see {@link #noServerBeside}. */
+    private static volatile long newestStoppingNanos;
     private static volatile long parkNotBeforeNanos;
     /** The listener the failures are counted for; another one starts anew. */
     private static volatile ClientPacketListener parkedFor;
@@ -446,6 +465,56 @@ public final class SandboxSession {
     private void beginLoading(ResourceKey<Level> dimension) {
         madeNanos = System.nanoTime();
         pending = SandboxServer.startLoading(dimension);
+        if (oneServerAtATime) {
+            // Its server is started once those of the other sandboxes have ended, see oneServerAtATime. Its
+            // world's data is loaded meanwhile, as ever.
+            SandboxSession self = this;
+            pending.startOnlyWhere(() -> noServerBeside(self));
+        }
+    }
+
+    /**
+     * Whether no server of a sandbox other than {@code except}'s is running. Asked from the loading thread
+     * while a sandbox's server waits to be started, see {@link #oneServerAtATime}; all it looks at is
+     * volatile, and a server that is a moment late in being seen only makes the waiting a moment longer.
+     */
+    private static boolean noServerBeside(SandboxSession except) {
+        // Those stopping stand in the way as long as they may be meant to end still. One that was told to stop
+        // longer ago than finishStopping allows is left out: it is a fault of its own, said there, and no
+        // sandbox is to wait for it for ever. A sandbox in charge is never left out: the player may stay in
+        // it as long as they like, and the next one's server waits all the while.
+        if (stoppingCount != 0 && System.nanoTime() - newestStoppingNanos < STOPPING_WARN_NANOS) {
+            return false;
+        }
+        return !hasAServerRunning(current, except) && !hasAServerRunning(parked, except);
+    }
+
+    private static boolean hasAServerRunning(SandboxSession session, SandboxSession except) {
+        // A session that is leaving holds its server until the server is counted among those stopping.
+        SandboxServer server = session == null || session == except ? null : session.server;
+        return server != null && !server.isShutdown();
+    }
+
+    /** Whether no server of a sandbox is started beside another's, see {@link #oneServerAtATime}. */
+    public static boolean oneServerAtATime() {
+        return oneServerAtATime;
+    }
+
+    /**
+     * From now on the server of a sandbox is started only once those of the other sandboxes have ended.
+     * The next one is made ready while one is in charge as ever; only its server waits for the one in
+     * charge to end, so that leaving and coming straight back is still quick. Said once for a game; said
+     * again, nothing happens. For mods known not to take two servers at once, see {@code OlelandClient},
+     * for {@link #parkingFailed}, and for the self-test.
+     *
+     * @param why what told, for the log
+     */
+    public static void oneServerAtATime(String why) {
+        if (oneServerAtATime) {
+            return;
+        }
+        oneServerAtATime = true;
+        OlelandClient.LOGGER.info("Sandbox: from now on the server of a sandbox is started only once those of the others have ended: {}", why);
     }
 
     /**
@@ -479,7 +548,7 @@ public final class SandboxSession {
         SandboxServer started = server;
         if (!started.isInitialized()) {
             if (started.isShutdown()) {
-                throw new IllegalStateException("The sandbox server did not start");
+                throw new DidNotStart();
             }
             return;
         }
@@ -1581,7 +1650,11 @@ public final class SandboxSession {
         endAsking();
         releaseTheHold(true);
         SandboxServer started = server;
-        server = null;
+        if (started != null) {
+            // Counted as stopping before the session lets go of it: never a moment uncounted, see noServerBeside.
+            stopInTheBackground(started, System.nanoTime());
+            server = null;
+        }
         SandboxServer.Pending loading = pending;
         pending = null;
         Connection local = localConnection;
@@ -1590,7 +1663,6 @@ public final class SandboxSession {
             local.disconnect(Component.literal("Leaving the sandbox"));
         }
         if (started != null) {
-            stopping.add(new Stopping(started, System.nanoTime()));
             started.stopTicking();
         } else if (loading != null) {
             // Its server may have been started on the loading thread already: then it is stopped as any
@@ -1598,7 +1670,7 @@ public final class SandboxSession {
             loading.giveUp();
             SandboxServer startedMeanwhile = loading.started();
             if (startedMeanwhile != null) {
-                stopping.add(new Stopping(startedMeanwhile, System.nanoTime()));
+                stopInTheBackground(startedMeanwhile, System.nanoTime());
                 startedMeanwhile.stopTicking();
             } else {
                 abandoning.add(loading);
@@ -1685,10 +1757,11 @@ public final class SandboxSession {
             active = false;
         } finally {
             SandboxServer started = server;
+            // Counted as stopping before the session lets go of it: never a moment uncounted, see noServerBeside.
+            stopInTheBackground(started, exitStarted);
             server = null;
             Connection local = localConnection;
             localConnection = null;
-            stopping.add(new Stopping(started, exitStarted));
             started.stopTicking();
             local.disconnect(Component.literal("Leaving the sandbox"));
             // What Fabric API holds for another sandbox, the next one logging in meanwhile, is left to it.
@@ -1910,6 +1983,18 @@ public final class SandboxSession {
      * the key.
      */
     private static void parkingFailed(Throwable failure) {
+        SandboxSession inUse = current;
+        if (!oneServerAtATime && failure instanceof DidNotStart && inUse != null && inUse.inCharge()) {
+            // A sandbox made ready beside one in charge, and its server did not start. On its own one always
+            // has, in every self-test from the first; beside another, one did not with ninety-three mods (run
+            // 327): a mod's handler threw as the server started. The mods of this installation are not asked
+            // to take two servers again. Nothing is counted and nothing is waited for: after leaving, the
+            // next one is made ready at once.
+            OlelandClient.LOGGER.warn("A sandbox made ready beside one in charge could not get its server to start; the mods of this installation do not take two servers at once", failure);
+            lastParkingFailure = failure;
+            oneServerAtATime("one made ready beside a sandbox in charge could not get its server to start");
+            return;
+        }
         parkFailures++;
         parkNotBeforeNanos = System.nanoTime() + PARK_AFTER_FAILURE_NANOS;
         lastParkingFailure = failure;
@@ -1920,6 +2005,17 @@ public final class SandboxSession {
     /** Why the last sandbox that was being made ready in the background was given up, or {@code null} if none was; for the self-test. */
     public static Throwable lastParkingFailure() {
         return lastParkingFailure;
+    }
+
+    /**
+     * A sandbox's server ended before it was up: something threw as it started, a mod's handler as a rule,
+     * or its world could not be made. Told apart in {@link #parkingFailed}: beside a sandbox in charge it
+     * means that the mods of this installation do not take two servers at once.
+     */
+    static final class DidNotStart extends IllegalStateException {
+        DidNotStart() {
+            super("The sandbox server did not start");
+        }
     }
 
     /** A sandbox whose server stops, or is to stop, in the background. */
@@ -1938,6 +2034,27 @@ public final class SandboxSession {
 
     /** The servers of sandboxes that were left, in the order of leaving. Used on the client thread only. */
     private static final Deque<Stopping> stopping = new ArrayDeque<>();
+
+    /**
+     * A server stops in the background, and is counted until it has: a sandbox whose server is not to be
+     * started beside another's waits for the count to be nothing, see {@link #noServerBeside}. Call on the
+     * client thread.
+     */
+    private static void stopInTheBackground(SandboxServer server, long leftNanos) {
+        stopping.add(new Stopping(server, leftNanos));
+        countedThoseStopping();
+    }
+
+    /** Says how many servers are still stopping and when the last of them was told to. Call on the client thread, which alone touches {@link #stopping}. */
+    private static void countedThoseStopping() {
+        long newest = 0L;
+        for (Stopping left : stopping) {
+            newest = Math.max(newest, left.leftNanos);
+        }
+        stoppingCount = stopping.size();
+        newestStoppingNanos = newest;
+    }
+
     /** Worlds still loading for sandboxes that were given up. Used on the client thread only. */
     private static final Deque<SandboxServer.Pending> abandoning = new ArrayDeque<>();
     /** How long a server that was told to stop may take to have its thread ended before it is said. */
@@ -1955,7 +2072,7 @@ public final class SandboxSession {
                 } else {
                     // Its server was started on the loading thread in the very moment the sandbox was given
                     // up, after this one looked: it is stopped as any other's.
-                    stopping.add(new Stopping(startedMeanwhile, System.nanoTime()));
+                    stopInTheBackground(startedMeanwhile, System.nanoTime());
                     startedMeanwhile.stopTicking();
                 }
                 loads.remove();
@@ -1975,6 +2092,7 @@ public final class SandboxSession {
                 OlelandClient.LOGGER.warn("The sandbox's server has not stopped {} s after the player left it", since / 1_000_000_000L);
             }
         }
+        countedThoseStopping();
     }
 
     // ---------------------------------------------------------------- connections that close
@@ -2060,6 +2178,7 @@ public final class SandboxSession {
             }, "remove a sandbox world while the game closes");
         }
         stopping.clear();
+        countedThoseStopping();
         SandboxSession session = current;
         SandboxSession ready = parked;
         parked = null;

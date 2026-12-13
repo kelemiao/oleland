@@ -5,6 +5,7 @@ import io.github.kelemiao.oleland.sandbox.SandboxManager;
 import io.github.kelemiao.oleland.sandbox.SandboxServer;
 import io.github.kelemiao.oleland.sandbox.SandboxSession;
 import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.loader.api.FabricLoader;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
@@ -13,6 +14,8 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.resources.Identifier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+
+import java.util.List;
 
 /**
  * Client entrypoint of Oleland.
@@ -27,6 +30,14 @@ public final class OlelandClient implements ClientModInitializer {
     private static KeyMapping toggleSandbox;
     /** Whether the key was down at the end of the tick before: a key held down goes on being struck, and is one press. */
     private static boolean keyWasDown;
+    /**
+     * Mods known not to take two servers at once: a handler of theirs throws as a second one starts.
+     * Xaero's minimap and world map have it from their library, {@code xaerolib} (run 327: "Multiple
+     * servers running at once is not supported!"). For these no second sandbox server is started beside
+     * another from the first, see {@link SandboxSession#oneServerAtATime(String)}; any other mod is found
+     * out by the first sandbox whose server does not start beside one in charge.
+     */
+    private static final List<String> MODS_WITHOUT_TWO_SERVERS = List.of("xaerolib", "xaerominimap", "xaeroworldmap");
 
     @Override
     public void onInitializeClient() {
@@ -35,6 +46,12 @@ public final class OlelandClient implements ClientModInitializer {
         int removed = SandboxServer.removeLeftovers();
         if (removed > 0) {
             LOGGER.info("Removed {} world(s) of sandboxes that an earlier run of the game left behind", removed);
+        }
+        for (String mod : MODS_WITHOUT_TWO_SERVERS) {
+            if (FabricLoader.getInstance().isModLoaded(mod)) {
+                SandboxSession.oneServerAtATime(mod + " is installed, which does not take two servers at once");
+                break;
+            }
         }
 
         // Unbound by default. Pressing it opens the sandbox, or leaves it again while it is open. Held down,
