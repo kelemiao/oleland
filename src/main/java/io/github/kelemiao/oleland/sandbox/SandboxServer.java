@@ -4,7 +4,9 @@ import io.github.kelemiao.oleland.OlelandClient;
 import io.github.kelemiao.oleland.mixin.session.ClientPacketListenerAccessor;
 import io.github.kelemiao.oleland.mixin.session.MinecraftServerAccessor;
 import io.github.kelemiao.oleland.mixin.session.OptionsAccessor;
+import io.github.kelemiao.oleland.sandbox.SandboxSession;
 import io.github.kelemiao.oleland.snapshot.SnapshotChunkGenerator;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import net.minecraft.CrashReport;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.GlobalPos;
@@ -648,6 +650,7 @@ public final class SandboxServer extends IntegratedServer {
      */
     @Override
     public void stopServer() {
+        saidToTheMods(() -> ServerLifecycleEvents.SERVER_STOPPING.invoker().onServerStopping(this), "stopping");
         packetProcessor().close();
         if (isRecordingMetrics()) {
             cancelRecordingMetrics();
@@ -672,6 +675,26 @@ public final class SandboxServer extends IntegratedServer {
         } catch (IOException failure) {
             OlelandClient.LOGGER.error("Could not unlock the sandbox world at {}", directory, failure);
         }
+        saidToTheMods(() -> ServerLifecycleEvents.SERVER_STOPPED.invoker().onServerStopped(this), "stopped");
+    }
+
+    /**
+     * Fabric's {@code SERVER_STOPPING} and {@code SERVER_STOPPED} are injected into
+     * {@code MinecraftServer.stopServer}, at its head and its tail, and {@link #stopServer()} replaces that
+     * method without calling it. Said here instead, where vanilla's would have been: what a mod made for
+     * this server as it started, at {@code SERVER_STARTING}, is unmade as it ends. A handler that fails
+     * must not keep the server from being stopped: its world could not be done away with then.
+     *
+     * @param event the saying of it
+     * @param what "stopping" or "stopped", for the log
+     */
+    private static void saidToTheMods(Runnable event, String what) {
+        try {
+            event.run();
+        } catch (RuntimeException | Error failure) {
+            OlelandClient.LOGGER.warn("A mod failed as it was told that the sandbox's server is {}; the server is stopped all the same",
+                    what, failure);
+        }
     }
 
     /** Everyone in the sandbox may use every command; nothing in it can reach the real server. */
@@ -682,12 +705,31 @@ public final class SandboxServer extends IntegratedServer {
 
     /**
      * Vanilla hands the report to the client, which then crashes. A crash of the disposable world must
-     * not take the game and the connection to the real server down with it.
+     * not take the game and the connection to the real server down with it. The report is written into
+     * the log here, and not into the game's {@code crash-reports} folder, which a launcher reads as a
+     * crash of the game, see {@code MinecraftServerMixin}.
+     * <p>
+     * With the player in the sandbox its connection closes, and they go back to the real world, where
+     * the reason is told, see {@code SandboxSession.localConnectionFailed}; with nobody in it, as with one
+     * made ready in the background, nothing is seen of it.
      */
     @Override
     public void onServerCrash(CrashReport report) {
-        OlelandClient.LOGGER.error("The sandbox server crashed. The game goes on; leave the sandbox to continue.",
-                report.getFriendlyReport(ReportType.CRASH));
+        SandboxSession session = SandboxSession.ofServer(this);
+        boolean inIt = session != null && session.inCharge();
+        if (inIt) {
+            session.serverCrashed();
+        }
+        String said = (inIt
+                ? "The sandbox server crashed while the player was in it. The game goes on; the player goes back to the real world."
+                : "The server of a sandbox that nobody was in crashed. The game goes on as it was.")
+                + " Its crash report is not written into the game's crash-reports folder, where a launcher would take it for a crash of the game; it is in this log below.";
+        if (inIt) {
+            OlelandClient.LOGGER.error(said, report.getFriendlyReport(ReportType.CRASH));
+        } else {
+            // Nobody asked for that sandbox, and nobody is disturbed: a warning, as with any other that came to nothing.
+            OlelandClient.LOGGER.warn(said, report.getFriendlyReport(ReportType.CRASH));
+        }
     }
 
     /** The directory of this server's world. It exists only as long as the server does. */

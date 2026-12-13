@@ -33,6 +33,7 @@
     "session.MinecraftAccessor",
     "session.MinecraftMixin",
     "session.MinecraftServerAccessor",
+    "session.MinecraftServerMixin",
     "session.MoveEntityPacketAccessor",
     "session.MultiPlayerGameModeMixin",
     "session.OptionsAccessor",
