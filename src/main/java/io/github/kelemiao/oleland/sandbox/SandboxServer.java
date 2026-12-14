@@ -14,6 +14,7 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.GlobalPos;
 import net.minecraft.ReportType;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.User;
 import net.minecraft.client.server.IntegratedServer;
 import net.minecraft.commands.Commands;
 import net.minecraft.core.Holder;
@@ -31,6 +32,8 @@ import net.minecraft.server.level.progress.LoggingLevelLoadListener;
 import net.minecraft.server.packs.repository.PackRepository;
 import net.minecraft.server.packs.repository.ServerPacksSource;
 import net.minecraft.server.packs.resources.CloseableResourceManager;
+import net.minecraft.server.commands.DeOpCommands;
+import net.minecraft.server.commands.OpCommand;
 import net.minecraft.server.permissions.LevelBasedPermissionSet;
 import net.minecraft.server.players.NameAndId;
 import net.minecraft.server.players.PlayerList;
@@ -196,9 +199,38 @@ public final class SandboxServer extends IntegratedServer {
         if (ready) {
             getPlayerList().setViewDistance(PARKED_DISTANCE);
             getPlayerList().setSimulationDistance(PARKED_DISTANCE);
+            opThePlayer();
+            allowTheCommandsOfARunningServer();
             initialized = true;
         }
         return ready;
+    }
+
+    /**
+     * The sandbox's player is its operator: the world is theirs to do anything in, and its op list lives
+     * only in the temporary world. Done before the player logs in, so the level is sent with the login;
+     * the name and id are the ones {@link SandboxSession} says hello with.
+     */
+    private void opThePlayer() {
+        User user = Minecraft.getInstance().getUser();
+        if (user == null || user.getProfileId() == null || user.getName() == null || user.getName().isEmpty()) {
+            OlelandClient.LOGGER.warn("Sandbox: no player is known to be made its operator");
+            return;
+        }
+        getPlayerList().op(new NameAndId(user.getProfileId(), user.getName()));
+        OlelandClient.LOGGER.info("Sandbox: its player, {}, is its operator", user.getName());
+    }
+
+    /**
+     * The sandbox is a world of its own, not a singleplayer one: every command of a running server is
+     * the player's, {@code /op} and {@code /deop} among them. A singleplayer world's command selection
+     * leaves those two out, so its command tree has no {@code /op} to type and the client refuses it as
+     * an unknown command before it is ever sent (run 383).
+     */
+    private void allowTheCommandsOfARunningServer() {
+        OpCommand.register(getCommands().getDispatcher());
+        DeOpCommands.register(getCommands().getDispatcher());
+        OlelandClient.LOGGER.info("Sandbox: its commands include /op and /deop");
     }
 
     /**

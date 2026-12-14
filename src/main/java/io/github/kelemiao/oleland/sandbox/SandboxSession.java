@@ -9,6 +9,7 @@ import io.github.kelemiao.oleland.mixin.session.MoveEntityPacketAccessor;
 import io.github.kelemiao.oleland.mixin.session.OptionsAccessor;
 import io.github.kelemiao.oleland.mixin.session.RotateHeadPacketAccessor;
 import io.github.kelemiao.oleland.snapshot.WorldSnapshot;
+import com.mojang.brigadier.CommandDispatcher;
 import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
 import it.unimi.dsi.fastutil.ints.IntSet;
 import net.minecraft.client.Minecraft;
@@ -18,6 +19,7 @@ import net.minecraft.client.multiplayer.ClientHandshakePacketListenerImpl;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.multiplayer.ClientConfigurationPacketListenerImpl;
 import net.minecraft.client.multiplayer.ClientPacketListener;
+import net.minecraft.client.multiplayer.ClientSuggestionProvider;
 import net.minecraft.client.multiplayer.LevelLoadTracker;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
@@ -39,6 +41,7 @@ import net.minecraft.network.protocol.game.ClientGamePacketListener;
 import net.minecraft.network.protocol.game.ClientboundAddEntityPacket;
 import net.minecraft.network.protocol.game.ClientboundBlockEntityDataPacket;
 import net.minecraft.network.protocol.game.ClientboundChangeDifficultyPacket;
+import net.minecraft.network.protocol.game.ClientboundCommandsPacket;
 import net.minecraft.network.protocol.game.ClientboundEntityPositionSyncPacket;
 import net.minecraft.network.protocol.game.ClientboundForgetLevelChunkPacket;
 import net.minecraft.network.protocol.game.ClientboundGameEventPacket;
@@ -337,6 +340,15 @@ public final class SandboxSession {
     private volatile boolean wayInDisturbed;
     private volatile boolean active;
     private volatile boolean returning;
+    /**
+     * The command tree of the sandbox's server, as it last said it. The player's commands are parsed by
+     * the real listener, whose tree is the real server's; while the sandbox is in charge its tree is put
+     * in the real listener's place, for the sandbox's world is the player's own and every command in it
+     * works. Used on the client thread only.
+     */
+    private ClientboundCommandsPacket commandsFromTheSandbox;
+    /** The real server's command tree, to be put back when the sandbox is left. Used on the client thread only. */
+    private CommandDispatcher<ClientSuggestionProvider> realCommands;
     private volatile DisconnectionDetails localFailure;
     /** Set on its server's thread as that server crashes, see {@code SandboxServer.onServerCrash}: told to the player in its own words then, and not as a connection that closed. */
     private volatile boolean serverCrashed;
@@ -909,6 +921,10 @@ public final class SandboxSession {
         }
 
         active = true;
+        if (commandsFromTheSandbox != null) {
+            // In charge, the commands of the world on the screen are the sandbox's.
+            showTheCommandsOfTheSandbox(commandsFromTheSandbox);
+        }
         Entity riding = player.getVehicle();
         if (riding != null && (mirrors == null || !mirrors.has(riding.getId()))) {
             // What the player rode could not be taken into the sandbox: the sandbox has nothing to ride in.
@@ -1025,6 +1041,15 @@ public final class SandboxSession {
             // Nothing of the sandbox is shown once leaving has begun.
             return;
         }
+        if (packet instanceof ClientboundCommandsPacket commands) {
+            // Kept from the first time it comes, even while the sandbox only waits in the background:
+            // its command tree is the screen's from the moment it is in charge. The sandbox's own
+            // listener is given it either way, as it is the one the packets are shown to.
+            commandsFromTheSandbox = commands;
+            if (active) {
+                showTheCommandsOfTheSandbox(commands);
+            }
+        }
         if (!active) {
             if (packet instanceof ClientboundPingPacket ping && ping.getId() == SETTLED) {
                 // The word: the sandbox's server has its player where the body is and the world around them
@@ -1082,6 +1107,31 @@ public final class SandboxSession {
             return;
         }
         show(packet, show);
+    }
+
+    /**
+     * Puts the sandbox's command tree in the real listener's place, keeping the real server's to put
+     * back on leaving. The player's commands are parsed by the listener they typed them at, which stays
+     * the real server's while the sandbox is in charge; left with the real server's tree, the player
+     * could type none of the commands the sandbox allows them, and the client would refuse a command
+     * the real server never let them use before it was sent (run 382).
+     */
+    private void showTheCommandsOfTheSandbox(ClientboundCommandsPacket commands) {
+        if (realCommands == null) {
+            realCommands = real.getCommands();
+        }
+        real.handleCommands(commands);
+        OlelandClient.LOGGER.info("Sandbox: the screen's commands are the sandbox's now, /op among them: {}",
+                real.getCommands().getRoot().getChild("op") != null);
+    }
+
+    /** Gives the real listener back the commands of the real server, as they were before the sandbox. */
+    private void putTheRealCommandsBack() {
+        if (realCommands != null) {
+            ((ClientPacketListenerAccessor) real).oleland$commands(realCommands);
+            realCommands = null;
+        }
+        commandsFromTheSandbox = null;
     }
 
     private void show(Packet<?> packet, Runnable show) {
@@ -1778,8 +1828,10 @@ public final class SandboxSession {
                 player.setDeltaMovement(Vec3.ZERO);
             }, "put the player and the world back");
             restored = System.nanoTime();
-            // From here on what the client sends goes to the real server again.
+            // From here on what the client sends goes to the real server again, and its commands are
+            // the real server's, as they were before the sandbox.
             active = false;
+            putTheRealCommandsBack();
         } finally {
             SandboxServer started = server;
             // Counted as stopping before the session lets go of it: never a moment uncounted, see noServerBeside.

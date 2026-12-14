@@ -165,7 +165,6 @@ public final class PacketRoutes {
 
     /** Packets of the play protocol the player does not get to see. */
     private static final List<Class<?>> DROPPED_GAME = List.of(
-            ClientboundCommandsPacket.class,
             ClientboundUpdateRecipesPacket.class,
             ClientboundPlayerInfoUpdatePacket.class,
             ClientboundPlayerInfoRemovePacket.class,
@@ -236,6 +235,7 @@ public final class PacketRoutes {
             ClientboundChunkBatchFinishedPacket.class,
             ClientboundClearTitlesPacket.class,
             ClientboundCommandSuggestionsPacket.class,
+            ClientboundCommandsPacket.class,
             ClientboundContainerClosePacket.class,
             ClientboundContainerSetContentPacket.class,
             ClientboundContainerSetDataPacket.class,

@@ -20,6 +20,7 @@ import io.github.kelemiao.oleland.sandbox.Servux;
 import io.github.kelemiao.oleland.snapshot.WorldSnapshot;
 import io.github.kelemiao.oleland.selftest.JoinWorld.Marker;
 import io.github.kelemiao.oleland.selftest.SelfTestRun.Stage;
+import com.mojang.brigadier.CommandDispatcher;
 import net.fabricmc.fabric.impl.networking.client.ClientConfigurationNetworkAddon;
 import net.fabricmc.fabric.impl.networking.client.ClientNetworkingImpl;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
@@ -31,6 +32,7 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.multiplayer.ClientChunkCache;
 import net.minecraft.client.multiplayer.ClientPacketListener;
+import net.minecraft.client.multiplayer.ClientSuggestionProvider;
 import net.minecraft.client.multiplayer.MultiPlayerGameMode;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.client.renderer.chunk.CompiledSectionMesh;
@@ -62,6 +64,9 @@ import net.minecraft.server.level.ChunkTrackingView;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.permissions.LevelBasedPermissionSet;
+import net.minecraft.server.permissions.PermissionLevel;
+import net.minecraft.server.permissions.PermissionSet;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.util.Mth;
 import net.minecraft.world.Container;
@@ -643,6 +648,10 @@ final class SandboxTest implements Stage {
     private Vec3 bodyPos = Vec3.ZERO;
     /** What the player had before the sandbox, to have again afterwards. */
     private List<ItemStack> inventoryBefore = List.of();
+    /** The commands the real server let the player use when the key was pressed; the same are to be back on leaving. */
+    private CommandDispatcher<ClientSuggestionProvider> commandsBefore;
+    /** Whether the sandbox's player was checked to be its operator, and the commands of its world to be in the player's hand. */
+    private boolean opChecked;
     /** A block on the ground some way off, as the client had it when the key was pressed. */
     private BlockPos farPos;
     private BlockState farBefore;
@@ -1770,6 +1779,28 @@ final class SandboxTest implements Stage {
                     atOnceChecked = false;
                     mc.player.connection.sendCommand("setblock " + atOnce.getX() + " " + atOnce.getY() + " " + atOnce.getZ() + " minecraft:stone");
                 }
+                if (!opChecked && server != null) {
+                    // The sandbox's world is the player's own: they are its operator, and every command of
+                    // it is theirs to send. The client parses a command with the tree of the listener the
+                    // player types it at, which stays the real server's; left as it was, a command the real
+                    // server never let them use is refused before it is sent, as /op was (run 382).
+                    opChecked = true;
+                    PermissionSet permissions = theSandboxPlayer(server).permissions();
+                    boolean op = permissions instanceof LevelBasedPermissionSet level
+                            && level.level().isEqualOrHigherThan(PermissionLevel.GAMEMASTERS);
+                    run.check("sandbox-player-is-op#" + iteration, op, op
+                            ? "the sandbox's player is its operator: " + permissionName(permissions)
+                            : "the sandbox's player has only " + permissionName(permissions) + ", so the commands of a player who runs the world are refused");
+                    boolean commands = mc.player.connection.getCommands().getRoot().getChild("op") != null;
+                    ClientPacketListener sandboxNow = SandboxSession.current() == null ? null : SandboxSession.current().sandboxListener();
+                    run.check("sandbox-commands-in-hand#" + iteration, commands, commands
+                            ? "the commands of the screen are the sandbox's, /op among them"
+                            : "the commands of the screen are still the real server's: /op is not among them; the player has " + permissionName(permissions)
+                                    + "; the sandbox server's dispatcher has /op " + (server.getCommands().getDispatcher().getRoot().getChild("op") != null)
+                                    + ", /gamemode " + (server.getCommands().getDispatcher().getRoot().getChild("gamemode") != null)
+                                    + "; its listener has /op " + (sandboxNow != null && sandboxNow.getCommands().getRoot().getChild("op") != null)
+                                    + "; the screen's tree: " + mc.player.connection.getCommands().getRoot().getChildren().stream().map(n -> n.getName()).sorted().toList());
+                }
                 if (!reachAnswered && server != null) {
                     // In charge, the sandbox reaches as far as the real server let the player see and be simulated,
                     // and not as far as this client's own settings would have its singleplayer worlds go.
@@ -2885,6 +2916,7 @@ final class SandboxTest implements Stage {
             serverChange = column.atY(mc.level.getHeight(Heightmap.Types.MOTION_BLOCKING, column.getX(), column.getZ()));
         }
         inventoryBefore = inventoryOf(mc.player);
+        commandsBefore = mc.player.connection.getCommands();
         selectedBefore = mc.player.getInventory().getSelectedSlot();
         healthBefore = mc.player.getHealth();
         experienceBefore = mc.player.experienceLevel;
@@ -3072,6 +3104,7 @@ final class SandboxTest implements Stage {
         settledChecked = false;
         farState = new ServerReading<>();
         farChecked = false;
+        opChecked = false;
         stanceAnswered = false;
         reachAnswered = false;
 
@@ -3610,6 +3643,11 @@ final class SandboxTest implements Stage {
             throw new IllegalStateException("the sandbox's server has " + players.size() + " player(s)");
         }
         return players.get(0);
+    }
+
+    /** What a permission set is called in the log, for a check that failed. */
+    private static String permissionName(PermissionSet permissions) {
+        return permissions instanceof LevelBasedPermissionSet level ? level.level().getSerializedName() : String.valueOf(permissions);
     }
 
     /** The sharpness on a diamond sword the sandbox's player carries, at its most; 0 when there is no such sword. Read on its own thread. */
@@ -4507,6 +4545,10 @@ final class SandboxTest implements Stage {
         // The window must still say what it said in the real world.
         run.check("title-after-return" + tag(), title.equals(((MinecraftAccessor) mc).oleland$title()), "the window said \"" + title + "\", it says \""
                 + ((MinecraftAccessor) mc).oleland$title() + "\"");
+        boolean realCommandsBack = mc.player.connection.getCommands() == commandsBefore;
+        run.check("commands-of-the-real-server-back" + tag(), realCommandsBack, realCommandsBack
+                ? "the commands of the screen are the real server's again, as they were when the key was pressed"
+                : "the commands of the screen are not the real server's: the sandbox's tree is still in the player's hand");
     }
 
     /**
