@@ -171,6 +171,7 @@ final class ReleaseTest implements Stage {
                 }
                 boolean quiet = partTicks - chunksQuietSince >= CHUNKS_QUIET_TICKS;
                 if ((partTicks >= stayTicks && quiet) || partTicks >= stayTicks + SETTLE_AT_MOST_TICKS) {
+                    run.note("the client's render distance is " + mc.options.renderDistance().get() + ", the server's view distance " + ((io.github.kelemiao.oleland.mixin.session.OptionsAccessor) mc.options).oleland$serverRenderDistance() + " chunks");
                     run.note("the world was let arrive for " + partTicks + " ticks: the client has " + loaded + " chunks loaded, their number "
                             + (quiet ? "the same for " + CHUNKS_QUIET_TICKS + " ticks" : "still changing"));
                     putAnEntityThatNeedsTheRenderThread(mc, run);
@@ -238,6 +239,9 @@ final class ReleaseTest implements Stage {
                 run.check("same-world" + suffix, mc.level == realLevel && mc.player == realPlayer && mc.getConnection() == realListener
                         && mc.getSingleplayerServer() == null && mc.screen == null, "level is the real one=" + (mc.level == realLevel)
                         + ", player=" + (mc.player == realPlayer) + ", listener=" + (mc.getConnection() == realListener) + ", screen=" + mc.screen);
+                run.check("world-as-tall-as-the-real-one" + suffix, server.sandboxLevel().getMinY() == mc.level.getMinY() && server.sandboxLevel().getHeight() == mc.level.getHeight(),
+                        "the sandbox's world is from y " + server.sandboxLevel().getMinY() + " with a height of " + server.sandboxLevel().getHeight() + ", the real world from y "
+                                + mc.level.getMinY() + " with a height of " + mc.level.getHeight());
                 ServerWithoutTags.stillLacking(run, "tags-stay-apart-in-charge" + suffix);
                 ServerWithoutTags.hasWhatTheVanillaWorldNeeds(server, run, "sandbox-has-what-vanilla-needs-in-charge" + suffix);
                 if (entry == 1) {

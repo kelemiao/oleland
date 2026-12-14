@@ -1,5 +1,7 @@
 package io.github.kelemiao.oleland.sandbox;
 
+import com.google.gson.JsonElement;
+import com.mojang.serialization.JsonOps;
 import io.github.kelemiao.oleland.OlelandClient;
 import io.github.kelemiao.oleland.mixin.session.ClientPacketListenerAccessor;
 import io.github.kelemiao.oleland.mixin.session.MinecraftServerAccessor;
@@ -17,8 +19,10 @@ import net.minecraft.commands.Commands;
 import net.minecraft.core.Holder;
 import net.minecraft.core.HolderGetter;
 import net.minecraft.core.HolderSet;
+import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.ResourceKey;
+import net.minecraft.resources.RegistryOps;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.WorldLoader;
 import net.minecraft.server.WorldStem;
@@ -56,6 +60,7 @@ import net.minecraft.world.level.storage.WorldData;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Comparator;
@@ -227,6 +232,10 @@ public final class SandboxServer extends IntegratedServer {
         private final ResourceKey<Level> dimension;
         private final int viewDistance;
         private final int simulationDistance;
+        /** The dimension type of the real world on the screen, where it had one; the sandbox's own is used unless it is taller or lower. */
+        private final DimensionType dimensionType;
+        /** The client's registries at the time, that the dimension type may be written in the terms of. */
+        private final RegistryAccess clientRegistries;
         private final AtomicReference<SnapshotChunkGenerator> generator = new AtomicReference<>();
         private final CompletableFuture<WorldStem> stem;
         /** The server of the world, started on the loading thread once its data is there, see {@link #launch}. */
@@ -249,10 +258,13 @@ public final class SandboxServer extends IntegratedServer {
          */
         private volatile BooleanSupplier theWayIsClear;
 
-        private Pending(ResourceKey<Level> dimension, int viewDistance, int simulationDistance, Path root) {
+        private Pending(ResourceKey<Level> dimension, int viewDistance, int simulationDistance, Path root,
+                        DimensionType dimensionType, RegistryAccess clientRegistries) {
             this.dimension = dimension;
             this.viewDistance = viewDistance;
             this.simulationDistance = simulationDistance;
+            this.dimensionType = dimensionType;
+            this.clientRegistries = clientRegistries;
             this.stem = CompletableFuture.supplyAsync(() -> loadWorld(this, root), LOADER);
             this.launched = this.stem.thenApplyAsync(loaded -> launch(this, loaded), LOADER);
         }
@@ -345,13 +357,16 @@ public final class SandboxServer extends IntegratedServer {
      */
     static Pending startLoading(ResourceKey<Level> dimension) {
         Minecraft mc = Minecraft.getInstance();
+        // The world on the screen, as the real server has it: its height may not be the sandbox's own.
+        DimensionType dimensionType = mc.level == null ? null : mc.level.dimensionType();
+        RegistryAccess registries = mc.level == null ? null : mc.level.registryAccess();
         // What the real server said when the client logged in to it.
         int realViewDistance = ((OptionsAccessor) mc.options).oleland$serverRenderDistance();
         int realSimulationDistance = mc.getConnection() instanceof ClientPacketListenerAccessor listener
                 ? listener.oleland$serverSimulationDistance() : 0;
         int viewDistance = realViewDistance > 0 ? realViewDistance : mc.options.renderDistance().get();
         int simulationDistance = realSimulationDistance > 0 ? realSimulationDistance : mc.options.simulationDistance().get();
-        return new Pending(dimension, viewDistance, simulationDistance, root());
+        return new Pending(dimension, viewDistance, simulationDistance, root(), dimensionType, registries);
     }
 
     /**
@@ -371,6 +386,10 @@ public final class SandboxServer extends IntegratedServer {
         }
         pending.directory = directory;
         pending.storage = storage;
+        // Before the packs are read: a world of another height than the sandbox's own is one the snapshot's
+        // chunks do not fit, and every chunk generation fails on it (run 1243, the user's server).
+        ResourceKey<DimensionType> typeKey = builtinTypeOf(stemOf(pending.dimension));
+        writeTheDimensionsType(pending, directory, typeKey);
         PackRepository packs = ServerPacksSource.createPackRepository(storage);
         pending.packs = packs;
         WorldLoader.InitConfig initConfig = new WorldLoader.InitConfig(
@@ -533,6 +552,55 @@ public final class SandboxServer extends IntegratedServer {
         } catch (RuntimeException | Error failure) {
             OlelandClient.LOGGER.error("Could not remove the world of a sandbox at {}", directory, failure);
         }
+    }
+
+    /**
+     * Writes the real world's dimension type into a datapack of the sandbox world, where it is not the
+     * sandbox's own: without it the world is made of the sandbox's height, and the snapshot's chunks, taken
+     * from the real world, do not fit into it. The client's type is written in its own terms, with the
+     * registries the client has, so that the sandbox's packs read it back as they read any datapack's.
+     * A type the sandbox's packs cannot read is left out: the world is then the sandbox's own, as before.
+     */
+    private static void writeTheDimensionsType(Pending pending, Path directory, ResourceKey<DimensionType> key) {
+        DimensionType type = pending.dimensionType;
+        if (type == null || pending.clientRegistries == null) {
+            return;
+        }
+        int[] own = builtinBoundsOf(key);
+        if (type.minY() == own[0] && type.height() == own[1]) {
+            return;
+        }
+        JsonElement json;
+        try {
+            json = DimensionType.DIRECT_CODEC.encodeStart(RegistryOps.create(JsonOps.INSTANCE, pending.clientRegistries), type)
+                    .getOrThrow(message -> new IllegalStateException(message));
+        } catch (RuntimeException failure) {
+            OlelandClient.LOGGER.warn("Sandbox: the dimension type of the real world could not be written; the sandbox's own is used, "
+                    + "and its height may not be the real world's", failure);
+            return;
+        }
+        Path pack = directory.resolve("datapacks").resolve("oleland-dimension-type");
+        Path file = pack.resolve("data").resolve(key.identifier().getNamespace())
+                .resolve("dimension_type").resolve(key.identifier().getPath() + ".json");
+        try {
+            Files.createDirectories(file.getParent());
+            Files.writeString(file, json.toString(), StandardCharsets.UTF_8);
+            Files.writeString(pack.resolve("pack.mcmeta"),
+                    "{\"pack\": {\"description\": \"The real world's dimension type, for the sandbox\", \"min_format\": 94, \"max_format\": 94}}",
+                    StandardCharsets.UTF_8);
+            OlelandClient.LOGGER.info("Sandbox: its world is made as tall as the real one: min_y {} and height {}, instead of {} and {}",
+                    type.minY(), type.height(), own[0], own[1]);
+        } catch (IOException failure) {
+            OlelandClient.LOGGER.warn("Sandbox: the dimension type of the real world could not be written; the sandbox's own is used", failure);
+        }
+    }
+
+    /** The bounds of the sandbox's own dimension type for one of the three vanilla stems: its min_y and its height. */
+    private static int[] builtinBoundsOf(ResourceKey<DimensionType> key) {
+        if (key == BuiltinDimensionTypes.OVERWORLD) {
+            return new int[] { -64, 384 };
+        }
+        return new int[] { 0, 256 };
     }
 
     /** The vanilla stem of one of the three vanilla dimensions. */
