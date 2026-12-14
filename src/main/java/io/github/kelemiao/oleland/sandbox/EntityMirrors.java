@@ -80,6 +80,10 @@ final class EntityMirrors {
     private int playersVehicle = NO_ENTITY;
     /** What was made on the sandbox server's thread, by id: only that thread touches it. */
     private final Map<Integer, Entity> made = new HashMap<>();
+    /** Those made on the client's thread for the sandbox, by id, before its server puts them in: see {@link #makeThem}. */
+    private final Map<Integer, Entity> prepared = new HashMap<>();
+    /** The same for those the real server made in the meantime, see {@link #catchUp}. */
+    private final Map<Integer, Entity> preparedLate = new HashMap<>();
     /** The registries as the client has them, which are the real server's: what was taken down is said in their terms. */
     private final HolderLookup.Provider clientRegistries;
 
@@ -189,32 +193,61 @@ final class EntityMirrors {
     }
 
     /**
-     * On the sandbox server's thread: makes each of them there, by its own id, and puts it in the level.
-     * What one is to another, who threw what and what rides what, is set once they all are. One that
-     * cannot be made is gone without, and said of.
+     * On the client's thread, as the sandbox takes the player in: makes each of them here, by its own id,
+     * and not on the sandbox server's thread. The constructor of an entity may need what only a client's
+     * thread has: mcedia's media player makes an OpenGL texture of its own in it, and made on the server's
+     * thread it ended the whole game, for there is no GL context there (run 1243: a server with 315
+     * entities around the player).
+     */
+    void makeThem(ServerLevel level) {
+        makeThem(mirrors, level, prepared);
+    }
+
+    /** On the client's thread, as the sandbox takes over: those the real server made in the meantime, see {@link #catchUp}. */
+    void makeTheLateOnes(ServerLevel level) {
+        makeThem(late, level, preparedLate);
+    }
+
+    /** One that cannot be made is gone without, and said of. */
+    private void makeThem(List<Mirror> which, ServerLevel level, Map<Integer, Entity> into) {
+        // In the terms of the sandbox's own registries, or its server cannot write a word of what was taken down.
+        SandboxTerms terms = new SandboxTerms(clientRegistries, level.registryAccess());
+        for (Mirror mirror : which) {
+            if (into.containsKey(mirror.id())) {
+                continue;
+            }
+            try {
+                into.put(mirror.id(), mirror.make(level, terms));
+            } catch (RuntimeException failure) {
+                OlelandClient.LOGGER.warn("Sandbox: the sandbox's server has no {} with id {}: {}", mirror.type(), mirror.id(),
+                        failure.toString());
+            }
+        }
+        OlelandClient.LOGGER.info("Sandbox: {} entities are made for the sandbox on the {}", into.size(), Thread.currentThread().getName());
+    }
+
+    /**
+     * On the sandbox server's thread: puts them in the level, made on the client's thread as
+     * {@link #makeThem} did. What one is to another, who threw what and what rides what, is set once they
+     * all are.
      */
     void putOn(ServerLevel level, Entity sandboxPlayer) {
-        putOn(mirrors, level, sandboxPlayer);
+        putOn(mirrors, prepared, level, sandboxPlayer);
     }
 
     /** On the sandbox server's thread, as the sandbox takes over: those the real server made in the meantime, see {@link #catchUp}. */
     void putTheLateOnesOn(ServerLevel level, Entity sandboxPlayer) {
-        putOn(late, level, sandboxPlayer);
+        putOn(late, preparedLate, level, sandboxPlayer);
     }
 
-    private void putOn(List<Mirror> which, ServerLevel level, Entity sandboxPlayer) {
-        // In the terms of the sandbox's own registries, or its server cannot write a word of what was taken down.
-        SandboxTerms terms = new SandboxTerms(clientRegistries, level.registryAccess());
+    private void putOn(List<Mirror> which, Map<Integer, Entity> prepared, ServerLevel level, Entity sandboxPlayer) {
         Map<Integer, Entity> made = new HashMap<>();
         List<Entity> fresh = new ArrayList<>(which.size());
         for (Mirror mirror : which) {
-            try {
-                Entity entity = mirror.make(level, terms);
+            Entity entity = prepared.get(mirror.id());
+            if (entity != null) {
                 made.put(mirror.id(), entity);
                 fresh.add(entity);
-            } catch (RuntimeException failure) {
-                OlelandClient.LOGGER.warn("Sandbox: the sandbox's server has no {} with id {}: {}", mirror.type(), mirror.id(),
-                        failure.toString());
             }
         }
         // What was made before is among them too: one the real server made in the meantime may ride one

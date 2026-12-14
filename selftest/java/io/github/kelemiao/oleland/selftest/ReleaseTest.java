@@ -13,6 +13,11 @@ import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.client.multiplayer.ServerData;
 import net.minecraft.client.multiplayer.resolver.ServerAddress;
 import net.minecraft.client.player.LocalPlayer;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.resources.Identifier;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntitySpawnReason;
+import net.minecraft.world.entity.EntityType;
 import net.minecraft.server.level.ChunkHolder;
 import net.minecraft.server.level.ChunkMap;
 import net.minecraft.server.level.ServerLevel;
@@ -168,6 +173,7 @@ final class ReleaseTest implements Stage {
                 if ((partTicks >= stayTicks && quiet) || partTicks >= stayTicks + SETTLE_AT_MOST_TICKS) {
                     run.note("the world was let arrive for " + partTicks + " ticks: the client has " + loaded + " chunks loaded, their number "
                             + (quiet ? "the same for " + CHUNKS_QUIET_TICKS + " ticks" : "still changing"));
+                    putAnEntityThatNeedsTheRenderThread(mc, run);
                     settledTicks = partTicks;
                     part = Part.WAIT_FOR_READY;
                     partTicks = 0;
@@ -334,6 +340,30 @@ final class ReleaseTest implements Stage {
             }
         }
         return ticking;
+    }
+
+    /**
+     * If this game has mcedia, puts one of its media player agents on the screen, where the real server had
+     * it: that entity makes an OpenGL texture in its constructor, and made on the sandbox server's thread it
+     * ended the whole game ("No context is current", run 1243, a server with 315 entities around the
+     * player). Nothing is checked of it here: what is checked is that the game is still there after the
+     * key, which every check of the sandbox taking charge is.
+     */
+    private static void putAnEntityThatNeedsTheRenderThread(Minecraft mc, SelfTestRun run) {
+        Identifier id = Identifier.tryParse("mcedia:player_agent");
+        EntityType<?> type = id == null ? null : BuiltInRegistries.ENTITY_TYPE.getValue(id);
+        if (type == null) {
+            run.note("no mcedia:player_agent in this game: nothing that needs the render thread in its constructor was put on the screen");
+            return;
+        }
+        Entity agent = type.create(mc.level, EntitySpawnReason.LOAD);
+        if (agent == null) {
+            run.check("an-entity-that-needs-the-render-thread", false, "mcedia:player_agent could not be made");
+            return;
+        }
+        agent.absSnapTo(mc.player.getX() + 2.0, mc.player.getY(), mc.player.getZ(), 0.0F, 0.0F);
+        mc.level.addEntity(agent);
+        run.check("an-entity-that-needs-the-render-thread", !agent.isRemoved(), "an mcedia:player_agent was put on the screen with id " + agent.getId());
     }
 
     /**
