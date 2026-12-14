@@ -681,6 +681,10 @@ public final class SandboxSession {
         mirrors = EntityMirrors.capture(mc.level, player);
         told = ToldInFull.ask(mirrors, mc.level, player, loadedRadius(mc), this);
         SandboxServer started = server;
+        // Made here and not on the sandbox server's thread: the constructor of an entity may need what only a
+        // client's thread has. mcedia's media player makes an OpenGL texture of its own in it, and made on the
+        // server's thread it ended the whole game (run 1243).
+        mirrors.makeThem(started.sandboxLevel());
         started.execute(() -> takeThePlayerIn(started));
         tookInNanos = System.nanoTime();
         // From this moment what the client sends is neither the real server's nor the sandbox's yet.
@@ -885,6 +889,10 @@ public final class SandboxSession {
             boolean late = entities.hasLateOnes();
             if (!gone.isEmpty() || late) {
                 SandboxServer started = server;
+                if (late) {
+                    // Made here, on this thread, as the first ones are, see beginTakeIn.
+                    entities.makeTheLateOnes(started.sandboxLevel());
+                }
                 started.execute(() -> {
                     ServerLevel its = started.sandboxLevel();
                     for (int id : gone) {
