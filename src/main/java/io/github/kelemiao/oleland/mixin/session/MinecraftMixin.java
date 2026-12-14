@@ -4,6 +4,7 @@ import com.mojang.blaze3d.TracyFrameCapture;
 import com.mojang.blaze3d.platform.Window;
 import com.llamalad7.mixinextras.injector.WrapWithCondition;
 import io.github.kelemiao.oleland.sandbox.FrameClock;
+import io.github.kelemiao.oleland.sandbox.SandboxManager;
 import io.github.kelemiao.oleland.sandbox.SandboxSession;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.Screen;
@@ -55,10 +56,18 @@ public abstract class MinecraftMixin {
             Minecraft mc = (Minecraft) (Object) this;
             if (!mc.isRunning()) {
                 SandboxSession.shutdown();
-            } else {
-                session.sandboxDisconnected(null);
+                ci.cancel();
+                return;
             }
-            ci.cancel();
+            if (session.inCharge()) {
+                session.sandboxDisconnected(null);
+                ci.cancel();
+                return;
+            }
+            // The real server is going away before the sandbox took over: nothing of the sandbox reached
+            // the screen, and there is no real world to go back to. It is given up, and vanilla's
+            // disconnect goes on to clear the world and show why (run 1243).
+            SandboxManager.abandonTheEntry();
         }
     }
 }

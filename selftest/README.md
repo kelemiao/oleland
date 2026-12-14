@@ -201,6 +201,10 @@ jar 用下面的命令打，自测的类和入口都在里面（平时打出来�
 
 这个场景不量时间，也不放实体，那些归 `sandbox`。它回答的只有一个问题：这个 jar 在开发环境之外、在别的模组旁边，能不能开出一个沙盒来。结果文件在副本的 `results/` 里（`result-<编号>.txt`），同一次运行的 JVM 参数、标准输出和客户端日志也在那里。
 
+0.1.6 的几次（2026-12-14 下午，真实服务器断开 / Servux 频道被别的模组占着）：新场景 `disconnect`（`DisconnectTest`）加入测试服，等一个沙盒备好，放弃它、新起一个，在接管前断开真实连接，60 拍后查客户端已跟着断开、没有沙盒残留、停在断开界面；用 `selftest/release/launch.ps1` 的副本（`scenario=disconnect`）跑，不需要启动器的标记和命令。旧内核第 372 轮失败（`the-client-goes-with-the-real-server`：60 拍后 `ClientPacketListener`、`ClientLevel`、`LocalPlayer` 都还在；9 行 `handleDisconnection() called twice`），修好后第 374 轮 PASS（11.3 秒，3 项）。`sandbox` 第 375 轮 PASS 2085 项。按真机形状搭了一台 Fabric 服务器（Fabric API + Servux 0.9.10，世界用数据包加到 704 格高，端口 25591），完整 233 个模组的副本第 376 轮 PASS 22 项：日志里 “Sandbox: Servux is left alone, for another mod has laid claim to its channel”，没有 `DecoderException`，两次进入的世界都是 704 格高（`world-as-tall-as-the-real-one`）。
+
+0.1.5 的几次（2026-12-14 下午，世界的高度）：那台真实服务器的世界是数据包加高的，44 个区段（原版 24）。快照的区块是 44 段，沙盒自己的世界却按原版高度造，每个区块生成都抛 `The sandbox has 24 sections per column, the snapshot 44`，c2me 吞掉后无限重试，2 秒里没把玩家接进去。照它造了一个 512 格高的平面测试服（`make-tall-server.py`，`start-tall.ps1`）：旧内核第 367 轮在这句话上失败（24 段对 32 段），修好之后第 368 轮 20 项全过（`world-as-tall-as-the-real-one`：沙盒的世界从 y -64 起、512 格高，和真实世界一样）；带 233 个模组的副本连同一个测试服第 369 轮 22 项全过，接管 375/267 毫秒。修法是沙盒启动世界之前，把屏幕上的世界的 `DimensionType` 写成它自己的一个数据包（`oleland-dimension-type`，在它的数据包被读之前），与原版相同的（-64/384、0/256）不写。
+
 0.1.4 的两次（2026-12-14 中午，mcedia 的播放器实体）：那台真实服务器的错误报告里，按键时 JVM 整个中止（"No context is current"）。自测的 `release` 场景现在在装了 mcedia 的副本里先往画面上放一个 `mcedia:player_agent` 再按键：旧的内核（`aac583a` 加上这一项检查）第 362 轮就这样中止，输出里是同一段堆栈（`VideoTexture.<init>` → `EntityMirrors.putOn` → `takeThePlayerIn`）；修好之后第 363 轮 20 项全过，日志里是“1 entities are made for the sandbox on the Render thread”。
 
 0.1.2 的两次：最小副本里（49 个模组，Java 25 的启动器运行时）11 项全过，进服后 45 拍沙盒备好，按键后 0.24 秒接管（第 292 轮）；带 93 个模组 jar、你的 `config` 和 `options` 的副本里（共 233 个模组，内存参数照启动器的）11 项全过，57 拍备好，按键后 0.19 秒接管，切换本身 12 毫秒，退出 2 毫秒，客户端日志里没有 mixin 失败，也没有 Oleland 的 ERROR（第 293 轮）。带着那套模组，沙盒的世界读得慢一些：第一次 1.3 秒读完并登录好（开发环境里 0.24 到 0.34 秒），第二次 0.68 秒；这都在后台，不占按键之后的时间。

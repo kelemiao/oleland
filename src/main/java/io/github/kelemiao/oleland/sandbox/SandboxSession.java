@@ -1672,7 +1672,8 @@ public final class SandboxSession {
     private void giveUp() {
         returning = true;
         endAsking();
-        releaseTheHold(true);
+        // A real server that is gone cannot be handed what the player said while the sandbox was prepared.
+        releaseTheHold(realConnection.isConnected());
         SandboxServer started = server;
         if (started != null) {
             // Counted as stopping before the session lets go of it: never a moment uncounted, see noServerBeside.
@@ -1950,6 +1951,17 @@ public final class SandboxSession {
     }
 
     /**
+     * Gives up the sandbox that is on its way in, before it ever took over: nothing of it reached the
+     * screen, and there is no real world to go back to. Call on the client thread.
+     */
+    static void giveUpTheEntry() {
+        SandboxSession open = current;
+        if (open != null && !open.inCharge()) {
+            open.giveUp();
+        }
+    }
+
+    /**
      * Sees to it that one sandbox is made ready while the player is on a server, and that none is kept
      * for a server or a world the player has left. Call once per client tick. A sandbox is ready some
      * little while after the player joined, see {@link #PARK_AFTER_JOIN_NANOS}: until then the world
@@ -1975,7 +1987,10 @@ public final class SandboxSession {
             giveUpTheReadyOne();
             return;
         }
-        if (listener == null || mc.player == null || mc.level == null || mc.hasSingleplayerServer() || !mc.isRunning()) {
+        if (listener == null || mc.player == null || mc.level == null || mc.hasSingleplayerServer() || !mc.isRunning()
+                || !listener.getConnection().isConnected()) {
+            // A connection that is gone, a sandbox kept for it would be made and given up on every tick
+            // (run 1243: the real server's connection had died, and nothing said so to this loop).
             return;
         }
         SandboxSession inUse = current;

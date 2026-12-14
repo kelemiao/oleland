@@ -90,6 +90,7 @@ final class SelfTestRun {
                 yield new JoinWorld(properties, scenario::markers, scenario, true, false);
             }
             case "release" -> new ReleaseTest(properties);
+            case "disconnect" -> new DisconnectTest();
             default -> throw new IllegalArgumentException("unknown scenario: " + properties.scenario());
         };
 
@@ -146,6 +147,11 @@ final class SelfTestRun {
             heartbeat(mc);
             nextHeartbeat = ticks + HEARTBEAT_TICKS;
         }
+    }
+
+    /** The server the launcher says the client is to come to. */
+    String address() {
+        return properties.host() + ":" + properties.port();
     }
 
     /** Records a check and ends the scenario if it failed. */

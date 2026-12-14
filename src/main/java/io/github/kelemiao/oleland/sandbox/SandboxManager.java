@@ -200,6 +200,21 @@ public final class SandboxManager {
         }
     }
 
+    /**
+     * The real server went away before the sandbox took over: what was being made or kept of it is given
+     * up, and vanilla's disconnect goes on to take the client with it. Call on the client thread.
+     */
+    public static void abandonTheEntry() {
+        SandboxSession session = SandboxSession.current();
+        if (session == null || session.inCharge()) {
+            return;
+        }
+        state = State.IDLE;
+        enterWanted = false;
+        returnRequested = false;
+        SandboxSession.giveUpTheEntry();
+    }
+
     /** Says why the sandbox could not be opened, and tells the player. */
     private static void entryFailed() {
         Throwable failure = SandboxSession.lastFailure();

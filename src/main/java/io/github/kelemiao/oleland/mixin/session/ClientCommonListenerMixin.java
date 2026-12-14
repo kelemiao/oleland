@@ -47,9 +47,11 @@ public abstract class ClientCommonListenerMixin implements SandboxSession.Connec
             return;
         }
         SandboxSession open = SandboxSession.current();
-        if (open != null && open.realListener().getConnection() == connection) {
-            // The real server is gone while the sandbox is open. The sandbox stays usable; its screen
-            // is kept for when the player leaves it, and the player is told now, where they are.
+        if (open != null && open.inCharge() && open.realListener().getConnection() == connection) {
+            // The real server is gone while the sandbox is in charge. The sandbox stays usable; its screen
+            // is kept for when the player leaves it, and the player is told now, where they are. A sandbox
+            // that has not taken over yet is no reason to keep the disconnect: vanilla goes on to take the
+            // client with the real server, and the entry is given up on the way (run 1243).
             open.remoteDisconnected(details, createDisconnectScreen(details));
             SandboxSession.notifyRemoteDisconnected(details);
             ci.cancel();
