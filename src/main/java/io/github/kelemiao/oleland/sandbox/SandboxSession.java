@@ -21,12 +21,18 @@ import net.minecraft.client.multiplayer.ClientConfigurationPacketListenerImpl;
 import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.client.multiplayer.ClientSuggestionProvider;
 import net.minecraft.client.multiplayer.LevelLoadTracker;
+import net.minecraft.client.multiplayer.PlayerInfo;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.network.Connection;
 import net.minecraft.network.DisconnectionDetails;
 import net.minecraft.network.PacketListener;
 import net.minecraft.network.chat.Component;
+import net.minecraft.network.chat.MessageSignatureCache;
+import net.minecraft.network.chat.PlayerChatMessage;
+import net.minecraft.network.chat.RemoteChatSession;
+import net.minecraft.network.chat.SignedMessageBody;
+import net.minecraft.network.chat.SignedMessageLink;
 import net.minecraft.network.protocol.Packet;
 import com.mojang.serialization.JsonOps;
 import net.minecraft.core.Holder;
@@ -51,6 +57,7 @@ import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
 import net.minecraft.network.protocol.game.ClientboundLoginPacket;
 import net.minecraft.network.protocol.game.ClientboundPlayerPositionPacket;
 import net.minecraft.network.protocol.game.ClientboundOpenScreenPacket;
+import net.minecraft.network.protocol.game.ClientboundPlayerChatPacket;
 import net.minecraft.network.protocol.game.ClientboundPlayerRotationPacket;
 import net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket;
 import net.minecraft.network.protocol.game.ClientboundRespawnPacket;
@@ -72,6 +79,7 @@ import net.minecraft.network.protocol.game.ClientboundUpdateMobEffectPacket;
 import net.minecraft.network.protocol.common.ServerboundKeepAlivePacket;
 import net.minecraft.network.protocol.common.ServerboundPongPacket;
 import net.minecraft.network.protocol.game.ServerboundAcceptTeleportationPacket;
+import net.minecraft.network.protocol.game.ServerboundChatAckPacket;
 import net.minecraft.network.protocol.game.ServerboundChatCommandPacket;
 import net.minecraft.network.protocol.game.ServerboundChatPacket;
 import net.minecraft.network.protocol.game.ServerboundClientTickEndPacket;
@@ -112,6 +120,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.WeakHashMap;
 import java.time.Instant;
@@ -1287,6 +1296,12 @@ public final class SandboxSession {
             }
             return;
         }
+        if (packet instanceof ClientboundPlayerChatPacket chat) {
+            // What is said on the real server does not go onto the screen while the sandbox is in charge,
+            // but the real connection's chat state goes on as vanilla would have kept it, see hearTheRealsChat.
+            hearTheRealsChat(chat);
+            return;
+        }
         if (RemoteTransient.is(packet)) {
             return;
         }
@@ -1306,6 +1321,54 @@ public final class SandboxSession {
             DeferredPackets.forgetChunk(deferred, forgotten);
         }
         deferred.keep(packet);
+    }
+
+    /**
+     * Keeps the real connection's chat state as vanilla's {@code ClientPacketListener.handlePlayerChat}
+     * would have it, without writing the message on the screen: the index the next message of the real
+     * server is counted with, the signature cache later messages and deletions refer to, the sender's
+     * chain of messages, and the acknowledgement of the message the real server waits for. Left out
+     * while the sandbox is in charge, the first message of the real server after leaving came with an
+     * index the real listener had never counted up to, and the client shut the real connection on
+     * itself ("Detected a missed or reordered chat message from the server"; the user's popup, 2026-12-16).
+     */
+    private void hearTheRealsChat(ClientboundPlayerChatPacket chat) {
+        ClientPacketListenerAccessor access = (ClientPacketListenerAccessor) real;
+        int expected = access.oleland$nextChatIndex();
+        if (chat.globalIndex() != expected) {
+            // Not to happen while every message of the real server comes this way; the server's own
+            // index is gone on with rather than closing the connection over it.
+            OlelandClient.LOGGER.warn("Sandbox: a chat message of the real server has index {}, {} was counted on; it is counted from its own",
+                    chat.globalIndex(), expected);
+        }
+        access.oleland$nextChatIndex(chat.globalIndex() + 1);
+        if (chat.signature() == null) {
+            return;
+        }
+        MessageSignatureCache cache = access.oleland$messageSignatureCache();
+        Optional<SignedMessageBody> body = chat.body().unpack(cache);
+        if (body.isEmpty()) {
+            // A body that names a signature the client has not: nothing to check it against, and nothing
+            // vanilla would have accepted either. It is still acknowledged, as not shown, as vanilla does
+            // with a message it cannot show.
+            OlelandClient.LOGGER.warn("Sandbox: a chat message of the real server, index {}, names a signature the client has not", chat.globalIndex());
+            real.markMessageAsProcessed(chat.signature(), false);
+            return;
+        }
+        cache.push(body.get(), chat.signature());
+        PlayerInfo sender = real.getPlayerInfo(chat.sender());
+        if (sender == null) {
+            OlelandClient.LOGGER.warn("Sandbox: a chat message of the real server, index {}, is of a player the client does not know", chat.globalIndex());
+            real.markMessageAsProcessed(chat.signature(), false);
+            return;
+        }
+        RemoteChatSession session = sender.getChatSession();
+        SignedMessageLink link = session != null
+                ? new SignedMessageLink(chat.index(), chat.sender(), session.sessionId())
+                : SignedMessageLink.unsigned(chat.sender());
+        PlayerChatMessage message = new PlayerChatMessage(link, chat.signature(), body.get(), chat.unsignedContent(), chat.filterMask());
+        boolean accepted = sender.getMessageValidator().updateAndValidate(message) != null;
+        real.markMessageAsProcessed(chat.signature(), accepted);
     }
 
     /** An answer of the real server to a question in full: the sandbox's from the moment it is asked, and never handed over. */
@@ -1504,11 +1567,13 @@ public final class SandboxSession {
 
     /**
      * A packet that only answers what the real server asked for on its own and carries nothing of what the
-     * player did: the keep-alive, a ping, and the end of a client tick.
+     * player did: the keep-alive, a ping, the end of a client tick, and the acknowledgement of the chat
+     * messages the real server has sent, which the client owes it even while the sandbox is in charge
+     * (see {@link #hearTheRealsChat}).
      */
     private static boolean answersTheProtocol(Packet<?> packet) {
         return packet instanceof ServerboundKeepAlivePacket || packet instanceof ServerboundPongPacket
-                || packet instanceof ServerboundClientTickEndPacket;
+                || packet instanceof ServerboundClientTickEndPacket || packet instanceof ServerboundChatAckPacket;
     }
 
     // ---------------------------------------------------------------- chat
