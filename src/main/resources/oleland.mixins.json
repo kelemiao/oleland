@@ -46,7 +46,11 @@
     "session.SpawnedPlayerMixin",
     "session.SynchedEntityDataAccessor",
     "session.ViewAreaAccessor",
-    "session.WorldLoaderMixin"
+    "session.WorldLoaderMixin",
+    "timestop.GameRendererMixin",
+    "timestop.GuiMixin",
+    "timestop.PostChainAccessor",
+    "timestop.PostPassAccessor"
   ],
   "injectors": {
     "defaultRequire": 1

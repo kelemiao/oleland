@@ -1,6 +1,7 @@
 package io.github.kelemiao.oleland.sandbox;
 
 import io.github.kelemiao.oleland.OlelandClient;
+import io.github.kelemiao.oleland.timestop.TimeStopEffect;
 import net.minecraft.client.Minecraft;
 import net.minecraft.network.chat.Component;
 
@@ -142,6 +143,8 @@ public final class SandboxManager {
             session = SandboxSession.current();
             if (session != null && session.inCharge()) {
                 state = State.ACTIVE;
+                // 沙盒接管、场景被“冻结”的这一刻：仿 JOJO 时停表现。
+                TimeStopEffect.trigger();
             } else if (session == null) {
                 state = State.IDLE;
                 entryFailed();

@@ -16,5 +16,8 @@
   "oleland.message.remote_reconfiguring": "服务器正在重载，真实世界正在重新加载",
   "oleland.message.remote_respawned": "你的本体在服务器上重生或切换了维度",
   "oleland.message.transfer_deferred": "服务器要求转到另一台服务器，离开沙盒时自动转移",
-  "oleland.message.server_data_not_restored": "已回到真实世界，但服务器发来的数据没能全部恢复，重新进入服务器即可恢复正常"
+  "oleland.message.server_data_not_restored": "已回到真实世界，但服务器发来的数据没能全部恢复，重新进入服务器即可恢复正常",
+  "oleland.timestop.title": "时间停止",
+  "oleland.timestop.subtitle": "THE WORLD",
+  "oleland.subtitle.the_world": "时间停止"
 }
