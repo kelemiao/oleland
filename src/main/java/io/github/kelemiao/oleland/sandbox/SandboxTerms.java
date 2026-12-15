@@ -1,9 +1,16 @@
 package io.github.kelemiao.oleland.sandbox;
 
+import com.mojang.serialization.Codec;
 import io.github.kelemiao.oleland.OlelandClient;
+import it.unimi.dsi.fastutil.objects.Object2IntMap;
 import net.minecraft.core.Holder;
 import net.minecraft.core.HolderLookup;
+import net.minecraft.core.NonNullList;
 import net.minecraft.core.Registry;
+import net.minecraft.core.component.DataComponentPatch;
+import net.minecraft.core.component.DataComponentType;
+import net.minecraft.core.component.DataComponents;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.NbtOps;
 import net.minecraft.nbt.Tag;
@@ -12,7 +19,15 @@ import net.minecraft.resources.ResourceKey;
 import net.minecraft.world.entity.EntityReference;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.component.BundleContents;
+import net.minecraft.world.item.component.ChargedProjectiles;
+import net.minecraft.world.item.component.ItemContainerContents;
+import net.minecraft.world.item.enchantment.Enchantment;
+import net.minecraft.world.item.enchantment.ItemEnchantments;
 
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 /**
@@ -55,12 +70,109 @@ final class SandboxTerms {
         }
         Optional<Tag> written = ItemStack.CODEC.encodeStart(writtenByTheClient, stack).result();
         ItemStack read = written.flatMap(tag -> ItemStack.CODEC.parse(readByTheSandbox, tag).result()).orElse(null);
-        if (read == null) {
-            // Something in its components names an entry the sandbox has not: the item by itself, without.
-            OlelandClient.LOGGER.warn("Sandbox: the sandbox's server has {} without what cannot be said in its own terms", stack);
-            return new ItemStack(stack.getItem(), stack.getCount());
+        if (read != null) {
+            return read;
         }
-        return read;
+        // Something in one of its components names an entry the sandbox has not, and the stack as a whole
+        // cannot be said. Said again component by component instead: all that can be are kept, and only
+        // those that name what the sandbox has not are left out.
+        DataComponentPatch patch = stack.getComponentsPatch();
+        DataComponentPatch.Builder kept = DataComponentPatch.builder();
+        List<String> leftOut = new ArrayList<>();
+        for (Map.Entry<DataComponentType<?>, Optional<?>> entry : patch.entrySet()) {
+            DataComponentType<?> type = entry.getKey();
+            Optional<?> value = entry.getValue();
+            if (value.isEmpty()) {
+                remove(kept, type);
+            } else if (type.isTransient()) {
+                // The game's own writing of a stack leaves these out too.
+            } else if (!carryInto(kept, type, value.get())) {
+                leftOut.add(String.valueOf(BuiltInRegistries.DATA_COMPONENT_TYPE.getKey(type)));
+            }
+        }
+        if (!leftOut.isEmpty()) {
+            OlelandClient.LOGGER.warn("Sandbox: of {} the sandbox's server has nothing by the name of: {}; the rest of it is kept",
+                    stack, leftOut);
+        }
+        return new ItemStack(stack.getItemHolder(), stack.getCount(), kept.build());
+    }
+
+    /** Says one component's value again in the sandbox's terms and puts it in the patch; false if it cannot be said. */
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    private boolean carryInto(DataComponentPatch.Builder into, DataComponentType type, Object value) {
+        try {
+            Codec codec = type.codec();
+            if (codec != null) {
+                Optional<Tag> written = codec.encodeStart(writtenByTheClient, value).result();
+                if (written.isPresent()) {
+                    Optional<Object> inTheSandbox = codec.parse(readByTheSandbox, written.get()).result();
+                    if (inTheSandbox.isPresent()) {
+                        into.set(type, inTheSandbox.get());
+                        return true;
+                    }
+                }
+            }
+        } catch (RuntimeException failure) {
+            // Taken apart by hand below: one unknown entry should not cost the known ones around it.
+        }
+        Object salvaged;
+        try {
+            salvaged = salvage(type, value);
+        } catch (RuntimeException failure) {
+            salvaged = null;
+        }
+        if (salvaged != null) {
+            into.set(type, salvaged);
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * Takes apart the components that hold named entries or other stacks: enchantments (a server's
+     * own enchantment is not in the sandbox's registry, but the vanilla ones beside it are), a
+     * container's stacks (one stack in a shulker box with an unknown component should not cost the
+     * box its contents), a bundle's and charged projectiles' stacks. Each kept stack is said again
+     * through {@link #stack(ItemStack)}, and an enchantment is looked up by its name in the sandbox.
+     * Returns null if this is not one of those or nothing can be kept of it.
+     */
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    private Object salvage(DataComponentType type, Object value) {
+        if (type == DataComponents.ENCHANTMENTS && value instanceof ItemEnchantments enchantments) {
+            ItemEnchantments.Mutable kept = new ItemEnchantments.Mutable(ItemEnchantments.EMPTY);
+            for (Object2IntMap.Entry<Holder<Enchantment>> entry : enchantments.entrySet()) {
+                entry(entry.getKey()).ifPresent(known -> kept.set(known, entry.getIntValue()));
+            }
+            return kept.toImmutable();
+        }
+        if (type == DataComponents.CONTAINER && value instanceof ItemContainerContents contents) {
+            NonNullList<ItemStack> slots = NonNullList.withSize(27, ItemStack.EMPTY);
+            contents.copyInto(slots);
+            for (int slot = 0; slot < slots.size(); slot++) {
+                slots.set(slot, stack(slots.get(slot)));
+            }
+            return ItemContainerContents.fromItems(slots);
+        }
+        if (type == DataComponents.BUNDLE_CONTENTS && value instanceof BundleContents contents) {
+            List<ItemStack> items = new ArrayList<>();
+            for (ItemStack item : contents.items()) {
+                items.add(stack(item));
+            }
+            return new BundleContents(items);
+        }
+        if (type == DataComponents.CHARGED_PROJECTILES && value instanceof ChargedProjectiles projectiles) {
+            List<ItemStack> items = new ArrayList<>();
+            for (ItemStack item : projectiles.getItems()) {
+                items.add(stack(item));
+            }
+            return ChargedProjectiles.of(items);
+        }
+        return null;
+    }
+
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    private static void remove(DataComponentPatch.Builder patch, DataComponentType type) {
+        patch.remove(type);
     }
 
     /** The entry of the sandbox's registry that goes by the same name, if it has one. */

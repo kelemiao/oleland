@@ -45,6 +45,13 @@ public final class FabricNetworking {
      * in charge, and {@code null} otherwise, which leaves it to Fabric API.
      */
     public static ClientPlayNetworkAddon currentAddon() {
+        SandboxSession speaking = SandboxSession.speakingForMods();
+        if (speaking != null) {
+            // The sandbox's own connection is having its say to the mods before it is in charge: what
+            // they send in answer goes by the sandbox's addon, as it will once the sandbox is in charge.
+            ClientPacketListener listener = speaking.sandboxListener();
+            return listener == null ? null : ClientNetworkingImpl.getAddon(listener);
+        }
         SandboxSession session = SandboxSession.current();
         ClientPacketListener listener = null;
         if (session == null || !session.inCharge()) {

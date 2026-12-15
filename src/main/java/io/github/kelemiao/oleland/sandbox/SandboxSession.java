@@ -39,6 +39,7 @@ import net.minecraft.core.Holder;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.network.chat.LastSeenMessages;
 import net.minecraft.network.protocol.common.ClientboundCustomPayloadPacket;
+import net.minecraft.network.protocol.common.ServerboundCustomPayloadPacket;
 import net.minecraft.network.protocol.common.custom.DiscardedPayload;
 import net.minecraft.network.protocol.common.ClientboundKeepAlivePacket;
 import net.minecraft.network.protocol.common.ClientboundPingPacket;
@@ -154,14 +155,25 @@ public final class SandboxSession {
     }
 
     /**
+     * Implemented onto {@link Connection}, to reach its packet listener so a packet aggregator
+     * (NotEnoughBandwidth) can take a wrapper apart and hand its members back through
+     * {@link #dispatch}.
+     */
+    public interface Wire {
+        PacketListener oleland$packetListener();
+
+        void oleland$packetListener(PacketListener listener);
+    }
+
+    /**
      * How the player stands when the sandbox takes over. The real server keeps the body there, so this
      * is also where the player is put back on leaving.
      */
     public record Stance(int entityId, double x, double y, double z, float yRot, float xRot, float yHeadRot,
-                         float yBodyRot, boolean onGround) {
+                         float yBodyRot, boolean onGround, boolean horizontalCollision) {
         static Stance of(LocalPlayer player) {
             return new Stance(player.getId(), player.getX(), player.getY(), player.getZ(), player.getYRot(), player.getXRot(),
-                    player.getYHeadRot(), player.yBodyRot, player.onGround());
+                    player.getYHeadRot(), player.yBodyRot, player.onGround(), player.horizontalCollision);
         }
 
         /** The stance as text; for the self-test. */
@@ -232,7 +244,13 @@ public final class SandboxSession {
     /** Why the last sandbox made ready in the background was given up; see {@link #lastParkingFailure}. */
     private static volatile Throwable lastParkingFailure;
     /** How long the way in may take once the player is held between the two servers. */
-    private static final long HOLD_TIMEOUT_NANOS = 2_000_000_000L;
+    private static final long HOLD_TIMEOUT_NANOS = 5_000_000_000L;
+    /** How long the entities of the real world may be made for one frame before a frame is let be drawn. */
+    private static final long MIRROR_MAKING_NANOS = 8_000_000L;
+    /** How long without a frame before making the entities goes on in a tick instead, the window not being drawn. */
+    private static final long MIRROR_MAKING_NO_FRAME_NANOS = 80_000_000L;
+    /** How often, in ticks, the real server is told the body still stands where it was left, as a client there sends when still. */
+    private static final int IDLE_SAY_TICKS = 20;
     /**
      * How long the client's login into a sandbox may take once begun. With ninety-three mods it takes a
      * quarter to half a second (runs 293 and 301); one that is not over long after that is not going to be.
@@ -335,6 +353,8 @@ public final class SandboxSession {
     private volatile long holdingSinceNanos;
     /** Set on the sandbox server's thread once it said the word, that its player is settled; said once only, see {@link #sayWhenSettled}. */
     private volatile boolean wordSaid;
+    /** How many of the sandbox server's ticks it has taken to see its player settled; for the log. */
+    private int settledTries;
     /**
      * The id of the ping that is the word, see {@link #sayWhenSettled}. A ping with an id like this is
      * nobody's but Oleland's: vanilla sends a ping in the configuration only, and then ids of its own.
@@ -375,6 +395,22 @@ public final class SandboxSession {
     private volatile long loginNanos;
     /** What the sandbox said before it was in charge, shown in its turn once it is. */
     private final List<Early> early = new ArrayList<>();
+    /** Whether the entities of the real world are still being made for the sandbox, a little each frame; see {@link #makeTheMirrors}. Used on the client thread only. */
+    private boolean makingMirrors;
+    private long makingMirrorsStartedNanos;
+    private long lastMirrorMakingNanos;
+    private long mirrorMakingNanos;
+    /** How long the sandbox's server took to put the mirrors in its level, and in how many batches; for the log. */
+    private final java.util.concurrent.atomic.AtomicLong puttingMirrorsNanos = new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicInteger puttingMirrorBatches = new java.util.concurrent.atomic.AtomicInteger();
+    /** What the sandbox's server says to the mods on its own connection that was kept for once it is in charge; see {@link #payWhatTheModsWaitFor}. */
+    private final Deque<Early> afterTakeOver = new ArrayDeque<>();
+    /** The word sent on the body's behalf that it still stands where the real server last had it; see {@link #sayTheBodyStillStands}. */
+    private volatile ServerboundMovePlayerPacket.Pos standingWord;
+    private int ticksSinceTheBodySpoke;
+    private volatile int idleMovesSentToTheRealServer;
+    /** The sandbox whose own connection is having its say to the mods before it is in charge, if any; see {@link #payWhileWaiting}. */
+    private static volatile SandboxSession speaking;
     /** How many whole chunks and light updates the sandbox's server sent while it was in charge; for the self-test. */
     private int chunksFromSandbox;
     private int lightsShown;
@@ -694,27 +730,81 @@ public final class SandboxSession {
         worldState = WorldState.of(mc.level, player, realDayTimeGoes,
                 screenRainMoved ? screenRainGoesUp : mc.level.getLevelData().isRaining(),
                 screenThunderMoved ? screenThunderGoesUp : ((LevelAccessor) mc.level).oleland$thunderLevel() >= 1.0F);
-        long snapshotStarted = System.nanoTime();
         snapshot = WorldSnapshot.capture(mc.level, player.chunkPosition(), loadedRadius(mc));
         server.generator().retarget(snapshot);
-        snapshotNanos = System.nanoTime() - snapshotStarted;
         // Taken down before anything is kept, so that it is what the screen shows until the sandbox is in charge.
         mirrors = EntityMirrors.capture(mc.level, player);
         told = ToldInFull.ask(mirrors, mc.level, player, loadedRadius(mc), this);
         SandboxServer started = server;
-        // Made here and not on the sandbox server's thread: the constructor of an entity may need what only a
-        // client's thread has. mcedia's media player makes an OpenGL texture of its own in it, and made on the
-        // server's thread it ended the whole game (run 1243).
-        mirrors.makeThem(started.sandboxLevel());
-        started.execute(() -> takeThePlayerIn(started));
         tookInNanos = System.nanoTime();
         // From this moment what the client sends is neither the real server's nor the sandbox's yet.
         holding = true;
         holdingSinceNanos = tookInNanos;
+        makingMirrorsStartedNanos = tookInNanos;
+        lastMirrorMakingNanos = tookInNanos;
+        settledTries = 0;
+        mirrorMakingNanos = 0L;
+        // Made here and not on the sandbox server's thread: the constructor of an entity may need what only a
+        // client's thread has. mcedia's media player makes an OpenGL texture of its own in it, and made on the
+        // server's thread it ended the whole game (run 1243). Made a little at a time, so that a frame is not
+        // held back for a world full of entities; the rest goes on while the frames are drawn.
+        makeTheMirrors(started, started.sandboxLevel(), MIRROR_MAKING_NANOS);
         OlelandClient.LOGGER.info("Sandbox: the player is being taken in {} ms after the key; the body is left {}; "
                         + "the snapshot {} ms with {} chunks, and {} entities of the real world are to be in the sandbox{}",
                 millisSince(openedNanos), body, snapshotNanos / 1_000_000L, snapshot.chunkCount(), mirrors.size(),
                 told == null ? "" : ", each asked of in full");
+    }
+
+    /**
+     * On the client's thread: makes the mirrors of the real world's entities for the sandbox, as many as
+     * fit in the time given, and hands each batch to the sandbox's server to put in its level at once.
+     * Once they all are, the player is handed to its server to be taken in.
+     */
+    private void makeTheMirrors(SandboxServer started, ServerLevel level, long budgetNanos) {
+        EntityMirrors entities = mirrors;
+        if (entities == null) {
+            finishMakingTheMirrors(started);
+            return;
+        }
+        List<Entity> fresh = new ArrayList<>();
+        long began = System.nanoTime();
+        boolean all = entities.makeSome(level, budgetNanos, fresh::add);
+        long now = System.nanoTime();
+        lastMirrorMakingNanos = now;
+        mirrorMakingNanos += now - began;
+        if (!fresh.isEmpty()) {
+            started.execute(() -> {
+                long beganPutting = System.nanoTime();
+                entities.putOnTheWayIn(fresh, started.sandboxLevel());
+                puttingMirrorsNanos.addAndGet(System.nanoTime() - beganPutting);
+                puttingMirrorBatches.incrementAndGet();
+            });
+        }
+        if (all) {
+            finishMakingTheMirrors(started);
+        } else {
+            makingMirrors = true;
+        }
+    }
+
+    /** On the client's thread, once the entities of the real world are all made for the sandbox: its server takes its player in next. */
+    private void finishMakingTheMirrors(SandboxServer started) {
+        makingMirrors = false;
+        EntityMirrors entities = mirrors;
+        OlelandClient.LOGGER.info("Sandbox: the {} entities are made {} ms after the key, spread over {} ms ({} ms of work); the sandbox's server takes the player in next",
+                entities == null ? 0 : entities.size(), millisSince(tookInNanos),
+                millisSince(makingMirrorsStartedNanos), mirrorMakingNanos / 1_000_000L);
+        started.execute(() -> takeThePlayerIn(started));
+    }
+
+    /** Makes a little more of the mirrors of the real world's entities; call on the client's thread, once per frame while the player is on the way in. */
+    private void makeTheMirrors() {
+        SandboxServer started = server;
+        if (!makingMirrors || started == null || started.isShutdown()) {
+            makingMirrors = false;
+            return;
+        }
+        makeTheMirrors(started, started.sandboxLevel(), MIRROR_MAKING_NANOS);
     }
 
     /**
@@ -767,24 +857,29 @@ public final class SandboxSession {
                     players.size());
             return;
         }
+        long tookInAt = System.nanoTime();
         ServerPlayer player = players.get(0);
         taken.applyTo(player);
+        long appliedLoadout = System.nanoTime();
         WorldState world = worldState;
         if (world != null) {
             // Before the teleport: that is when the server says what its world is like, as it does to
             // anyone who changes dimension, see PlayerList.sendLevelInfo.
             world.applyTo(started, started.sandboxLevel());
         }
+        long appliedWorld = System.nanoTime();
         EntityMirrors entities = mirrors;
         if (entities != null && entities.size() > 0) {
-            // Before the teleport, so that the entities are the level's by the time there is anyone there to
-            // be told of them. Without them the sandbox is a world without its mobs, which is what it was.
+            // They were put in the level a batch at a time as they were made; here what one is to another is
+            // set, before the teleport so that they are the level's by the time there is anyone there to be
+            // told of them. Without them the sandbox is a world without its mobs, which is what it was.
             try {
-                entities.putOn(started.sandboxLevel(), player);
+                entities.linkThemAll(player);
             } catch (RuntimeException | Error failure) {
                 OlelandClient.LOGGER.error("Sandbox: its server could not be given the entities of the real world", failure);
             }
         }
+        long linked = System.nanoTime();
         // How far the real server let the player see and be simulated. While the player waited there was
         // no need for more than a little of the waiting dimension.
         started.takeIn();
@@ -797,6 +892,10 @@ public final class SandboxSession {
         if (entities != null) {
             entities.mount(player);
         }
+        long placed = System.nanoTime();
+        OlelandClient.LOGGER.info("Sandbox: on its server the player was taken in {} ms after the key: loadout {} ms, world {} ms, linking {} ms, teleport {} ms; the entities took {} ms in {} batch(es)",
+                millisSince(tookInNanos), millisBetween(tookInAt, appliedLoadout), millisBetween(appliedLoadout, appliedWorld),
+                millisBetween(appliedWorld, linked), millisBetween(linked, placed), puttingMirrorsNanos.get() / 1_000_000L, puttingMirrorBatches.get());
     }
 
     /** The one player the sandbox's server has; it has none, or more than one, when this throws. */
@@ -827,6 +926,7 @@ public final class SandboxSession {
         if (started == null || returning || wordSaid) {
             return;
         }
+        settledTries++;
         ServerLevel snapshot = started.sandboxLevel();
         try {
             for (ServerPlayer player : started.getPlayerList().getPlayers()) {
@@ -836,6 +936,8 @@ public final class SandboxSession {
                 if (player.level() == snapshot && settled(player)) {
                     wordSaid = true;
                     player.connection.send(new ClientboundPingPacket(SETTLED));
+                    OlelandClient.LOGGER.info("Sandbox: its server settled its player after {} tick(s), {} ms after the key",
+                            settledTries, millisSince(tookInNanos));
                 }
             }
         } catch (RuntimeException | Error failure) {
@@ -902,6 +1004,7 @@ public final class SandboxSession {
         // their entities cannot be mistaken for the real server's.
         int floor = highest + ID_MARGIN;
         EntityAccessor.oleland$entityCounter().updateAndGet(value -> Math.max(value, floor));
+        long stepState = System.nanoTime();
         EntityMirrors entities = mirrors;
         if (entities != null) {
             // The real server went on until this moment, and the screen shows what it did. An entity it did
@@ -929,11 +1032,15 @@ public final class SandboxSession {
             }
         }
 
+        long stepCatch = System.nanoTime();
         active = true;
+        sayTheBodyStillStands();
         if (commandsFromTheSandbox != null) {
-            // In charge, the commands of the world on the screen are the sandbox's.
-            showTheCommandsOfTheSandbox(commandsFromTheSandbox);
+            // In charge, the commands of the world on the screen are the sandbox's; its own listener read
+            // them as they came, see fromSandbox.
+            showTheCommandsOfTheSandbox();
         }
+        long stepCommands = System.nanoTime();
         Entity riding = player.getVehicle();
         if (riding != null && (mirrors == null || !mirrors.has(riding.getId()))) {
             // What the player rode could not be taken into the sandbox: the sandbox has nothing to ride in.
@@ -949,14 +1056,38 @@ public final class SandboxSession {
         // the sandbox is the server of that world from now on.
         int keptOnTheWayIn = releaseTheHold();
         mc.gameMode.setLocalMode(sandboxMode);
+        long stepHold = System.nanoTime();
         // Fabric API's events for mods are told that the sandbox's connection has come to the game.
         FabricNetworking.joined(sandbox);
-        // What the sandbox had said on the way in, in its turn.
+        long stepJoined = System.nanoTime();
+        // What the sandbox had said on the way in, in its turn. What mods have to say on its own connection
+        // was shown to them as it came while the sandbox waited; one that came in the last moment is shown
+        // right after the change, a little each tick, see payWhatTheModsWaitFor.
         List<Early> waiting = List.copyOf(early);
         early.clear();
+        Map<String, long[]> earlyCost = new java.util.HashMap<>();
+        int waitingForMods = 0;
         for (Early packet : waiting) {
+            if (packet.packet() instanceof ClientboundCustomPayloadPacket) {
+                afterTakeOver.add(packet);
+                waitingForMods++;
+                continue;
+            }
+            long one = System.nanoTime();
             show(packet.packet(), packet.show());
+            long[] cost = earlyCost.computeIfAbsent(packet.packet().getClass().getSimpleName(), name -> new long[2]);
+            cost[0]++;
+            cost[1] += System.nanoTime() - one;
         }
+        long stepEarly = System.nanoTime();
+        StringBuilder worst = new StringBuilder();
+        earlyCost.entrySet().stream()
+                .sorted((a, b) -> Long.compare(b.getValue()[1], a.getValue()[1]))
+                .limit(6)
+                .forEach(e -> worst.append(' ').append(e.getKey()).append('=')
+                        .append(e.getValue()[0]).append('/').append(e.getValue()[1] / 1_000_000L).append("ms"));
+        OlelandClient.LOGGER.info("Sandbox: early packet cost:{}; {} custom payload(s) for the mods are shown after the change",
+                worst, waitingForMods);
         localConnection.send(new ServerboundPlayerLoadedPacket());
         catchUpInventory(player);
         alignTheWorld();
@@ -966,6 +1097,10 @@ public final class SandboxSession {
                         + " the snapshot {} ms, logging in {} ms", millisSince(openedNanos), millisBetween(phase, activeNanos),
                 waiting.size(), keptOnTheWayIn, (readyNanos - madeNanos) / 1_000_000L, launchNanos / 1_000_000L,
                 snapshotNanos / 1_000_000L, loginNanos / 1_000_000L);
+        OlelandClient.LOGGER.info("Sandbox: change steps: state {} ms, catch-up {} ms, commands {} ms, hold {} ms, mods {} ms, kept {} ms, end {} ms",
+                millisBetween(phase, stepState), millisBetween(stepState, stepCatch), millisBetween(stepCatch, stepCommands),
+                millisBetween(stepCommands, stepHold), millisBetween(stepHold, stepJoined), millisBetween(stepJoined, stepEarly),
+                millisBetween(stepEarly, activeNanos));
     }
 
     /**
@@ -1050,14 +1185,24 @@ public final class SandboxSession {
             // Nothing of the sandbox is shown once leaving has begun.
             return;
         }
+        if (packet instanceof ClientboundCustomPayloadPacket custom && Neb.isNebPayload(custom.payload())) {
+            // NEB is not spoken to on the sandbox's memory connection: its client handlers reach for
+            // {@code context.player().connection.connection}, which while a sandbox is open is still
+            // the real connection, and would reset the real server's zstd stream and chunk cache with
+            // the sandbox's handshake. NEB never wraps a local connection's packets anyway.
+            return;
+        }
         if (packet instanceof ClientboundCommandsPacket commands) {
-            // Kept from the first time it comes, even while the sandbox only waits in the background:
-            // its command tree is the screen's from the moment it is in charge. The sandbox's own
-            // listener is given it either way, as it is the one the packets are shown to.
+            // The sandbox's own listener reads it once, here, even while the sandbox only waits in the
+            // background: its command tree is the screen's from the moment it is in charge, and the real
+            // listener is given that same tree then (see showTheCommandsOfTheSandbox). Reading it as it
+            // comes takes the work off the key.
             commandsFromTheSandbox = commands;
+            show.run();
             if (active) {
-                showTheCommandsOfTheSandbox(commands);
+                showTheCommandsOfTheSandbox();
             }
+            return;
         }
         if (!active) {
             if (packet instanceof ClientboundPingPacket ping && ping.getId() == SETTLED) {
@@ -1097,8 +1242,13 @@ public final class SandboxSession {
             }
             if (!holding) {
                 if (packet instanceof ClientboundCustomPayloadPacket) {
-                    // What mods have to say on the sandbox's own connection is theirs, and keeps.
-                    early.add(new Early(packet, show));
+                    // What mods have to say on the sandbox's own connection is theirs to handle, and is
+                    // handled as it comes while the sandbox waits: what they answer goes to the sandbox, not
+                    // the real server (see toTheSandbox and speaking). One that cannot be shown yet, a mod's
+                    // handler wanting the sandbox to have joined first, waits for the change.
+                    if (!payWhileWaiting(packet, show)) {
+                        early.add(new Early(packet, show));
+                    }
                 }
                 // Everything else is of the sandbox's own session while it waits, and means nothing in
                 // the real world: were it shown when the sandbox is entered, it would set the player
@@ -1125,13 +1275,67 @@ public final class SandboxSession {
      * could type none of the commands the sandbox allows them, and the client would refuse a command
      * the real server never let them use before it was sent (run 382).
      */
-    private void showTheCommandsOfTheSandbox(ClientboundCommandsPacket commands) {
+    private void showTheCommandsOfTheSandbox() {
+        ClientPacketListener play = sandbox;
+        if (play == null) {
+            return;
+        }
+        CommandDispatcher<ClientSuggestionProvider> commands = ((ClientPacketListenerAccessor) play).oleland$commands();
+        if (commands == null) {
+            return;
+        }
         if (realCommands == null) {
             realCommands = real.getCommands();
         }
-        real.handleCommands(commands);
+        ((ClientPacketListenerAccessor) real).oleland$commands(commands);
         OlelandClient.LOGGER.info("Sandbox: the screen's commands are the sandbox's now, /op among them: {}",
-                real.getCommands().getRoot().getChild("op") != null);
+                commands.getRoot().getChild("op") != null);
+    }
+
+    /**
+     * While the sandbox waits in the background: shows one of the custom payloads its server sent on its
+     * own connection to the mods, with what mods say in answer going to the sandbox and not the real
+     * server. Anything that goes wrong is left for the change, once the mods have been told the sandbox
+     * joined.
+     *
+     * @return whether it was shown
+     */
+    private boolean payWhileWaiting(Packet<?> packet, Runnable show) {
+        if (!loggedIn || sandbox == null) {
+            return false;
+        }
+        SandboxSession before = speaking;
+        speaking = this;
+        try {
+            show.run();
+            return true;
+        } catch (RuntimeException failure) {
+            OlelandClient.LOGGER.warn("Sandbox: a custom payload of its server could not be shown while it waits; it is shown once the sandbox is in charge", failure);
+            return false;
+        } finally {
+            speaking = before;
+        }
+    }
+
+    /** The sandbox whose own connection is having its say to the mods before it is in charge, or {@code null}; see {@link #payWhileWaiting}. */
+    public static SandboxSession speakingForMods() {
+        return speaking;
+    }
+
+    /** Shows, a little a tick, what mods have to say on the sandbox's own connection that waited for it to be in charge. */
+    private void payWhatTheModsWaitFor() {
+        if (afterTakeOver.isEmpty() || !inCharge()) {
+            return;
+        }
+        long until = System.nanoTime() + MIRROR_MAKING_NANOS;
+        while (!afterTakeOver.isEmpty()) {
+            Early packet = afterTakeOver.peek();
+            show(packet.packet(), packet.show());
+            afterTakeOver.poll();
+            if (System.nanoTime() >= until) {
+                break;
+            }
+        }
     }
 
     /** Gives the real listener back the commands of the real server, as they were before the sandbox. */
@@ -1414,6 +1618,7 @@ public final class SandboxSession {
      * the members of a bundle included.
      */
     public static void dispatch(PacketListener listener, Packet<?> packet, Runnable show) {
+        Neb.observe(listener, packet);
         if (packet instanceof ClientboundCustomPayloadPacket custom && custom.payload() instanceof Servux.Answered answered) {
             // Of Servux's channel, see Servux. Whether it is dealt with here is said there.
             if (Servux.hear(listener, answered)) {
@@ -1424,6 +1629,14 @@ public final class SandboxSession {
                 ((Packet) new ClientboundCustomPayloadPacket(answered.theirs())).handle(listener);
             }
             return;
+        }
+        if (packet instanceof ClientboundCustomPayloadPacket custom && Neb.isAggregation(custom.payload())) {
+            SandboxSession session = current;
+            // Only while a sandbox is being entered or is in charge: in the real world at play, NEB's
+            // own receiver takes its wrapper apart as it always does, even when a sandbox is made ready.
+            if (session != null && listener == session.real && Neb.hear(session, listener, custom.payload())) {
+                return;
+            }
         }
         Connection owner = ownerOf(listener);
         SandboxSession byConnection = owner == null ? null : owning(owner);
@@ -1530,11 +1743,46 @@ public final class SandboxSession {
      * would kick the player without and asks for on its own.
      */
     public static boolean toTheSandbox(Connection connection, Packet<?> packet) {
-        SandboxSession session = current;
-        if (session == null || session.realConnection != connection || answersTheProtocol(packet)) {
+        if (Neb.isAggregationPacket(packet)) {
+            // A wrapper NEB has already made on this connection: its zstd stream state has moved with it,
+            // and the real server's side must move with ours, so it goes to the real server as it is.
+            // NEB's own inject lets its wrapper through untouched; ours does the same.
             return false;
         }
-        if (session.told != null && Servux.isAQuestion(packet)) {
+        if (packet instanceof ServerboundCustomPayloadPacket custom && Neb.isNebPayload(custom.payload())) {
+            // NEB's own client-to-server payloads (its chunk cache manifest, stats queries) belong to
+            // the real server's NEB connection; the client never answers the sandbox's NEB handshake,
+            // whose payloads are dropped before NEB's receivers, so there is nothing of NEB for the sandbox.
+            return false;
+        }
+        SandboxSession talking = speaking;
+        if (talking != null && talking.realConnection == connection) {
+            // The sandbox's own connection is having its say to the mods before it is in charge: what
+            // they send in answer is for the sandbox, not the real server.
+            Connection local = talking.localConnection;
+            if (local != null) {
+                local.send(packet);
+            }
+            return true;
+        }
+        SandboxSession session = current;
+        if (session == null || session.realConnection != connection) {
+            return false;
+        }
+        if (packet == session.standingWord) {
+            // The word sent on the body's behalf that it still stands where the real server last had it,
+            // as a client that is still there would send every second: it goes to the real server by the
+            // ordinary way, so a packet aggregator may pack it with the rest.
+            return false;
+        }
+        if (answersTheProtocol(packet)) {
+            // The real server's keep-alive, ping, tick end and chat acknowledgement go to it by the
+            // ordinary way too: a packet aggregator (NotEnoughBandwidth) buffers and flushes them
+            // within its short period, with its zstd stream kept in step, and a plain server simply
+            // takes them.
+            return false;
+        }
+        if (Servux.isAQuestion(packet)) {
             // Asked of the real server while the sandbox is being entered or is on: the sandbox has nothing to say in full.
             return false;
         }
@@ -1544,7 +1792,7 @@ public final class SandboxSession {
             }
             if (packet instanceof ServerboundAcceptTeleportationPacket) {
                 // The answer to a teleport of the real server, which has gone into the world on the
-                // screen; the sandbox is given up over it, see fromReal.
+                // screen; the sandbox is given up over it, see fromReal. It goes the ordinary way.
                 return false;
             }
             session.held.add(packet);
@@ -1562,7 +1810,10 @@ public final class SandboxSession {
 
     /** Sends a question for the real server on the real connection, past the hold and past the sandbox, see {@link #toTheSandbox}. */
     void askTheRealServer(Packet<?> packet) {
-        real.send(packet);
+        Connection connection = realConnection;
+        if (connection != null && connection.isConnected()) {
+            connection.send(packet);
+        }
     }
 
     /**
@@ -1574,6 +1825,44 @@ public final class SandboxSession {
     private static boolean answersTheProtocol(Packet<?> packet) {
         return packet instanceof ServerboundKeepAlivePacket || packet instanceof ServerboundPongPacket
                 || packet instanceof ServerboundClientTickEndPacket || packet instanceof ServerboundChatAckPacket;
+    }
+
+    /**
+     * Every second while the sandbox is in charge, the real server is told the body still stands where
+     * it was left, with the packet a client that is still there sends when nothing moves. Without it the
+     * real server hears nothing of its player at all: a server or a proxy that takes an idle player for
+     * one who has gone drops the connection, though the screen shows none of it (the TSL proxy dropped
+     * it 30 s into the sandbox).
+     */
+    private void keepTheRealServerHearingOfTheBody() {
+        if (!inCharge() || body == null) {
+            return;
+        }
+        if (++ticksSinceTheBodySpoke < IDLE_SAY_TICKS) {
+            return;
+        }
+        sayTheBodyStillStands();
+    }
+
+    /** Sends the real server the body's word that it still stands, as vanilla's client does when it has not moved for a second. */
+    private void sayTheBodyStillStands() {
+        Stance stance = body;
+        Connection connection = realConnection;
+        if (stance == null || connection == null || !connection.isConnected()) {
+            return;
+        }
+        ticksSinceTheBodySpoke = 0;
+        ServerboundMovePlayerPacket.Pos word = new ServerboundMovePlayerPacket.Pos(
+                new Vec3(stance.x(), stance.y(), stance.z()), stance.onGround(), stance.horizontalCollision());
+        standingWord = word;
+        // The ordinary way to the real server, so a packet aggregator packs it too, with its stream in step.
+        connection.send(word);
+        idleMovesSentToTheRealServer++;
+    }
+
+    /** How many times the real server has been told, on the body's behalf, that it still stands where it was left; for the self-test. */
+    public int idleMovesToTheRealServer() {
+        return idleMovesSentToTheRealServer;
     }
 
     // ---------------------------------------------------------------- chat
@@ -1896,6 +2185,9 @@ public final class SandboxSession {
             // From here on what the client sends goes to the real server again, and its commands are
             // the real server's, as they were before the sandbox.
             active = false;
+            makingMirrors = false;
+            standingWord = null;
+            afterTakeOver.clear();
             putTheRealCommandsBack();
         } finally {
             SandboxServer started = server;
@@ -1998,13 +2290,35 @@ public final class SandboxSession {
         }
     }
 
+    /**
+     * Once per frame, on the client's thread: goes on making the entities of the real world for the
+     * sandbox while the player is on the way in. Called where a frame is handed to the screen.
+     */
+    public static void frame() {
+        SandboxSession session = current;
+        if (session == null || session.returning) {
+            return;
+        }
+        if (session.makingMirrors) {
+            session.makeTheMirrors();
+        }
+    }
+
     public static void tick() {
+        Neb.eachTick();
         watchTheWeather();
         Servux.tick();
         SandboxSession session = current;
         if (session != null && !session.returning) {
             session.ticks++;
             session.advance();
+            if (session.makingMirrors && System.nanoTime() - session.lastMirrorMakingNanos > MIRROR_MAKING_NO_FRAME_NANOS) {
+                // No frame has come for a while, the window not being drawn: the work goes on in the tick
+                // instead, so that the way in does not run out of time.
+                session.makeTheMirrors();
+            }
+            session.keepTheRealServerHearingOfTheBody();
+            session.payWhatTheModsWaitFor();
             session.seeWhetherTheSandboxHasThemRiding();
             ToldInFull asking = session.told;
             if (asking != null) {

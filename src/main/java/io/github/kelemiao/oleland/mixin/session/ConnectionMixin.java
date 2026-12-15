@@ -6,7 +6,9 @@ import net.minecraft.network.Connection;
 import net.minecraft.network.ProtocolInfo;
 import net.minecraft.network.PacketListener;
 import net.minecraft.network.protocol.Packet;
+import org.jetbrains.annotations.Nullable;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
@@ -14,9 +16,19 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 /**
  * Remembers which connection a listener belongs to, which is how packets find their owner, and hands
  * what the client sends on the real connection to the sandbox while the sandbox is in charge.
+ *
+ * <p>Runs before NotEnoughBandwidth's own inject on {@code send}, which wraps every packet into its
+ * aggregation payload: a packet Oleland routes to the sandbox is cancelled before that mod wraps it,
+ * while a packet meant for the real server is left to pass through untouched so the mod wraps and
+ * flushes it as usual and its zstd stream stays in step. The sandbox's own connection is a memory
+ * channel whose packets NEB does not wrap anyway.
  */
-@Mixin(Connection.class)
-public abstract class ConnectionMixin {
+@Mixin(value = Connection.class, priority = 0)
+public abstract class ConnectionMixin implements SandboxSession.Wire {
+    @Shadow
+    @Nullable
+    private volatile PacketListener packetListener;
+
     @Inject(method = "setupInboundProtocol", at = @At("RETURN"))
     private void oleland$listener(ProtocolInfo<?> protocol, PacketListener listener, CallbackInfo ci) {
         SandboxSession.rememberListener((Connection) (Object) this, listener);
@@ -28,5 +40,15 @@ public abstract class ConnectionMixin {
         if (SandboxSession.toTheSandbox((Connection) (Object) this, packet)) {
             ci.cancel();
         }
+    }
+
+    @Override
+    public PacketListener oleland$packetListener() {
+        return this.packetListener;
+    }
+
+    @Override
+    public void oleland$packetListener(PacketListener listener) {
+        this.packetListener = listener;
     }
 }

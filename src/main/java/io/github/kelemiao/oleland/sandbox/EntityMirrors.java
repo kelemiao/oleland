@@ -43,6 +43,7 @@ import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
 
 /**
  * The entities of the real world as the screen has them when the sandbox takes over.
@@ -80,8 +81,12 @@ final class EntityMirrors {
     private int playersVehicle = NO_ENTITY;
     /** What was made on the sandbox server's thread, by id: only that thread touches it. */
     private final Map<Integer, Entity> made = new HashMap<>();
-    /** Those made on the client's thread for the sandbox, by id, before its server puts them in: see {@link #makeThem}. */
+    /** Those made on the client's thread for the sandbox, by id, before its server puts them in: see {@link #makeSome}. */
     private final Map<Integer, Entity> prepared = new HashMap<>();
+    /** How many of the mirrors have been made, and in what terms; used on the client's thread only, see {@link #makeSome}. */
+    private int makingAt;
+    private SandboxTerms makingTerms;
+    private boolean makingLogged;
     /** The same for those the real server made in the meantime, see {@link #catchUp}. */
     private final Map<Integer, Entity> preparedLate = new HashMap<>();
     /** The registries as the client has them, which are the real server's: what was taken down is said in their terms. */
@@ -193,14 +198,52 @@ final class EntityMirrors {
     }
 
     /**
-     * On the client's thread, as the sandbox takes the player in: makes each of them here, by its own id,
-     * and not on the sandbox server's thread. The constructor of an entity may need what only a client's
-     * thread has: mcedia's media player makes an OpenGL texture of its own in it, and made on the server's
-     * thread it ended the whole game, for there is no GL context there (run 1243: a server with 315
-     * entities around the player).
+     * On the client's thread, as the sandbox takes the player in: makes as many of them here as fit in
+     * the time given, each by its own id, and not on the sandbox server's thread. The constructor of an
+     * entity may need what only a client's thread has: mcedia's media player makes an OpenGL texture of
+     * its own in it, and made on the server's thread it ended the whole game, for there is no GL context
+     * there (run 1243: a server with 315 entities around the player). Made a few at a time so that a
+     * frame is not held back for a world full of entities; each one made is given to {@code made}.
+     *
+     * @return whether all are made (or could not be, and were said of)
      */
-    void makeThem(ServerLevel level) {
-        makeThem(mirrors, level, prepared);
+    boolean makeSome(ServerLevel level, long budgetNanos, Consumer<Entity> made) {
+        if (makingAt >= mirrors.size()) {
+            if (!makingLogged) {
+                makingLogged = true;
+                OlelandClient.LOGGER.info("Sandbox: {} entities are made for the sandbox on the {}", prepared.size(), Thread.currentThread().getName());
+            }
+            return true;
+        }
+        if (makingTerms == null) {
+            // In the terms of the sandbox's own registries, or its server cannot write a word of what was taken down.
+            makingTerms = new SandboxTerms(clientRegistries, level.registryAccess());
+        }
+        long until = System.nanoTime() + budgetNanos;
+        while (makingAt < mirrors.size()) {
+            Mirror mirror = mirrors.get(makingAt++);
+            if (!prepared.containsKey(mirror.id())) {
+                try {
+                    Entity entity = mirror.make(level, makingTerms);
+                    prepared.put(mirror.id(), entity);
+                    made.accept(entity);
+                } catch (RuntimeException failure) {
+                    OlelandClient.LOGGER.warn("Sandbox: the sandbox's server has no {} with id {}: {}", mirror.type(), mirror.id(),
+                            failure.toString());
+                }
+            }
+            if (System.nanoTime() >= until) {
+                break;
+            }
+        }
+        if (makingAt >= mirrors.size()) {
+            if (!makingLogged) {
+                makingLogged = true;
+                OlelandClient.LOGGER.info("Sandbox: {} entities are made for the sandbox on the {}", prepared.size(), Thread.currentThread().getName());
+            }
+            return true;
+        }
+        return false;
     }
 
     /** On the client's thread, as the sandbox takes over: those the real server made in the meantime, see {@link #catchUp}. */
@@ -227,12 +270,31 @@ final class EntityMirrors {
     }
 
     /**
-     * On the sandbox server's thread: puts them in the level, made on the client's thread as
-     * {@link #makeThem} did. What one is to another, who threw what and what rides what, is set once they
-     * all are.
+     * On the sandbox server's thread, as the mirrors are made: puts a batch of those just made into the
+     * level at once, so that making them and putting them in go on side by side. What one is to another,
+     * who threw what and what rides what, is set once they all are, see {@link #linkThemAll}.
      */
-    void putOn(ServerLevel level, Entity sandboxPlayer) {
-        putOn(mirrors, prepared, level, sandboxPlayer);
+    void putOnTheWayIn(List<Entity> fresh, ServerLevel level) {
+        for (Entity entity : fresh) {
+            try {
+                level.addFreshEntity(entity);
+                made.put(entity.getId(), entity);
+            } catch (RuntimeException | Error failure) {
+                OlelandClient.LOGGER.error("Sandbox: its server could not be given the {} with id {} of the real world",
+                        entity.getType(), entity.getId(), failure);
+            }
+        }
+    }
+
+    /** On the sandbox server's thread, once all are made and in the level: who threw what, what is leashed to what, and what rides what. */
+    void linkThemAll(Entity sandboxPlayer) {
+        Map<Integer, Entity> known = new HashMap<>(made);
+        for (Mirror mirror : mirrors) {
+            Entity entity = made.get(mirror.id());
+            if (entity != null) {
+                mirror.link(entity, known, sandboxPlayer);
+            }
+        }
     }
 
     /** On the sandbox server's thread, as the sandbox takes over: those the real server made in the meantime, see {@link #catchUp}. */

@@ -92,6 +92,8 @@ final class SelfTestRun {
             case "release" -> new ReleaseTest(properties);
             case "disconnect" -> new DisconnectTest();
             case "chat" -> new ChatTest();
+            case "heavy" -> new HeavyTest();
+            case "modded" -> new ModdedTest();
             default -> throw new IllegalArgumentException("unknown scenario: " + properties.scenario());
         };
 

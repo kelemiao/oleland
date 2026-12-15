@@ -29,6 +29,7 @@ public abstract class MinecraftMixin {
     @WrapWithCondition(method = "runTick", at = @At(value = "INVOKE",
             target = "Lcom/mojang/blaze3d/platform/Window;updateDisplay(Lcom/mojang/blaze3d/TracyFrameCapture;)V"))
     private boolean oleland$frame(Window window, TracyFrameCapture capture) {
+        SandboxSession.frame();
         FrameClock.presented();
         return true;
     }

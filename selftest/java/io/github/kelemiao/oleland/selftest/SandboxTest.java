@@ -1892,6 +1892,16 @@ final class SandboxTest implements Stage {
                 if (rainyIteration() && partTicks == STAY_TICKS) {
                     pauseAtStay = FrameClock.longestPauseMillis();
                 }
+                if (partTicks == STAY_TICKS) {
+                    // The body is left frozen on the real server, and the screen sends nothing of it there
+                    // while the sandbox is in charge. A client that is still there tells its server once a
+                    // second that it still stands where it was; without that the real server, or a proxy in
+                    // front of it, drops the player for being idle though the screen shows none of it.
+                    SandboxSession inTheSandbox = SandboxSession.current();
+                    int idleWords = inTheSandbox == null ? -1 : inTheSandbox.idleMovesToTheRealServer();
+                    run.check("body-still-heard#" + iteration, idleWords >= 2, "the real server was told the body still stands " + idleWords
+                            + " time(s) in " + partTicks + " ticks in the sandbox, as a client that is still there tells it every second");
+                }
                 // The rainy iteration stays until its three commands have shown, see commandsShown.
                 boolean shown = (!rainyIteration() || commandsShown(mc, run, partTicks > STAY_TICKS + WEATHER_WAIT_TICKS))
                         && (!mobIteration() || mobsActed(mc, run, partTicks > STAY_TICKS + WEATHER_WAIT_TICKS))
