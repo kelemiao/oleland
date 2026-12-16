@@ -1,17 +1,21 @@
 package io.github.kelemiao.oleland;
 
 import com.mojang.blaze3d.platform.InputConstants;
+import io.github.kelemiao.oleland.compat.OlelandConfigScreen;
 import io.github.kelemiao.oleland.sandbox.SandboxManager;
 import io.github.kelemiao.oleland.sandbox.SandboxServer;
 import io.github.kelemiao.oleland.sandbox.SandboxSession;
 import io.github.kelemiao.oleland.timestop.TimeStopEffect;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.loader.api.FabricLoader;
+import net.fabricmc.fabric.api.client.command.v2.ClientCommandManager;
+import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.core.Registry;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.Identifier;
@@ -26,7 +30,7 @@ import java.util.List;
 public final class OlelandClient implements ClientModInitializer {
 
     public static final String MOD_ID = "oleland";
-    public static final String VERSION = /*$ mod_version*/"0.2.2";
+    public static final String VERSION = /*$ mod_version*/"0.2.3";
     public static final String MINECRAFT_VERSION = /*$ minecraft*/"1.21.11";
     public static final Logger LOGGER = LoggerFactory.getLogger("Oleland");
 
@@ -69,8 +73,25 @@ public final class OlelandClient implements ClientModInitializer {
             handleKeyPress();
             tick();
         });
+        // /oleland 打开设置界面（README「操作方式」）。
+        ClientCommandRegistrationCallback.EVENT.register((dispatcher, buildContext) ->
+                dispatcher.register(ClientCommandManager.literal("oleland")
+                        .executes(context -> {
+                            Minecraft.getInstance().execute(OlelandClient::openSettings);
+                            return 1;
+                        })));
         // The sandbox's server says at the end of its tick when it has the player settled, see SandboxSession.
         ServerTickEvents.END_SERVER_TICK.register(SandboxSession::serverTicked);
+    }
+
+    /** 打开 Oleland 的设置界面；出了什么岔子只记日志。 */
+    public static void openSettings() {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc == null) {
+            return;
+        }
+        Screen parent = mc.screen;
+        mc.setScreen(new OlelandConfigScreen(parent));
     }
 
     private static void handleKeyPress() {
@@ -83,6 +104,11 @@ public final class OlelandClient implements ClientModInitializer {
         boolean pressed = struck && !keyWasDown;
         keyWasDown = down;
         if (!pressed) {
+            return;
+        }
+        // 快捷键未绑定时，这个键改成打开设置界面（README「操作方式」）。
+        if (toggleSandbox.isUnbound()) {
+            openSettings();
             return;
         }
         SandboxManager.State state = SandboxManager.state();

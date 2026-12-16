@@ -25,5 +25,6 @@
   "oleland.timestop.subtitle": "THE WORLD",
   "oleland.timestop.exit_title": "Time flows again",
   "oleland.timestop.exit_subtitle": "TIME FLOWS AGAIN",
-  "oleland.subtitle.the_world": "Time has stopped"
+  "oleland.subtitle.the_world": "Time has stopped",
+  "oleland.hud.in_sandbox": "In sandbox"
 }
