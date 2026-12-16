@@ -851,3 +851,12 @@ Oleland's GTA animation (`io.github.kelemiao.oleland.gta.GtaMath`, `GtaAnimation
 `CC0-1.0 AND LGPL-3.0-or-later AND BSD-3-Clause`. Only the camera timeline, easing curves,
 render-state pinning and the EMF compatibility bridge are adapted; no assets or sound files
 from Oleda are bundled.
+
+## JCraft-EoE (jcraft-eoe)
+
+Oleland's Made in Heaven animation (`io.github.kelemiao.oleland.gta.GtaAnimation`, the
+`heavenCurve` time curve and `mixin.gta.TimeSyncMixin`) takes its idea for speeding up the sky's
+day time from <https://github.com/JCraft-EoE/jcraft-eoe> (the Made in Heaven time acceleration,
+`TimeAccelStatePacket` / `TimeAccelerationMove`). That project's README states "license is all
+rights reserved"; no source code, assets, models, sounds or textures from it are copied or
+bundled here — only the shape of the acceleration curve was re-derived and written anew.

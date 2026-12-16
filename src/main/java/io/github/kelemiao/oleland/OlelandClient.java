@@ -38,7 +38,7 @@ import java.util.Map;
 public final class OlelandClient implements ClientModInitializer {
 
     public static final String MOD_ID = "oleland";
-    public static final String VERSION = /*$ mod_version*/"0.2.14";
+    public static final String VERSION = /*$ mod_version*/"0.2.15";
     public static final String MINECRAFT_VERSION = /*$ minecraft*/"1.21.11";
     public static final Logger LOGGER = LoggerFactory.getLogger("Oleland");
 
@@ -197,6 +197,11 @@ public final class OlelandClient implements ClientModInitializer {
         } catch (RuntimeException | Error failure) {
             LOGGER.error("The sandbox failed while ticking", failure);
             SandboxSession.fail(failure);
+        }
+        try {
+            GtaAnimation.tickEveryTick();
+        } catch (RuntimeException | Error failure) {
+            LOGGER.error("Oleland: the animation guard failed while ticking", failure);
         }
     }
 }

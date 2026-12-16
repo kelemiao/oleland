@@ -100,7 +100,7 @@ public final class SandboxManager {
         if (animation == OlelandConfig.Animation.TIMESTOP) {
             // 现在就把时停后处理链预热好，接管触发时第一帧不再现场编译着色器。
             TimeStopEffect.warm(mc);
-        } else if (animation == OlelandConfig.Animation.GTA) {
+        } else if (animation.cameraFlight()) {
             GtaAnimation.beginEnter(mc.player);
         }
         state = State.OPENING;
@@ -152,7 +152,7 @@ public final class SandboxManager {
                 OlelandConfig.Animation animation = OlelandConfig.animation();
                 if (animation == OlelandConfig.Animation.TIMESTOP) {
                     TimeStopEffect.trigger();
-                } else if (animation == OlelandConfig.Animation.GTA) {
+                } else if (animation.cameraFlight()) {
                     GtaAnimation.noteInCharge();
                 }
             } else if (session == null) {
@@ -188,7 +188,7 @@ public final class SandboxManager {
             return;
         }
 
-        if (state == State.ACTIVE && session.inCharge() && OlelandConfig.animation() == OlelandConfig.Animation.GTA) {
+        if (state == State.ACTIVE && session.inCharge() && OlelandConfig.animation().cameraFlight()) {
             Minecraft mc = Minecraft.getInstance();
             SandboxSession.Stance body = session.body();
             if (mc.player != null && body != null) {
@@ -240,7 +240,7 @@ public final class SandboxManager {
             } else if (OlelandConfig.animation() == OlelandConfig.Animation.TIMESTOP) {
                 // 回到真实世界、时间重新流动：时停回落表现（音效 + 后处理 + 黑边）。
                 TimeStopEffect.triggerExit();
-            } else if (OlelandConfig.animation() == OlelandConfig.Animation.GTA && GtaAnimation.arrived()) {
+            } else if (OlelandConfig.animation().cameraFlight() && GtaAnimation.arrived()) {
                 // GTA：回到真实世界，镜头还在天上——对准本体的位置降下去。
                 GtaAnimation.startArrival(Minecraft.getInstance().player);
             }
