@@ -34,14 +34,36 @@ final class EmfGuard {
     private static Object lockedEntity;
     private static Object lockedPlayer;
 
+    /** 松手（不再钉住）之后还要把 EMF 的模型锁多留几拍，等玩家落稳、镜头回到第一人称再放。 */
+    private static final int STABLE_TICKS_TO_LET_GO = 10;
+    private static boolean leaseHeld;
+    private static int stableTicks;
+    private static boolean waitForVisibleCamera;
+
     private EmfGuard() {
     }
 
+    /**
+     * 每客户端 tick 都调。照 Oleda 的 EmfPinnedModelGuard：钉住模型之外还要等玩家落地站稳十拍、
+     * 并且镜头回到第一人称，才把 EMF 的模型锁放下并恢复自定义模型，不然松手的那几拍玩家模型会不见。
+     */
     static void tick(Minecraft mc) {
         if (!FabricLoader.getInstance().isModLoaded("entity_model_features")) {
             return;
         }
-        Object player = mc != null && mc.player != null && GtaAnimation.shouldPinPlayerModel() ? mc.player : null;
+        boolean playerPresent = mc != null && mc.player != null;
+        boolean pinRequested = playerPresent && GtaAnimation.shouldPinPlayerModel();
+        boolean stable = playerPresent && isStableForRelease(mc.player);
+        boolean hadLease = leaseHeld;
+        boolean leaseHold = updateLease(pinRequested, playerPresent, stable);
+        boolean firstPerson = mc != null && mc.options != null && mc.options.getCameraType().isFirstPerson();
+        if (playerPresent && hadLease && !leaseHold && !pinRequested && firstPerson) {
+            waitForVisibleCamera = true;
+        }
+        if (!playerPresent || pinRequested || !firstPerson) {
+            waitForVisibleCamera = false;
+        }
+        Object player = playerPresent && (leaseHold || waitForVisibleCamera) ? mc.player : null;
         if (player == null && lockedEntity == null) {
             return;
         }
@@ -66,17 +88,51 @@ final class EmfGuard {
         }
     }
 
+    private static boolean updateLease(boolean pinRequested, boolean playerPresent, boolean stable) {
+        if (!playerPresent) {
+            leaseHeld = false;
+            stableTicks = 0;
+            return false;
+        }
+        if (pinRequested) {
+            leaseHeld = true;
+            stableTicks = 0;
+            return true;
+        }
+        if (!leaseHeld) {
+            return false;
+        }
+        if (!stable) {
+            stableTicks = 0;
+            return true;
+        }
+        if (++stableTicks < STABLE_TICKS_TO_LET_GO) {
+            return true;
+        }
+        leaseHeld = false;
+        stableTicks = 0;
+        return false;
+    }
+
+    private static boolean isStableForRelease(net.minecraft.client.player.LocalPlayer player) {
+        return player.onGround() && !player.isFallFlying() && !player.isAutoSpinAttack()
+                && !player.isUsingItem() && !player.isInWater();
+    }
+
+    /** 断线、退世界这类再也等不到下一拍的时候，立刻放下锁。 */
     static void release(Minecraft mc) {
-        if (lockedEntity == null) {
-            return;
-        }
-        if (ensureBridge()) {
+        boolean wasLocked = lockedEntity != null;
+        if (wasLocked && ensureBridge()) {
             sync(null, null);
-        } else {
-            lockedEntity = null;
-            lockedPlayer = null;
         }
-        resumeCustomAnimations(mc);
+        lockedEntity = null;
+        lockedPlayer = null;
+        leaseHeld = false;
+        stableTicks = 0;
+        waitForVisibleCamera = false;
+        if (wasLocked) {
+            resumeCustomAnimations(mc);
+        }
     }
 
     private static void sync(Object desired, Object player) {

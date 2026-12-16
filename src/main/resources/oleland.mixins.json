@@ -9,6 +9,7 @@
     "gta.CameraAccessor",
     "gta.EntityRenderDispatcherMixin",
     "gta.EntityRendererMixin",
+    "gta.TimeSyncMixin",
     "gta.CameraMixin",
     "gta.KeyboardInputMixin",
     "gta.MouseHandlerMixin",

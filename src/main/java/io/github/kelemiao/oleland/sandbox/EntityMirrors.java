@@ -13,6 +13,7 @@ import net.minecraft.core.HolderLookup;
 import net.minecraft.network.protocol.game.ClientboundAddEntityPacket;
 import net.minecraft.network.syncher.SynchedEntityData;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.effect.MobEffect;
 import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntitySpawnReason;
@@ -505,7 +506,11 @@ final class EntityMirrors {
             // LivingEntity.updateInvisibilityStatus, and it comes into view. They go on before the
             // attributes, so the attributes the screen has, effect and all, are the ones left standing.
             for (MobEffectInstance effect : effects) {
-                entity.addEffect(new MobEffectInstance(effect));
+                Holder<MobEffect> mapped = terms.entry(effect.getEffect()).orElse(null);
+                if (mapped != null) {
+                    entity.addEffect(new MobEffectInstance(mapped, effect.getDuration(), effect.getAmplifier(),
+                            effect.isAmbient(), effect.isVisible(), effect.showIcon()));
+                }
             }
             AttributeMap target = entity.getAttributes();
             for (AttributeInstance copy : attributes.values()) {
@@ -670,6 +675,12 @@ final class EntityMirrors {
             // An armor stand keeps whether it is invisible to itself as well (ArmorStand.invisible),
             // not only in the flags the screen was told: the first data sync looks at its own field
             // (ArmorStand.updateInvisibilityStatus) and would put it back into view.
+            if (entity instanceof LivingEntity livingEntity) {
+                // 效果与标志都写好了：立刻按它们重算一次隐身（LivingEntity.updateInvisibilityStatus）。
+                // 不重算，服务端第一次把数据发给客户端时才会算，改成按 activeEffects 判断有没有隐身效果，
+                // 潜影贝这类只靠效果隐身的就会在那里被 setInvisible(false) 变回可见。
+                livingEntity.updateDataBeforeSync();
+            }
             if (entity.isInvisible()) {
                 entity.setInvisible(true);
             }

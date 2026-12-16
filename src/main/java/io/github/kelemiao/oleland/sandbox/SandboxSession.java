@@ -22,6 +22,7 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.multiplayer.ClientCommonPacketListenerImpl;
 import net.minecraft.client.multiplayer.ClientHandshakePacketListenerImpl;
+import io.github.kelemiao.oleland.OlelandConfig;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.multiplayer.ClientConfigurationPacketListenerImpl;
 import net.minecraft.client.multiplayer.ClientPacketListener;
@@ -87,7 +88,9 @@ import net.minecraft.network.protocol.game.ClientboundPlayerInfoRemovePacket;
 import net.minecraft.network.protocol.game.ClientboundPlayerInfoUpdatePacket;
 import net.minecraft.network.protocol.game.ClientboundPlayerPositionPacket;
 import net.minecraft.network.protocol.game.ClientboundOpenScreenPacket;
+import net.minecraft.network.protocol.game.ClientboundDisguisedChatPacket;
 import net.minecraft.network.protocol.game.ClientboundPlayerChatPacket;
+import net.minecraft.network.protocol.game.ClientboundSystemChatPacket;
 import net.minecraft.network.protocol.game.ClientboundPlayerRotationPacket;
 import net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket;
 import net.minecraft.network.protocol.game.ClientboundRemoveMobEffectPacket;
@@ -1744,7 +1747,12 @@ public final class SandboxSession {
             return;
         }
         if (packet instanceof ClientboundPlayerChatPacket chat) {
-            if (OlelandConfig.syncServerChat() || inCommandFeedbackWindow()) {
+            if (OlelandConfig.chatSync()) {
+                // 聊天同步开着：真实服务器的玩家聊天照原版收下（序号、签名缓存、显示与回执都在里面）。
+                real.handlePlayerChat(chat);
+                return;
+            }
+            if (inCommandFeedbackWindow()) {
                 // Shown as the real server's listener does, which also keeps its chat chain and
                 // acknowledgement state in step exactly as vanilla would.
                 showReal(show);
@@ -1756,7 +1764,7 @@ public final class SandboxSession {
             return;
         }
         if (packet instanceof ClientboundSystemChatPacket || packet instanceof ClientboundDisguisedChatPacket) {
-            if (OlelandConfig.syncServerChat() || inCommandFeedbackWindow()) {
+            if (OlelandConfig.chatSync() || inCommandFeedbackWindow()) {
                 showReal(show);
                 return;
             }
@@ -2875,7 +2883,7 @@ public final class SandboxSession {
             mirrorTheCommandInTheSandbox(words);
             return true;
         }
-        if (!OlelandConfig.syncServerChat()) {
+        if (!OlelandConfig.chatSync()) {
             return false;
         }
         realTraffic++;

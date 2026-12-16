@@ -8,6 +8,7 @@ import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.client.resources.sounds.SimpleSoundInstance;
 import net.minecraft.sounds.SoundEvent;
 import net.minecraft.sounds.SoundEvents;
+import io.github.kelemiao.oleland.OlelandConfig;
 import net.minecraft.util.Mth;
 import net.minecraft.world.phys.Vec3;
 
@@ -43,6 +44,8 @@ public final class GtaAnimation {
     private static final int TRAVEL_MAX_TICKS = 60;
     private static final double TRAVEL_BLOCKS_PER_TICK = 30.0;
     private static final int HUD_HIDE_TICK = 8;
+    /** 「天堂制造」整段加速里天空走过的 tick 数：24000 的整数倍，结束时昼夜相位与开头一样。 */
+    private static final long HEAVEN_SPIN_TICKS = 48_000L;
 
     private static final float SHAKE_PULL_FROM = 22.0F;
     private static final float SHAKE_PUSH_FROM = 111.0F;
@@ -73,6 +76,11 @@ public final class GtaAnimation {
     private static boolean savedSmartCull;
     private static boolean savedHideGui;
     private static boolean lensSaved;
+
+    private static boolean heaven;
+    private static int totalTicks;
+    private static int heavenWindow;
+    private static long heavenOffset;
 
     private GtaAnimation() {
     }
@@ -107,6 +115,10 @@ public final class GtaAnimation {
         enterYaw = anchorYaw;
         enterPitch = 0.0F;
         saveLens(mc);
+        heaven = OlelandConfig.animation() == OlelandConfig.Animation.HEAVEN;
+        totalTicks = 0;
+        heavenOffset = 0;
+        heavenWindow = EXIT_BODY_TICKS + BODY_HOLD_TICKS + PULL_TICKS + (isEntering ? 0 : travel);
         phaseTicks = 0;
         phaseEnteredNanos = System.nanoTime();
         phase = Phase.EXIT_BODY;
@@ -138,9 +150,11 @@ public final class GtaAnimation {
             return;
         }
         phase = Phase.IDLE;
+        heaven = false;
+        heavenOffset = 0;
+        totalTicks = 0;
         Minecraft mc = Minecraft.getInstance();
         restoreLens(mc);
-        EmfGuard.release(mc);
     }
 
     public static boolean shouldPinPlayerModel() {
@@ -164,6 +178,10 @@ public final class GtaAnimation {
             return;
         }
         ++phaseTicks;
+        ++totalTicks;
+        if (heaven) {
+            spinTheSky(mc);
+        }
         switch (phase) {
             case EXIT_BODY -> {
                 if (phaseTicks == 1) {
@@ -229,7 +247,43 @@ public final class GtaAnimation {
             default -> {
             }
         }
-        EmfGuard.tick(mc);
+    }
+
+    /** 每客户端 tick 都调（不只动画里）：EMF 的本地玩家模型锁还挂在落地后的几拍里。 */
+    public static void tickEveryTick() {
+        EmfGuard.tick(Minecraft.getInstance());
+    }
+
+    /** 「天堂制造」：天空的时间沿一条两头慢、中间快的曲线多走 HEAVEN_SPIN_TICKS 个 tick。 */
+    private static void spinTheSky(Minecraft mc) {
+        if (mc.level == null || heavenWindow <= 0) {
+            return;
+        }
+        double x = Math.min(1.0, (double) totalTicks / heavenWindow);
+        long wanted = Math.round(HEAVEN_SPIN_TICKS * heavenCurve(x));
+        long extra = wanted - heavenOffset;
+        if (extra != 0) {
+            heavenOffset = wanted;
+            mc.level.getLevelData().setDayTime(mc.level.getLevelData().getDayTime() + extra);
+        }
+    }
+
+    /** 加速曲线的积分（0→1，0.2.13 的 jcraft-eoe 时间加速同款）：速度从 0 平滑升到最大再落回 0。 */
+    private static double heavenCurve(double x) {
+        double x2 = x * x;
+        return (x2 - 1.0) * Math.sqrt(Math.max(0.0, 1.0 - x2)) + 1.0;
+    }
+
+    /** 服务器的时间包刚把天空拨回原样：加速窗口里就再把它拨回来。 */
+    public static void skyTimeTold() {
+        if (!heaven || heavenOffset == 0 || totalTicks > heavenWindow) {
+            return;
+        }
+        Minecraft mc = Minecraft.getInstance();
+        if (mc == null || mc.level == null) {
+            return;
+        }
+        mc.level.getLevelData().setDayTime(mc.level.getLevelData().getDayTime() + heavenOffset);
     }
 
     private static void enterPhase(Phase next) {

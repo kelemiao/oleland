@@ -198,5 +198,10 @@ public final class OlelandClient implements ClientModInitializer {
             LOGGER.error("The sandbox failed while ticking", failure);
             SandboxSession.fail(failure);
         }
+        try {
+            GtaAnimation.tickEveryTick();
+        } catch (RuntimeException | Error failure) {
+            LOGGER.error("Oleland: the animation guard failed while ticking", failure);
+        }
     }
 }

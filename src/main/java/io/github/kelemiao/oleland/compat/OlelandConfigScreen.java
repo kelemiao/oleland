@@ -7,7 +7,7 @@ import net.minecraft.client.gui.components.CycleButton;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.Component;
 
-/** Oleland 设置界面：动画（关闭 / 时停 / GTA）与四项真实服务器同步开关。 */
+/** Oleland 设置界面：动画（关闭 / 时停 / GTA / 天堂制造）与四项真实服务器同步开关。 */
 public final class OlelandConfigScreen extends Screen {
     private final Screen parent;
 
@@ -24,10 +24,10 @@ public final class OlelandConfigScreen extends Screen {
                 .withValues(OlelandConfig.Animation.values())
                 .create(x, y, 200, 20, Component.translatable("oleland.config.animation"),
                         (button, value) -> OlelandConfig.setAnimation(value)));
-        this.addRenderableWidget(toggle(x, y + 26, "oleland.config.sync_other_players",
+        this.addRenderableWidget(toggle(x, y + 26, "oleland.config.chat_sync",
+                OlelandConfig.chatSync(), OlelandConfig::setChatSync));
+        this.addRenderableWidget(toggle(x, y + 52, "oleland.config.sync_other_players",
                 OlelandConfig.syncOtherPlayers(), OlelandConfig::setSyncOtherPlayers));
-        this.addRenderableWidget(toggle(x, y + 52, "oleland.config.sync_server_chat",
-                OlelandConfig.syncServerChat(), OlelandConfig::setSyncServerChat));
         this.addRenderableWidget(toggle(x, y + 78, "oleland.config.sync_real_world_changes",
                 OlelandConfig.syncRealWorldChanges(), OlelandConfig::setSyncRealWorldChanges));
         this.addRenderableWidget(toggle(x, y + 104, "oleland.config.sync_server_commands",
@@ -49,6 +49,7 @@ public final class OlelandConfigScreen extends Screen {
             case OFF -> "oleland.config.animation.off";
             case TIMESTOP -> "oleland.config.animation.timestop";
             case GTA -> "oleland.config.animation.gta";
+            case HEAVEN -> "oleland.config.animation.heaven";
         });
     }
 

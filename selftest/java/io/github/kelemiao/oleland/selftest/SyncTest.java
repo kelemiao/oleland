@@ -468,13 +468,13 @@ final class SyncTest implements Stage {
         } catch (IOException e) {
             text = "could not read: " + e;
         }
-        boolean on = OlelandConfig.syncOtherPlayers() && OlelandConfig.syncServerChat()
+        boolean on = OlelandConfig.syncOtherPlayers() && OlelandConfig.chatSync()
                 && OlelandConfig.syncRealWorldChanges() && OlelandConfig.syncServerCommands()
                 && OlelandConfig.animation() == OlelandConfig.Animation.OFF;
         run.check("all-sync-settings-on-from-the-file", on && text.contains("sync-other-players=true")
-                        && text.contains("sync-server-chat=true") && text.contains("sync-real-world-changes=true")
+                        && text.contains("chat-sync=true") && text.contains("sync-real-world-changes=true")
                         && text.contains("sync-server-commands=true"),
-                "config " + file + ": loaded otherPlayers=" + OlelandConfig.syncOtherPlayers() + ", chat=" + OlelandConfig.syncServerChat()
+                "config " + file + ": loaded otherPlayers=" + OlelandConfig.syncOtherPlayers() + ", chat=" + OlelandConfig.chatSync()
                         + ", worldChanges=" + OlelandConfig.syncRealWorldChanges() + ", commands=" + OlelandConfig.syncServerCommands()
                         + ", animation=" + OlelandConfig.animation() + "; the file says: " + text.replace('\n', '|'));
         return true;
