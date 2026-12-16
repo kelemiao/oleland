@@ -1,5 +1,6 @@
 package io.github.kelemiao.oleland.heaven;
 
+import io.github.kelemiao.oleland.OlelandClient;
 import net.minecraft.client.Minecraft;
 
 /**
@@ -23,6 +24,10 @@ public final class HeavenAnimation {
     private static long startedNanos;
     /** 已经加到屏幕天空上的时间，tick。 */
     private static long offset;
+    /** 诊断：上一次打过日志的进度（0..10）。 */
+    private static int loggedStep = -1;
+    /** 诊断：服务器对时之后补加的次数。 */
+    private static int readded;
 
     private HeavenAnimation() {
     }
@@ -40,6 +45,9 @@ public final class HeavenAnimation {
         startedNanos = System.nanoTime();
         offset = 0L;
         running = true;
+        loggedStep = -1;
+        readded = 0;
+        OlelandClient.LOGGER.info("Heaven: the sky begins to spin; dayTime {} at the start", mc.level.getDayTime());
         spinTheSky(mc);
     }
 
@@ -66,11 +74,18 @@ public final class HeavenAnimation {
         double x = Math.min(1.0, (System.nanoTime() - startedNanos) / (DURATION_TICKS * 50_000_000.0));
         long wanted = Math.round(spinCurve(x) * SPIN_TICKS);
         long extra = wanted - offset;
+        int step = (int) Math.floor(x * 10.0);
+        if (step != loggedStep) {
+            loggedStep = step;
+            OlelandClient.LOGGER.info("Heaven: spin x={} wanted={} offset={} extra={} dayTime={}",
+                    String.format("%.3f", x), wanted, offset, extra, mc.level.getDayTime());
+        }
         if (extra != 0L) {
             offset = wanted;
             mc.level.getLevelData().setDayTime(mc.level.getLevelData().getDayTime() + extra);
         }
         if (x >= 1.0) {
+            OlelandClient.LOGGER.info("Heaven: the sky spin is over; dayTime {} now", mc.level.getDayTime());
             // 曲线走完：天空只多走了整十个昼夜，可以让服务器的时间重新说了算。
             running = false;
             offset = 0L;
@@ -91,6 +106,11 @@ public final class HeavenAnimation {
         Minecraft mc = Minecraft.getInstance();
         if (mc == null || mc.level == null) {
             return;
+        }
+        readded++;
+        if (readded <= 3 || readded % 20 == 0) {
+            OlelandClient.LOGGER.info("Heaven: server time told again (#{}), re-adding offset {} to dayTime {}",
+                    readded, offset, mc.level.getDayTime());
         }
         mc.level.getLevelData().setDayTime(mc.level.getLevelData().getDayTime() + offset);
     }
