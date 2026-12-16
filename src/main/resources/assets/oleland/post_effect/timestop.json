@@ -15,10 +15,13 @@
       "output": "swap",
       "uniforms": {
         "TimestopConfig": [
-          { "name": "Saturation", "type": "float", "value": 1.0 },
-          { "name": "Flash", "type": "float", "value": 0.0 },
-          { "name": "Vignette", "type": "float", "value": 0.0 },
-          { "name": "Tint", "type": "float", "value": 0.0 }
+          { "name": "Center", "type": "vec2", "value": [0.5, 0.5] },
+          { "name": "Ticks", "type": "float", "value": 0.0 },
+          { "name": "EffectLength", "type": "float", "value": 0.0 },
+          { "name": "Length", "type": "float", "value": 1.0 },
+          { "name": "FadeInLength", "type": "float", "value": 0.0 },
+          { "name": "Saturation", "type": "float", "value": 0.2 },
+          { "name": "Pad", "type": "float", "value": 0.0 }
         ]
       }
     },

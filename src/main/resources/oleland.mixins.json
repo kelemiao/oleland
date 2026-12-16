@@ -43,6 +43,7 @@
     "session.RotateHeadPacketAccessor",
     "session.SectionBlocksUpdatePacketAccessor",
     "session.ServerDisconnectMixin",
+    "session.ServerGamePacketListenerImplMixin",
     "session.SpawnedPlayerMixin",
     "session.SynchedEntityDataAccessor",
     "session.ViewAreaAccessor",

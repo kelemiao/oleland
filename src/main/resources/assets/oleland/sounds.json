@@ -1,9 +1,36 @@
 {
-  "the_world": {
+  "the_world_time_stop": {
     "subtitle": "oleland.subtitle.the_world",
     "sounds": [
       {
-        "name": "oleland:the_world",
+        "name": "oleland:the_world_time_stop",
+        "stream": false
+      }
+    ]
+  },
+  "dio_time_stop": {
+    "subtitle": "oleland.subtitle.dio_time_stop",
+    "sounds": [
+      {
+        "name": "oleland:dio_time_stop",
+        "stream": false
+      }
+    ]
+  },
+  "the_world_time_resume": {
+    "subtitle": "oleland.subtitle.time_resume",
+    "sounds": [
+      {
+        "name": "oleland:the_world_time_resume",
+        "stream": false
+      }
+    ]
+  },
+  "dio_time_resumes": {
+    "subtitle": "oleland.subtitle.dio_time_resumes",
+    "sounds": [
+      {
+        "name": "oleland:dio_time_resumes",
         "stream": false
       }
     ]

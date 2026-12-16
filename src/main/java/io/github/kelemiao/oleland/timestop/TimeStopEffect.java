@@ -25,41 +25,50 @@ import net.minecraft.sounds.SoundEvent;
 import org.lwjgl.system.MemoryStack;
 
 import java.nio.ByteBuffer;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
 /**
- * 进入沙盒接管（冻结当前场景）时的仿 JOJO 时停表现：音效 + 去饱和/闪白/暗角后处理 + 屏幕标题与黑边。
+ * 进入沙盒接管（冻结当前场景）时的 JOJO 时停表现：音效 + 后处理 + 屏幕标题与黑边。
  *
- * <p>效果只走时间轴（纳秒），不改动任何世界状态。后处理链在 {@code assets/oleland/post_effect/timestop.json}，
- * 四个 uniform 每帧通过替换 PostPass 的 uniform buffer（带 COPY_DST）写入。
+ * <p>时停特效与音效取自 Ripples-of-the-Past（StandoByte，GPL-3.0）的白金之星·世界：
+ * 画面中心炸开一圈扭曲并翻转色相的光环，光环之外的世界褪成黑白；光环收拢后整幅画面保持
+ * 低饱和，临近结束时再一点点恢复颜色。效果只走时间轴（纳秒），不改动任何世界状态。
+ * 后处理链在 {@code assets/oleland/post_effect/timestop.json}，uniform 每帧通过替换
+ * PostPass 的 uniform buffer（带 COPY_DST）写入。
  */
 public final class TimeStopEffect {
-    public static final Identifier SOUND_ID = Identifier.fromNamespaceAndPath(OlelandClient.MOD_ID, "the_world");
-    public static final SoundEvent SOUND = SoundEvent.createVariableRangeEvent(SOUND_ID);
+    /** 进入沙盒：时停落下的声音 + DIO“时间啊，停止吧”。 */
+    public static final Map<Identifier, SoundEvent> SOUNDS;
 
     private static final Identifier POST_CHAIN_ID = Identifier.fromNamespaceAndPath(OlelandClient.MOD_ID, "timestop");
     private static final String UNIFORM_BLOCK = "TimestopConfig";
     private static final int UNIFORM_SIZE = new Std140SizeCalculator()
-            .putFloat().putFloat().putFloat().putFloat().get();
+            .putVec2()
+            .putFloat().putFloat().putFloat().putFloat().putFloat().putFloat()
+            .get();
 
-    private static final long FLASH_NANOS = 320_000_000L;
-    private static final long FREEZE_IN_NANOS = 450_000_000L;
-    private static final long HOLD_UNTIL_NANOS = 2_500_000_000L;
-    private static final long FREEZE_OUT_ENDS_NANOS = 3_300_000_000L;
-    private static final long DURATION_NANOS = 3_400_000_000L;
+    // 一秒 = 20 tick，效果时间轴与 Ripples-of-the-Past 一样按 tick 计。
+    private static final double TICK_NANOS = 50_000_000.0;
+
+    // 进入：3.4 秒。前 1.75 秒是中心炸开再收拢的光环，之后画面保持去饱和；最后 0.25 秒颜色回来。
+    private static final float ENTER_LENGTH_TICKS = 68.0F;
+    private static final float BURST_TICKS = 35.0F;
+    private static final float ENTER_FADE_TICKS = 5.0F;
+    private static final float FROZEN_SATURATION = 0.2F;
+
+    // 离开：1.2 秒。先停 0.2 秒的去饱和，随后 1 秒里一点点回到原色。
+    private static final float EXIT_LENGTH_TICKS = 24.0F;
+    private static final float EXIT_FADE_TICKS = 20.0F;
+    private static final long EXIT_DURATION_NANOS = (long) (EXIT_LENGTH_TICKS * TICK_NANOS);
+    private static final long EXIT_OUT_ENDS_NANOS = 1_000_000_000L;
 
     private static final long TITLE_IN_NANOS = 80_000_000L;
     private static final long TITLE_OUT_START_NANOS = 2_200_000_000L;
     private static final long TITLE_OUT_END_NANOS = 2_700_000_000L;
     private static final double TITLE_POP_NANOS = 70_000_000.0;
 
-    // 离开沙盒、时间重新流动时的一小段回落表现。
-    private static final long EXIT_FLASH_NANOS = 220_000_000L;
-    private static final long EXIT_IN_NANOS = 110_000_000L;
-    private static final long EXIT_HOLD_UNTIL_NANOS = 420_000_000L;
-    private static final long EXIT_OUT_ENDS_NANOS = 1_000_000_000L;
-    private static final long EXIT_DURATION_NANOS = 1_200_000_000L;
     private static final long EXIT_TITLE_IN_NANOS = 60_000_000L;
     private static final long EXIT_TITLE_OUT_START_NANOS = 700_000_000L;
     private static final long EXIT_TITLE_OUT_END_NANOS = 1_100_000_000L;
@@ -74,11 +83,29 @@ public final class TimeStopEffect {
     private static GpuBuffer uniformBuffer;
     private static CrossFrameResourcePool pool;
 
+    static {
+        Map<Identifier, SoundEvent> sounds = new LinkedHashMap<>();
+        register(sounds, "the_world_time_stop");
+        register(sounds, "dio_time_stop");
+        register(sounds, "the_world_time_resume");
+        register(sounds, "dio_time_resumes");
+        SOUNDS = Map.copyOf(sounds);
+    }
+
+    private static void register(Map<Identifier, SoundEvent> sounds, String name) {
+        Identifier id = Identifier.fromNamespaceAndPath(OlelandClient.MOD_ID, name);
+        sounds.put(id, SoundEvent.createVariableRangeEvent(id));
+    }
+
     private TimeStopEffect() {
     }
 
     private static boolean enabled() {
         return OlelandConfig.timeStopAnimation();
+    }
+
+    private static SoundEvent sound(String name) {
+        return SOUNDS.get(Identifier.fromNamespaceAndPath(OlelandClient.MOD_ID, name));
     }
 
     /**
@@ -112,10 +139,8 @@ public final class TimeStopEffect {
         }
         startNanos = System.nanoTime();
         active = true;
-        Minecraft mc = Minecraft.getInstance();
-        if (mc.getSoundManager() != null) {
-            mc.getSoundManager().play(SimpleSoundInstance.forUI(SOUND, 1.0F, 1.0F));
-        }
+        play("the_world_time_stop", 1.0F, 0.85F);
+        play("dio_time_stop", 1.0F, 0.85F);
     }
 
     /** 离开沙盒、回到真实世界的那一刻调用：音效 + 一小段回落后处理与文字。 */
@@ -125,9 +150,15 @@ public final class TimeStopEffect {
         }
         exitStartNanos = System.nanoTime();
         exitActive = true;
+        play("the_world_time_resume", 1.0F, 0.85F);
+        play("dio_time_resumes", 1.0F, 0.85F);
+    }
+
+    private static void play(String name, float pitch, float volume) {
         Minecraft mc = Minecraft.getInstance();
-        if (mc.getSoundManager() != null) {
-            mc.getSoundManager().play(SimpleSoundInstance.forUI(SOUND, 1.35F, 0.85F));
+        SoundEvent event = sound(name);
+        if (event != null && mc.getSoundManager() != null) {
+            mc.getSoundManager().play(SimpleSoundInstance.forUI(event, pitch, volume));
         }
     }
 
@@ -140,52 +171,26 @@ public final class TimeStopEffect {
     // ------------------------------------------------------------------
 
     public static void renderWorld(Minecraft mc) {
-        if (!active && !exitActive) {
-            return;
-        }
         long now = System.nanoTime();
-        float saturation;
-        float flash;
-        float vignette;
-        float tint;
-
         if (active) {
-            long elapsed = now - startNanos;
-            if (elapsed < DURATION_NANOS) {
-                float frozen = frozen(elapsed);
-                saturation = 1.0F - 0.92F * frozen;
-                flash = flash(elapsed);
-                vignette = 0.85F * frozen;
-                tint = frozen;
-            } else {
-                active = false;
-                if (!exitActive) {
-                    return;
-                }
-                long exitElapsed = now - exitStartNanos;
-                if (exitElapsed >= EXIT_DURATION_NANOS) {
-                    exitActive = false;
-                    return;
-                }
-                float frozen = exitFrozen(exitElapsed);
-                saturation = 1.0F - 0.85F * frozen;
-                flash = exitFlash(exitElapsed);
-                vignette = 0.55F * frozen;
-                tint = 0.6F * frozen;
-            }
-        } else {
-            long exitElapsed = now - exitStartNanos;
-            if (exitElapsed >= EXIT_DURATION_NANOS) {
-                exitActive = false;
+            float ticks = (float) ((now - startNanos) / TICK_NANOS);
+            if (ticks < ENTER_LENGTH_TICKS) {
+                draw(mc, ticks, BURST_TICKS, ENTER_LENGTH_TICKS, ENTER_FADE_TICKS);
                 return;
             }
-            float frozen = exitFrozen(exitElapsed);
-            saturation = 1.0F - 0.85F * frozen;
-            flash = exitFlash(exitElapsed);
-            vignette = 0.55F * frozen;
-            tint = 0.6F * frozen;
+            active = false;
         }
+        if (exitActive) {
+            float ticks = (float) ((now - exitStartNanos) / TICK_NANOS);
+            if (ticks < EXIT_LENGTH_TICKS) {
+                draw(mc, ticks, 0.0F, EXIT_LENGTH_TICKS, EXIT_FADE_TICKS);
+                return;
+            }
+            exitActive = false;
+        }
+    }
 
+    private static void draw(Minecraft mc, float ticks, float effectLength, float length, float fadeInLength) {
         ShaderManager shaders = mc.getShaderManager();
         if (shaders == null) {
             return;
@@ -194,11 +199,10 @@ public final class TimeStopEffect {
         if (chain == null) {
             return;
         }
-
         if (!bindUniforms(chain)) {
             return;
         }
-        writeUniforms(saturation, flash, vignette, tint);
+        writeUniforms(Math.max(ticks, 0.001F), effectLength, length, fadeInLength);
 
         if (pool == null) {
             pool = new CrossFrameResourcePool(3);
@@ -236,13 +240,16 @@ public final class TimeStopEffect {
         return uniformBuffer != null;
     }
 
-    private static void writeUniforms(float saturation, float flash, float vignette, float tint) {
+    private static void writeUniforms(float ticks, float effectLength, float length, float fadeInLength) {
         try (MemoryStack stack = MemoryStack.stackPush()) {
             ByteBuffer data = Std140Builder.onStack(stack, UNIFORM_SIZE)
-                    .putFloat(saturation)
-                    .putFloat(flash)
-                    .putFloat(vignette)
-                    .putFloat(tint)
+                    .putVec2(0.5F, 0.5F)
+                    .putFloat(ticks)
+                    .putFloat(effectLength)
+                    .putFloat(length)
+                    .putFloat(fadeInLength)
+                    .putFloat(FROZEN_SATURATION)
+                    .putFloat(0.0F)
                     .get();
             CommandEncoder encoder = RenderSystem.getDevice().createCommandEncoder();
             encoder.writeToBuffer(uniformBuffer.slice(), data);
@@ -257,7 +264,7 @@ public final class TimeStopEffect {
         long now = System.nanoTime();
         if (active) {
             long elapsed = now - startNanos;
-            if (elapsed < DURATION_NANOS) {
+            if (elapsed < (long) (ENTER_LENGTH_TICKS * TICK_NANOS)) {
                 renderEnterOverlay(graphics, elapsed);
             }
         }
@@ -265,8 +272,6 @@ public final class TimeStopEffect {
             long elapsed = now - exitStartNanos;
             if (elapsed < EXIT_DURATION_NANOS) {
                 renderExitOverlay(graphics, elapsed);
-            } else {
-                exitActive = false;
             }
         }
     }
@@ -316,7 +321,7 @@ public final class TimeStopEffect {
         graphics.pose().popMatrix();
     }
 
-    /** 离开沙盒时的回落表现：黑边收起、闪白与去饱和快速退去，标题“时间重新流动”。 */
+    /** 离开沙盒时的回落表现：黑边收起，画面从去饱和一点点回到原色，标题“时间重新流动”。 */
     private static void renderExitOverlay(GuiGraphics graphics, long elapsed) {
         int w = graphics.guiWidth();
         int h = graphics.guiHeight();
@@ -358,47 +363,17 @@ public final class TimeStopEffect {
     // ------------------------------------------------------------------
 
     private static float frozen(long elapsed) {
-        if (elapsed < FREEZE_IN_NANOS) {
-            return smooth(elapsed / (float) FREEZE_IN_NANOS);
+        float t = (float) (elapsed / TICK_NANOS);
+        if (t < 6.0F) {
+            return smooth(t / 6.0F);
         }
-        if (elapsed < HOLD_UNTIL_NANOS) {
+        if (t < 50.0F) {
             return 1.0F;
         }
-        if (elapsed < FREEZE_OUT_ENDS_NANOS) {
-            return 1.0F - smooth((elapsed - HOLD_UNTIL_NANOS)
-                    / (float) (FREEZE_OUT_ENDS_NANOS - HOLD_UNTIL_NANOS));
+        if (t < 62.0F) {
+            return 1.0F - smooth((t - 50.0F) / 12.0F);
         }
         return 0.0F;
-    }
-
-    private static float flash(long elapsed) {
-        if (elapsed >= FLASH_NANOS) {
-            return 0.0F;
-        }
-        float t = elapsed / (float) FLASH_NANOS;
-        return (1.0F - t) * (1.0F - t);
-    }
-
-    private static float exitFrozen(long elapsed) {
-        if (elapsed < EXIT_IN_NANOS) {
-            return smooth(elapsed / (float) EXIT_IN_NANOS);
-        }
-        if (elapsed < EXIT_HOLD_UNTIL_NANOS) {
-            return 1.0F;
-        }
-        if (elapsed < EXIT_OUT_ENDS_NANOS) {
-            return 1.0F - smooth((elapsed - EXIT_HOLD_UNTIL_NANOS)
-                    / (float) (EXIT_OUT_ENDS_NANOS - EXIT_HOLD_UNTIL_NANOS));
-        }
-        return 0.0F;
-    }
-
-    private static float exitFlash(long elapsed) {
-        if (elapsed >= EXIT_FLASH_NANOS) {
-            return 0.0F;
-        }
-        float t = elapsed / (float) EXIT_FLASH_NANOS;
-        return (1.0F - t) * (1.0F - t);
     }
 
     private static float smooth(float t) {

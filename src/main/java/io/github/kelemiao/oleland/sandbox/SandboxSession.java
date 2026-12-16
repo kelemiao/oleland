@@ -989,6 +989,12 @@ public final class SandboxSession {
         long phase = System.nanoTime();
 
         playerState = PlayerState.capture(mc);
+        if (player.isFallFlying()) {
+            // The wings are the body's, left behind in the real world. The sandbox's own player never took
+            // off and will never tell the screen otherwise, so the client is made to stop gliding now;
+            // the captured state puts the glide back on the body when the screen returns to it.
+            player.stopFallFlying();
+        }
         screenState = WorldState.of(mc.level, player, realDayTimeGoes, screenRainGoesUp, screenThunderGoesUp);
         ticksAtTakeOver = ticks;
         undo = new WorldUndo(mc.level, real);
