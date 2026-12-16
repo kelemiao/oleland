@@ -2101,7 +2101,8 @@ public final class SandboxSession {
             return false;
         }
         if (OlelandConfig.chatSync()) {
-            // 聊天同步开着：说的话照原版发给真实服务器（签名与回执也留在那边），沙盒只收指令。
+            // 聊天同步开着：不拦，让原版 sendChat 在这条真实连接上把话发给真实服务器
+            //（签名与回执也留在那边），沙盒只收指令。
             return false;
         }
         session.say(false, message);

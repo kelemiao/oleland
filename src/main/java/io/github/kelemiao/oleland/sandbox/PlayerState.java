@@ -1,5 +1,6 @@
 package io.github.kelemiao.oleland.sandbox;
 
+import io.github.kelemiao.oleland.OlelandConfig;
 import io.github.kelemiao.oleland.mixin.session.ChatComponentAccessor;
 import io.github.kelemiao.oleland.mixin.session.ItemCooldownsAccessor;
 import net.minecraft.client.GuiMessage;
@@ -142,12 +143,15 @@ record PlayerState(List<ItemStack> inventory, int selectedSlot, ItemStack carrie
             player.startRiding(vehicle);
         }
 
-        // What was said in the sandbox was said in the sandbox.
-        ChatComponentAccessor chat = (ChatComponentAccessor) (Object) mc.gui.getChat();
-        chat.oleland$allMessages().clear();
-        chat.oleland$allMessages().addAll(this.chat);
-        chat.oleland$recentChat().clear();
-        chat.oleland$recentChat().addAll(chatHistory);
-        chat.oleland$refreshTrimmed();
+        // What was said in the sandbox was said in the sandbox. With the real server's chat kept
+        // in sync (0.2.15) the chat log is shared, so what came and went stays.
+        if (!OlelandConfig.chatSync()) {
+            ChatComponentAccessor chat = (ChatComponentAccessor) (Object) mc.gui.getChat();
+            chat.oleland$allMessages().clear();
+            chat.oleland$allMessages().addAll(this.chat);
+            chat.oleland$recentChat().clear();
+            chat.oleland$recentChat().addAll(chatHistory);
+            chat.oleland$refreshTrimmed();
+        }
     }
 }
