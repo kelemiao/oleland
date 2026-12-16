@@ -2,6 +2,7 @@ package io.github.kelemiao.oleland;
 
 import com.mojang.blaze3d.platform.InputConstants;
 import io.github.kelemiao.oleland.compat.OlelandConfigScreen;
+import io.github.kelemiao.oleland.compat.OlelandExitScreen;
 import io.github.kelemiao.oleland.sandbox.SandboxManager;
 import io.github.kelemiao.oleland.sandbox.SandboxServer;
 import io.github.kelemiao.oleland.sandbox.SandboxSession;
@@ -30,7 +31,7 @@ import java.util.List;
 public final class OlelandClient implements ClientModInitializer {
 
     public static final String MOD_ID = "oleland";
-    public static final String VERSION = /*$ mod_version*/"0.2.3";
+    public static final String VERSION = /*$ mod_version*/"0.2.4";
     public static final String MINECRAFT_VERSION = /*$ minecraft*/"1.21.11";
     public static final Logger LOGGER = LoggerFactory.getLogger("Oleland");
 
@@ -113,7 +114,8 @@ public final class OlelandClient implements ClientModInitializer {
         }
         SandboxManager.State state = SandboxManager.state();
         if (state == SandboxManager.State.ACTIVE) {
-            SandboxManager.requestReturn();
+            Minecraft mc = Minecraft.getInstance();
+            mc.setScreen(new OlelandExitScreen(mc.screen));
         } else if (state == SandboxManager.State.IDLE && !SandboxManager.cancelEntry()) {
             // The key asks for the sandbox. An entry that is still waiting for the body to come down
             // is taken back instead; cancelEntry says so.

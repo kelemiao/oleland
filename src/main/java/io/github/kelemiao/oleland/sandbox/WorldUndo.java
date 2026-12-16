@@ -98,6 +98,18 @@ final class WorldUndo {
         return count;
     }
 
+    /** The keys ({@code ChunkPos.asLong}) of the chunks that changed, for exporting what changed. */
+    long[] changedChunkKeys() {
+        long[] keys = new long[chunks.size()];
+        int n = 0;
+        for (Map.Entry<Long, ClientboundLevelChunkWithLightPacket> entry : chunks.entrySet()) {
+            if (entry.getValue() != null) {
+                keys[n++] = entry.getKey();
+            }
+        }
+        return java.util.Arrays.copyOf(keys, n);
+    }
+
     /** How many entities the sandbox's server created. */
     int addedEntities() {
         return addedEntities.size();

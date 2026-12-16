@@ -26,5 +26,13 @@
   "oleland.timestop.exit_title": "时间重新流动",
   "oleland.timestop.exit_subtitle": "TIME FLOWS AGAIN",
   "oleland.subtitle.the_world": "时间停止",
-  "oleland.hud.in_sandbox": "沙盒中"
+  "oleland.hud.in_sandbox": "沙盒中",
+  "oleland.exit.title": "离开沙盒",
+  "oleland.exit.export_changes": "导出改动",
+  "oleland.exit.export_whole": "导出整个快照区域",
+  "oleland.exit.discard": "放弃",
+  "oleland.exit.keep_editing": "继续编辑",
+  "oleland.message.exported": "已导出到 %s",
+  "oleland.message.export_failed": "导出失败：%s",
+  "oleland.message.export_nothing": "没有改动，未导出"
 }

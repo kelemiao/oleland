@@ -2825,6 +2825,11 @@ public final class SandboxSession {
         return undo == null ? 0 : undo.changedChunks();
     }
 
+    /** The keys ({@code ChunkPos.asLong}) of the chunks the sandbox changed, for exporting what changed. */
+    public long[] changedChunkKeys() {
+        return undo == null ? new long[0] : undo.changedChunkKeys();
+    }
+
     public int addedEntities() {
         return undo == null ? 0 : undo.addedEntities();
     }
