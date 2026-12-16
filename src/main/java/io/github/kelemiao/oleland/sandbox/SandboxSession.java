@@ -109,6 +109,11 @@ import net.minecraft.world.level.dimension.BuiltinDimensionTypes;
 import net.minecraft.world.level.dimension.DimensionType;
 import net.minecraft.world.level.storage.ServerLevelData;
 import net.minecraft.world.phys.Vec3;
+import net.minecraft.core.Direction;
+import net.minecraft.util.Mth;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.shapes.Shapes;
+import net.minecraft.world.phys.shapes.VoxelShape;
 
 import java.lang.ref.WeakReference;
 import java.net.SocketAddress;
@@ -180,6 +185,60 @@ public final class SandboxSession {
         @Override
         public String toString() {
             return "at " + x + " " + y + " " + z + ", looking " + yRot + "° / " + xRot + "°, on the ground=" + onGround;
+        }
+    }
+
+    /**
+     * The body's own motion on the real server while the sandbox is in charge: the jump, the fall or the
+     * glide the player was in when the sandbox took them in, carried on a tick at a time until it comes to
+     * rest. A body left hanging in mid-air is one the vanilla server takes for a flying player and kicks;
+     * so the body goes on moving where the player left it, heard of only by the real server, through the
+     * same word a standing body says, see {@link #letTheBodyGoOn}.
+     */
+    private static final class BodyMotion {
+        double x;
+        double y;
+        double z;
+        double vx;
+        double vy;
+        double vz;
+        float yRot;
+        float xRot;
+        float yHeadRot;
+        float yBodyRot;
+        boolean gliding;
+        boolean onGround;
+        boolean horizontalCollision;
+
+        /**
+         * The motion the player leaves the body with, or {@code null} when there is none to carry on: the
+         * body stands, or it is in one of the states vanilla lets hang (flying, in water, on a ladder).
+         */
+        static BodyMotion of(LocalPlayer player, Stance stance) {
+            if (player.isSpectator() || player.getAbilities().mayfly || player.hasEffect(MobEffects.LEVITATION)
+                    || player.isPassenger() || player.isSleeping() || player.isInWater() || player.isInLava()
+                    || player.onClimbable()) {
+                return null;
+            }
+            Vec3 delta = player.getDeltaMovement();
+            if (player.onGround() && delta.horizontalDistanceSqr() < 4.0E-8) {
+                return null;
+            }
+            BodyMotion motion = new BodyMotion();
+            motion.x = stance.x();
+            motion.y = stance.y();
+            motion.z = stance.z();
+            motion.vx = delta.x;
+            motion.vy = delta.y;
+            motion.vz = delta.z;
+            motion.yRot = stance.yRot();
+            motion.xRot = stance.xRot();
+            motion.yHeadRot = stance.yHeadRot();
+            motion.yBodyRot = stance.yBodyRot();
+            motion.gliding = player.isFallFlying();
+            motion.onGround = stance.onGround();
+            motion.horizontalCollision = stance.horizontalCollision();
+            return motion;
         }
     }
 
@@ -418,6 +477,8 @@ public final class SandboxSession {
     private WorldUndo undo;
     private PlayerState playerState;
     private volatile Stance body;
+    /** The body's motion on the real server while the sandbox is in charge; {@code null} once it is at rest, see {@link #letTheBodyGoOn}. */
+    private volatile BodyMotion bodyMotion;
     /** Entities that were there when the sandbox took over, and are not the player. */
     private volatile IntSet entitiesBefore;
     private volatile int foreignTouches;
@@ -706,10 +767,6 @@ public final class SandboxSession {
      */
     private void beginTakeIn(Minecraft mc) {
         LocalPlayer player = mc.player;
-        if (!bodyMayStandStill(player)) {
-            // The player went up into the air while the sandbox was made. The body is left to land.
-            return;
-        }
         if (mc.getConnection() != real || mc.level == null) {
             throw new IllegalStateException("The client left the real server while the sandbox was prepared");
         }
@@ -723,6 +780,8 @@ public final class SandboxSession {
         // This is the real server's last word of the body, and goes before anything is kept.
         leaveTheBody(mc, player);
         body = Stance.of(player);
+        // In mid-air the body goes on with the fall, the jump or the glide it was in, see {@link #letTheBodyGoOn}.
+        bodyMotion = BodyMotion.of(player, body);
         loadout = PlayerLoadout.of(player);
         // Which way the rain goes: as it last moved on the screen. If it never did in this world, it is
         // all the way up or down, and the client's word of whether it rains says which. Of thunder there
@@ -1851,10 +1910,132 @@ public final class SandboxSession {
         if (!inCharge() || body == null) {
             return;
         }
+        if (bodyMotion != null) {
+            letTheBodyGoOn();
+            return;
+        }
         if (++ticksSinceTheBodySpoke < IDLE_SAY_TICKS) {
             return;
         }
         sayTheBodyStillStands();
+    }
+
+    /**
+     * One tick of the body's own motion on the real server: the jump, the fall or the glide goes on with no
+     * input, against the blocks of the real world, and the real server is told where the body now is with
+     * the same word a standing body says, see {@link #sayTheBodyStillStands}. Once the body has come to
+     * rest on the ground, that word goes out once a second again, as for a body that stands.
+     *
+     * <p>Only what a body with no input does is copied here: falling, sliding to a stop, and the gentle
+     * descent of a glide. Stepping up onto a block and swimming are left out; a body that runs into one of
+     * those stops there, which is no worse for the real server's checks than a player walking into a wall.
+     */
+    private void letTheBodyGoOn() {
+        BodyMotion motion = bodyMotion;
+        ClientLevel level = boundLevel;
+        if (motion == null || level == null) {
+            bodyMotion = null;
+            return;
+        }
+        Vec3 delta = new Vec3(motion.vx, motion.vy, motion.vz);
+        if (motion.gliding) {
+            delta = glideMovement(motion, delta);
+        } else {
+            delta = delta.add(0.0, -0.08, 0.0);
+        }
+        AABB box = new AABB(motion.x - 0.3, motion.y, motion.z - 0.3, motion.x + 0.3, motion.y + 1.8, motion.z + 0.3);
+        Vec3 moved = collideWithTheWorld(level, box, delta);
+        motion.x += moved.x;
+        motion.y += moved.y;
+        motion.z += moved.z;
+        boolean blockedX = delta.x != moved.x;
+        boolean blockedZ = delta.z != moved.z;
+        boolean blockedY = delta.y != moved.y;
+        motion.horizontalCollision = blockedX || blockedZ;
+        motion.onGround = blockedY && delta.y < 0.0;
+        motion.vx = blockedX ? 0.0 : delta.x;
+        motion.vz = blockedZ ? 0.0 : delta.z;
+        motion.vy = blockedY ? 0.0 : delta.y;
+        if (motion.onGround) {
+            // Down: the wings are done, and the feet drag the body to a stop.
+            motion.gliding = false;
+            motion.vx *= 0.546;
+            motion.vz *= 0.546;
+            motion.vy = 0.0;
+        } else if (motion.gliding) {
+            motion.vx *= 0.99;
+            motion.vz *= 0.99;
+            motion.vy *= 0.98;
+        } else {
+            // In the air: the drag a falling player has.
+            motion.vx *= 0.91;
+            motion.vz *= 0.91;
+            motion.vy *= 0.98;
+        }
+        Stance stance = body;
+        if (stance != null) {
+            body = new Stance(stance.entityId(), motion.x, motion.y, motion.z, motion.yRot, motion.xRot,
+                    motion.yHeadRot, motion.yBodyRot, motion.onGround, motion.horizontalCollision);
+        }
+        Connection connection = realConnection;
+        if (connection != null && connection.isConnected()) {
+            ticksSinceTheBodySpoke = 0;
+            ServerboundMovePlayerPacket.Pos word = new ServerboundMovePlayerPacket.Pos(
+                    new Vec3(motion.x, motion.y, motion.z), motion.onGround, motion.horizontalCollision);
+            standingWord = word;
+            connection.send(word);
+            idleMovesSentToTheRealServer++;
+        }
+        if (motion.onGround && motion.vx * motion.vx + motion.vz * motion.vz < 4.0E-8) {
+            // Come to rest: from here on the body is only said to still stand where it is, once a second.
+            bodyMotion = null;
+        }
+    }
+
+    /** LivingEntity.updateFallFlyingMovement: how a glider's speed changes in one tick, with no input. */
+    private static Vec3 glideMovement(BodyMotion motion, Vec3 delta) {
+        float pitch = motion.xRot * ((float) Math.PI / 180.0F);
+        float yaw = -motion.yRot * ((float) Math.PI / 180.0F);
+        Vec3 look = new Vec3(Mth.sin(yaw) * Mth.cos(pitch), -Mth.sin(pitch), Mth.cos(yaw) * Mth.cos(pitch));
+        double flat = Math.sqrt(look.x * look.x + look.z * look.z);
+        double speed = delta.horizontalDistance();
+        double lift = Mth.square(Math.cos(pitch));
+        delta = delta.add(0.0, -0.08 * (1.0 - lift * 0.75), 0.0);
+        if (delta.y < 0.0 && flat > 0.0) {
+            double d = delta.y * -0.1 * lift;
+            delta = delta.add(look.x * d / flat, d, look.z * d / flat);
+        }
+        if (pitch < 0.0F && flat > 0.0) {
+            double d = speed * (-Mth.sin(pitch)) * 0.04;
+            delta = delta.add(-look.x * d / flat, d * 3.2, -look.z * d / flat);
+        }
+        if (flat > 0.0) {
+            delta = delta.add((look.x / flat * speed - delta.x) * 0.1, 0.0,
+                    (look.z / flat * speed - delta.z) * 0.1);
+        }
+        return delta.multiply(0.99, 0.98, 0.99);
+    }
+
+    /** Entity.collideBoundingBox: the part of {@code delta} the body gets to move, blocked by the blocks of the real world. */
+    private static Vec3 collideWithTheWorld(ClientLevel level, AABB box, Vec3 delta) {
+        if (delta.lengthSqr() < 1.0E-7) {
+            return delta;
+        }
+        AABB swept = box.expandTowards(delta);
+        List<VoxelShape> shapes = new ArrayList<>(level.getEntityCollisions(null, swept));
+        for (VoxelShape shape : level.getBlockCollisions(null, swept)) {
+            shapes.add(shape);
+        }
+        Vec3 moved = Vec3.ZERO;
+        for (Direction.Axis axis : Direction.axisStepOrder(delta)) {
+            double d = delta.get(axis);
+            if (d == 0.0) {
+                continue;
+            }
+            double e = Shapes.collide(axis, box.move(moved), shapes, d);
+            moved = moved.with(axis, e);
+        }
+        return moved;
     }
 
     /** Sends the real server the body's word that it still stands, as vanilla's client does when it has not moved for a second. */
@@ -2933,38 +3114,4 @@ public final class SandboxSession {
         }
     }
 
-    /**
-     * Whether the real server lets the body be where it is without hearing from it. Vanilla marks a player
-     * as flying who neither falls nor has anything but air around and under them, and kicks them once that
-     * has lasted four seconds. The mark is made on every movement the client reports and kept while none
-     * comes, so a body left in mid-air is kicked for doing no more than stand still. The body is left only
-     * from a place the server takes as standing, or in one of the states vanilla exempts.
-     *
-     * <p>The server puts up with a body hanging up to half a block over something. This does not: while the
-     * body is still on its way down, it is left to land first.
-     *
-     * <p>Gliding and the riptide spin are exempt from the kick, but they are still a body hanging in the air:
-     * the elytra wears down while it waits (and the moment it breaks the body is kicked), and the owner comes
-     * back to a figure hanging mid-air. They count as still on the way down: the sandbox waits for a landing.
-     */
-    static boolean bodyMayStandStill(LocalPlayer player) {
-        if (player.isSpectator() || player.getAbilities().mayfly || player.hasEffect(MobEffects.LEVITATION)
-                || player.isPassenger() || player.isSleeping()) {
-            return true;
-        }
-        if (nothingButAirAround(player)) {
-            return false;
-        }
-        return player.onGround() || player.isInWater() || player.isInLava() || player.onClimbable()
-                || player.getDeltaMovement().y >= -0.03125;
-    }
-
-    /**
-     * The server's own test, {@code ServerGamePacketListenerImpl.noBlocksAround} of 1.21.11: nothing but
-     * air around the body and for a little more than half a block under it.
-     */
-    private static boolean nothingButAirAround(Entity entity) {
-        return entity.level().getBlockStates(entity.getBoundingBox().inflate(0.0625).expandTowards(0.0, -0.55, 0.0))
-                .allMatch(BlockState::isAir);
-    }
 }

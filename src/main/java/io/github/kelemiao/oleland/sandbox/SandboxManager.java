@@ -32,8 +32,6 @@ public final class SandboxManager {
 
     private static State state = State.IDLE;
     private static boolean returnRequested;
-    /** Asked for while the body could not be left standing where it was; opened once it can, see {@link #tick()}. */
-    private static boolean enterWanted;
 
     private SandboxManager() {
     }
@@ -47,19 +45,17 @@ public final class SandboxManager {
         return state != State.IDLE;
     }
 
-    /** Whether an entry is waiting for the body to be somewhere the real server lets it stand. */
+    /**
+     * Whether an entry is waiting: the sandbox is opened at once from wherever the player is, on the
+     * ground or in the air, see {@link #enter}. Kept for the self-test.
+     */
     public static boolean isEntryWaiting() {
-        return enterWanted;
+        return false;
     }
 
-    /** Gives up an entry that waits for that, and tells the player: whether there was one. */
+    /** There is no entry that waits, so there is nothing to take back. Kept for the self-test. */
     public static boolean cancelEntry() {
-        if (!enterWanted) {
-            return false;
-        }
-        enterWanted = false;
-        feedback("oleland.message.entry_cancelled");
-        return true;
+        return false;
     }
 
     /** The open session, or {@code null}. While opening, it exists although the sandbox is not in charge yet. */
@@ -73,9 +69,8 @@ public final class SandboxManager {
      *
      * @return whether the sandbox is on its way in; if not, the player has been told why. The game goes
      *         on meanwhile, and the sandbox is in charge from the end of a tick on, see {@link #tick()}. A
-     *         body in mid-air cannot be left to the real server, see {@link SandboxSession#bodyMayStandStill}:
-     *         then the sandbox is opened by {@link #tick()} as soon as it can, unless {@link #cancelEntry()}
-     *         is called first
+     *         player in mid-air may ask for the sandbox too: the body's own motion goes on being told to
+     *         the real server until it comes to rest there.
      */
     public static boolean enter() {
         Minecraft mc = Minecraft.getInstance();
@@ -85,13 +80,6 @@ public final class SandboxManager {
         }
         if (mc.player == null || mc.getConnection() == null) {
             feedback("oleland.message.not_in_world");
-            return false;
-        }
-        if (!SandboxSession.bodyMayStandStill(mc.player)) {
-            if (!enterWanted) {
-                feedback("oleland.message.wait_for_ground");
-            }
-            enterWanted = true;
             return false;
         }
 
@@ -153,16 +141,6 @@ public final class SandboxManager {
             }
         }
 
-        if (enterWanted && state == State.IDLE) {
-            Minecraft mc = Minecraft.getInstance();
-            if (mc.player == null || mc.getConnection() == null) {
-                enterWanted = false;
-            } else if (SandboxSession.bodyMayStandStill(mc.player)) {
-                // The body has come down; the player is taken into the sandbox from here.
-                enterWanted = false;
-                enter();
-            }
-        }
 
         if (!returnRequested || (state != State.ACTIVE && state != State.OPENING)) {
             return;
@@ -214,7 +192,6 @@ public final class SandboxManager {
             return;
         }
         state = State.IDLE;
-        enterWanted = false;
         returnRequested = false;
         SandboxSession.giveUpTheEntry();
     }

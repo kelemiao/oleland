@@ -37,7 +37,7 @@ import java.util.Map;
 public final class OlelandClient implements ClientModInitializer {
 
     public static final String MOD_ID = "oleland";
-    public static final String VERSION = /*$ mod_version*/"0.2.8";
+    public static final String VERSION = /*$ mod_version*/"0.2.9";
     public static final String MINECRAFT_VERSION = /*$ minecraft*/"1.21.11";
     public static final Logger LOGGER = LoggerFactory.getLogger("Oleland");
 
@@ -172,9 +172,8 @@ public final class OlelandClient implements ClientModInitializer {
         if (state == SandboxManager.State.ACTIVE) {
             Minecraft mc = Minecraft.getInstance();
             mc.setScreen(new OlelandExitScreen(mc.screen));
-        } else if (state == SandboxManager.State.IDLE && !SandboxManager.cancelEntry()) {
-            // The key asks for the sandbox. An entry that is still waiting for the body to come down
-            // is taken back instead; cancelEntry says so.
+        } else if (state == SandboxManager.State.IDLE) {
+            // The key asks for the sandbox, from the ground or from the air.
             SandboxManager.enter();
         }
         // On its way in or out the key is not answered: the sandbox is in charge within moments, and to
