@@ -8,6 +8,7 @@ import com.mojang.blaze3d.systems.CommandEncoder;
 import com.mojang.blaze3d.systems.GpuDevice;
 import com.mojang.blaze3d.systems.RenderSystem;
 import io.github.kelemiao.oleland.OlelandClient;
+import io.github.kelemiao.oleland.OlelandConfig;
 import io.github.kelemiao.oleland.mixin.timestop.PostChainAccessor;
 import io.github.kelemiao.oleland.mixin.timestop.PostPassAccessor;
 import net.minecraft.client.Minecraft;
@@ -64,8 +65,11 @@ public final class TimeStopEffect {
     private TimeStopEffect() {
     }
 
-    /** 接管到沙盒的那一刻调用：放音效并启动时间轴。 */
+    /** 接管到沙盒的那一刻调用：配置打开时放音效并启动时间轴。默认关闭。 */
     public static void trigger() {
+        if (!OlelandConfig.timeStopAnimation()) {
+            return;
+        }
         startNanos = System.nanoTime();
         active = true;
         Minecraft mc = Minecraft.getInstance();
