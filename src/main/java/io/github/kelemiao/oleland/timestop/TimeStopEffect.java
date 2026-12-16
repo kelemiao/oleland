@@ -54,8 +54,20 @@ public final class TimeStopEffect {
     private static final long TITLE_OUT_END_NANOS = 2_700_000_000L;
     private static final double TITLE_POP_NANOS = 70_000_000.0;
 
+    // 离开沙盒、时间重新流动时的一小段回落表现。
+    private static final long EXIT_FLASH_NANOS = 220_000_000L;
+    private static final long EXIT_IN_NANOS = 110_000_000L;
+    private static final long EXIT_HOLD_UNTIL_NANOS = 420_000_000L;
+    private static final long EXIT_OUT_ENDS_NANOS = 1_000_000_000L;
+    private static final long EXIT_DURATION_NANOS = 1_200_000_000L;
+    private static final long EXIT_TITLE_IN_NANOS = 60_000_000L;
+    private static final long EXIT_TITLE_OUT_START_NANOS = 700_000_000L;
+    private static final long EXIT_TITLE_OUT_END_NANOS = 1_100_000_000L;
+
     private static boolean active;
     private static long startNanos;
+    private static boolean exitActive;
+    private static long exitStartNanos;
 
     /** 当前绑定了可写 uniform buffer 的 PostChain；资源重载换了链就重新绑定。 */
     private static PostChain boundChain;
@@ -65,34 +77,16 @@ public final class TimeStopEffect {
     private TimeStopEffect() {
     }
 
-    /** 接管到沙盒的那一刻调用：配置打开时放音效并启动时间轴。默认关闭。 */
-    public static void trigger() {
-        if (!OlelandConfig.timeStopAnimation()) {
-            return;
-        }
-        startNanos = System.nanoTime();
-        active = true;
-        Minecraft mc = Minecraft.getInstance();
-        if (mc.getSoundManager() != null) {
-            mc.getSoundManager().play(SimpleSoundInstance.forUI(SOUND, 1.0F, 1.0F));
-        }
+    private static boolean enabled() {
+        return OlelandConfig.timeStopAnimation();
     }
 
-    public static boolean isActive() {
-        return active;
-    }
-
-    // ------------------------------------------------------------------
-    // 世界后处理（GameRenderer.renderLevel 的 RETURN 处调用，GUI 之前）
-    // ------------------------------------------------------------------
-
-    public static void renderWorld(Minecraft mc) {
-        if (!active) {
-            return;
-        }
-        long elapsed = System.nanoTime() - startNanos;
-        if (elapsed >= DURATION_NANOS) {
-            active = false;
+    /**
+     * 进入沙盒之前预热：把后处理链编译好、uniform buffer 与资源池分配好。
+     * 否则第一帧 renderWorld 里现场编译着色器，时间轴已经开跑却卡住几百毫秒，动画像是半路才开始。
+     */
+    public static void warm(Minecraft mc) {
+        if (!enabled() || mc == null) {
             return;
         }
         ShaderManager shaders = mc.getShaderManager();
@@ -103,12 +97,103 @@ public final class TimeStopEffect {
         if (chain == null) {
             return;
         }
+        if (!bindUniforms(chain)) {
+            return;
+        }
+        if (pool == null) {
+            pool = new CrossFrameResourcePool(3);
+        }
+    }
 
-        float frozen = frozen(elapsed);
-        float saturation = 1.0F - 0.92F * frozen;
-        float flash = flash(elapsed);
-        float vignette = 0.85F * frozen;
-        float tint = frozen;
+    /** 接管到沙盒的那一刻调用：放音效并启动时间轴。 */
+    public static void trigger() {
+        if (!enabled()) {
+            return;
+        }
+        startNanos = System.nanoTime();
+        active = true;
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.getSoundManager() != null) {
+            mc.getSoundManager().play(SimpleSoundInstance.forUI(SOUND, 1.0F, 1.0F));
+        }
+    }
+
+    /** 离开沙盒、回到真实世界的那一刻调用：音效 + 一小段回落后处理与文字。 */
+    public static void triggerExit() {
+        if (!enabled()) {
+            return;
+        }
+        exitStartNanos = System.nanoTime();
+        exitActive = true;
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.getSoundManager() != null) {
+            mc.getSoundManager().play(SimpleSoundInstance.forUI(SOUND, 1.35F, 0.85F));
+        }
+    }
+
+    public static boolean isActive() {
+        return active || exitActive;
+    }
+
+    // ------------------------------------------------------------------
+    // 世界后处理（GameRenderer.renderLevel 的 RETURN 处调用，GUI 之前）
+    // ------------------------------------------------------------------
+
+    public static void renderWorld(Minecraft mc) {
+        if (!active && !exitActive) {
+            return;
+        }
+        long now = System.nanoTime();
+        float saturation;
+        float flash;
+        float vignette;
+        float tint;
+
+        if (active) {
+            long elapsed = now - startNanos;
+            if (elapsed < DURATION_NANOS) {
+                float frozen = frozen(elapsed);
+                saturation = 1.0F - 0.92F * frozen;
+                flash = flash(elapsed);
+                vignette = 0.85F * frozen;
+                tint = frozen;
+            } else {
+                active = false;
+                if (!exitActive) {
+                    return;
+                }
+                long exitElapsed = now - exitStartNanos;
+                if (exitElapsed >= EXIT_DURATION_NANOS) {
+                    exitActive = false;
+                    return;
+                }
+                float frozen = exitFrozen(exitElapsed);
+                saturation = 1.0F - 0.85F * frozen;
+                flash = exitFlash(exitElapsed);
+                vignette = 0.55F * frozen;
+                tint = 0.6F * frozen;
+            }
+        } else {
+            long exitElapsed = now - exitStartNanos;
+            if (exitElapsed >= EXIT_DURATION_NANOS) {
+                exitActive = false;
+                return;
+            }
+            float frozen = exitFrozen(exitElapsed);
+            saturation = 1.0F - 0.85F * frozen;
+            flash = exitFlash(exitElapsed);
+            vignette = 0.55F * frozen;
+            tint = 0.6F * frozen;
+        }
+
+        ShaderManager shaders = mc.getShaderManager();
+        if (shaders == null) {
+            return;
+        }
+        PostChain chain = shaders.getPostChain(POST_CHAIN_ID, LevelTargetBundle.MAIN_TARGETS);
+        if (chain == null) {
+            return;
+        }
 
         if (!bindUniforms(chain)) {
             return;
@@ -169,13 +254,24 @@ public final class TimeStopEffect {
     // ------------------------------------------------------------------
 
     public static void renderOverlay(GuiGraphics graphics) {
-        if (!active) {
-            return;
+        long now = System.nanoTime();
+        if (active) {
+            long elapsed = now - startNanos;
+            if (elapsed < DURATION_NANOS) {
+                renderEnterOverlay(graphics, elapsed);
+            }
         }
-        long elapsed = System.nanoTime() - startNanos;
-        if (elapsed >= DURATION_NANOS) {
-            return;
+        if (exitActive) {
+            long elapsed = now - exitStartNanos;
+            if (elapsed < EXIT_DURATION_NANOS) {
+                renderExitOverlay(graphics, elapsed);
+            } else {
+                exitActive = false;
+            }
         }
+    }
+
+    private static void renderEnterOverlay(GuiGraphics graphics, long elapsed) {
         float frozen = frozen(elapsed);
         int w = graphics.guiWidth();
         int h = graphics.guiHeight();
@@ -220,6 +316,43 @@ public final class TimeStopEffect {
         graphics.pose().popMatrix();
     }
 
+    /** 离开沙盒时的回落表现：黑边收起、闪白与去饱和快速退去，标题“时间重新流动”。 */
+    private static void renderExitOverlay(GuiGraphics graphics, long elapsed) {
+        int w = graphics.guiWidth();
+        int h = graphics.guiHeight();
+
+        float bars = 1.0F - smooth(elapsed / (float) EXIT_OUT_ENDS_NANOS);
+        int bar = (int) (h * 0.09F * bars);
+        if (bar > 0) {
+            graphics.fill(0, 0, w, bar, 0xB0000000);
+            graphics.fill(0, h - bar, w, h, 0xB0000000);
+        }
+
+        float alpha;
+        if (elapsed < EXIT_TITLE_IN_NANOS) {
+            alpha = elapsed / (float) EXIT_TITLE_IN_NANOS;
+        } else if (elapsed < EXIT_TITLE_OUT_START_NANOS) {
+            alpha = 1.0F;
+        } else if (elapsed < EXIT_TITLE_OUT_END_NANOS) {
+            alpha = 1.0F - smooth((elapsed - EXIT_TITLE_OUT_START_NANOS)
+                    / (float) (EXIT_TITLE_OUT_END_NANOS - EXIT_TITLE_OUT_START_NANOS));
+        } else {
+            alpha = 0.0F;
+        }
+        if (alpha <= 0.0F) {
+            return;
+        }
+
+        Minecraft mc = Minecraft.getInstance();
+        Font font = mc.font;
+        int a = Math.max(0, Math.min(255, (int) (alpha * 255.0F)));
+        int titleColor = (a << 24) | 0xFFFFFF;
+        int subColor = (a << 24) | 0xBFD8FF;
+
+        graphics.drawCenteredString(font, Component.translatable("oleland.timestop.exit_title"), w / 2, h / 2 - 22, titleColor);
+        graphics.drawCenteredString(font, Component.translatable("oleland.timestop.exit_subtitle"), w / 2, h / 2 + 6, subColor);
+    }
+
     // ------------------------------------------------------------------
     // 时间轴
     // ------------------------------------------------------------------
@@ -243,6 +376,28 @@ public final class TimeStopEffect {
             return 0.0F;
         }
         float t = elapsed / (float) FLASH_NANOS;
+        return (1.0F - t) * (1.0F - t);
+    }
+
+    private static float exitFrozen(long elapsed) {
+        if (elapsed < EXIT_IN_NANOS) {
+            return smooth(elapsed / (float) EXIT_IN_NANOS);
+        }
+        if (elapsed < EXIT_HOLD_UNTIL_NANOS) {
+            return 1.0F;
+        }
+        if (elapsed < EXIT_OUT_ENDS_NANOS) {
+            return 1.0F - smooth((elapsed - EXIT_HOLD_UNTIL_NANOS)
+                    / (float) (EXIT_OUT_ENDS_NANOS - EXIT_HOLD_UNTIL_NANOS));
+        }
+        return 0.0F;
+    }
+
+    private static float exitFlash(long elapsed) {
+        if (elapsed >= EXIT_FLASH_NANOS) {
+            return 0.0F;
+        }
+        float t = elapsed / (float) EXIT_FLASH_NANOS;
         return (1.0F - t) * (1.0F - t);
     }
 

@@ -17,7 +17,13 @@
   "oleland.message.remote_respawned": "Your character respawned or changed dimension on the server.",
   "oleland.message.transfer_deferred": "The server asked to move you to another server. That happens as soon as you leave the sandbox.",
   "oleland.message.server_data_not_restored": "The real world is back, but not all of what the server sent could be put back. Rejoining fixes it.",
+  "oleland.config.title": "Oleland Settings",
+  "oleland.config.animation": "Animation",
+  "oleland.config.animation.off": "Off",
+  "oleland.config.animation.timestop": "Time stop",
   "oleland.timestop.title": "Time has stopped",
   "oleland.timestop.subtitle": "THE WORLD",
+  "oleland.timestop.exit_title": "Time flows again",
+  "oleland.timestop.exit_subtitle": "TIME FLOWS AGAIN",
   "oleland.subtitle.the_world": "Time has stopped"
 }

@@ -1795,6 +1795,13 @@ public final class SandboxSession {
                 // screen; the sandbox is given up over it, see fromReal. It goes the ordinary way.
                 return false;
             }
+            if (packet instanceof ServerboundMovePlayerPacket) {
+                // Where the player stood on the way in is stale the moment the hold ends. Handing
+                // a couple of seconds of it to the real server at once reads to it as a jump it
+                // answers with a teleport, and the answering goes wrong (invalid_player_movement).
+                // The client says where it is again on the very next tick, so this is dropped.
+                return true;
+            }
             session.held.add(packet);
             return true;
         }
@@ -1940,6 +1947,11 @@ public final class SandboxSession {
         Connection to = toTheRealServer ? realConnection : localConnection;
         int kept = held.size() + said.size();
         for (Packet<?> packet : held) {
+            if (toTheRealServer && packet instanceof ServerboundMovePlayerPacket) {
+                // Stale by now; the client's next tick says where it is. Kept out of the real
+                // server's movement checks, see toTheSandbox.
+                continue;
+            }
             if (to != null && to.isConnected()) {
                 to.send(packet);
             }

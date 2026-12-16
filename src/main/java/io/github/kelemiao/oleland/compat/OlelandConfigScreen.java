@@ -1,0 +1,49 @@
+package io.github.kelemiao.oleland.compat;
+
+import io.github.kelemiao.oleland.OlelandConfig;
+import net.minecraft.client.gui.GuiGraphics;
+import net.minecraft.client.gui.components.Button;
+import net.minecraft.client.gui.components.CycleButton;
+import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.network.chat.Component;
+
+/** Oleland 在模组菜单里的设置界面：动画选项（关闭 / 时停动画）。 */
+public final class OlelandConfigScreen extends Screen {
+    private final Screen parent;
+
+    public OlelandConfigScreen(Screen parent) {
+        super(Component.translatable("oleland.config.title"));
+        this.parent = parent;
+    }
+
+    @Override
+    protected void init() {
+        this.addRenderableWidget(CycleButton.builder(OlelandConfigScreen::label, OlelandConfig.timeStopAnimation())
+                .withValues(Boolean.FALSE, Boolean.TRUE)
+                .create(this.width / 2 - 100, this.height / 2 - 20, 200, 20,
+                        Component.translatable("oleland.config.animation"),
+                        (button, value) -> OlelandConfig.setTimeStopAnimation(value)));
+        this.addRenderableWidget(Button.builder(Component.translatable("gui.done"), button -> this.onClose())
+                .bounds(this.width / 2 - 100, this.height / 2 + 20, 200, 20)
+                .build());
+    }
+
+    private static Component label(boolean enabled) {
+        return Component.translatable(enabled
+                ? "oleland.config.animation.timestop"
+                : "oleland.config.animation.off");
+    }
+
+    @Override
+    public void render(GuiGraphics graphics, int mouseX, int mouseY, float partialTick) {
+        super.render(graphics, mouseX, mouseY, partialTick);
+        graphics.drawCenteredString(this.font, this.title, this.width / 2, this.height / 2 - 40, 0xFFFFFFFF);
+    }
+
+    @Override
+    public void onClose() {
+        if (this.minecraft != null) {
+            this.minecraft.setScreen(this.parent);
+        }
+    }
+}

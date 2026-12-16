@@ -100,6 +100,8 @@ public final class SandboxManager {
         }
 
         SandboxSession.clearFailure();
+        // 现在就把时停后处理链预热好，接管触发时第一帧不再现场编译着色器。
+        TimeStopEffect.warm(mc);
         state = State.OPENING;
         try {
             SandboxSession.open();
@@ -199,6 +201,9 @@ public final class SandboxManager {
                     SandboxSession.fail(entryFailure);
                 }
                 entryFailed();
+            } else {
+                // 回到真实世界、时间重新流动：时停回落表现（音效 + 后处理 + 标题）。
+                TimeStopEffect.triggerExit();
             }
         }
     }

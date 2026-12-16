@@ -17,7 +17,13 @@
   "entrypoints": {
     "client": [
       "io.github.kelemiao.oleland.OlelandClient"
+    ],
+    "modmenu": [
+      "io.github.kelemiao.oleland.compat.OlelandModMenu"
     ]
+  },
+  "suggests": {
+    "modmenu": "*"
   },
   "mixins": [
     "oleland.mixins.json"
