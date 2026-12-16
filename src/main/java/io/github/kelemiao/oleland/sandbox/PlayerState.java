@@ -138,9 +138,10 @@ record PlayerState(List<ItemStack> inventory, int selectedSlot, ItemStack carrie
         live.putAll(cooldowns);
 
         mc.setCameraEntity(camera != null && !camera.isRemoved() ? camera : player);
-        if (vehicle != null && !vehicle.isRemoved()) {
+        if (vehicle != null && !vehicle.isRemoved() && vehicle != player) {
             // The real server still has the body in it; the client gets back in on its own.
-            player.startRiding(vehicle);
+            // force: leaving the sandbox called stopRiding, which leaves 60 ticks of boardingCooldown behind.
+            player.startRiding(vehicle, true, false);
         }
 
         // What was said in the sandbox was said in the sandbox. With the real server's chat kept

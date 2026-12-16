@@ -3214,6 +3214,12 @@ public final class SandboxSession {
                     player.clientSideCloseContainer();
                 }
                 mc.gameMode.stopDestroyBlock();
+                // 沙盒里骑的生物带不出去：沙盒新建的离开时会被移除（移除会顺带 stopRiding，并留下 60 拍
+                // boardingCooldown），真世界的镜像则会让客户端出去后仍“坐”在那只真实生物上，视角跟着它走。
+                // 先下来；真实身体骑的是什么，由 PlayerState.restore 放回去。
+                if (player.isPassenger()) {
+                    player.stopRiding();
+                }
                 undo.restore();
                 EntityMirrors given = mirrors;
                 mirrors = null;
