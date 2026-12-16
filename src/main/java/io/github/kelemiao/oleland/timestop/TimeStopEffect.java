@@ -12,14 +12,12 @@ import io.github.kelemiao.oleland.OlelandConfig;
 import io.github.kelemiao.oleland.mixin.timestop.PostChainAccessor;
 import io.github.kelemiao.oleland.mixin.timestop.PostPassAccessor;
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.renderer.LevelTargetBundle;
 import net.minecraft.client.renderer.PostChain;
 import net.minecraft.client.renderer.PostPass;
 import net.minecraft.client.renderer.ShaderManager;
 import net.minecraft.client.resources.sounds.SimpleSoundInstance;
-import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
 import net.minecraft.sounds.SoundEvent;
 import org.lwjgl.system.MemoryStack;
@@ -30,9 +28,9 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * 进入沙盒接管（冻结当前场景）时的 JOJO 时停表现：音效 + 后处理 + 屏幕标题与黑边。
+ * 进入沙盒接管（冻结当前场景）时的 JOJO 时停表现：音效 + 后处理 + 屏幕黑边。
  *
- * <p>时停特效与音效取自 Ripples-of-the-Past（StandoByte，GPL-3.0）的白金之星·世界：
+ * <p>时停特效与音效取自 Ripples-of-the-Past（StandoByte，GPL-3.0）的世界（The World）：
  * 画面中心炸开一圈扭曲并翻转色相的光环，光环之外的世界褪成黑白；光环收拢后整幅画面保持
  * 低饱和，临近结束时再一点点恢复颜色。效果只走时间轴（纳秒），不改动任何世界状态。
  * 后处理链在 {@code assets/oleland/post_effect/timestop.json}，uniform 每帧通过替换
@@ -63,15 +61,6 @@ public final class TimeStopEffect {
     private static final float EXIT_FADE_TICKS = 20.0F;
     private static final long EXIT_DURATION_NANOS = (long) (EXIT_LENGTH_TICKS * TICK_NANOS);
     private static final long EXIT_OUT_ENDS_NANOS = 1_000_000_000L;
-
-    private static final long TITLE_IN_NANOS = 80_000_000L;
-    private static final long TITLE_OUT_START_NANOS = 2_200_000_000L;
-    private static final long TITLE_OUT_END_NANOS = 2_700_000_000L;
-    private static final double TITLE_POP_NANOS = 70_000_000.0;
-
-    private static final long EXIT_TITLE_IN_NANOS = 60_000_000L;
-    private static final long EXIT_TITLE_OUT_START_NANOS = 700_000_000L;
-    private static final long EXIT_TITLE_OUT_END_NANOS = 1_100_000_000L;
 
     private static boolean active;
     private static long startNanos;
@@ -287,41 +276,9 @@ public final class TimeStopEffect {
             graphics.fill(0, 0, w, bar, 0xB0000000);
             graphics.fill(0, h - bar, w, h, 0xB0000000);
         }
-
-        float alpha;
-        if (elapsed < TITLE_IN_NANOS) {
-            alpha = elapsed / (float) TITLE_IN_NANOS;
-        } else if (elapsed < TITLE_OUT_START_NANOS) {
-            alpha = 1.0F;
-        } else if (elapsed < TITLE_OUT_END_NANOS) {
-            alpha = 1.0F - smooth((elapsed - TITLE_OUT_START_NANOS)
-                    / (float) (TITLE_OUT_END_NANOS - TITLE_OUT_START_NANOS));
-        } else {
-            alpha = 0.0F;
-        }
-        if (alpha <= 0.0F) {
-            return;
-        }
-
-        // 开头大字砸入：1.9 → 1.0
-        float pop = (float) Math.exp(-(double) elapsed / TITLE_POP_NANOS);
-        float scale = 1.0F + 0.9F * pop;
-
-        Minecraft mc = Minecraft.getInstance();
-        Font font = mc.font;
-        int a = Math.max(0, Math.min(255, (int) (alpha * 255.0F)));
-        int titleColor = (a << 24) | 0xFFFFFF;
-        int subColor = (a << 24) | 0xBFD8FF;
-
-        graphics.pose().pushMatrix();
-        graphics.pose().translate(w / 2.0F, h / 2.0F);
-        graphics.pose().scale(scale, scale);
-        graphics.drawCenteredString(font, Component.translatable("oleland.timestop.title"), 0, -22, titleColor);
-        graphics.drawCenteredString(font, Component.translatable("oleland.timestop.subtitle"), 0, 6, subColor);
-        graphics.pose().popMatrix();
     }
 
-    /** 离开沙盒时的回落表现：黑边收起，画面从去饱和一点点回到原色，标题“时间重新流动”。 */
+    /** 离开沙盒时的回落表现：黑边收起，画面从去饱和一点点回到原色。 */
     private static void renderExitOverlay(GuiGraphics graphics, long elapsed) {
         int w = graphics.guiWidth();
         int h = graphics.guiHeight();
@@ -332,30 +289,6 @@ public final class TimeStopEffect {
             graphics.fill(0, 0, w, bar, 0xB0000000);
             graphics.fill(0, h - bar, w, h, 0xB0000000);
         }
-
-        float alpha;
-        if (elapsed < EXIT_TITLE_IN_NANOS) {
-            alpha = elapsed / (float) EXIT_TITLE_IN_NANOS;
-        } else if (elapsed < EXIT_TITLE_OUT_START_NANOS) {
-            alpha = 1.0F;
-        } else if (elapsed < EXIT_TITLE_OUT_END_NANOS) {
-            alpha = 1.0F - smooth((elapsed - EXIT_TITLE_OUT_START_NANOS)
-                    / (float) (EXIT_TITLE_OUT_END_NANOS - EXIT_TITLE_OUT_START_NANOS));
-        } else {
-            alpha = 0.0F;
-        }
-        if (alpha <= 0.0F) {
-            return;
-        }
-
-        Minecraft mc = Minecraft.getInstance();
-        Font font = mc.font;
-        int a = Math.max(0, Math.min(255, (int) (alpha * 255.0F)));
-        int titleColor = (a << 24) | 0xFFFFFF;
-        int subColor = (a << 24) | 0xBFD8FF;
-
-        graphics.drawCenteredString(font, Component.translatable("oleland.timestop.exit_title"), w / 2, h / 2 - 22, titleColor);
-        graphics.drawCenteredString(font, Component.translatable("oleland.timestop.exit_subtitle"), w / 2, h / 2 + 6, subColor);
     }
 
     // ------------------------------------------------------------------

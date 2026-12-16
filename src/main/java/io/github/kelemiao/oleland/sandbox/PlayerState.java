@@ -118,6 +118,8 @@ record PlayerState(List<ItemStack> inventory, int selectedSlot, ItemStack carrie
         }
         // Pose, sprinting, sneaking, air, fire, name: all the server keeps in the player's synced data.
         player.getEntityData().assignValues(entityData);
+        // 沙盒里死过一瞬的玩家：死亡计时归零，否则死亡姿态会留下（血量已由上面的 synced data 恢复）。
+        player.deathTime = 0;
 
         mc.gameMode.setLocalMode(mode);
         Abilities target = player.getAbilities();

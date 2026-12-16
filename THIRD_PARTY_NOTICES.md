@@ -93,7 +93,7 @@ SOFTWARE.
 
 Oleland's time-stop presentation, which can be switched on in the settings screen
 (`oleland.properties`: `timestop-animation=true`), is taken from Ripples-of-the-Past's
-The World time stop (white platinum star / The World, DIO):
+The World time stop (DIO's Stand, The World):
 
 - `assets/oleland/shaders/post/timestop.fsh` is a port of `assets/jojo/shaders/program/time_stop.fsh`
   (the circular burst that warps the picture, spins its hues and keeps the rest of the world grey);

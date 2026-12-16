@@ -56,6 +56,7 @@ import net.minecraft.network.protocol.game.ClientboundInitializeBorderPacket;
 import net.minecraft.network.protocol.game.ClientboundLightUpdatePacket;
 import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
 import net.minecraft.network.protocol.game.ClientboundLoginPacket;
+import net.minecraft.network.protocol.game.ClientboundPlayerCombatKillPacket;
 import net.minecraft.network.protocol.game.ClientboundPlayerPositionPacket;
 import net.minecraft.network.protocol.game.ClientboundOpenScreenPacket;
 import net.minecraft.network.protocol.game.ClientboundPlayerChatPacket;
@@ -428,6 +429,8 @@ public final class SandboxSession {
     private volatile boolean wayInDisturbed;
     private volatile boolean active;
     private volatile boolean returning;
+    /** 沙盒里的玩家死了（见 show 对其死亡包的处理）：离开沙盒，之后沙盒说的都不再转给客户端。 */
+    private volatile boolean itsPlayerDied;
     /**
      * The command tree of the sandbox's server, as it last said it. The player's commands are parsed by
      * the real listener, whose tree is the real server's; while the sandbox is in charge its tree is put
@@ -1413,6 +1416,19 @@ public final class SandboxSession {
     }
 
     private void show(Packet<?> packet, Runnable show) {
+        if (packet instanceof ClientboundPlayerCombatKillPacket killed && killed.playerId() == playerId) {
+            // 沙盒里的玩家死了（掉出世界、/kill 之类）。真实世界里的身体还活着，沙盒就此关掉：
+            // 死亡界面不放出去，之后沙盒发来的血量归零与实体数据也都不再转给客户端——本地玩家
+            // 要是被当成死了，deathTime 到 20 后 LocalPlayer 会被移除，卡在原地动不了。
+            OlelandClient.LOGGER.info("Sandbox: its player died ({}), leaving the sandbox", killed.message().getString());
+            itsPlayerDied = true;
+            localFailure = new DisconnectionDetails(Component.translatable("oleland.message.sandbox_player_died"));
+            SandboxManager.requestReturn();
+            return;
+        }
+        if (itsPlayerDied) {
+            return;
+        }
         if (packet instanceof ClientboundKeepAlivePacket || packet instanceof ClientboundPingPacket) {
             show.run();
             return;
@@ -2345,9 +2361,6 @@ public final class SandboxSession {
                 if (player.containerMenu != player.inventoryMenu) {
                     player.clientSideCloseContainer();
                 }
-                if (mc.screen != null) {
-                    mc.setScreen(null);
-                }
                 mc.gameMode.stopDestroyBlock();
                 undo.restore();
                 EntityMirrors given = mirrors;
@@ -2360,6 +2373,10 @@ public final class SandboxSession {
                             given.size(), back == 0 ? "" : ", " + back + " of them back among the level's", millisSince(exitStarted));
                 }
                 playerState.restore(mc);
+                // 关界面放在恢复玩家之后：玩家若正半死不活（血量 0），setScreen(null) 会再造一个死亡界面。
+                if (mc.screen != null) {
+                    mc.setScreen(null);
+                }
                 if (screenState != null) {
                     // The weather and the difficulty of the screen are what they were when the sandbox took
                     // over; what the real server said of them since comes with its kept packets, next.
