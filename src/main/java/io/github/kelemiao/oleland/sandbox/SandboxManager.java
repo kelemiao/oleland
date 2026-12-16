@@ -148,12 +148,9 @@ public final class SandboxManager {
             session = SandboxSession.current();
             if (session != null && session.inCharge()) {
                 state = State.ACTIVE;
-                // 沙盒接管、场景被“冻结”的这一刻：仿 JOJO 时停表现，或 GTA 镜头动画等它接管。
-                OlelandConfig.Animation animation = OlelandConfig.animation();
-                if (animation == OlelandConfig.Animation.TIMESTOP) {
+                // 沙盒接管、场景被“冻结”的这一刻：仿 JOJO 时停表现；GTA 动画按自己的时间轴走。
+                if (OlelandConfig.animation() == OlelandConfig.Animation.TIMESTOP) {
                     TimeStopEffect.trigger();
-                } else if (animation == OlelandConfig.Animation.GTA) {
-                    GtaAnimation.noteInCharge();
                 }
             } else if (session == null) {
                 state = State.IDLE;
@@ -209,6 +206,7 @@ public final class SandboxManager {
     private static void performReturn(SandboxSession session) {
         if (session == null) {
             state = State.IDLE;
+            GtaAnimation.stop();
             return;
         }
         // Why the entry came to nothing, if it did; leaving may put its own failure in its place.
@@ -239,8 +237,10 @@ public final class SandboxManager {
             } else if (OlelandConfig.animation() == OlelandConfig.Animation.TIMESTOP) {
                 // 回到真实世界、时间重新流动：时停回落表现（音效 + 后处理 + 黑边）。
                 TimeStopEffect.triggerExit();
+            } else if (OlelandConfig.animation() == OlelandConfig.Animation.GTA && GtaAnimation.arrived()) {
+                // GTA：回到真实世界，镜头还在天上——对准本体的位置降下去。
+                GtaAnimation.startArrival(Minecraft.getInstance().player);
             }
-            // GTA：镜头还在空中，按它自己的时间轴降下来（见 GtaAnimation.frame）。
         }
     }
 

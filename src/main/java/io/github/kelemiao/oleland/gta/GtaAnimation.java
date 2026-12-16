@@ -1,6 +1,9 @@
 package io.github.kelemiao.oleland.gta;
 
+import net.minecraft.client.CameraType;
+import net.minecraft.client.InactivityFpsLimit;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.client.resources.sounds.SimpleSoundInstance;
 import net.minecraft.sounds.SoundEvent;
@@ -9,230 +12,377 @@ import net.minecraft.util.Mth;
 import net.minecraft.world.phys.Vec3;
 
 /**
- * 进入 / 离开沙盒时的 GTA 风格镜头动画（仿 GrandTeleport，MIT，Copyright (c) hookuru）。
- *
- * <p>进入沙盒：镜头从玩家眼睛退到头顶 6 格，往上抬三级台阶（20 / 40 / 60 格）到正上方俯视；
- * 沙盒接管后再按原路一级级降下来回到玩家眼睛。上升与下降都在同一个位置、同一个人身上。
- *
- * <p>离开沙盒：镜头在沙盒里从玩家眼睛升到正上方，然后在高空平移到真实世界身体所在处（仍是沙盒
- * 画面在拍）；到地方后由 {@code SandboxManager} 真正切回真实世界，镜头再一级级降到那个人身上。
- *
- * <p>时间轴按纳秒走，镜头每帧在 {@code Camera.setup} 末尾被这里给出的位置与朝向盖掉。
+ * GTA 动画：进入 / 离开沙盒时镜头升到高空、俯视、再降回玩家眼睛的那套转场，
+ * 时间轴与曲线移植自 Oleda 的飞行镜头（FlightCameraDirector / CineMath）。
+ * 进入时起终点同一个位置；离开时从沙盒里的位置起飞降落到真实世界的位置。
  */
 public final class GtaAnimation {
-    /** 一帧的镜头位置与朝向。 */
     public record CameraFrame(Vec3 pos, float yaw, float pitch) {
     }
 
-    private static final int BODY_TICKS = 12;
+    private enum Phase {
+        IDLE, EXIT_BODY, EXIT_HOLD, PULL, TRAVEL, ARRIVE_MASK, PUSH, ENTER_HOLD, ENTER
+    }
+
+    private static final int EXIT_BODY_TICKS = 12;
     private static final int BODY_HOLD_TICKS = 10;
-    private static final int STAGE_TICKS = 13;
-    private static final double[] STAGES = {20.0, 40.0, 60.0};
-    private static final double GLIDE = 0.5;
-    private static final int WAIT_TICKS = 10;
+    private static final int PULL_TICKS = 49;
+    private static final int PULL_STAGE_1 = 13;
+    private static final int PULL_STAGE_2 = 26;
+    private static final int PUSH_TICKS = 49;
+    private static final int PUSH_STAGE_1 = 23;
+    private static final int PUSH_STAGE_2 = 36;
+    private static final int ENTER_BODY_TICKS = 12;
+    private static final long ARRIVE_MASK_NANOS = 350_000_000L;
+
+    private static final float BODY_HEIGHT = 6.0F;
+    private static final float GLIDE_HEIGHT = 0.5F;
+    private static final float TOP_ALTITUDE = 60.5F;
+    private static final float PITCH_DOWN = 90.0F;
     private static final int TRAVEL_MIN_TICKS = 20;
     private static final int TRAVEL_MAX_TICKS = 60;
     private static final double TRAVEL_BLOCKS_PER_TICK = 30.0;
-    private static final double BODY_HEIGHT = 6.0;
-    private static final double TOP = STAGES[2] + GLIDE;
-    private static final double TOP_DOWN_PITCH = 90.0;
-    private static final int RISE_END_TICK = BODY_TICKS + BODY_HOLD_TICKS + STAGE_TICKS * 3;
-    private static final int TRAVEL_START_TICK = RISE_END_TICK + WAIT_TICKS;
-    private static final long TICK_NANOS = 50_000_000L;
+    private static final int HUD_HIDE_TICK = 8;
 
-    private static boolean running;
+    private static final float SHAKE_PULL_FROM = 22.0F;
+    private static final float SHAKE_PUSH_FROM = 111.0F;
+    private static final float SHAKE_TRAVEL = 71.0F;
+
+    private static final int[] PULL_STEP_SOUND_TICKS = {1, 14, 27};
+    private static final int[] PUSH_STEP_SOUND_TICKS = {24, 37};
+
+    private static Phase phase = Phase.IDLE;
+    private static int phaseTicks;
+    private static long phaseEnteredNanos;
+
     private static boolean entering;
-    private static long startNanos;
-    private static Vec3 startFeet = Vec3.ZERO;
-    private static Vec3 startEye = Vec3.ZERO;
-    private static float startYaw;
-    private static float startPitch;
-    private static Vec3 travelTo = Vec3.ZERO;
     private static int travelTicks;
-    private static int arrivalTick = -1;
-    private static int lastPhase = -1;
+
+    private static Vec3 anchorFeet = Vec3.ZERO;
+    private static Vec3 anchorEye = Vec3.ZERO;
+    private static float anchorYaw;
+    private static float anchorPitch;
+    private static Vec3 destFeet = Vec3.ZERO;
+    private static Vec3 enterEye;
+    private static float enterYaw;
+    private static float enterPitch;
+
+    private static CameraType savedCameraType;
+    private static InactivityFpsLimit savedInactivityLimit;
+    private static boolean savedSmartCull;
+    private static boolean savedHideGui;
+    private static boolean lensSaved;
 
     private GtaAnimation() {
     }
 
-    /** 动画是否正走在时间轴上（镜头被接管、输入被挡住）。 */
     public static boolean running() {
-        return running;
+        return phase != Phase.IDLE;
     }
 
-    /** 玩家在真实世界按下快捷键、沙盒开始准备接管的那一刻。 */
+    /** 从玩家当前的位置和朝向开始播「进入沙盒」动画：起终点同一个位置。 */
     public static void beginEnter(LocalPlayer player) {
-        start(player, true, null, 0);
+        begin(player, true, player.position(), 0);
     }
 
-    /** 离开沙盒的那一刻：从沙盒里玩家站的地方飞到真实世界身体那里。 */
+    /** 从玩家当前（沙盒里）的位置开始播「离开沙盒」动画，降落到真实世界本体的位置。 */
     public static void beginExit(LocalPlayer player, Vec3 bodyFeet) {
-        double dx = bodyFeet.x - player.getX();
-        double dz = bodyFeet.z - player.getZ();
-        double distance = Math.sqrt(dx * dx + dz * dz);
-        int ticks = Mth.clamp((int) Math.ceil(distance / TRAVEL_BLOCKS_PER_TICK), TRAVEL_MIN_TICKS, TRAVEL_MAX_TICKS);
-        start(player, false, bodyFeet, ticks);
+        double distance = Math.sqrt(Math.pow(bodyFeet.x - player.getX(), 2.0) + Math.pow(bodyFeet.z - player.getZ(), 2.0));
+        int ticks = Mth.clamp(Mth.ceil(distance / TRAVEL_BLOCKS_PER_TICK), TRAVEL_MIN_TICKS, TRAVEL_MAX_TICKS);
+        begin(player, false, bodyFeet, ticks);
     }
 
-    private static void start(LocalPlayer player, boolean enter, Vec3 to, int travel) {
-        running = true;
-        entering = enter;
-        startNanos = System.nanoTime();
-        startFeet = new Vec3(player.getX(), player.getY(), player.getZ());
-        startEye = player.getEyePosition(1.0F);
-        startYaw = player.getYRot();
-        startPitch = player.getXRot();
-        travelTo = to == null ? Vec3.ZERO : to;
-        travelTicks = travel;
-        arrivalTick = enter ? -1 : TRAVEL_START_TICK + travel;
-        lastPhase = -1;
-    }
-
-    /** 沙盒刚刚接管（进入动画途中）：从此刻起数 WAIT_TICKS 拍开始下降。 */
-    public static void noteInCharge() {
-        if (!running || !entering || arrivalTick >= 0) {
-            return;
-        }
-        arrivalTick = Math.max(RISE_END_TICK, (int) ticksNow());
-    }
-
-    /** 离开动画：镜头已经飞到真实世界身体的正上方，可以切回真实世界了。 */
-    public static boolean arrived() {
-        return running && !entering && arrivalTick >= 0 && ticksNow() >= arrivalTick;
-    }
-
-    /** 动画作罢（进入失败、退出失败、退出被打断）：镜头与输入立刻还给游戏。 */
-    public static void stop() {
-        running = false;
-        arrivalTick = -1;
-        lastPhase = -1;
-    }
-
-    private static double ticksNow() {
-        return (System.nanoTime() - startNanos) / (double) TICK_NANOS;
-    }
-
-    private static double smooth(double p) {
-        double x = Mth.clamp(p, 0.0, 1.0);
-        return x * x * (3.0 - 2.0 * x);
-    }
-
-    public static CameraFrame frame(float partialTick) {
-        if (!running) {
-            return null;
-        }
+    private static void begin(LocalPlayer player, boolean isEntering, Vec3 destination, int travel) {
         Minecraft mc = Minecraft.getInstance();
-        LocalPlayer player = mc.player;
-        if (player == null) {
-            return null;
-        }
-        double t = ticksNow();
-        double arrive = arrivalTick;
-        double end = arrive + WAIT_TICKS + STAGE_TICKS * 3 + BODY_HOLD_TICKS + BODY_TICKS;
-        if (arrive >= 0 && t >= end) {
-            stop();
-            return null;
-        }
-        Vec3 feet = new Vec3(player.getX(), player.getY(), player.getZ());
-        // 下降时镜头对准的位置：进入沙盒用的是按下快捷键时站的地方，离开沙盒用的是身体所在处。
-        Vec3 down = entering ? startFeet : travelTo;
-        double yaw = startYaw;
-        double pitch = TOP_DOWN_PITCH;
-        Vec3 pos;
-
-        if (t < BODY_TICKS) {
-            double p = t / BODY_TICKS;
-            pos = startEye.lerp(startFeet.add(0, BODY_HEIGHT, 0), p);
-            pitch = Mth.lerp(p, startPitch, TOP_DOWN_PITCH);
-        } else if (t < BODY_TICKS + BODY_HOLD_TICKS) {
-            double p = (t - BODY_TICKS) / BODY_HOLD_TICKS;
-            pos = startFeet.add(0, BODY_HEIGHT + p * GLIDE, 0);
-        } else if (t < RISE_END_TICK) {
-            double s = (t - BODY_TICKS - BODY_HOLD_TICKS) / STAGE_TICKS;
-            int stage = Math.min(2, (int) s);
-            double p = s - stage;
-            pos = startFeet.add(0, STAGES[stage] + p * GLIDE, 0);
-        } else if (t < TRAVEL_START_TICK) {
-            pos = startFeet.add(0, TOP, 0);
-        } else if (!entering && t < TRAVEL_START_TICK + travelTicks) {
-            double p = (t - TRAVEL_START_TICK) / travelTicks;
-            pos = startFeet.lerp(travelTo, smooth(p)).add(0, TOP, 0);
-        } else if (arrive < 0 || t < arrive) {
-            pos = (entering || arrive < 0 ? startFeet : travelTo).add(0, TOP, 0);
-        } else if (t < arrive + WAIT_TICKS) {
-            pos = down.add(0, TOP, 0);
-        } else if (t < arrive + WAIT_TICKS + STAGE_TICKS * 3) {
-            double s = (t - arrive - WAIT_TICKS) / STAGE_TICKS;
-            int stage = Math.min(2, (int) s);
-            double p = s - stage;
-            pos = down.add(0, STAGES[2 - stage] + (1.0 - p) * GLIDE, 0);
-        } else if (t < arrive + WAIT_TICKS + STAGE_TICKS * 3 + BODY_HOLD_TICKS) {
-            double p = (t - arrive - WAIT_TICKS - STAGE_TICKS * 3) / BODY_HOLD_TICKS;
-            pos = down.add(0, BODY_HEIGHT + (1.0 - p) * GLIDE, 0);
-        } else {
-            double p = (t - arrive - WAIT_TICKS - STAGE_TICKS * 3 - BODY_HOLD_TICKS) / BODY_TICKS;
-            Vec3 eye = player.getEyePosition(partialTick);
-            pos = down.add(0, BODY_HEIGHT, 0).lerp(eye, p);
-            yaw = startYaw + Mth.wrapDegrees(player.getYRot() - startYaw) * p;
-            pitch = Mth.lerp(p, TOP_DOWN_PITCH, player.getXRot());
-        }
-        return new CameraFrame(pos, (float) yaw, (float) pitch);
+        entering = isEntering;
+        travelTicks = travel;
+        anchorFeet = player.position();
+        anchorEye = player.getEyePosition();
+        anchorYaw = player.getYRot();
+        anchorPitch = player.getXRot();
+        destFeet = destination;
+        enterEye = null;
+        enterYaw = anchorYaw;
+        enterPitch = 0.0F;
+        saveLens(mc);
+        phaseTicks = 0;
+        phaseEnteredNanos = System.nanoTime();
+        phase = Phase.EXIT_BODY;
     }
 
-    /** 每客户端 tick 一次（SandboxManager.tick 里叫）：到点了就放原版的晋升音效。 */
+    /** 沙盒那边已经换好世界：正式开始降落。 */
+    public static void startArrival(LocalPlayer player) {
+        if (phase != Phase.TRAVEL) {
+            return;
+        }
+        if (player != null) {
+            destFeet = player.position();
+            anchorYaw = player.getYRot();
+        }
+        enterPhase(Phase.ARRIVE_MASK);
+    }
+
+    public static boolean arrived() {
+        return phase == Phase.TRAVEL && phaseTicks >= travelTicks;
+    }
+
+    public static void stop() {
+        if (phase == Phase.IDLE) {
+            return;
+        }
+        phase = Phase.IDLE;
+        Minecraft mc = Minecraft.getInstance();
+        restoreLens(mc);
+        EmfGuard.release(mc);
+    }
+
+    public static boolean shouldPinPlayerModel() {
+        if (phase == Phase.EXIT_HOLD || phase == Phase.PULL || phase == Phase.TRAVEL) {
+            return true;
+        }
+        return phase == Phase.EXIT_BODY && phaseTicks >= 4;
+    }
+
+    public static Vec3 pinnedPlayerPos() {
+        return anchorFeet;
+    }
+
+    public static float pinnedPlayerYaw() {
+        return anchorYaw;
+    }
+
     public static void tick() {
-        if (!running) {
+        Minecraft mc = Minecraft.getInstance();
+        if (phase == Phase.IDLE) {
             return;
         }
-        int phase = phase(ticksNow());
-        if (phase == lastPhase) {
-            return;
-        }
-        lastPhase = phase;
+        ++phaseTicks;
         switch (phase) {
-            case 1, 2, 3, 7, 8, 9, 10 -> play(SoundEvents.RESPAWN_ANCHOR_CHARGE, 1.0F, 0.86F);
-            case 5 -> play(SoundEvents.PORTAL_TRIGGER, 1.0F, 0.48F);
-            case 11 -> play(SoundEvents.UI_TOAST_OUT, 0.8F, 1.0F);
+            case EXIT_BODY -> {
+                if (phaseTicks == 1) {
+                    playBodySound(mc);
+                }
+                if (phaseTicks == HUD_HIDE_TICK) {
+                    mc.options.hideGui = true;
+                }
+                if (phaseTicks >= EXIT_BODY_TICKS) {
+                    enterPhase(Phase.EXIT_HOLD);
+                }
+            }
+            case EXIT_HOLD -> {
+                if (phaseTicks >= BODY_HOLD_TICKS) {
+                    enterPhase(Phase.PULL);
+                }
+            }
+            case PULL -> {
+                playStepSound(mc, PULL_STEP_SOUND_TICKS);
+                if (phaseTicks >= PULL_TICKS) {
+                    if (entering) {
+                        enterPhase(Phase.ARRIVE_MASK);
+                    } else {
+                        enterPhase(Phase.TRAVEL);
+                        playTravelSound(mc);
+                    }
+                }
+            }
+            case TRAVEL -> {
+                // 等沙盒那边叫 startArrival
+            }
+            case ARRIVE_MASK -> {
+                if (System.nanoTime() - phaseEnteredNanos >= ARRIVE_MASK_NANOS) {
+                    enterPhase(Phase.PUSH);
+                }
+            }
+            case PUSH -> {
+                playStepSound(mc, PUSH_STEP_SOUND_TICKS);
+                if (phaseTicks >= PUSH_TICKS) {
+                    snapshotEnterTarget(mc);
+                    enterPhase(Phase.ENTER_HOLD);
+                }
+            }
+            case ENTER_HOLD -> {
+                if (phaseTicks == 1) {
+                    playStepSound(mc, PULL_STEP_SOUND_TICKS);
+                }
+                if (phaseTicks >= BODY_HOLD_TICKS) {
+                    enterPhase(Phase.ENTER);
+                }
+            }
+            case ENTER -> {
+                if (phaseTicks == 1) {
+                    playBodySound(mc);
+                }
+                if (phaseTicks >= ENTER_BODY_TICKS) {
+                    stop();
+                }
+            }
             default -> {
+            }
+        }
+        EmfGuard.tick(mc);
+    }
+
+    private static void enterPhase(Phase next) {
+        phase = next;
+        phaseTicks = 0;
+        phaseEnteredNanos = System.nanoTime();
+    }
+
+    /** 镜头这一帧该在哪：没在播动画时返回 null。 */
+    public static CameraFrame frame(float partialTick) {
+        if (phase == Phase.IDLE) {
+            return null;
+        }
+        float ft = phaseTicks + partialTick;
+        switch (phase) {
+            case EXIT_BODY: {
+                float progress = Math.min(1.0F, ft / EXIT_BODY_TICKS);
+                Vec3 top = anchorFeet.add(0.0, BODY_HEIGHT, 0.0);
+                Vec3 pos = anchorEye.lerp(top, GtaMath.smoothStep(progress));
+                float pitch = GtaMath.lerpFloat(Math.max(0.0F, anchorPitch), PITCH_DOWN, GtaMath.bodyLookProgress(progress));
+                return new CameraFrame(pos, anchorYaw, pitch);
+            }
+            case EXIT_HOLD: {
+                float progress = Math.min(1.0F, ft / BODY_HOLD_TICKS);
+                return new CameraFrame(anchorFeet.add(0.0, BODY_HEIGHT + progress * GLIDE_HEIGHT, 0.0), anchorYaw, PITCH_DOWN);
+            }
+            case PULL:
+                return shake(anchorFeet.add(0.0, pullAltitude(ft), 0.0), anchorYaw, PITCH_DOWN, SHAKE_PULL_FROM + ft);
+            case TRAVEL:
+                return shake(anchorFeet.add(0.0, pullAltitude(PULL_TICKS), 0.0), anchorYaw, PITCH_DOWN, SHAKE_TRAVEL + ft);
+            case ARRIVE_MASK:
+                return new CameraFrame(destFeet.add(0.0, TOP_ALTITUDE, 0.0), anchorYaw, PITCH_DOWN);
+            case PUSH:
+                return shake(destFeet.add(0.0, pushAltitude(ft), 0.0), anchorYaw, PITCH_DOWN, SHAKE_PUSH_FROM + ft);
+            case ENTER_HOLD: {
+                float progress = Math.min(1.0F, ft / BODY_HOLD_TICKS);
+                return new CameraFrame(destFeet.add(0.0, BODY_HEIGHT + (1.0F - progress) * GLIDE_HEIGHT, 0.0), anchorYaw, PITCH_DOWN);
+            }
+            case ENTER: {
+                Vec3 eye = enterEye != null ? enterEye : destFeet.add(0.0, 1.6, 0.0);
+                float progress = Math.min(1.0F, ft / ENTER_BODY_TICKS);
+                float look = GtaMath.bodyLookProgress(progress);
+                Vec3 pos = destFeet.add(0.0, BODY_HEIGHT, 0.0).lerp(eye, GtaMath.smoothStep(progress));
+                float yaw = GtaMath.lerpDegrees(anchorYaw, enterYaw, look);
+                float pitch = GtaMath.lerpFloat(PITCH_DOWN, enterPitch, look);
+                return new CameraFrame(pos, yaw, pitch);
+            }
+            default:
+                return null;
+        }
+    }
+
+    private static CameraFrame shake(Vec3 pos, float yaw, float pitch, float frameTick) {
+        float[] offset = GtaMath.zoomShake(frameTick, 1.0F);
+        return new CameraFrame(pos, yaw + offset[0], Mth.clamp(pitch + offset[1], -90.0F, 90.0F));
+    }
+
+    private static float pullAltitude(float ft) {
+        if (ft < PULL_STAGE_1) {
+            return 20.0F + (float) GtaMath.glideBetween(ft, 0.0F, PULL_STAGE_1, false) * GLIDE_HEIGHT;
+        }
+        if (ft < PULL_STAGE_2) {
+            return 40.0F + (float) GtaMath.glideBetween(ft, PULL_STAGE_1, PULL_STAGE_2, false) * GLIDE_HEIGHT;
+        }
+        return TOP_ALTITUDE - GLIDE_HEIGHT + (float) GtaMath.glideBetween(ft, PULL_STAGE_2, PULL_TICKS, true) * GLIDE_HEIGHT;
+    }
+
+    private static float pushAltitude(float ft) {
+        if (ft < PUSH_STAGE_1) {
+            return 60.0F + (float) (1.0 - GtaMath.glideBetween(ft, 0.0F, PULL_STAGE_1, false)) * GLIDE_HEIGHT;
+        }
+        if (ft < PUSH_STAGE_2) {
+            return 40.0F + (float) (1.0 - GtaMath.glideBetween(ft, PUSH_STAGE_1, PUSH_STAGE_2, false)) * GLIDE_HEIGHT;
+        }
+        return 20.0F + (float) (1.0 - GtaMath.glideBetween(ft, PUSH_STAGE_2, PUSH_TICKS, false)) * GLIDE_HEIGHT;
+    }
+
+    /** 白闪强度（0..1），留给屏幕叠加层画。 */
+    public static float flashIntensity(float partialTick) {
+        float ft = phaseTicks + partialTick;
+        switch (phase) {
+            case PULL:
+                return Math.max(GtaMath.pulseAfter(ft, 0.0F), Math.max(GtaMath.pulseAfter(ft, PULL_STAGE_1), GtaMath.pulseAfter(ft, PULL_STAGE_2)));
+            case PUSH:
+                return Math.max(GtaMath.pulseAfter(ft, PUSH_STAGE_1), GtaMath.pulseAfter(ft, PUSH_STAGE_2));
+            case ENTER_HOLD:
+                return GtaMath.pulseAfter(ft, 0.0F);
+            default:
+                return 0.0F;
+        }
+    }
+
+    public static void renderOverlay(GuiGraphics graphics) {
+        float intensity = flashIntensity(0.0F);
+        if (intensity <= 0.0F) {
+            return;
+        }
+        int alpha = (int) (68.0F * intensity);
+        if (alpha <= 0) {
+            return;
+        }
+        graphics.fill(0, 0, graphics.guiWidth(), graphics.guiHeight(), (alpha << 24) | 0xF5F5EB);
+    }
+
+    private static void snapshotEnterTarget(Minecraft mc) {
+        LocalPlayer player = mc.player;
+        if (player != null) {
+            enterEye = player.getEyePosition();
+            enterYaw = player.getYRot();
+            enterPitch = player.getXRot();
+        } else {
+            enterEye = destFeet.add(0.0, 1.6, 0.0);
+            enterYaw = anchorYaw;
+            enterPitch = 0.0F;
+        }
+    }
+
+    private static void saveLens(Minecraft mc) {
+        if (!lensSaved) {
+            lensSaved = true;
+            savedCameraType = mc.options.getCameraType();
+            savedInactivityLimit = mc.options.inactivityFpsLimit().get();
+            savedSmartCull = mc.smartCull;
+            savedHideGui = mc.options.hideGui;
+        }
+        mc.options.setCameraType(CameraType.THIRD_PERSON_BACK);
+        mc.options.inactivityFpsLimit().set(InactivityFpsLimit.MINIMIZED);
+        mc.smartCull = false;
+        mc.levelRenderer.needsUpdate();
+    }
+
+    private static void restoreLens(Minecraft mc) {
+        if (!lensSaved) {
+            return;
+        }
+        lensSaved = false;
+        mc.options.inactivityFpsLimit().set(savedInactivityLimit);
+        mc.options.setCameraType(savedCameraType);
+        mc.options.hideGui = savedHideGui;
+        mc.smartCull = savedSmartCull;
+        mc.levelRenderer.needsUpdate();
+    }
+
+    private static void playStepSound(Minecraft mc, int[] atTicks) {
+        for (int at : atTicks) {
+            if (phaseTicks == at) {
+                play(mc, SoundEvents.RESPAWN_ANCHOR_CHARGE, 1.0F, 0.43F);
+                return;
             }
         }
     }
 
-    private static int phase(double t) {
-        if (t < BODY_TICKS + BODY_HOLD_TICKS) {
-            return 0;
-        }
-        if (t < RISE_END_TICK) {
-            return 1 + (int) ((t - BODY_TICKS - BODY_HOLD_TICKS) / STAGE_TICKS);
-        }
-        if (t < TRAVEL_START_TICK) {
-            return 4;
-        }
-        if (!entering && t < TRAVEL_START_TICK + travelTicks) {
-            return 5;
-        }
-        double arrive = arrivalTick;
-        if (arrive < 0 || t < arrive) {
-            return 4;
-        }
-        if (t < arrive + WAIT_TICKS) {
-            return 6;
-        }
-        double push = (t - arrive - WAIT_TICKS) / STAGE_TICKS;
-        if (push < 3) {
-            return 7 + (int) push;
-        }
-        if (t < arrive + WAIT_TICKS + STAGE_TICKS * 3 + BODY_HOLD_TICKS) {
-            return 10;
-        }
-        if (t < arrive + WAIT_TICKS + STAGE_TICKS * 3 + BODY_HOLD_TICKS + BODY_TICKS) {
-            return 11;
-        }
-        return 12;
+    private static void playTravelSound(Minecraft mc) {
+        play(mc, SoundEvents.PORTAL_TRIGGER, 1.0F, 0.24F);
     }
 
-    private static void play(SoundEvent sound, float pitch, float volume) {
-        Minecraft mc = Minecraft.getInstance();
+    private static void playBodySound(Minecraft mc) {
+        for (int i = 0; i < 3; ++i) {
+            play(mc, SoundEvents.UI_TOAST_OUT, 0.8F, 0.5F);
+        }
+    }
+
+    private static void play(Minecraft mc, SoundEvent sound, float pitch, float volume) {
         if (mc.getSoundManager() != null) {
             mc.getSoundManager().play(SimpleSoundInstance.forUI(sound, pitch, volume));
         }

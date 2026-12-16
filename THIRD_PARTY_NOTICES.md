@@ -840,3 +840,14 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ```
+
+
+## Oleda
+
+Oleland's GTA animation (`io.github.kelemiao.oleland.gta.GtaMath`, `GtaAnimation`, `PinnedPlayerState`,
+`EmfGuard` and the `mixin.gta` mixins) is ported from Oleda 1.13.132
+(`cn.oleda.find.cinematic.FlightCameraDirector`, `CineMath`, `PinnedPlayerRenderState`,
+`EmfPinnedModelGuard`), whose `fabric.mod.json` declares the license
+`CC0-1.0 AND LGPL-3.0-or-later AND BSD-3-Clause`. Only the camera timeline, easing curves,
+render-state pinning and the EMF compatibility bridge are adapted; no assets or sound files
+from Oleda are bundled.

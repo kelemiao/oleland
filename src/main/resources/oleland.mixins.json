@@ -7,6 +7,8 @@
   "mixins": [],
   "client": [
     "gta.CameraAccessor",
+    "gta.EntityRenderDispatcherMixin",
+    "gta.EntityRendererMixin",
     "gta.CameraMixin",
     "gta.KeyboardInputMixin",
     "gta.MouseHandlerMixin",

@@ -1,5 +1,6 @@
 package io.github.kelemiao.oleland.mixin.timestop;
 
+import io.github.kelemiao.oleland.gta.GtaAnimation;
 import io.github.kelemiao.oleland.sandbox.SandboxHud;
 import io.github.kelemiao.oleland.timestop.TimeStopEffect;
 import net.minecraft.client.DeltaTracker;
@@ -16,6 +17,7 @@ public abstract class GuiMixin {
     @Inject(method = "render", at = @At("TAIL"))
     private void oleland$renderTimeStopOverlay(GuiGraphics guiGraphics, DeltaTracker deltaTracker, CallbackInfo ci) {
         TimeStopEffect.renderOverlay(guiGraphics);
+        GtaAnimation.renderOverlay(guiGraphics);
         SandboxHud.render(guiGraphics);
     }
 }
