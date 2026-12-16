@@ -667,6 +667,12 @@ final class EntityMirrors {
                 living.giveTo((LivingEntity) entity, terms);
             }
             entity.getEntityData().assignValues(saidIn(data, terms));
+            // An armor stand keeps whether it is invisible to itself as well (ArmorStand.invisible),
+            // not only in the flags the screen was told: the first data sync looks at its own field
+            // (ArmorStand.updateInvisibilityStatus) and would put it back into view.
+            if (entity.isInvisible()) {
+                entity.setInvisible(true);
+            }
             untold.giveTo(entity);
             entity.setOnGround(stood.onGround());
             // From here, not from the tick before the key: the server is to see nothing moved until something does.
