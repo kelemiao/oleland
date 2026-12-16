@@ -87,10 +87,6 @@ public final class SandboxManager {
             feedback("oleland.message.not_in_world");
             return false;
         }
-        if (mc.hasSingleplayerServer()) {
-            feedback("oleland.message.needs_remote_server");
-            return false;
-        }
         if (!SandboxSession.bodyMayStandStill(mc.player)) {
             if (!enterWanted) {
                 feedback("oleland.message.wait_for_ground");
@@ -159,7 +155,7 @@ public final class SandboxManager {
 
         if (enterWanted && state == State.IDLE) {
             Minecraft mc = Minecraft.getInstance();
-            if (mc.player == null || mc.getConnection() == null || mc.hasSingleplayerServer()) {
+            if (mc.player == null || mc.getConnection() == null) {
                 enterWanted = false;
             } else if (SandboxSession.bodyMayStandStill(mc.player)) {
                 // The body has come down; the player is taken into the sandbox from here.

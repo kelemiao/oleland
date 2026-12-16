@@ -485,7 +485,7 @@ public final class SandboxSession {
             throw new IllegalStateException("A sandbox is already open");
         }
         LocalPlayer player = mc.player;
-        if (player == null || mc.level == null || mc.getConnection() == null || mc.hasSingleplayerServer()) {
+        if (player == null || mc.level == null || mc.getConnection() == null) {
             throw new IllegalStateException("The sandbox needs a connection to a remote server");
         }
         checkDimensionIsVanilla();
@@ -1132,7 +1132,7 @@ public final class SandboxSession {
     /** Whether this sandbox can be asked for now: the client is still in the world it was made for. */
     private boolean stillWanted(Minecraft mc) {
         return mc.getConnection() == real && realConnection.isConnected() && mc.level == boundLevel
-                && !mc.hasSingleplayerServer() && mc.player != null && mc.player.getId() == playerId;
+                && mc.player != null && mc.player.getId() == playerId;
     }
 
     /** Whether the client has begun logging into the sandbox and its server has not let it in yet. */
@@ -2430,7 +2430,7 @@ public final class SandboxSession {
             giveUpTheReadyOne();
             return;
         }
-        if (listener == null || mc.player == null || mc.level == null || mc.hasSingleplayerServer() || !mc.isRunning()
+        if (listener == null || mc.player == null || mc.level == null || !mc.isRunning()
                 || !listener.getConnection().isConnected()) {
             // A connection that is gone, a sandbox kept for it would be made and given up on every tick
             // (run 1243: the real server's connection had died, and nothing said so to this loop).

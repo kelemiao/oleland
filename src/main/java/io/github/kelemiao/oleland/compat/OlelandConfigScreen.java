@@ -46,4 +46,10 @@ public final class OlelandConfigScreen extends Screen {
             this.minecraft.setScreen(this.parent);
         }
     }
+
+    /** 设置窗口在单人世界打开时也不暂停游戏（也不冻住沙盒的服务端）。 */
+    @Override
+    public boolean isPauseScreen() {
+        return false;
+    }
 }

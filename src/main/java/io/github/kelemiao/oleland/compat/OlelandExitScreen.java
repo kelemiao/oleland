@@ -98,4 +98,10 @@ public final class OlelandExitScreen extends Screen {
             this.minecraft.setScreen(this.parent);
         }
     }
+
+    /** 单人世界里打开这个窗口也不暂停：暂停会连带把沙盒的服务端一起冻住，导出就等不到结果了。 */
+    @Override
+    public boolean isPauseScreen() {
+        return false;
+    }
 }
