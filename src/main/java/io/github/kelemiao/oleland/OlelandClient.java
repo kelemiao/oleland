@@ -3,6 +3,7 @@ package io.github.kelemiao.oleland;
 import com.mojang.blaze3d.platform.InputConstants;
 import io.github.kelemiao.oleland.compat.OlelandConfigScreen;
 import io.github.kelemiao.oleland.compat.OlelandExitScreen;
+import io.github.kelemiao.oleland.export.LitematicExport;
 import io.github.kelemiao.oleland.sandbox.SandboxManager;
 import io.github.kelemiao.oleland.sandbox.SandboxServer;
 import io.github.kelemiao.oleland.sandbox.SandboxSession;
@@ -17,12 +18,15 @@ import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.core.BlockPos;
 import net.minecraft.core.Registry;
 import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.nio.file.Path;
 import java.util.List;
 
 /**
@@ -31,7 +35,7 @@ import java.util.List;
 public final class OlelandClient implements ClientModInitializer {
 
     public static final String MOD_ID = "oleland";
-    public static final String VERSION = /*$ mod_version*/"0.2.5";
+    public static final String VERSION = /*$ mod_version*/"0.2.6";
     public static final String MINECRAFT_VERSION = /*$ minecraft*/"1.21.11";
     public static final Logger LOGGER = LoggerFactory.getLogger("Oleland");
 
@@ -80,7 +84,12 @@ public final class OlelandClient implements ClientModInitializer {
                         .executes(context -> {
                             Minecraft.getInstance().execute(OlelandClient::openSettings);
                             return 1;
-                        })));
+                        })
+                        .then(ClientCommandManager.literal("export")
+                                .then(ClientCommandManager.literal("changes")
+                                        .executes(context -> exportFromCommand(false)))
+                                .then(ClientCommandManager.literal("all")
+                                        .executes(context -> exportFromCommand(true))))));
         // The sandbox's server says at the end of its tick when it has the player settled, see SandboxSession.
         ServerTickEvents.END_SERVER_TICK.register(SandboxSession::serverTicked);
     }
@@ -93,6 +102,49 @@ public final class OlelandClient implements ClientModInitializer {
         }
         Screen parent = mc.screen;
         mc.setScreen(new OlelandConfigScreen(parent));
+    }
+
+    /**
+     * /oleland export changes|all：在沙盒里直接把改动或整个快照区域导出成 .litematic，不出沙盒。
+     */
+    private static int exportFromCommand(boolean whole) {
+        Minecraft mc = Minecraft.getInstance();
+        SandboxSession session = SandboxSession.current();
+        SandboxServer server = session == null ? null : session.server();
+        if (SandboxManager.state() != SandboxManager.State.ACTIVE || server == null) {
+            sendMessage(Component.translatable("oleland.message.not_in_sandbox"));
+            return 0;
+        }
+        BlockPos centre = mc.player == null ? BlockPos.ZERO : mc.player.blockPosition();
+        server.execute(() -> {
+            Path file = null;
+            String error = null;
+            try {
+                file = LitematicExport.write(session, whole, centre);
+            } catch (Throwable failure) {
+                LOGGER.error("Oleland: the sandbox could not be exported", failure);
+                error = failure.toString();
+            }
+            Path written = file;
+            String failed = error;
+            mc.execute(() -> {
+                if (written != null) {
+                    sendMessage(Component.translatable("oleland.message.exported", written.toAbsolutePath().toString()));
+                } else if (failed != null) {
+                    sendMessage(Component.translatable("oleland.message.export_failed", failed));
+                } else {
+                    sendMessage(Component.translatable("oleland.message.export_nothing"));
+                }
+            });
+        });
+        return 1;
+    }
+
+    private static void sendMessage(Component message) {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.gui != null && mc.gui.getChat() != null) {
+            mc.gui.getChat().addMessage(message);
+        }
     }
 
     private static void handleKeyPress() {

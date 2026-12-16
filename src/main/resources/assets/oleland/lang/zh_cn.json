@@ -34,5 +34,6 @@
   "oleland.exit.keep_editing": "继续编辑",
   "oleland.message.exported": "已导出到 %s",
   "oleland.message.export_failed": "导出失败：%s",
-  "oleland.message.export_nothing": "没有改动，未导出"
+  "oleland.message.export_nothing": "没有改动，未导出",
+  "oleland.message.not_in_sandbox": "沙盒没有打开"
 }

@@ -34,5 +34,6 @@
   "oleland.exit.keep_editing": "Keep editing",
   "oleland.message.exported": "Exported to %s",
   "oleland.message.export_failed": "Export failed: %s",
-  "oleland.message.export_nothing": "Nothing changed: nothing exported"
+  "oleland.message.export_nothing": "Nothing changed: nothing exported",
+  "oleland.message.not_in_sandbox": "The sandbox is not open"
 }
