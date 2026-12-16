@@ -2,7 +2,7 @@
 mod.id = "oleland"
 mod.name = "Oleland"
 mod.group = "io.github.kelemiao.oleland"
-mod.version = "0.2.7"
+mod.version = "0.2.8"
 
 deps.fabric_loader = "0.19.3"
 loomx.loom_version = "1.19.7"

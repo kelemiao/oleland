@@ -2942,10 +2942,14 @@ public final class SandboxSession {
      *
      * <p>The server puts up with a body hanging up to half a block over something. This does not: while the
      * body is still on its way down, it is left to land first.
+     *
+     * <p>Gliding and the riptide spin are exempt from the kick, but they are still a body hanging in the air:
+     * the elytra wears down while it waits (and the moment it breaks the body is kicked), and the owner comes
+     * back to a figure hanging mid-air. They count as still on the way down: the sandbox waits for a landing.
      */
     static boolean bodyMayStandStill(LocalPlayer player) {
         if (player.isSpectator() || player.getAbilities().mayfly || player.hasEffect(MobEffects.LEVITATION)
-                || player.isFallFlying() || player.isAutoSpinAttack() || player.isPassenger() || player.isSleeping()) {
+                || player.isPassenger() || player.isSleeping()) {
             return true;
         }
         if (nothingButAirAround(player)) {
