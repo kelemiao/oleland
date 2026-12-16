@@ -1,5 +1,6 @@
 package io.github.kelemiao.oleland.selftest;
 
+import com.mojang.blaze3d.platform.InputConstants;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.minecraft.client.KeyMapping;
@@ -79,6 +80,11 @@ public final class SelfTest implements ClientModInitializer {
         }
         if (keyToHold == null) {
             throw new IllegalStateException("the sandbox key is not among the game's key mappings");
+        }
+        // The sandbox key is unbound by default, and an unbound key opens the settings screen (0.2.3).
+        // Bind it for this run, so the held-key part tests the same path as a player who has bound it.
+        if (keyToHold.isUnbound()) {
+            keyToHold.setKey(InputConstants.Type.KEYSYM.getOrCreate(InputConstants.KEY_F9));
         }
     }
 

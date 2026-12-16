@@ -196,10 +196,16 @@ public final class WorldSnapshot {
         int count = level.getSectionsCount();
         LevelChunkSection[] sections = new LevelChunkSection[count];
         FriendlyByteBuf buffer = packet.getChunkData().getReadBuffer();
-        for (int i = 0; i < count; i++) {
-            LevelChunkSection section = new LevelChunkSection(containers);
-            section.read(buffer);
-            sections[i] = section;
+        int readerIndex = buffer.readerIndex();
+        try {
+            for (int i = 0; i < count; i++) {
+                LevelChunkSection section = new LevelChunkSection(containers);
+                section.read(buffer);
+                sections[i] = section;
+            }
+        } finally {
+            // Showing the same packet to the client reads the same buffer; leave it where it was.
+            buffer.readerIndex(readerIndex);
         }
         List<BlockEntityData> blockEntities = new ArrayList<>();
         packet.getChunkData().getBlockEntitiesTagsConsumer(chunkX, chunkZ).accept((pos, type, tag) -> {

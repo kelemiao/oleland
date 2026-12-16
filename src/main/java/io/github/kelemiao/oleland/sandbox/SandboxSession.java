@@ -119,6 +119,7 @@ import net.minecraft.network.protocol.common.ServerboundPongPacket;
 import net.minecraft.network.protocol.game.ServerboundAcceptTeleportationPacket;
 import net.minecraft.network.protocol.game.ServerboundChatAckPacket;
 import net.minecraft.network.protocol.game.ServerboundChatCommandPacket;
+import net.minecraft.network.protocol.game.ServerboundChunkBatchReceivedPacket;
 import net.minecraft.network.protocol.game.ServerboundChatPacket;
 import net.minecraft.network.protocol.game.ServerboundClientTickEndPacket;
 import net.minecraft.network.protocol.game.ServerboundCommandSuggestionPacket;
@@ -493,7 +494,7 @@ public final class SandboxSession {
     /** A teleport of the real server that moved the body out of the snapshot, waiting for its terrain before the sandbox player follows. Used on the client thread only. */
     private RealTeleport pendingRealTeleport;
     /** Real terrain chunks copied into the snapshot since the key, and which of them still need their loaded sandbox chunk patched. */
-    private final Set<Long> realTerrainChunkKeys = new HashSet<>();
+    private final Set<Long> realTerrainChunkKeys = ConcurrentHashMap.newKeySet();
     private final Map<Long, WorldSnapshot.Chunk> terrainPatches = new ConcurrentHashMap<>();
     private int realTerrainChunks;
     private int mappedRealTeleports;
@@ -543,6 +544,9 @@ public final class SandboxSession {
     private static volatile SandboxSession speaking;
     /** How many whole chunks and light updates the sandbox's server sent while it was in charge; for the self-test. */
     private int chunksFromSandbox;
+    private int chunksDroppedFromSandbox;
+    private int chunkCentersFromSandbox;
+    private int chunkBatchesFromSandbox;
     private int lightsShown;
     private DeferredPackets deferred;
     private WorldUndo undo;
@@ -1329,6 +1333,7 @@ public final class SandboxSession {
             return;
         }
         if (packet instanceof ClientboundChunkBatchStartPacket || packet instanceof ClientboundChunkBatchFinishedPacket) {
+            chunkBatchesFromSandbox++;
             // Answered to the sandbox's server as vanilla would, even while it merely waits in the
             // background: without the acknowledgement of each batch its chunk sender stops after the
             // first one, so after a command teleports the player out of the snapshot it would never
@@ -1581,6 +1586,9 @@ public final class SandboxSession {
             // client's cache was centred. The client's chunk cache must follow to accept the sandbox's
             // chunks around the new place (a command teleported the player out of the snapshot). The
             // real server's centre is the same once the body is put back.
+            chunkCentersFromSandbox++;
+            OlelandClient.LOGGER.info("Sandbox: its chunk cache centre {} {} is shown (center #{}, {} chunks shown so far, {} dropped)",
+                    center.getX(), center.getZ(), chunkCentersFromSandbox, chunksFromSandbox, chunksDroppedFromSandbox);
             show.run();
             return;
         }
@@ -1594,8 +1602,19 @@ public final class SandboxSession {
                 // shown as any server's newly sent chunk. Chunks the screen already has stay the real
                 // server's, as before.
                 chunksFromSandbox++;
+                if (chunksFromSandbox <= 3 || chunksFromSandbox % 50 == 0) {
+                    OlelandClient.LOGGER.info("Sandbox: chunk {} {} shown (#{}, player at {})",
+                            chunk.getX(), chunk.getZ(), chunksFromSandbox, Minecraft.getInstance().player == null
+                                    ? "none" : Minecraft.getInstance().player.position());
+                }
                 show.run();
                 return;
+            } else {
+                chunksDroppedFromSandbox++;
+                if (chunksDroppedFromSandbox <= 3) {
+                    OlelandClient.LOGGER.info("Sandbox: chunk {} {} dropped because the screen already has one (#{} dropped)",
+                            chunk.getX(), chunk.getZ(), chunksDroppedFromSandbox);
+                }
             }
         }
         PacketRoutes.Handling handling = PacketRoutes.of(packet.getClass());
@@ -2037,15 +2056,16 @@ public final class SandboxSession {
         if (taken == null || taken.hasChunk(packet.getX(), packet.getZ())) {
             return;
         }
-        showReal(show);
         Minecraft mc = Minecraft.getInstance();
         if (mc.level == null) {
             return;
         }
+        // Copy from the packet's buffer before showing it to the real listener, which reads the same buffer.
         WorldSnapshot.Chunk added = taken.addFromPacket(packet, mc.level);
         if (added == null) {
             return;
         }
+        showReal(show);
         boolean wasNew = !realTerrainChunkKeys.contains(ChunkPos.asLong(packet.getX(), packet.getZ()));
         if (wasNew) {
             long key = ChunkPos.asLong(packet.getX(), packet.getZ());
@@ -2176,6 +2196,17 @@ public final class SandboxSession {
                 OlelandClient.LOGGER.warn("Sandbox: its server could not apply a change from the real server", failure);
             }
         });
+    }
+
+    /**
+     * Whether the sandbox server may send this chunk to the client. Ordinary sandbox chunks are not sent:
+     * the client already has the snapshot's copy. Terrain copied in from the real server after a command
+     * teleport is sent, because the client's chunk cache ignored those far chunks while its view was
+     * still around the old place.
+     */
+    public static boolean sandboxChunkMayBeSent(ServerLevel level, ChunkPos pos) {
+        SandboxSession session = ofServer(level.getServer());
+        return session != null && session.realTerrainChunkKeys.contains(pos.toLong());
     }
 
     /** On the sandbox server's thread: patches sandbox chunks that were loaded as void before real terrain came. */
@@ -2515,7 +2546,12 @@ public final class SandboxSession {
      */
     private static boolean answersTheProtocol(Packet<?> packet) {
         return packet instanceof ServerboundKeepAlivePacket || packet instanceof ServerboundPongPacket
-                || packet instanceof ServerboundClientTickEndPacket || packet instanceof ServerboundChatAckPacket;
+                || packet instanceof ServerboundClientTickEndPacket || packet instanceof ServerboundChatAckPacket
+                // Vanilla answers a finished chunk batch from the network thread, without passing through
+                // PacketProcessor and so without reaching the sandbox's routing. On the real connection it
+                // always answers the real server's batch, not the sandbox's: the sandbox's batch is
+                // answered directly on the sandbox connection.
+                || packet instanceof ServerboundChunkBatchReceivedPacket;
     }
 
     /**
@@ -3776,6 +3812,19 @@ public final class SandboxSession {
     /** How many whole chunks the sandbox's server sent; the client has the real server's and shows none of them. */
     public int chunksFromSandbox() {
         return chunksFromSandbox;
+    }
+
+    /** How many of the sandbox's chunk centres, chunks and batches were handled; for the self-test. */
+    public int chunkCentersFromSandbox() {
+        return chunkCentersFromSandbox;
+    }
+
+    public int chunkBatchesFromSandbox() {
+        return chunkBatchesFromSandbox;
+    }
+
+    public int chunksDroppedFromSandbox() {
+        return chunksDroppedFromSandbox;
     }
 
     /** How many of the sandbox's light updates were shown to the client. */

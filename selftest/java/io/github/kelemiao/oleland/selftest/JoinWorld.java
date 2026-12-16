@@ -290,6 +290,12 @@ final class JoinWorld implements Stage {
                 "markerX", Integer.toString(placed.get(0).pos().getX()),
                 "markerY", Integer.toString(placed.get(0).pos().getY()),
                 "markerZ", Integer.toString(placed.get(0).pos().getZ()),
+                // The block the markers were reported from, so the launcher moves them to the test
+                // spot by the same delta the client will see, even when the client is still settling
+                // onto the server's position (run 469).
+                "playerX", Integer.toString(pos.getX()),
+                "playerY", Integer.toString(pos.getY()),
+                "playerZ", Integer.toString(pos.getZ()),
                 "clearMinX", Integer.toString(pos.getX() + 2),
                 "clearMaxX", Integer.toString(pos.getX() + 1 + GOLD_SPOTS),
                 "gameMode", String.valueOf(mc.gameMode.getPlayerMode())));

@@ -45,6 +45,10 @@ dependencies {
     // very things the sandbox kernel swaps (levels, entities, rendering), so the development client
     // should have all of them.
     modImplementation("net.fabricmc.fabric-api:fabric-api:${sc.properties["deps.fabric_api"]}")
+
+    // ModMenu is optional at run time (listed under "suggests"); its API is needed only to compile
+    // the entrypoint that adds Oleland's settings screen to ModMenu's mod list.
+    modCompileOnly("maven.modrinth:modmenu:${sc.properties["deps.modmenu"]}")
 }
 
 loom {

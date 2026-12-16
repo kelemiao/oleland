@@ -682,6 +682,10 @@ function Invoke-Client {
                 Write-Host "  $line"
                 if ($line -match '^STATE IN_WORLD markerX=(-?\d+) markerY=(-?\d+) markerZ=(-?\d+)') {
                     $marker = @{ X = [int]$Matches[1]; Y = [int]$Matches[2]; Z = [int]$Matches[3] }
+                    $reportedFrom = $null
+                    if ($line -match ' playerX=(-?\d+) playerY=(-?\d+) playerZ=(-?\d+)') {
+                        $reportedFrom = @{ X = [int]$Matches[1]; Y = [int]$Matches[2]; Z = [int]$Matches[3] }
+                    }
                     if ($line -match ' clearMinX=(-?\d+) clearMaxX=(-?\d+)') {
                         $markerSpots = @{ MinX = [int]$Matches[1]; MaxX = [int]$Matches[2]; Y = $marker.Y; Z = $marker.Z }
                     }
@@ -703,11 +707,13 @@ function Invoke-Client {
                     # next time, which was then carved out to be cleared for them. The markers are wanted
                     # round the spot: all the client said is moved by the difference, and the client looks
                     # for them round wherever it stands by then, see JoinWorld.
-                    $stood = (Get-ServerPlayerPosition $Server).Position
+                    if ($null -eq $reportedFrom) {
+                        $reportedFrom = (Get-ServerPlayerPosition $Server).Position
+                    }
                     $spotParts = $testSpot.Split(' ')
-                    $shiftX = [int][Math]::Floor([double]$spotParts[0]) - [int][Math]::Floor($stood.X)
-                    $shiftY = [int][Math]::Floor([double]$spotParts[1]) - [int][Math]::Floor($stood.Y)
-                    $shiftZ = [int][Math]::Floor([double]$spotParts[2]) - [int][Math]::Floor($stood.Z)
+                    $shiftX = [int][Math]::Floor([double]$spotParts[0]) - [int]$reportedFrom.X
+                    $shiftY = [int][Math]::Floor([double]$spotParts[1]) - [int]$reportedFrom.Y
+                    $shiftZ = [int][Math]::Floor([double]$spotParts[2]) - [int]$reportedFrom.Z
                     $marker.X += $shiftX
                     $marker.Y += $shiftY
                     $marker.Z += $shiftZ

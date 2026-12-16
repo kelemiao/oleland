@@ -20,11 +20,14 @@ import net.minecraft.network.protocol.game.ClientboundPlayerInfoUpdatePacket;
 import net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.item.Items;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 
 import java.io.IOException;
@@ -58,8 +61,8 @@ final class SyncTest implements Stage {
     private static final int FAR_CHUNKS = 125;
 
     private enum Part {
-        READY, ENTERING, WORLD_BLOCK, OTHER_PLAYER, TIME_CMD, CHAT, TELEPORT, SWITCH, LEAVING_FOR_DEOP,
-        DEOPPING, FILTER_ENTERING, FILTER_CMD, FILTER_DONE, LEAVING_FINAL
+        READY, ENTERING, WORLD_BLOCK, OTHER_PLAYER, REDSTONE_BUILD, REDSTONE_DROPPED, TIME_CMD, CHAT, TELEPORT,
+        SWITCH, LEAVING_FOR_DEOP, DEOPPING, FILTER_ENTERING, FILTER_CMD, FILTER_DONE, LEAVING_FINAL
     }
 
     private final SelfTestProperties properties;
@@ -71,6 +74,7 @@ final class SyncTest implements Stage {
     private com.mojang.brigadier.CommandDispatcher<ClientSuggestionProvider> commandsBeforeSecond;
     private BlockPos worldBlockPos;
     private BlockPos filterPos;
+    private BlockPos dropperPos;
     private Vec3 farTarget;
     private long oldChunkKey;
     private boolean requestedReturn;
@@ -197,6 +201,35 @@ final class SyncTest implements Stage {
                     go(Part.TIME_CMD);
                 }
             }
+            case REDSTONE_BUILD -> {
+                if (partTicks == 1) {
+                    // A redstone machine in the sandbox: a dropper with a diamond is powered and
+                    // must drop it as an item entity, as it does in vanilla.
+                    dropperPos = mc.player.blockPosition().west(8);
+                    mc.player.connection.sendCommand("setblock " + dropperPos.getX() + " " + dropperPos.getY() + " "
+                            + dropperPos.getZ() + " minecraft:dropper[facing=west]");
+                    mc.player.connection.sendCommand("item replace block " + dropperPos.getX() + " " + dropperPos.getY()
+                            + " " + dropperPos.getZ() + " container.0 with minecraft:diamond");
+                    mc.player.connection.sendCommand("setblock " + dropperPos.getX() + " " + (dropperPos.getY() + 1) + " "
+                            + dropperPos.getZ() + " minecraft:redstone_block");
+                }
+                if (partTicks >= 4) {
+                    go(Part.REDSTONE_DROPPED);
+                }
+            }
+            case REDSTONE_DROPPED -> {
+                List<ItemEntity> dropped = mc.level.getEntitiesOfClass(ItemEntity.class,
+                        new AABB(dropperPos).inflate(6.0), item -> item.getItem().is(Items.DIAMOND));
+                if (!dropped.isEmpty()) {
+                    run.check("redstone-machine-drops-item", true, "a powered dropper in the sandbox dropped a diamond item entity at "
+                            + dropped.get(0).position() + " (dropper " + mc.level.getBlockState(dropperPos) + ")");
+                    go(Part.LEAVING_FINAL);
+                } else if (partTicks > ACTION_WAIT_TICKS) {
+                    run.check("redstone-machine-drops-item", false, "after " + partTicks + " ticks no diamond item was dropped near "
+                            + dropperPos + "; the dropper is " + mc.level.getBlockState(dropperPos) + " and the block above it "
+                            + mc.level.getBlockState(dropperPos.above()));
+                }
+            }
             case TIME_CMD -> {
                 refreshTheSandboxServer(session.server(), null);
                 if (!sentTimeCommand) {
@@ -271,7 +304,13 @@ final class SyncTest implements Stage {
                             + mc.player.position() + " target " + farTarget + ", mapped teleports=" + session.mappedRealTeleports()
                             + ", new terrain=" + newTerrain + " (added=" + (snapshot == null ? -1 : snapshot.addedChunkCount())
                             + ", copied=" + session.realTerrainChunks() + "), old kept=" + oldKept + ", under target screen="
-                            + shownUnder + " sandbox=" + sandboxUnder + ", waiting=" + session.waitingForRealTeleportTerrain());
+                            + shownUnder + " sandbox=" + sandboxUnder + ", waiting=" + session.waitingForRealTeleportTerrain()
+                            + ", sandbox packets: centers=" + session.chunkCentersFromSandbox() + " chunks="
+                            + session.chunksFromSandbox() + " dropped=" + session.chunksDroppedFromSandbox()
+                            + " batches=" + session.chunkBatchesFromSandbox()
+                            + ", client chunk present=" + (mc.level.getChunkSource().getChunk(targetChunkX, targetChunkZ,
+                                    net.minecraft.world.level.chunk.status.ChunkStatus.FULL, false) != null)
+                            );
                 }
             }
             case SWITCH -> {
@@ -360,7 +399,7 @@ final class SyncTest implements Stage {
                 if (fileSays(properties.ackFile(), "filter-ok")) {
                     run.check("filtered-command-did-not-reach-the-real-world", true,
                             "the real server still has air at " + filterPos + " after the filtered /setblock stayed in the sandbox");
-                    go(Part.LEAVING_FINAL);
+                    go(Part.REDSTONE_BUILD);
                 } else if (partTicks > ACTION_WAIT_TICKS) {
                     run.check("filtered-command-did-not-reach-the-real-world", false,
                             "the launcher did not confirm the real world was untouched at " + filterPos + " within " + partTicks + " ticks");
@@ -471,9 +510,13 @@ final class SyncTest implements Stage {
         }
         server.execute(() -> {
             try {
-                sandboxDayTime = server.sandboxLevel().getDayTime();
+                var level = server.sandboxLevel();
+                sandboxDayTime = level.getDayTime();
                 if (blockPos != null) {
-                    sandboxBlock = server.sandboxLevel().getBlockState(blockPos);
+                    // Read only a loaded chunk: getBlockState would force-load it on the server's thread,
+                    // bypassing the normal ticket and chunk-send path this test is observing.
+                    var chunk = level.getChunkSource().getChunkNow(blockPos.getX() >> 4, blockPos.getZ() >> 4);
+                    sandboxBlock = chunk == null ? Blocks.VOID_AIR.defaultBlockState() : chunk.getBlockState(blockPos);
                 }
             } catch (RuntimeException ignored) {
                 // The server may be stopping; the checks time out with what they had.
@@ -485,7 +528,9 @@ final class SyncTest implements Stage {
         BlockState[] found = new BlockState[1];
         server.execute(() -> {
             try {
-                found[0] = server.sandboxLevel().getBlockState(pos);
+                var level = server.sandboxLevel();
+                var chunk = level.getChunkSource().getChunkNow(pos.getX() >> 4, pos.getZ() >> 4);
+                found[0] = chunk == null ? Blocks.VOID_AIR.defaultBlockState() : chunk.getBlockState(pos);
             } catch (RuntimeException ignored) {
             }
         });

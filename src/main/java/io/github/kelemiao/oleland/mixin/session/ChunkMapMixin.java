@@ -42,7 +42,9 @@ public abstract class ChunkMapMixin {
     @Inject(method = "markChunkPendingToSend(Lnet/minecraft/server/level/ServerPlayer;Lnet/minecraft/world/level/chunk/LevelChunk;)V",
             at = @At("HEAD"), cancellable = true)
     private static void oleland$theClientHasTheWorld(ServerPlayer player, LevelChunk chunk, CallbackInfo ci) {
-        if (player.level().getServer() instanceof SandboxServer) {
+        if (player.level().getServer() instanceof SandboxServer
+                && !io.github.kelemiao.oleland.sandbox.SandboxSession.sandboxChunkMayBeSent(
+                        player.level(), chunk.getPos())) {
             ci.cancel();
         }
     }

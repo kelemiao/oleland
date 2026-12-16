@@ -1,6 +1,7 @@
 package io.github.kelemiao.oleland.selftest;
 
 import io.github.kelemiao.oleland.OlelandClient;
+import io.github.kelemiao.oleland.compat.OlelandExitScreen;
 import io.github.kelemiao.oleland.mixin.session.ChatComponentAccessor;
 import io.github.kelemiao.oleland.mixin.session.ClientLevelAccessor;
 import io.github.kelemiao.oleland.mixin.session.ClientPacketListenerAccessor;
@@ -29,6 +30,10 @@ import net.fabricmc.fabric.api.networking.v1.ServerConfigurationConnectionEvents
 import net.fabricmc.fabric.impl.networking.client.ClientPlayNetworkAddon;
 import net.minecraft.client.GuiMessage;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.components.Button;
+import net.minecraft.client.gui.components.events.GuiEventListener;
+import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.client.input.InputWithModifiers;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.multiplayer.ClientChunkCache;
 import net.minecraft.client.multiplayer.ClientPacketListener;
@@ -53,6 +58,7 @@ import net.minecraft.nbt.ListTag;
 import net.minecraft.nbt.NbtOps;
 import net.minecraft.network.Connection;
 import net.minecraft.network.chat.Component;
+import net.minecraft.network.chat.contents.TranslatableContents;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.common.ServerboundCustomPayloadPacket;
 import net.minecraft.network.protocol.configuration.ServerConfigurationPacketListener;
@@ -220,8 +226,6 @@ final class SandboxTest implements Stage {
     private static final int JUMP_ITERATION = 2;
     /** Ticks after the jump at which the key is pressed: the body is well off the ground by then. */
     private static final int AIRBORNE_TICKS = 3;
-    /** Ticks the sandbox may take to open once asked for in the air: a jump lasts about twelve. */
-    private static final int LANDING_WAIT_TICKS = 100;
     /**
      * How long after the key the sandbox may take to be in charge when one was made ready. Nothing is seen
      * of that time: the world on the screen goes on as it is. The sandbox's server moves its player in at
@@ -618,6 +622,8 @@ final class SandboxTest implements Stage {
     private float lookPitch;
     /** Ticks gone by since the player was made to jump, in the iteration that presses the key in the air. */
     private int jumpTicks;
+    /** Whether the airborne iteration has checked that creative flight refuses entry. */
+    private boolean flyingRefusalChecked;
     /** What is written over the window. It says how the game is connected and must not change because a sandbox opens. */
     private String title = "";
     /**
@@ -905,8 +911,12 @@ final class SandboxTest implements Stage {
         DOWN_GOING_IN,
         DOWN_IN,
         UP_IN,
-        /** Pressed again, and held: on the way out. */
+        /** Pressed again, and held: opens the exit screen (0.2.4). */
         DOWN_GOING_OUT,
+        /** Held in the sandbox with the exit screen open, until Discard is pressed. */
+        DOWN_IN_EXIT_SCREEN,
+        /** Discard was pressed; waiting for the sandbox to be gone while the key is still held. */
+        DOWN_CLICKED_DISCARD,
         DOWN_OUT,
         UP_OUT,
         DOWN_GOING_IN_AGAIN,
@@ -1412,10 +1422,6 @@ final class SandboxTest implements Stage {
                     pretend.answer();
                 }
                 if (!SandboxManager.isActive()) {
-                    // Asked for in the air: the sandbox is opened once the body has something to stand on.
-                    if (iteration == JUMP_ITERATION && !quickAgain && partTicks < LANDING_WAIT_TICKS) {
-                        return this;
-                    }
                     run.check("sandbox-opens#" + iteration, false, "it was asked for " + partTicks + " ticks ago and nothing is on its way: "
                             + SandboxSession.lastFailure());
                 }
@@ -1739,7 +1745,9 @@ final class SandboxTest implements Stage {
                     Vec3 onServer = playersPosition.take();
                     if (onServer != null) {
                         stanceAnswered = true;
-                        run.check("server-starts-where-the-body-is" + tag(), onServer.distanceToSqr(bodyPos) < SERVER_TOLERANCE * SERVER_TOLERANCE,
+                        // An airborne body goes on falling tick by tick; the server's first reading may be a tick or two behind the body's current stance.
+                        double stanceLimit = (iteration == JUMP_ITERATION && !quickAgain) ? 1.5 : SERVER_TOLERANCE;
+                        run.check("server-starts-where-the-body-is" + tag(), onServer.distanceToSqr(bodyPos) < stanceLimit * stanceLimit,
                                 "the body was left at " + bodyPos + "; the sandbox's server has its player at " + onServer);
                     } else if (partTicks > 100) {
                         run.check("server-starts-where-the-body-is" + tag(), false, "the sandbox's server did not say in " + partTicks
@@ -1993,6 +2001,14 @@ final class SandboxTest implements Stage {
                     run.check("no-stutter-while-in" + tag(), stayPause <= FRAME_LIMIT_MILLIS, "the longest the screen went without a new frame"
                             + " from the entry read to leaving, after " + (ticks - ticksAtTakeOver) + " ticks in the sandbox: " + stayPause
                             + " ms; at most " + FRAME_LIMIT_MILLIS + " ms");
+                    if (iteration == JUMP_ITERATION && !quickAgain) {
+                        // The body went on falling and has come to rest on the ground: where it lies now is
+                        // where the player is put back when the sandbox is left.
+                        SandboxSession.Stance rest = SandboxSession.current().body();
+                        if (rest != null) {
+                            bodyPos = new Vec3(rest.x(), rest.y(), rest.z());
+                        }
+                    }
                     FrameClock.mark();
                     returnLookedAt = false;
                     sweepsLeft = 0;
@@ -2756,6 +2772,31 @@ final class SandboxTest implements Stage {
         return this;
     }
 
+    /** Presses the button of the open screen whose translation key is {@code key}, if there is one. */
+    private static boolean clickExitButton(Minecraft mc, String key) {
+        if (!(mc.screen instanceof Screen screen)) {
+            return false;
+        }
+        for (GuiEventListener child : screen.children()) {
+            if (child instanceof Button button && button.getMessage().getContents() instanceof TranslatableContents text
+                    && text.getKey().equals(key)) {
+                button.onPress(new InputWithModifiers() {
+                    @Override
+                    public int input() {
+                        return 0;
+                    }
+
+                    @Override
+                    public int modifiers() {
+                        return 0;
+                    }
+                });
+                return true;
+            }
+        }
+        return false;
+    }
+
     /**
      * The part KEY, one tick. The key is held down on the way in: that is not to take the entry back.
      * Held down in the sandbox: that is not to leave it. Let go of, and pressed again: that leaves it,
@@ -2767,6 +2808,7 @@ final class SandboxTest implements Stage {
      * the player was told four times over that the sandbox could not be opened, "unknown reason".
      */
     private Stage theKey(SelfTestRun run) {
+        Minecraft mc = Minecraft.getInstance();
         keyTicks++;
         SandboxManager.State state = SandboxManager.state();
         boolean in = state == SandboxManager.State.ACTIVE;
@@ -2813,9 +2855,39 @@ final class SandboxTest implements Stage {
                 }
             }
             case DOWN_GOING_OUT -> {
+                if (!in) {
+                    keyDoesNot(run, "key-held-stays-in", "the sandbox left " + keyTicks
+                            + " ticks after the key was pressed again in it, before the exit screen was seen; " + how);
+                } else if (mc.screen instanceof OlelandExitScreen) {
+                    run.check("key-pressed-opens-exit-screen", true, "the key pressed in the sandbox opened " + mc.screen.getClass().getSimpleName()
+                            + " " + keyTicks + " ticks later, the key held since");
+                    keyAt = KeyAt.DOWN_IN_EXIT_SCREEN;
+                    keyTicks = 0;
+                } else if (keyTicks > KEY_LEAVES_WITHIN_TICKS + KEY_WAIT_TICKS) {
+                    keyDoesNot(run, "key-pressed-opens-exit-screen", "no exit screen " + keyTicks
+                            + " ticks after the key was pressed again in the sandbox, and held since; " + how);
+                }
+            }
+            case DOWN_IN_EXIT_SCREEN -> {
+                if (!in || !(mc.screen instanceof OlelandExitScreen)) {
+                    keyDoesNot(run, "key-held-stays-in-exit-screen", "the sandbox or its exit screen changed " + keyTicks
+                            + " ticks after the key was pressed again, the key held down all the while; " + how);
+                } else if (keyTicks >= KEY_HOLD_TICKS) {
+                    run.check("key-held-stays-in-exit-screen", true, "still in the sandbox with the exit screen open " + keyTicks
+                            + " ticks after the key was pressed again, held down all the while");
+                    boolean clicked = clickExitButton(mc, "oleland.exit.discard");
+                    run.check("exit-screen-discard-pressed", clicked, clicked
+                            ? "the Discard button of the exit screen was pressed"
+                            : "no Discard button was found on " + mc.screen);
+                    keyAt = KeyAt.DOWN_CLICKED_DISCARD;
+                    keyTicks = 0;
+                }
+            }
+            case DOWN_CLICKED_DISCARD -> {
                 if (out) {
                     run.check("key-held-leaves", keyTicks <= KEY_LEAVES_WITHIN_TICKS,
-                            "the sandbox was left " + keyTicks + " ticks after the key was pressed again, and held since; " + how);
+                            "the sandbox was left " + keyTicks + " ticks after Discard was pressed, the key still held; " + how);
+                    run.check("exit-screen-closed", mc.screen == null, "screen after leaving through the exit screen: " + mc.screen);
                     // The next sandbox was made ready in the background meanwhile. Leaving is not to do for it: in run 275
                     // the one that was logging in at that very moment lost its connection, and nothing said so.
                     nextWhenLeft = SandboxSession.parked();
@@ -2825,12 +2897,14 @@ final class SandboxTest implements Stage {
                     keyAt = KeyAt.DOWN_OUT;
                     keyTicks = 0;
                 } else if (keyTicks > KEY_LEAVES_WITHIN_TICKS + KEY_WAIT_TICKS) {
-                    keyDoesNot(run, "key-held-leaves", "not left " + keyTicks + " ticks after the key was pressed again, and held since; " + how);
+                    keyDoesNot(run, "key-held-leaves", "not left " + keyTicks + " ticks after Discard was pressed; " + how);
                 }
             }
             case DOWN_OUT -> {
                 if (!out) {
                     keyDoesNot(run, "key-held-stays-out", "not out " + keyTicks + " ticks after the sandbox was left, the key held down all the while; " + how);
+                } else if (mc.screen != null) {
+                    keyDoesNot(run, "key-held-stays-out", "a screen is open " + keyTicks + " ticks after the sandbox was left: " + mc.screen);
                 } else if (keyTicks >= KEY_HOLD_TICKS) {
                     run.check("key-held-stays-out", true, "still out " + keyTicks + " ticks after the sandbox was left, the key held down all the while");
                     run.check("next-survives-leaving", SandboxSession.parked() == nextWhenLeft, "the sandbox made in the meantime is "
@@ -2999,13 +3073,25 @@ final class SandboxTest implements Stage {
             run.check("pressed-while-riding#" + iteration, mc.player.getVehicle() == cart, "the player "
                     + (mc.player.getVehicle() == null ? "rides nothing" : "rides " + mc.player.getVehicle()) + " as the key is pressed; the minecart is " + cart);
         }
+        if (iteration == JUMP_ITERATION && !quickAgain && !flyingRefusalChecked) {
+            flyingRefusalChecked = true;
+            // Creative flight hovering on the real server cannot be left to BodyMotion: the body would
+            // stay frozen in mid-air. Entry must be refused, while a jump still opens at once.
+            mc.player.getAbilities().flying = true;
+            boolean refused = SandboxManager.enter();
+            boolean stayedOut = SandboxManager.state() == SandboxManager.State.IDLE && !SandboxSession.isActive();
+            mc.player.getAbilities().flying = false;
+            run.check("flying-entry-refused#" + iteration, !refused && stayedOut,
+                    "while flying: opened=" + refused + ", state=" + SandboxManager.state()
+                            + ", active=" + SandboxSession.isActive());
+        }
         boolean opened = SandboxManager.enter();
         if (iteration == JUMP_ITERATION && !quickAgain) {
-            // The body is in the air. A body that then sends nothing hovers, as far as the real server can
-            // tell, and it is kicked for flying after four seconds.
+            // The body is in the air. Its fall goes on through BodyMotion while the sandbox is open; a body
+            // that then sent nothing would hover as far as the real server can tell and be kicked for flying.
             run.check("asked-for-in-the-air#" + iteration, !onGroundBefore, "on the ground=" + onGroundBefore + " at " + whereBefore);
-            run.check("waits-for-the-ground#" + iteration, !opened && !SandboxSession.isActive(),
-                    "open=" + opened + ", active=" + SandboxSession.isActive());
+            run.check("opens-in-the-air#" + iteration, opened, "open=" + opened + ", active=" + SandboxSession.isActive()
+                    + ", failure=" + SandboxSession.lastFailure());
         } else {
             run.check("sandbox-opens#" + iteration, opened, SandboxSession.lastFailure() == null ? "nothing held the game up"
                     : SandboxSession.lastFailure().toString());
@@ -3086,7 +3172,11 @@ final class SandboxTest implements Stage {
                 + (session.isHolding() ? "still kept back" + " from both servers" : "going to the sandbox"));
 
         SandboxSession.Stance body = session.body();
-        boolean stayed = body != null && mc.player.position().distanceToSqr(lastPos) < STILL_TOLERANCE
+        boolean moving = iteration == JUMP_ITERATION && !quickAgain;
+        // In the air the jump or fall goes on between the last tick and this one; the screen is not
+        // snapped back. A grounded body is to stay exactly where it stood.
+        double moveLimit = moving ? 1.0 : STILL_TOLERANCE;
+        boolean stayed = body != null && mc.player.position().distanceToSqr(lastPos) < moveLimit
                 && mc.player.getYRot() == lastYaw && mc.player.getXRot() == lastPitch;
         run.check("player-stays" + tag(), stayed, "the player stood at " + lastPos + " at the end of the last tick; now " + mc.player.position()
                 + ", looking " + mc.player.getYRot() + "° / " + mc.player.getXRot() + "°; the body was left " + body);
@@ -5181,6 +5271,7 @@ final class SandboxTest implements Stage {
         partTicks = 0;
         if (next == Part.TURN) {
             jumpTicks = 0;
+            flyingRefusalChecked = false;
         }
         return this;
     }
