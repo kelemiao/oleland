@@ -6,6 +6,10 @@
   "environment": "client",
   "mixins": [],
   "client": [
+    "gta.CameraAccessor",
+    "gta.CameraMixin",
+    "gta.KeyboardInputMixin",
+    "gta.MouseHandlerMixin",
     "session.ChatComponentAccessor",
     "session.ChunkMapAccessor",
     "session.ChunkMapMixin",

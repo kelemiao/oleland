@@ -22,6 +22,7 @@
   "oleland.config.animation": "Animation",
   "oleland.config.animation.off": "Off",
   "oleland.config.animation.timestop": "Time stop",
+  "oleland.config.animation.gta": "GTA animation",
   "oleland.subtitle.the_world": "Time has stopped",
   "oleland.subtitle.time_resume": "Time flows again",
   "oleland.subtitle.dio_time_stop": "DIO: Time, stop!",

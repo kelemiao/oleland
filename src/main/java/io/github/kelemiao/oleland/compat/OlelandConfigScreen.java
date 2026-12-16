@@ -7,7 +7,7 @@ import net.minecraft.client.gui.components.CycleButton;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.Component;
 
-/** Oleland 在模组菜单里的设置界面：动画选项（关闭 / 时停动画）。 */
+/** Oleland 在模组菜单里的设置界面：动画选项（关闭 / 时停动画 / GTA 动画）。 */
 public final class OlelandConfigScreen extends Screen {
     private final Screen parent;
 
@@ -18,20 +18,22 @@ public final class OlelandConfigScreen extends Screen {
 
     @Override
     protected void init() {
-        this.addRenderableWidget(CycleButton.builder(OlelandConfigScreen::label, OlelandConfig.timeStopAnimation())
-                .withValues(Boolean.FALSE, Boolean.TRUE)
+        this.addRenderableWidget(CycleButton.builder(OlelandConfigScreen::label, OlelandConfig.animation())
+                .withValues(OlelandConfig.Animation.values())
                 .create(this.width / 2 - 100, this.height / 2 - 20, 200, 20,
                         Component.translatable("oleland.config.animation"),
-                        (button, value) -> OlelandConfig.setTimeStopAnimation(value)));
+                        (button, value) -> OlelandConfig.setAnimation(value)));
         this.addRenderableWidget(Button.builder(Component.translatable("gui.done"), button -> this.onClose())
                 .bounds(this.width / 2 - 100, this.height / 2 + 20, 200, 20)
                 .build());
     }
 
-    private static Component label(boolean enabled) {
-        return Component.translatable(enabled
-                ? "oleland.config.animation.timestop"
-                : "oleland.config.animation.off");
+    private static Component label(OlelandConfig.Animation animation) {
+        return Component.translatable(switch (animation) {
+            case OFF -> "oleland.config.animation.off";
+            case TIMESTOP -> "oleland.config.animation.timestop";
+            case GTA -> "oleland.config.animation.gta";
+        });
     }
 
     @Override

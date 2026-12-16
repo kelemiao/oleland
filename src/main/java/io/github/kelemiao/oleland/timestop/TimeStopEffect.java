@@ -90,7 +90,7 @@ public final class TimeStopEffect {
     }
 
     private static boolean enabled() {
-        return OlelandConfig.timeStopAnimation();
+        return OlelandConfig.animation() == OlelandConfig.Animation.TIMESTOP;
     }
 
     private static SoundEvent sound(String name) {

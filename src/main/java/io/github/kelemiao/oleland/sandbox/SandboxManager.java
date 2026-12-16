@@ -1,9 +1,13 @@
 package io.github.kelemiao.oleland.sandbox;
 
 import io.github.kelemiao.oleland.OlelandClient;
+import io.github.kelemiao.oleland.OlelandConfig;
+import io.github.kelemiao.oleland.compat.OlelandExitScreen;
+import io.github.kelemiao.oleland.gta.GtaAnimation;
 import io.github.kelemiao.oleland.timestop.TimeStopEffect;
 import net.minecraft.client.Minecraft;
 import net.minecraft.network.chat.Component;
+import net.minecraft.world.phys.Vec3;
 
 /**
  * What the rest of the mod talks to: opens the sandbox around the player and closes it again.
@@ -12,9 +16,9 @@ import net.minecraft.network.chat.Component;
  * requested from inside packet handling, where the player must not be moved about. The state is
  * IDLE → OPENING → ACTIVE → RETURNING → IDLE. While OPENING the game goes on: the player plays the real
  * world until the sandbox is in charge. Whatever goes wrong while opening ends in IDLE with the real
- * world as it was. An entry asked for while the body is in mid-air waits, outside of these states, until
- * the body can be left to the server. Derived from Simulatica's {@code WorkshopManager} (MIT, Copyright
- * (c) 2026 Ryan100C); the waiting entry is Oleland's own.
+ * world as it was. An entry may be asked for in mid-air: the body's motion goes on being told to the
+ * real server until it comes to rest there. Derived from Simulatica's {@code WorkshopManager} (MIT,
+ * Copyright (c) 2026 Ryan100C).
  */
 public final class SandboxManager {
     public enum State {
@@ -32,6 +36,8 @@ public final class SandboxManager {
 
     private static State state = State.IDLE;
     private static boolean returnRequested;
+    /** GTA 退场：镜头正飞在天上，等它到了真实世界身体的正上方才真正切回真实世界。 */
+    private static boolean exitFlight;
 
     private SandboxManager() {
     }
@@ -90,8 +96,13 @@ public final class SandboxManager {
         }
 
         SandboxSession.clearFailure();
-        // 现在就把时停后处理链预热好，接管触发时第一帧不再现场编译着色器。
-        TimeStopEffect.warm(mc);
+        OlelandConfig.Animation animation = OlelandConfig.animation();
+        if (animation == OlelandConfig.Animation.TIMESTOP) {
+            // 现在就把时停后处理链预热好，接管触发时第一帧不再现场编译着色器。
+            TimeStopEffect.warm(mc);
+        } else if (animation == OlelandConfig.Animation.GTA) {
+            GtaAnimation.beginEnter(mc.player);
+        }
         state = State.OPENING;
         try {
             SandboxSession.open();
@@ -100,6 +111,7 @@ public final class SandboxManager {
         }
         if (!SandboxSession.isActive()) {
             state = State.IDLE;
+            GtaAnimation.stop();
             entryFailed();
             return false;
         }
@@ -117,6 +129,7 @@ public final class SandboxManager {
 
     /** Call once per client tick. */
     public static void tick() {
+        GtaAnimation.tick();
         // Must run whether or not a return is pending: it is what sees to servers stopping in the background.
         // A failure in driving the entry is the entry's to end, and leaving is asked for here, so that it
         // is carried out below in this same tick and not put off by what made it necessary.
@@ -135,10 +148,16 @@ public final class SandboxManager {
             session = SandboxSession.current();
             if (session != null && session.inCharge()) {
                 state = State.ACTIVE;
-                // 沙盒接管、场景被“冻结”的这一刻：仿 JOJO 时停表现。
-                TimeStopEffect.trigger();
+                // 沙盒接管、场景被“冻结”的这一刻：仿 JOJO 时停表现，或 GTA 镜头动画等它接管。
+                OlelandConfig.Animation animation = OlelandConfig.animation();
+                if (animation == OlelandConfig.Animation.TIMESTOP) {
+                    TimeStopEffect.trigger();
+                } else if (animation == OlelandConfig.Animation.GTA) {
+                    GtaAnimation.noteInCharge();
+                }
             } else if (session == null) {
                 state = State.IDLE;
+                GtaAnimation.stop();
                 entryFailed();
             } else if (session.openedNanos() != 0 && System.nanoTime() - session.openedNanos() > OPEN_TIMEOUT_NANOS) {
                 SandboxSession.fail(new IllegalStateException("The sandbox was not in charge after "
@@ -147,6 +166,16 @@ public final class SandboxManager {
             }
         }
 
+        // GTA 退场：镜头在沙盒里升起、飞到本体上方，到地方才真正切回真实世界。
+        if (exitFlight) {
+            if (!GtaAnimation.arrived() && !returnRequested) {
+                return;
+            }
+            returnRequested = false;
+            exitFlight = false;
+            performReturn(SandboxSession.current());
+            return;
+        }
 
         if (!returnRequested || (state != State.ACTIVE && state != State.OPENING)) {
             return;
@@ -155,9 +184,33 @@ public final class SandboxManager {
         session = SandboxSession.current();
         if (session == null) {
             state = State.IDLE;
+            GtaAnimation.stop();
             return;
         }
 
+        if (state == State.ACTIVE && session.inCharge() && OlelandConfig.animation() == OlelandConfig.Animation.GTA) {
+            Minecraft mc = Minecraft.getInstance();
+            SandboxSession.Stance body = session.body();
+            if (mc.player != null && body != null) {
+                GtaAnimation.beginExit(mc.player, new Vec3(body.x(), body.y(), body.z()));
+                if (mc.screen instanceof OlelandExitScreen) {
+                    mc.setScreen(null);
+                }
+                state = State.RETURNING;
+                exitFlight = true;
+                return;
+            }
+        }
+
+        performReturn(session);
+    }
+
+    /** 真正切回真实世界并把玩家放回身体那里（时停与 GTA 两种退场共用）。 */
+    private static void performReturn(SandboxSession session) {
+        if (session == null) {
+            state = State.IDLE;
+            return;
+        }
         // Why the entry came to nothing, if it did; leaving may put its own failure in its place.
         Throwable entryFailure = SandboxSession.lastFailure();
         boolean inCharge = session.inCharge();
@@ -173,6 +226,7 @@ public final class SandboxManager {
             Throwable failure = SandboxSession.lastFailure();
             OlelandClient.LOGGER.error("Could not leave the sandbox", failure == null ? new IllegalStateException("unknown reason") : failure);
             feedback("oleland.message.return_failed", failure == null ? "unknown reason" : failure.getMessage());
+            GtaAnimation.stop();
         } else {
             state = State.IDLE;
             if (!inCharge) {
@@ -180,11 +234,13 @@ public final class SandboxManager {
                 if (SandboxSession.lastFailure() == null) {
                     SandboxSession.fail(entryFailure);
                 }
+                GtaAnimation.stop();
                 entryFailed();
-            } else {
-                // 回到真实世界、时间重新流动：时停回落表现（音效 + 后处理 + 标题）。
+            } else if (OlelandConfig.animation() == OlelandConfig.Animation.TIMESTOP) {
+                // 回到真实世界、时间重新流动：时停回落表现（音效 + 后处理 + 黑边）。
                 TimeStopEffect.triggerExit();
             }
+            // GTA：镜头还在空中，按它自己的时间轴降下来（见 GtaAnimation.frame）。
         }
     }
 
@@ -199,6 +255,7 @@ public final class SandboxManager {
         }
         state = State.IDLE;
         returnRequested = false;
+        GtaAnimation.stop();
         SandboxSession.giveUpTheEntry();
     }
 
