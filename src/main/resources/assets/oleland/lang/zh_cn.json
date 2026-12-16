@@ -37,5 +37,12 @@
   "oleland.message.export_failed": "导出失败：%s",
   "oleland.message.export_nothing": "没有改动，未导出",
   "oleland.message.not_in_sandbox": "沙盒没有打开",
-  "oleland.message.sandbox_player_died": "你在沙盒里死亡了"
+  "oleland.message.sandbox_player_died": "你在沙盒里死亡了",
+  "oleland.message.flying": "请先落地或关闭飞行再进入沙盒：留在真实世界半空中的本体会一直定格在那里",
+  "oleland.config.sync_other_players": "同步其他玩家",
+  "oleland.config.sync_server_chat": "同步服务器聊天",
+  "oleland.config.sync_real_world_changes": "同步真实世界改动",
+  "oleland.config.sync_server_commands": "同步服务器指令",
+  "oleland.config.on": "开启",
+  "oleland.config.off": "关闭"
 }

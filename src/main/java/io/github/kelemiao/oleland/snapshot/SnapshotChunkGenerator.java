@@ -1,18 +1,34 @@
 package io.github.kelemiao.oleland.snapshot;
 
+import io.netty.buffer.Unpooled;
+import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.core.Registry;
 import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.network.FriendlyByteBuf;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.WorldGenRegion;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.StructureManager;
-import net.minecraft.world.level.biome.Biome;
+import net.minecraft.world.level.block.BasePressurePlateBlock;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.ButtonBlock;
+import net.minecraft.world.level.block.DiodeBlock;
+import net.minecraft.world.level.block.ObserverBlock;
+import net.minecraft.world.level.block.RedstoneTorchBlock;
+import net.minecraft.world.level.block.RepeaterBlock;
+import net.minecraft.world.level.block.TripWireBlock;
+import net.minecraft.world.level.block.TripWireHookBlock;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.BlockStateProperties;
+import net.minecraft.world.level.biome.Biome;
+import net.minecraft.world.level.material.Fluid;
+import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.level.chunk.ChunkAccess;
+import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.chunk.PalettedContainer;
 import net.minecraft.world.level.chunk.PalettedContainerFactory;
@@ -20,11 +36,13 @@ import net.minecraft.world.level.levelgen.FlatLevelSource;
 import net.minecraft.world.level.levelgen.RandomState;
 import net.minecraft.world.level.levelgen.blending.Blender;
 import net.minecraft.world.level.levelgen.flat.FlatLevelGeneratorSettings;
-import io.netty.buffer.Unpooled;
 
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 
 /**
  * A flat generator that yields the snapshot's chunks instead of flat layers.
@@ -49,6 +67,15 @@ public final class SnapshotChunkGenerator extends FlatLevelSource {
     private volatile HolderLookup.Provider registries;
     private volatile Registry<Biome> biomes;
     private volatile PalettedContainerFactory containers;
+    /**
+     * Blocks whose state was caught in the middle of a scheduled action (repeaters/comparators, lit
+     * redstone torches, powered observers/buttons/pressure plates/tripwires). The copy has their block
+     * states but not the server's pending tick list, so they are scheduled to tick again when the
+     * sandbox's server has their chunk: otherwise a powered repeater would never turn off, a pressed
+     * button would never release, and a machine would run oddly or stop.
+     */
+    private final ConcurrentLinkedQueue<BlockPos> toWake = new ConcurrentLinkedQueue<>();
+    private final Set<Long> wakeQueued = ConcurrentHashMap.newKeySet();
 
     public SnapshotChunkGenerator(FlatLevelGeneratorSettings settings) {
         super(settings);
@@ -80,6 +107,14 @@ public final class SnapshotChunkGenerator extends FlatLevelSource {
         }
 
         // Called on a generation worker: the snapshot is immutable, and the chunk is not shared yet.
+        copySections(chunk, data);
+        putBlockEntities(chunk, data, taken, registries);
+        collectWakeups(chunk, data);
+        return CompletableFuture.completedFuture(chunk);
+    }
+
+    /** Copies the snapshot's blocks and biomes into a chunk. Nothing is written to the snapshot. */
+    private void copySections(ChunkAccess chunk, WorldSnapshot.Chunk data) {
         LevelChunkSection[] target = chunk.getSections();
         LevelChunkSection[] source = data.sections();
         if (target.length != source.length) {
@@ -99,7 +134,10 @@ public final class SnapshotChunkGenerator extends FlatLevelSource {
         } finally {
             buffer.release();
         }
+    }
 
+    private void putBlockEntities(ChunkAccess chunk, WorldSnapshot.Chunk data, WorldSnapshot taken,
+                                  HolderLookup.Provider registries) {
         for (WorldSnapshot.BlockEntityData saved : data.blockEntities()) {
             BlockState state = chunk.getBlockState(saved.pos());
             if (!state.hasBlockEntity()) {
@@ -110,7 +148,144 @@ public final class SnapshotChunkGenerator extends FlatLevelSource {
                 chunk.setBlockEntity(blockEntity);
             }
         }
-        return CompletableFuture.completedFuture(chunk);
+    }
+
+    /**
+     * Replaces a chunk the sandbox's server already loaded (as void, before the real server sent its
+     * terrain after a command teleport) with the snapshot's copy of the real chunk. On the sandbox
+     * server's thread.
+     */
+    public void patchLoadedChunk(ServerLevel level, LevelChunk chunk, WorldSnapshot.Chunk data, WorldSnapshot taken) {
+        copySections(chunk, data);
+        chunk.clearAllBlockEntities();
+        putBlockEntities(chunk, data, taken, registries);
+        chunk.markUnsaved();
+        collectWakeups(chunk, data);
+    }
+
+    /**
+     * Collects the positions of blocks caught mid-schedule in a snapshot chunk. Only sections whose
+     * palette may hold such a block are walked.
+     */
+    private void collectWakeups(ChunkAccess chunk, WorldSnapshot.Chunk data) {
+        LevelChunkSection[] sections = data.sections();
+        int minY = chunk.getMinY();
+        ChunkPos pos = chunk.getPos();
+        for (int i = 0; i < sections.length; i++) {
+            LevelChunkSection section = sections[i];
+            if (section.hasOnlyAir() || !section.maybeHas(state -> needsWake(state) || hasFlowingFluid(state))) {
+                continue;
+            }
+            int baseY = minY + (i << 4);
+            for (int y = 0; y < 16; y++) {
+                for (int z = 0; z < 16; z++) {
+                    for (int x = 0; x < 16; x++) {
+                        BlockState state = section.getBlockState(x, y, z);
+                        if (needsWake(state) || hasFlowingFluid(state)) {
+                            BlockPos at = new BlockPos(pos.getMinBlockX() + x, baseY + y, pos.getMinBlockZ() + z);
+                            if (wakeQueued.add(at.asLong())) {
+                                toWake.add(at);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /** Whether a block in this state carries fluid that was flowing and still has fluid ticks to run. */
+    private static boolean hasFlowingFluid(BlockState state) {
+        FluidState fluid = state.getFluidState();
+        return !fluid.isEmpty() && !fluid.isSource();
+    }
+
+    /** Whether a block in this state normally has a block tick scheduled that the client's copy does not carry. */
+    private static boolean needsWake(BlockState state) {
+        Block block = state.getBlock();
+        if (block instanceof DiodeBlock || block instanceof RedstoneTorchBlock) {
+            return true;
+        }
+        if (block instanceof ObserverBlock) {
+            return state.hasProperty(ObserverBlock.POWERED) && state.getValue(ObserverBlock.POWERED);
+        }
+        if (block instanceof ButtonBlock) {
+            return state.hasProperty(ButtonBlock.POWERED) && state.getValue(ButtonBlock.POWERED);
+        }
+        if (block instanceof BasePressurePlateBlock) {
+            return state.hasProperty(BlockStateProperties.POWERED) && state.getValue(BlockStateProperties.POWERED);
+        }
+        if (block instanceof TripWireBlock) {
+            return state.hasProperty(TripWireBlock.POWERED) && state.getValue(TripWireBlock.POWERED);
+        }
+        if (block instanceof TripWireHookBlock) {
+            return true;
+        }
+        return false;
+    }
+
+    private static int wakeDelay(BlockState state) {
+        Block block = state.getBlock();
+        if (block instanceof RepeaterBlock) {
+            return state.hasProperty(RepeaterBlock.DELAY) ? state.getValue(RepeaterBlock.DELAY) * 2 : 2;
+        }
+        if (block instanceof DiodeBlock) {
+            return 2;
+        }
+        if (block instanceof ButtonBlock) {
+            return 30;
+        }
+        if (block instanceof BasePressurePlateBlock) {
+            return 20;
+        }
+        if (block instanceof TripWireBlock || block instanceof TripWireHookBlock) {
+            return 10;
+        }
+        return 2;
+    }
+
+    /**
+     * Schedules the collected blocks whose chunks the sandbox server has loaded. Called once per tick
+     * on the sandbox server's thread. A block's state is read now: one the sandbox changed since is
+     * left to the sandbox's own logic.
+     */
+    public void wakeOnServerTick(ServerLevel level) {
+        if (toWake.isEmpty()) {
+            return;
+        }
+        int checked = 0;
+        int budget = 256;
+        int waiting = toWake.size();
+        while (checked < waiting && budget > 0) {
+            BlockPos pos = toWake.poll();
+            if (pos == null) {
+                break;
+            }
+            checked++;
+            if (level.getChunkSource().getChunkNow(pos.getX() >> 4, pos.getZ() >> 4) == null) {
+                toWake.add(pos);
+                continue;
+            }
+            BlockState state = level.getBlockState(pos);
+            boolean woke = false;
+            if (needsWake(state)) {
+                Block block = state.getBlock();
+                if (!level.getBlockTicks().hasScheduledTick(pos, block)) {
+                    level.scheduleTick(pos, block, wakeDelay(state));
+                    woke = true;
+                }
+            }
+            FluidState fluid = state.getFluidState();
+            if (!fluid.isEmpty() && !fluid.isSource()) {
+                Fluid type = fluid.getType();
+                if (!level.getFluidTicks().hasScheduledTick(pos, type)) {
+                    level.scheduleTick(pos, type, 5);
+                    woke = true;
+                }
+            }
+            if (woke) {
+                budget--;
+            }
+        }
     }
 
     /**

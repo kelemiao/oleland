@@ -4,6 +4,8 @@ import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.network.FriendlyByteBuf;
+import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
@@ -12,21 +14,25 @@ import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
+import net.minecraft.world.level.chunk.PalettedContainerFactory;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
 
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * A frozen copy of the chunks of a client world around a centre.
  *
- * <p>It is taken on the client thread and never changes afterwards, so the sandbox server's generation
- * workers can read it freely. Only what the client has received is in it: blocks, biomes and the block
- * entities the server has sent. Chunks that the client has not received are missing, which the sandbox
- * has as void. Heightmaps and light are not taken along: the sandbox server works them out from the
- * blocks, as it does for any chunk, see {@code SnapshotChunkGenerator}.
+ * <p>It is taken on the client thread. Chunks copied at capture time never change afterwards, so the
+ * sandbox server's generation workers can read them freely; chunks the real server sends later after a
+ * command teleports the player out of the cached area are added through {@link #addFromPacket} as
+ * complete immutable copies in a concurrent map. Only what the client has received is in it: blocks,
+ * biomes and the block entities the server has sent. Chunks that the client has not received are
+ * missing, which the sandbox has as void. Heightmaps and light are not taken along: the sandbox server
+ * works them out from the blocks, as it does for any chunk, see {@code SnapshotChunkGenerator}.
  */
 public final class WorldSnapshot {
     /** One chunk. The sections are copies that share nothing with the client's chunk. */
@@ -44,8 +50,14 @@ public final class WorldSnapshot {
     private final int maxChunkX;
     private final int maxChunkZ;
     private final int minSectionY;
+    /**
+     * Read by the sandbox server's generation workers while the client thread may add real-server
+     * terrain loaded after a command teleported the player out of the original cache. Values are
+     * immutable copies and the map is concurrent, so a chunk is either absent or complete.
+     */
     private final Map<Long, Chunk> chunks;
     private final int missingChunks;
+    private int addedChunks;
 
     private WorldSnapshot(ResourceKey<Level> dimension, int radiusChunks, int minChunkX, int minChunkZ,
                           int maxChunkX, int maxChunkZ, int minSectionY, Map<Long, Chunk> chunks, int missingChunks) {
@@ -56,7 +68,7 @@ public final class WorldSnapshot {
         this.maxChunkX = maxChunkX;
         this.maxChunkZ = maxChunkZ;
         this.minSectionY = minSectionY;
-        this.chunks = chunks;
+        this.chunks = new ConcurrentHashMap<>(chunks);
         this.missingChunks = missingChunks;
     }
 
@@ -93,7 +105,7 @@ public final class WorldSnapshot {
         }
 
         return new WorldSnapshot(level.dimension(), radiusChunks, minChunkX, minChunkZ, maxChunkX, maxChunkZ,
-                level.getMinSectionY(), Map.copyOf(chunks), missing);
+                level.getMinSectionY(), chunks, missing);
     }
 
     private static Chunk copyChunk(LevelChunk chunk, HolderLookup.Provider registries) {
@@ -153,6 +165,93 @@ public final class WorldSnapshot {
     /** The copied chunk, or {@code null} when the client had not received that chunk. */
     public Chunk chunk(int chunkX, int chunkZ) {
         return chunks.get(ChunkPos.asLong(chunkX, chunkZ));
+    }
+
+    /** Whether the snapshot already has this chunk, copied at the key or loaded from the real server since. */
+    public boolean hasChunk(int chunkX, int chunkZ) {
+        return chunks.containsKey(ChunkPos.asLong(chunkX, chunkZ));
+    }
+
+    /**
+     * Copies a chunk the real server has just sent (new terrain around a command teleport) straight
+     * from its packet into the snapshot. This does not depend on the client's chunk cache keeping it:
+     * until the sandbox player follows the teleport, the client's view range is still around the old
+     * position, so the vanilla cache ignores the new far chunks. Chunks already in the snapshot are
+     * never replaced: the original terrain is kept until the sandbox is left. Call on the client thread.
+     *
+     * @return the copied chunk, or {@code null} if the packet is for another dimension
+     */
+    public Chunk addFromPacket(ClientboundLevelChunkWithLightPacket packet, ClientLevel level) {
+        if (level.dimension() != dimension) {
+            return null;
+        }
+        int chunkX = packet.getX();
+        int chunkZ = packet.getZ();
+        long key = ChunkPos.asLong(chunkX, chunkZ);
+        Chunk existing = chunks.get(key);
+        if (existing != null) {
+            return existing;
+        }
+        PalettedContainerFactory containers = PalettedContainerFactory.create(level.registryAccess());
+        int count = level.getSectionsCount();
+        LevelChunkSection[] sections = new LevelChunkSection[count];
+        FriendlyByteBuf buffer = packet.getChunkData().getReadBuffer();
+        for (int i = 0; i < count; i++) {
+            LevelChunkSection section = new LevelChunkSection(containers);
+            section.read(buffer);
+            sections[i] = section;
+        }
+        List<BlockEntityData> blockEntities = new ArrayList<>();
+        packet.getChunkData().getBlockEntitiesTagsConsumer(chunkX, chunkZ).accept((pos, type, tag) -> {
+            if (pos != null && tag != null) {
+                blockEntities.add(new BlockEntityData(pos.immutable(), tag.copy()));
+            }
+        });
+        Chunk copy = new Chunk(sections, List.copyOf(blockEntities));
+        Chunk raced = chunks.putIfAbsent(key, copy);
+        if (raced != null) {
+            return raced;
+        }
+        synchronized (this) {
+            addedChunks++;
+        }
+        return copy;
+    }
+
+    /**
+     * Copies a chunk the client has just loaded from the real server into the snapshot. Chunks already
+     * in the snapshot are never replaced: the original terrain is kept until the sandbox is left. Call
+     * on the client thread.
+     *
+     * @return the copied chunk, or {@code null} if the client has no filled chunk there yet
+     */
+    public Chunk addFromClient(ClientLevel level, int chunkX, int chunkZ) {
+        if (level.dimension() != dimension) {
+            return null;
+        }
+        long key = ChunkPos.asLong(chunkX, chunkZ);
+        Chunk existing = chunks.get(key);
+        if (existing != null) {
+            return existing;
+        }
+        LevelChunk chunk = level.getChunkSource().getChunk(chunkX, chunkZ, ChunkStatus.FULL, false);
+        if (chunk == null) {
+            return null;
+        }
+        Chunk copy = copyChunk(chunk, level.registryAccess());
+        Chunk raced = chunks.putIfAbsent(key, copy);
+        if (raced != null) {
+            return raced;
+        }
+        synchronized (this) {
+            addedChunks++;
+        }
+        return copy;
+    }
+
+    /** How many chunks were copied in from real-server terrain after the snapshot was taken. */
+    public synchronized int addedChunkCount() {
+        return addedChunks;
     }
 
     /** The block at {@code pos} as the client had it, or void air where the client had no chunk. */

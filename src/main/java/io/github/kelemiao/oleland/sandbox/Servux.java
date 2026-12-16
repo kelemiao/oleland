@@ -2,7 +2,6 @@ package io.github.kelemiao.oleland.sandbox;
 
 import io.github.kelemiao.oleland.OlelandClient;
 import io.netty.buffer.Unpooled;
-import net.fabricmc.fabric.impl.networking.PayloadTypeRegistryImpl;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.core.BlockPos;
@@ -135,14 +134,7 @@ public final class Servux {
         }
         if (telling == Telling.NOT_ASKED) {
             if (listener != null && mc.player != null && now - cameToNanos >= ASK_AFTER_NANOS) {
-                if (anotherModHasTheChannel()) {
-                    // Nothing is asked: the answers would be read by that mod's codec before they came
-                    // here, and a first-generation codec cannot read a second-generation answer.
-                    telling = Telling.SAYS_NOTHING;
-                    OlelandClient.LOGGER.info("Sandbox: Servux is left alone, for another mod has laid claim to its channel: the server's answers would be read by that mod's codec before this, and one of the first generation reads a second generation's answer as bytes it cannot take, which ends the real server's connection (run 1243)");
-                } else {
-                    sayWhatItSpeaks(listener, now);
-                }
+                sayWhatItSpeaks(listener, now);
             }
         } else if (telling == Telling.WAITING) {
             if (asks == 1 && now - askedAtNanos >= ASK_AGAIN_AFTER_NANOS) {
@@ -151,22 +143,6 @@ public final class Servux {
                 telling = Telling.SAYS_NOTHING;
                 OlelandClient.LOGGER.debug("The server says nothing on Servux's channel: its entities are taken as the screen has them");
             }
-        }
-    }
-
-    /**
-     * Whether another mod has registered a codec for the channel, which reads the server's answers before
-     * this does. Such a codec may speak another generation of the protocol; one that speaks the first
-     * leaves a second generation's answer (int length + gzip) unread, and vanilla's packet decoder ends the
-     * connection for the bytes that were left (run 1243: MiniHUD, "found 444 bytes extra").
-     */
-    private static boolean anotherModHasTheChannel() {
-        try {
-            return PayloadTypeRegistryImpl.PLAY_S2C.get(CHANNEL) != null;
-        } catch (LinkageError failure) {
-            // Without a way to ask, the answers are not risked.
-            OlelandClient.LOGGER.warn("Sandbox: cannot tell whether another mod has laid claim to Servux's channel; it is left alone", failure);
-            return true;
         }
     }
 
@@ -352,11 +328,6 @@ public final class Servux {
 
     /** The server has said what it is: from now its entities and block entities are asked for in full. */
     private static boolean learn(CompoundTag whatItIs) {
-        if (anotherModHasTheChannel()) {
-            // Another mod reads the channel: what the server answers is read by that mod's codec first, and
-            // one of the first generation cannot read a second generation's (run 1243). Nothing is asked.
-            return false;
-        }
         if (telling != Telling.TELLS) {
             telling = Telling.TELLS;
             version = whatItIs == null ? SPEAKS : whatItIs.getIntOr("version", FIRST_GENERATION);

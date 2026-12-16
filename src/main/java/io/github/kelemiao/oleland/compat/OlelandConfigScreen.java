@@ -7,7 +7,7 @@ import net.minecraft.client.gui.components.CycleButton;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.Component;
 
-/** Oleland 在模组菜单里的设置界面：动画选项（关闭 / 时停动画 / GTA 动画）。 */
+/** Oleland 设置界面：动画（关闭 / 时停 / GTA）与四项真实服务器同步开关。 */
 public final class OlelandConfigScreen extends Screen {
     private final Screen parent;
 
@@ -18,17 +18,33 @@ public final class OlelandConfigScreen extends Screen {
 
     @Override
     protected void init() {
-        this.addRenderableWidget(CycleButton.builder(OlelandConfigScreen::label, OlelandConfig.animation())
+        int x = this.width / 2 - 100;
+        int y = this.height / 2 - 86;
+        this.addRenderableWidget(CycleButton.builder(OlelandConfigScreen::animationLabel, OlelandConfig.animation())
                 .withValues(OlelandConfig.Animation.values())
-                .create(this.width / 2 - 100, this.height / 2 - 20, 200, 20,
-                        Component.translatable("oleland.config.animation"),
+                .create(x, y, 200, 20, Component.translatable("oleland.config.animation"),
                         (button, value) -> OlelandConfig.setAnimation(value)));
+        this.addRenderableWidget(toggle(x, y + 26, "oleland.config.sync_other_players",
+                OlelandConfig.syncOtherPlayers(), OlelandConfig::setSyncOtherPlayers));
+        this.addRenderableWidget(toggle(x, y + 52, "oleland.config.sync_server_chat",
+                OlelandConfig.syncServerChat(), OlelandConfig::setSyncServerChat));
+        this.addRenderableWidget(toggle(x, y + 78, "oleland.config.sync_real_world_changes",
+                OlelandConfig.syncRealWorldChanges(), OlelandConfig::setSyncRealWorldChanges));
+        this.addRenderableWidget(toggle(x, y + 104, "oleland.config.sync_server_commands",
+                OlelandConfig.syncServerCommands(), OlelandConfig::setSyncServerCommands));
         this.addRenderableWidget(Button.builder(Component.translatable("gui.done"), button -> this.onClose())
-                .bounds(this.width / 2 - 100, this.height / 2 + 20, 200, 20)
+                .bounds(x, y + 142, 200, 20)
                 .build());
     }
 
-    private static Component label(OlelandConfig.Animation animation) {
+    private CycleButton<Boolean> toggle(int x, int y, String labelKey, boolean initial,
+                                        java.util.function.Consumer<Boolean> setter) {
+        return CycleButton.builder(OlelandConfigScreen::onOffLabel, initial)
+                .withValues(Boolean.FALSE, Boolean.TRUE)
+                .create(x, y, 200, 20, Component.translatable(labelKey), (button, value) -> setter.accept(value));
+    }
+
+    private static Component animationLabel(OlelandConfig.Animation animation) {
         return Component.translatable(switch (animation) {
             case OFF -> "oleland.config.animation.off";
             case TIMESTOP -> "oleland.config.animation.timestop";
@@ -36,10 +52,14 @@ public final class OlelandConfigScreen extends Screen {
         });
     }
 
+    private static Component onOffLabel(boolean enabled) {
+        return Component.translatable(enabled ? "oleland.config.on" : "oleland.config.off");
+    }
+
     @Override
     public void render(GuiGraphics graphics, int mouseX, int mouseY, float partialTick) {
         super.render(graphics, mouseX, mouseY, partialTick);
-        graphics.drawCenteredString(this.font, this.title, this.width / 2, this.height / 2 - 40, 0xFFFFFFFF);
+        graphics.drawCenteredString(this.font, this.title, this.width / 2, this.height / 2 - 106, 0xFFFFFFFF);
     }
 
     @Override

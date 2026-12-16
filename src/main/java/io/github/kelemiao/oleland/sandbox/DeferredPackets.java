@@ -134,6 +134,45 @@ final class DeferredPackets {
         return new ClientboundSetEntityDataPacket(after.id(), List.copyOf(values.values()));
     }
 
+    /**
+     * Forgets an entity the real server's spawning of which was already shown to the screen while the
+     * sandbox was in charge (another player joining or coming into view): replaying it on leaving would
+     * add the same entity a second time. Call after {@link #keep} has taken the spawn packet.
+     */
+    void forgetAddedEntity(int id) {
+        for (Entry entry : order) {
+            if (entry.counts && entry.packet instanceof net.minecraft.network.protocol.game.ClientboundAddEntityPacket added
+                    && added.getId() == id) {
+                entry.counts = false;
+            }
+        }
+    }
+
+    /**
+     * Takes an entity out of removals kept for the way back, because the real server has just spawned
+     * it again and that spawn was already shown now. A later removal still keeps its place and is
+     * replayed; only the older one that the new spawn superseded is dropped.
+     */
+    void forgetRemoveEntities(int id) {
+        for (Entry entry : order) {
+            if (!entry.counts || !(entry.packet instanceof ClientboundRemoveEntitiesPacket removed)
+                    || !removed.getEntityIds().contains(id)) {
+                continue;
+            }
+            it.unimi.dsi.fastutil.ints.IntList left = new it.unimi.dsi.fastutil.ints.IntArrayList();
+            for (int other : removed.getEntityIds()) {
+                if (other != id) {
+                    left.add(other);
+                }
+            }
+            if (left.isEmpty()) {
+                entry.counts = false;
+            } else {
+                entry.packet = new ClientboundRemoveEntitiesPacket(left);
+            }
+        }
+    }
+
     /** Forgets what was kept for entities that are gone: it would bring them back. */
     static void forgetEntities(DeferredPackets queue, ClientboundRemoveEntitiesPacket packet) {
         for (int id : packet.getEntityIds()) {

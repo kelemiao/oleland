@@ -1,6 +1,7 @@
 package io.github.kelemiao.oleland.sandbox;
 
 import io.github.kelemiao.oleland.OlelandClient;
+import io.github.kelemiao.oleland.OlelandConfig;
 import io.github.kelemiao.oleland.mixin.session.ClientPacketListenerAccessor;
 import io.github.kelemiao.oleland.mixin.session.EntityAccessor;
 import io.github.kelemiao.oleland.mixin.session.LevelAccessor;
@@ -10,6 +11,10 @@ import io.github.kelemiao.oleland.mixin.session.OptionsAccessor;
 import io.github.kelemiao.oleland.mixin.session.RotateHeadPacketAccessor;
 import io.github.kelemiao.oleland.snapshot.WorldSnapshot;
 import com.mojang.brigadier.CommandDispatcher;
+import com.mojang.brigadier.ParseResults;
+import com.mojang.brigadier.context.ParsedCommandNode;
+import com.mojang.brigadier.tree.CommandNode;
+import com.mojang.brigadier.tree.RootCommandNode;
 import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
 import it.unimi.dsi.fastutil.ints.IntSet;
 import net.minecraft.client.Minecraft;
@@ -24,6 +29,7 @@ import net.minecraft.client.multiplayer.LevelLoadTracker;
 import net.minecraft.client.multiplayer.PlayerInfo;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
+import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.Connection;
 import net.minecraft.network.DisconnectionDetails;
 import net.minecraft.network.PacketListener;
@@ -34,6 +40,11 @@ import net.minecraft.network.chat.RemoteChatSession;
 import net.minecraft.network.chat.SignedMessageBody;
 import net.minecraft.network.chat.SignedMessageLink;
 import net.minecraft.network.protocol.Packet;
+import net.minecraft.util.ProblemReporter;
+import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.storage.TagValueInput;
 import com.mojang.serialization.JsonOps;
 import net.minecraft.core.Holder;
 import net.minecraft.core.registries.Registries;
@@ -46,35 +57,60 @@ import net.minecraft.network.protocol.common.ClientboundPingPacket;
 import net.minecraft.network.protocol.common.ClientboundTransferPacket;
 import net.minecraft.network.protocol.game.ClientGamePacketListener;
 import net.minecraft.network.protocol.game.ClientboundAddEntityPacket;
+import net.minecraft.network.protocol.game.ClientboundAnimatePacket;
+import net.minecraft.network.protocol.game.ClientboundBlockDestructionPacket;
 import net.minecraft.network.protocol.game.ClientboundBlockEntityDataPacket;
+import net.minecraft.network.protocol.game.ClientboundBlockEventPacket;
+import net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket;
 import net.minecraft.network.protocol.game.ClientboundChangeDifficultyPacket;
+import net.minecraft.network.protocol.game.ClientboundChunkBatchFinishedPacket;
+import net.minecraft.network.protocol.game.ClientboundChunkBatchStartPacket;
+import net.minecraft.network.protocol.game.ClientboundClearTitlesPacket;
+import net.minecraft.network.protocol.game.ClientboundCommandSuggestionsPacket;
 import net.minecraft.network.protocol.game.ClientboundCommandsPacket;
+import net.minecraft.network.protocol.game.ClientboundDamageEventPacket;
+import net.minecraft.network.protocol.game.ClientboundDisguisedChatPacket;
+import net.minecraft.network.protocol.game.ClientboundEntityEventPacket;
 import net.minecraft.network.protocol.game.ClientboundEntityPositionSyncPacket;
 import net.minecraft.network.protocol.game.ClientboundForgetLevelChunkPacket;
 import net.minecraft.network.protocol.game.ClientboundGameEventPacket;
+import net.minecraft.network.protocol.game.ClientboundHurtAnimationPacket;
 import net.minecraft.network.protocol.game.ClientboundInitializeBorderPacket;
 import net.minecraft.network.protocol.game.ClientboundLightUpdatePacket;
 import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
 import net.minecraft.network.protocol.game.ClientboundLoginPacket;
 import net.minecraft.network.protocol.game.ClientboundPlayerCombatKillPacket;
+import net.minecraft.network.protocol.game.ClientboundMoveEntityPacket;
+import net.minecraft.network.protocol.game.ClientboundPlayerInfoRemovePacket;
+import net.minecraft.network.protocol.game.ClientboundPlayerInfoUpdatePacket;
 import net.minecraft.network.protocol.game.ClientboundPlayerPositionPacket;
 import net.minecraft.network.protocol.game.ClientboundOpenScreenPacket;
 import net.minecraft.network.protocol.game.ClientboundPlayerChatPacket;
 import net.minecraft.network.protocol.game.ClientboundPlayerRotationPacket;
 import net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket;
+import net.minecraft.network.protocol.game.ClientboundRemoveMobEffectPacket;
 import net.minecraft.network.protocol.game.ClientboundRespawnPacket;
 import net.minecraft.network.protocol.game.ClientboundRotateHeadPacket;
+import net.minecraft.network.protocol.game.ClientboundSectionBlocksUpdatePacket;
+import net.minecraft.network.protocol.game.ClientboundSetActionBarTextPacket;
 import net.minecraft.network.protocol.game.ClientboundSetEntityDataPacket;
 import net.minecraft.network.protocol.game.ClientboundSetEntityLinkPacket;
+import net.minecraft.network.protocol.game.ClientboundSetEntityMotionPacket;
 import net.minecraft.network.protocol.game.ClientboundSetBorderCenterPacket;
 import net.minecraft.network.protocol.game.ClientboundSetBorderLerpSizePacket;
 import net.minecraft.network.protocol.game.ClientboundSetBorderSizePacket;
 import net.minecraft.network.protocol.game.ClientboundSetBorderWarningDelayPacket;
 import net.minecraft.network.protocol.game.ClientboundSetBorderWarningDistancePacket;
+import net.minecraft.network.protocol.game.ClientboundSetChunkCacheCenterPacket;
 import net.minecraft.network.protocol.game.ClientboundSetEquipmentPacket;
 import net.minecraft.network.protocol.game.ClientboundSetPassengersPacket;
+import net.minecraft.network.protocol.game.ClientboundSetSubtitleTextPacket;
 import net.minecraft.network.protocol.game.ClientboundSetTimePacket;
+import net.minecraft.network.protocol.game.ClientboundSetTitleTextPacket;
+import net.minecraft.network.protocol.game.ClientboundSetTitlesAnimationPacket;
+import net.minecraft.network.protocol.game.ClientboundSoundEntityPacket;
 import net.minecraft.network.protocol.game.ClientboundStartConfigurationPacket;
+import net.minecraft.network.protocol.game.ClientboundSystemChatPacket;
 import net.minecraft.network.protocol.game.ClientboundTeleportEntityPacket;
 import net.minecraft.network.protocol.game.ClientboundUpdateAttributesPacket;
 import net.minecraft.network.protocol.game.ClientboundUpdateMobEffectPacket;
@@ -85,6 +121,7 @@ import net.minecraft.network.protocol.game.ServerboundChatAckPacket;
 import net.minecraft.network.protocol.game.ServerboundChatCommandPacket;
 import net.minecraft.network.protocol.game.ServerboundChatPacket;
 import net.minecraft.network.protocol.game.ServerboundClientTickEndPacket;
+import net.minecraft.network.protocol.game.ServerboundCommandSuggestionPacket;
 import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
 import net.minecraft.network.protocol.game.ServerboundPlayerCommandPacket;
 import net.minecraft.network.protocol.game.ServerboundPlayerInputPacket;
@@ -100,7 +137,9 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.PositionMoveRotation;
 import net.minecraft.world.entity.player.Input;
+import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.GameType;
@@ -123,6 +162,7 @@ import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.Collections;
 import java.util.Deque;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -130,6 +170,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.WeakHashMap;
+import java.util.concurrent.ConcurrentHashMap;
 import java.time.Instant;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -216,7 +257,7 @@ public final class SandboxSession {
          * body stands, or it is in one of the states vanilla lets hang (flying, in water, on a ladder).
          */
         static BodyMotion of(LocalPlayer player, Stance stance) {
-            if (player.isSpectator() || player.getAbilities().mayfly || player.hasEffect(MobEffects.LEVITATION)
+            if (player.isSpectator() || player.getAbilities().flying || player.hasEffect(MobEffects.LEVITATION)
                     || player.isPassenger() || player.isSleeping() || player.isInWater() || player.isInLava()
                     || player.onClimbable()) {
                 return null;
@@ -440,6 +481,33 @@ public final class SandboxSession {
     private ClientboundCommandsPacket commandsFromTheSandbox;
     /** The real server's command tree, to be put back when the sandbox is left. Used on the client thread only. */
     private CommandDispatcher<ClientSuggestionProvider> realCommands;
+    /**
+     * Greater than zero while a packet or an outgoing packet is being handled for the real server on
+     * purpose (a real packet shown to the screen for a sync setting, or a command or chat sent as the
+     * real player). Everything such a handler sends goes to the real connection and is not caught by
+     * the sandbox's routing. Used on the client thread only.
+     */
+    private int realTraffic;
+    /** The end of the short window after a mapped real command during which its feedback is shown. */
+    private volatile long commandFeedbackUntilNanos;
+    /** A teleport of the real server that moved the body out of the snapshot, waiting for its terrain before the sandbox player follows. Used on the client thread only. */
+    private RealTeleport pendingRealTeleport;
+    /** Real terrain chunks copied into the snapshot since the key, and which of them still need their loaded sandbox chunk patched. */
+    private final Set<Long> realTerrainChunkKeys = new HashSet<>();
+    private final Map<Long, WorldSnapshot.Chunk> terrainPatches = new ConcurrentHashMap<>();
+    private int realTerrainChunks;
+    private int mappedRealTeleports;
+    private int mappedRealCommands;
+    private int filteredAdminCommands;
+
+    /** Where a command of the real server sent the body, and when it was heard. */
+    private record RealTeleport(double x, double y, double z, float yRot, float xRot, long sinceNanos) {
+    }
+
+    /** How long after a mapped command feedback of the real server is still shown. */
+    private static final long COMMAND_FEEDBACK_NANOS = 5_000_000_000L;
+    /** How long a real teleport waits for the target chunk from the real server before the sandbox follows anyway. */
+    private static final long TELEPORT_TERRAIN_WAIT_NANOS = 10_000_000_000L;
     private volatile DisconnectionDetails localFailure;
     /** Set on its server's thread as that server crashes, see {@code SandboxServer.onServerCrash}: told to the player in its own words then, and not as a connection that closed. */
     private volatile boolean serverCrashed;
@@ -1260,6 +1328,14 @@ public final class SandboxSession {
             // the sandbox's handshake. NEB never wraps a local connection's packets anyway.
             return;
         }
+        if (packet instanceof ClientboundChunkBatchStartPacket || packet instanceof ClientboundChunkBatchFinishedPacket) {
+            // Answered to the sandbox's server as vanilla would, even while it merely waits in the
+            // background: without the acknowledgement of each batch its chunk sender stops after the
+            // first one, so after a command teleports the player out of the snapshot it would never
+            // send the new terrain chunks.
+            show.run();
+            return;
+        }
         if (packet instanceof ClientboundCommandsPacket commands) {
             // The sandbox's own listener reads it once, here, even while the sandbox only waits in the
             // background: its command tree is the screen's from the moment it is in charge, and the real
@@ -1348,16 +1424,41 @@ public final class SandboxSession {
         if (play == null) {
             return;
         }
-        CommandDispatcher<ClientSuggestionProvider> commands = ((ClientPacketListenerAccessor) play).oleland$commands();
-        if (commands == null) {
+        CommandDispatcher<ClientSuggestionProvider> sandboxCommands = ((ClientPacketListenerAccessor) play).oleland$commands();
+        if (sandboxCommands == null) {
             return;
         }
         if (realCommands == null) {
             realCommands = real.getCommands();
         }
-        ((ClientPacketListenerAccessor) real).oleland$commands(commands);
-        OlelandClient.LOGGER.info("Sandbox: the screen's commands are the sandbox's now, /op among them: {}",
-                commands.getRoot().getChild("op") != null);
+        CommandDispatcher<ClientSuggestionProvider> merged = mergeTheCommands(realCommands, sandboxCommands);
+        ((ClientPacketListenerAccessor) real).oleland$commands(merged);
+        OlelandClient.LOGGER.info("Sandbox: the screen's commands are the real server's, its client commands and the sandbox's now: {} of the real server, {} of the sandbox, /op among them: {}",
+                realCommands.getRoot().getChildren().size(), sandboxCommands.getRoot().getChildren().size(),
+                merged.getRoot().getChild("op") != null);
+    }
+
+    /**
+     * The real server's command tree (with the commands client mods add to it) and the sandbox's own
+     * commands in one tree. The real server's commands keep their nodes, so their arguments, custom
+     * suggestions and redirects are exactly the server's; the sandbox only adds names the real server
+     * has not, such as `/op` when the real player is not an operator. Neither original tree is modified.
+     *
+     * <p>Used on the client thread only.
+     */
+    private static CommandDispatcher<ClientSuggestionProvider> mergeTheCommands(
+            CommandDispatcher<ClientSuggestionProvider> realServer,
+            CommandDispatcher<ClientSuggestionProvider> sandboxServer) {
+        RootCommandNode<ClientSuggestionProvider> root = new RootCommandNode<>();
+        for (CommandNode<ClientSuggestionProvider> child : realServer.getRoot().getChildren()) {
+            root.addChild(child);
+        }
+        for (CommandNode<ClientSuggestionProvider> child : sandboxServer.getRoot().getChildren()) {
+            if (root.getChild(child.getName()) == null) {
+                root.addChild(child);
+            }
+        }
+        return new CommandDispatcher<>(root);
     }
 
     /**
@@ -1475,8 +1576,27 @@ public final class SandboxSession {
             lightsShown++;
             undo.chunkAboutToChange(light.getX(), light.getZ());
         }
-        if (packet instanceof ClientboundLevelChunkWithLightPacket) {
-            chunksFromSandbox++;
+        if (packet instanceof ClientboundSetChunkCacheCenterPacket center) {
+            // The sandbox server's chunk cache follows its player, which now may be far outside where the
+            // client's cache was centred. The client's chunk cache must follow to accept the sandbox's
+            // chunks around the new place (a command teleported the player out of the snapshot). The
+            // real server's centre is the same once the body is put back.
+            show.run();
+            return;
+        }
+        if (packet instanceof ClientboundLevelChunkWithLightPacket chunk) {
+            Minecraft mc = Minecraft.getInstance();
+            if (mc.level == null || mc.level.getChunkSource().getChunk(chunk.getX(), chunk.getZ(),
+                    net.minecraft.world.level.chunk.status.ChunkStatus.FULL, false) == null) {
+                // The client has no chunk there: one around a place a command teleported the player to,
+                // where the real server's copy was ignored by the client's cache while the player was
+                // still back at the old centre. The sandbox's chunk is the snapshot's real terrain and is
+                // shown as any server's newly sent chunk. Chunks the screen already has stay the real
+                // server's, as before.
+                chunksFromSandbox++;
+                show.run();
+                return;
+            }
         }
         PacketRoutes.Handling handling = PacketRoutes.of(packet.getClass());
         if (handling == PacketRoutes.Handling.DROP || handling == null) {
@@ -1581,11 +1701,71 @@ public final class SandboxSession {
             }
             return;
         }
+        if (OlelandConfig.syncOtherPlayers() && showARealPlayersAction(packet, show)) {
+            return;
+        }
         if (packet instanceof ClientboundPlayerChatPacket chat) {
+            if (OlelandConfig.syncServerChat()) {
+                // Shown as the real server's listener does, which also keeps its chat chain and
+                // acknowledgement state in step exactly as vanilla would.
+                showReal(show);
+                return;
+            }
             // What is said on the real server does not go onto the screen while the sandbox is in charge,
             // but the real connection's chat state goes on as vanilla would have kept it, see hearTheRealsChat.
             hearTheRealsChat(chat);
             return;
+        }
+        if (packet instanceof ClientboundSystemChatPacket || packet instanceof ClientboundDisguisedChatPacket) {
+            if (OlelandConfig.syncServerChat() || inCommandFeedbackWindow()) {
+                showReal(show);
+                return;
+            }
+            // The real server's system words are over by the time the player is back, as before.
+            return;
+        }
+        if (packet instanceof ClientboundCommandSuggestionsPacket) {
+            // A suggestion the real server answered for a command typed in the sandbox.
+            showReal(show);
+            return;
+        }
+        if (inCommandFeedbackWindow() && isCommandFeedbackOverlay(packet)) {
+            showReal(show);
+            return;
+        }
+        if (OlelandConfig.syncServerCommands()) {
+            if (packet instanceof ClientboundPlayerPositionPacket position) {
+                // A real-server command teleported the body. The real connection is answered as the
+                // real player, and the sandbox's player follows once the target chunk is at hand.
+                handleRealTeleport(position);
+                return;
+            }
+            if (packet instanceof ClientboundChunkBatchStartPacket || packet instanceof ClientboundChunkBatchFinishedPacket) {
+                // Around the chunks the real server sends after a teleport: shown so the client sends
+                // the batch acknowledgement the real server waits for, as the real player.
+                showReal(show);
+                return;
+            }
+            if (packet instanceof ClientboundLevelChunkWithLightPacket chunk) {
+                applyNewRealTerrain(chunk, show);
+            } else if (packet instanceof ClientboundLightUpdatePacket light) {
+                if (realTerrainChunkKeys.contains(ChunkPos.asLong(light.getX(), light.getZ()))) {
+                    showReal(show);
+                }
+            } else if (packet instanceof ClientboundSetTimePacket time && inCommandFeedbackWindow()) {
+                applyRealTime(time);
+                showReal(show);
+            } else if (packet instanceof ClientboundChangeDifficultyPacket difficulty && inCommandFeedbackWindow()) {
+                applyRealDifficulty(difficulty);
+                showReal(show);
+            } else if (packet instanceof ClientboundGameEventPacket event && inCommandFeedbackWindow()
+                    && WEATHER_EVENTS.contains(event.getEvent())) {
+                applyRealWeather(event);
+                showReal(show);
+            }
+        }
+        if (OlelandConfig.syncRealWorldChanges() || OlelandConfig.syncServerCommands()) {
+            applyRealWorldChange(packet, show);
         }
         if (RemoteTransient.is(packet)) {
             return;
@@ -1606,6 +1786,420 @@ public final class SandboxSession {
             DeferredPackets.forgetChunk(deferred, forgotten);
         }
         deferred.keep(packet);
+    }
+
+    // ---------------------------------------------------------------- syncing real-server state into the sandbox
+
+    /** Runs {@code show} as a packet of the real server, with everything its handlers send going to the real connection. */
+    private void showReal(Runnable show) {
+        realTraffic++;
+        try {
+            show.run();
+        } finally {
+            realTraffic--;
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private void showRealPacket(Packet<?> packet) {
+        realTraffic++;
+        try {
+            ((Packet<ClientGamePacketListener>) packet).handle(real);
+        } finally {
+            realTraffic--;
+        }
+    }
+
+    /** Whether a short window after a mapped command is still open for its feedback and effects. */
+    private boolean inCommandFeedbackWindow() {
+        return commandFeedbackUntilNanos != 0L && System.nanoTime() <= commandFeedbackUntilNanos;
+    }
+
+    private static boolean isCommandFeedbackOverlay(Packet<?> packet) {
+        return packet instanceof ClientboundSetActionBarTextPacket
+                || packet instanceof ClientboundSetTitleTextPacket
+                || packet instanceof ClientboundSetSubtitleTextPacket
+                || packet instanceof ClientboundSetTitlesAnimationPacket
+                || packet instanceof ClientboundClearTitlesPacket;
+    }
+
+    /** Whether the entity with this id is a player of the real world other than the player. */
+    private static boolean isOtherPlayerEntity(int id) {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.level == null || mc.player == null || id == mc.player.getId()) {
+            return false;
+        }
+        Entity entity = mc.level.getEntity(id);
+        return entity instanceof Player && entity != mc.player;
+    }
+
+    /**
+     * Shows a packet of the real server that speaks of another player's position, look, pose, held
+     * items or action, or that adds or removes a player, on the screen. Their server-side operations
+     * are not otherwise applied: no block, no sandbox entity and no sandbox game state is changed here.
+     *
+     * @return whether the packet was transient and is fully dealt with (so it must not be kept for leaving);
+     *         state packets are shown and left to the caller to keep for the way back
+     */
+    private boolean showARealPlayersAction(Packet<?> packet, Runnable show) {
+        if (packet instanceof ClientboundPlayerInfoUpdatePacket || packet instanceof ClientboundPlayerInfoRemovePacket) {
+            showReal(show);
+            return false;
+        }
+        if (packet instanceof ClientboundAddEntityPacket added) {
+            if (added.getType() == EntityType.PLAYER && added.getId() != body.entityId()
+                    && real.getPlayerInfo(added.getUUID()) != null) {
+                showReal(show);
+                deferred.keep(packet);
+                deferred.forgetAddedEntity(added.getId());
+                deferred.forgetRemoveEntities(added.getId());
+                return true;
+            }
+            return false;
+        }
+        if (packet instanceof ClientboundRemoveEntitiesPacket removed) {
+            int[] players = removed.getEntityIds().intStream().filter(SandboxSession::isOtherPlayerEntity).toArray();
+            if (players.length > 0) {
+                showRealPacket(new ClientboundRemoveEntitiesPacket(players));
+            }
+            return false;
+        }
+        if (packet instanceof ClientboundMoveEntityPacket move) {
+            if (isOtherPlayerEntity(((MoveEntityPacketAccessor) move).oleland$entityId())) {
+                showReal(show);
+            }
+            return false;
+        }
+        if (packet instanceof ClientboundEntityPositionSyncPacket sync) {
+            if (isOtherPlayerEntity(sync.id())) {
+                showReal(show);
+            }
+            return false;
+        }
+        if (packet instanceof ClientboundTeleportEntityPacket teleport) {
+            if (isOtherPlayerEntity(teleport.id())) {
+                showReal(show);
+            }
+            return false;
+        }
+        if (packet instanceof ClientboundRotateHeadPacket head) {
+            if (isOtherPlayerEntity(((RotateHeadPacketAccessor) head).oleland$entityId())) {
+                showReal(show);
+            }
+            return false;
+        }
+        if (packet instanceof ClientboundSetEntityDataPacket data) {
+            if (isOtherPlayerEntity(data.id())) {
+                showReal(show);
+            }
+            return false;
+        }
+        if (packet instanceof ClientboundSetEquipmentPacket equipment) {
+            if (isOtherPlayerEntity(equipment.getEntity())) {
+                showReal(show);
+            }
+            return false;
+        }
+        if (packet instanceof ClientboundUpdateAttributesPacket attributes) {
+            if (isOtherPlayerEntity(attributes.getEntityId())) {
+                showReal(show);
+            }
+            return false;
+        }
+        if (packet instanceof ClientboundUpdateMobEffectPacket effect) {
+            if (isOtherPlayerEntity(effect.getEntityId())) {
+                showReal(show);
+            }
+            return false;
+        }
+        if (packet instanceof ClientboundRemoveMobEffectPacket effect) {
+            if (isOtherPlayerEntity(effect.entityId())) {
+                showReal(show);
+            }
+            return false;
+        }
+        if (packet instanceof ClientboundAnimatePacket animate) {
+            if (isOtherPlayerEntity(animate.getId())) {
+                showReal(show);
+                return true;
+            }
+            return false;
+        }
+        if (packet instanceof ClientboundHurtAnimationPacket hurt) {
+            if (isOtherPlayerEntity(hurt.id())) {
+                showReal(show);
+                return true;
+            }
+            return false;
+        }
+        if (packet instanceof ClientboundDamageEventPacket damage) {
+            if (isOtherPlayerEntity(damage.entityId())) {
+                showReal(show);
+                return true;
+            }
+            return false;
+        }
+        if (packet instanceof ClientboundEntityEventPacket event) {
+            Minecraft mc = Minecraft.getInstance();
+            Entity entity = mc.level == null ? null : event.getEntity(mc.level);
+            if (entity instanceof Player player && player != mc.player) {
+                showReal(show);
+                return true;
+            }
+            return false;
+        }
+        if (packet instanceof ClientboundSetEntityMotionPacket motion) {
+            if (isOtherPlayerEntity(motion.getId())) {
+                showReal(show);
+                return true;
+            }
+            return false;
+        }
+        if (packet instanceof ClientboundSoundEntityPacket sound) {
+            if (isOtherPlayerEntity(sound.getId())) {
+                showReal(show);
+                return true;
+            }
+            return false;
+        }
+        if (packet instanceof ClientboundBlockDestructionPacket destruction) {
+            if (isOtherPlayerEntity(destruction.getId())) {
+                showReal(show);
+                return true;
+            }
+            return false;
+        }
+        return false;
+    }
+
+    /** Applies a real-server world change to the sandbox's world, and shows it on the screen as it comes. */
+    private void applyRealWorldChange(Packet<?> packet, Runnable show) {
+        if (packet instanceof ClientboundBlockUpdatePacket update) {
+            BlockPos pos = update.getPos();
+            BlockState state = update.getBlockState();
+            showReal(show);
+            withSandboxServer(started -> started.sandboxLevel().setBlock(pos, state, 3));
+        } else if (packet instanceof ClientboundSectionBlocksUpdatePacket section) {
+            List<BlockPos> positions = new ArrayList<>();
+            List<BlockState> states = new ArrayList<>();
+            section.runUpdates((pos, state) -> {
+                positions.add(pos.immutable());
+                states.add(state);
+            });
+            showReal(show);
+            withSandboxServer(started -> {
+                ServerLevel level = started.sandboxLevel();
+                for (int i = 0; i < positions.size(); i++) {
+                    level.setBlock(positions.get(i), states.get(i), 3);
+                }
+            });
+        } else if (packet instanceof ClientboundBlockEntityDataPacket data) {
+            BlockPos pos = data.getPos();
+            CompoundTag tag = data.getTag();
+            var type = data.getType();
+            showReal(show);
+            withSandboxServer(started -> applyBlockEntityData(started.sandboxLevel(), pos, type, tag));
+        } else if (packet instanceof ClientboundBlockEventPacket event) {
+            BlockPos pos = event.getPos();
+            var block = event.getBlock();
+            int b0 = event.getB0();
+            int b1 = event.getB1();
+            // The sandbox's server runs the event and sends it to the screen itself, one event only.
+            withSandboxServer(started -> started.sandboxLevel().blockEvent(pos, block, b0, b1));
+        }
+    }
+
+    private static void applyBlockEntityData(ServerLevel level, BlockPos pos,
+                                             net.minecraft.world.level.block.entity.BlockEntityType<?> type, CompoundTag tag) {
+        if (tag == null) {
+            return;
+        }
+        BlockEntity blockEntity = level.getBlockEntity(pos);
+        if (blockEntity == null || blockEntity.getType() != type) {
+            return;
+        }
+        CompoundTag asItIs = blockEntity.saveWithFullMetadata(level.registryAccess());
+        asItIs.merge(tag.copy());
+        try (ProblemReporter.ScopedCollector collector = new ProblemReporter.ScopedCollector(blockEntity.problemPath(), OlelandClient.LOGGER)) {
+            blockEntity.loadWithComponents(TagValueInput.create(collector, level.registryAccess(), asItIs));
+        }
+        blockEntity.setChanged();
+    }
+
+    /**
+     * Copies a real-server chunk that was not in the snapshot (terrain the real server sent after a
+     * command moved the body out of the cached area) into the snapshot, shows it on the screen and
+     * arranges for a sandbox chunk already loaded as void to be patched. Old snapshot chunks are
+     * never replaced.
+     */
+    private void applyNewRealTerrain(ClientboundLevelChunkWithLightPacket packet, Runnable show) {
+        WorldSnapshot taken = snapshot;
+        if (taken == null || taken.hasChunk(packet.getX(), packet.getZ())) {
+            return;
+        }
+        showReal(show);
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.level == null) {
+            return;
+        }
+        WorldSnapshot.Chunk added = taken.addFromPacket(packet, mc.level);
+        if (added == null) {
+            return;
+        }
+        boolean wasNew = !realTerrainChunkKeys.contains(ChunkPos.asLong(packet.getX(), packet.getZ()));
+        if (wasNew) {
+            long key = ChunkPos.asLong(packet.getX(), packet.getZ());
+            realTerrainChunkKeys.add(key);
+            realTerrainChunks++;
+            terrainPatches.put(key, added);
+        }
+        if (wasNew) {
+            OlelandClient.LOGGER.info("Sandbox: real-server terrain chunk {}, {} loaded into the snapshot ({} added since the key, {} chunks in it)",
+                    packet.getX(), packet.getZ(), realTerrainChunks, taken.chunkCount());
+        }
+        maybeFinishRealTeleport();
+    }
+
+    /** A command of the real server teleported the real body: accept it for the real player and follow in the sandbox. */
+    private void handleRealTeleport(ClientboundPlayerPositionPacket packet) {
+        Stance old = body;
+        if (old == null) {
+            return;
+        }
+        PositionMoveRotation before = new PositionMoveRotation(new Vec3(old.x(), old.y(), old.z()), Vec3.ZERO, old.yRot(), old.xRot());
+        PositionMoveRotation after = PositionMoveRotation.calculateAbsolute(before, packet.change(), packet.relatives());
+        Vec3 pos = after.position();
+        float yRot = after.yRot();
+        float xRot = after.xRot();
+        body = new Stance(old.entityId(), pos.x, pos.y, pos.z, yRot, xRot, yRot, yRot, false, false);
+        realTraffic++;
+        try {
+            Connection connection = realConnection;
+            if (connection != null && connection.isConnected()) {
+                connection.send(new ServerboundAcceptTeleportationPacket(packet.id()));
+                connection.send(new ServerboundMovePlayerPacket.PosRot(pos.x, pos.y, pos.z, yRot, xRot, false, false));
+            }
+        } finally {
+            realTraffic--;
+        }
+        mappedRealTeleports++;
+        OlelandClient.LOGGER.info("Sandbox: the real server teleported the body to {} {} {} (looking {} / {}); the sandbox follows when the target chunk is at hand",
+                pos.x, pos.y, pos.z, yRot, xRot);
+        pendingRealTeleport = new RealTeleport(pos.x, pos.y, pos.z, yRot, xRot, System.nanoTime());
+        maybeFinishRealTeleport();
+    }
+
+    private void maybeFinishRealTeleport() {
+        RealTeleport pending = pendingRealTeleport;
+        if (pending == null) {
+            return;
+        }
+        WorldSnapshot taken = snapshot;
+        int chunkX = ((int) Math.floor(pending.x())) >> 4;
+        int chunkZ = ((int) Math.floor(pending.z())) >> 4;
+        boolean ready = taken != null && taken.hasChunk(chunkX, chunkZ);
+        if (!ready && System.nanoTime() - pending.sinceNanos() < TELEPORT_TERRAIN_WAIT_NANOS) {
+            return;
+        }
+        if (!ready) {
+            OlelandClient.LOGGER.warn("Sandbox: the real server did not send the chunk {}, {} of the teleport in {} ms; the sandbox follows without it",
+                    chunkX, chunkZ, TELEPORT_TERRAIN_WAIT_NANOS / 1_000_000L);
+        }
+        pendingRealTeleport = null;
+        SandboxServer started = server;
+        if (started == null) {
+            return;
+        }
+        started.execute(() -> {
+            if (returning || server != started) {
+                return;
+            }
+            try {
+                ServerLevel level = started.sandboxLevel();
+                ServerPlayer player = theSandboxPlayer(started);
+                player.teleportTo(level, pending.x(), pending.y(), pending.z(), Set.of(), pending.yRot(), pending.xRot(), false);
+                player.setYHeadRot(pending.yRot());
+                player.setYBodyRot(pending.yRot());
+                player.connection.resetPosition();
+                OlelandClient.LOGGER.info("Sandbox: its player followed the real server's teleport to {} {} {}", pending.x(), pending.y(), pending.z());
+            } catch (RuntimeException failure) {
+                OlelandClient.LOGGER.warn("Sandbox: its server could not follow the real server's teleport", failure);
+            }
+        });
+    }
+
+    private void applyRealTime(ClientboundSetTimePacket time) {
+        withSandboxServer(started -> {
+            ServerLevelData data = (ServerLevelData) started.sandboxLevel().getLevelData();
+            data.setGameTime(time.gameTime());
+            data.setDayTime(time.dayTime());
+        });
+    }
+
+    private void applyRealDifficulty(ClientboundChangeDifficultyPacket difficulty) {
+        withSandboxServer(started -> started.setDifficulty(difficulty.difficulty(), difficulty.locked()));
+    }
+
+    private void applyRealWeather(ClientboundGameEventPacket event) {
+        ClientboundGameEventPacket.Type type = event.getEvent();
+        float param = event.getParam();
+        withSandboxServer(started -> {
+            ServerLevel level = started.sandboxLevel();
+            ServerLevelData data = (ServerLevelData) level.getLevelData();
+            if (type == ClientboundGameEventPacket.START_RAINING) {
+                data.setRaining(true);
+            } else if (type == ClientboundGameEventPacket.STOP_RAINING) {
+                data.setRaining(false);
+            } else if (type == ClientboundGameEventPacket.RAIN_LEVEL_CHANGE) {
+                float rain = Math.max(0.0F, Math.min(1.0F, param));
+                level.setRainLevel(rain);
+                data.setRaining(rain >= 0.2F);
+            } else if (type == ClientboundGameEventPacket.THUNDER_LEVEL_CHANGE) {
+                level.setThunderLevel(Math.max(0.0F, Math.min(1.0F, param)));
+                data.setThundering(param > 0.0F);
+            }
+        });
+    }
+
+    private void withSandboxServer(java.util.function.Consumer<SandboxServer> action) {
+        SandboxServer started = server;
+        if (started == null) {
+            return;
+        }
+        started.execute(() -> {
+            if (returning || server != started) {
+                return;
+            }
+            try {
+                action.accept(started);
+            } catch (RuntimeException failure) {
+                OlelandClient.LOGGER.warn("Sandbox: its server could not apply a change from the real server", failure);
+            }
+        });
+    }
+
+    /** On the sandbox server's thread: patches sandbox chunks that were loaded as void before real terrain came. */
+    private void patchTerrainOnServer(SandboxServer started) {
+        if (terrainPatches.isEmpty() || snapshot == null) {
+            return;
+        }
+        ServerLevel level = started.sandboxLevel();
+        for (Iterator<Map.Entry<Long, WorldSnapshot.Chunk>> it = terrainPatches.entrySet().iterator(); it.hasNext();) {
+            Map.Entry<Long, WorldSnapshot.Chunk> entry = it.next();
+            long key = entry.getKey();
+            int chunkX = ChunkPos.getX(key);
+            int chunkZ = ChunkPos.getZ(key);
+            LevelChunk loaded = level.getChunkSource().getChunkNow(chunkX, chunkZ);
+            if (loaded == null) {
+                continue;
+            }
+            try {
+                started.generator().patchLoadedChunk(level, loaded, entry.getValue(), snapshot);
+            } catch (RuntimeException failure) {
+                OlelandClient.LOGGER.warn("Sandbox: could not patch the loaded chunk {}, {} with real terrain", chunkX, chunkZ, failure);
+            }
+            it.remove();
+        }
     }
 
     /**
@@ -1848,6 +2442,15 @@ public final class SandboxSession {
         }
         SandboxSession session = current;
         if (session == null || session.realConnection != connection) {
+            return false;
+        }
+        if (session.realTraffic > 0) {
+            // A real packet shown on purpose, or a command, chat or teleport answer sent on purpose as
+            // the real player: everything its handler sends belongs to the real connection.
+            return false;
+        }
+        if (packet instanceof ServerboundCommandSuggestionPacket && (session.inCharge() || session.holding)) {
+            // Suggestions for the real server's command tree are answered by the real server, as its player.
             return false;
         }
         if (packet == session.standingWord) {
@@ -2111,9 +2714,86 @@ public final class SandboxSession {
             said.add(new Said(command, words));
             return;
         }
+        if (sayToTheReal(command, words)) {
+            return;
+        }
         Connection local = localConnection;
         if (local != null) {
             local.send(command ? new ServerboundChatCommandPacket(words) : chatPacket(words));
+        }
+    }
+
+    /**
+     * Sends what the player said to the real server as the real player, when a sync setting asks for
+     * it: chat when server chat is synced, and a command when server commands are synced and the real
+     * player is allowed to use it. Administrator commands the real player may not use are filtered out:
+     * they stay local to the sandbox.
+     *
+     * @return whether it went to the real server
+     */
+    private boolean sayToTheReal(boolean command, String words) {
+        if (command) {
+            if (!OlelandConfig.syncServerCommands()) {
+                return false;
+            }
+            if (!commandMayGoToTheRealServer(words)) {
+                filteredAdminCommands++;
+                OlelandClient.LOGGER.info("Sandbox: command /{} is filtered as an administrator command and stays local", words);
+                return false;
+            }
+            commandFeedbackUntilNanos = System.nanoTime() + COMMAND_FEEDBACK_NANOS;
+            mappedRealCommands++;
+            realTraffic++;
+            try {
+                real.sendCommand(words);
+            } finally {
+                realTraffic--;
+            }
+            return true;
+        }
+        if (!OlelandConfig.syncServerChat()) {
+            return false;
+        }
+        realTraffic++;
+        try {
+            // Signed with the real player's own session, exactly as if typed in the real world.
+            real.sendChat(words);
+        } finally {
+            realTraffic--;
+        }
+        return true;
+    }
+
+    /**
+     * Whether the real player is allowed to send this command: it parses fully against the real
+     * server's original command tree (with the commands client mods added to it) and every node it
+     * goes through may be used by the real connection's suggestion source. Commands only the sandbox
+     * server gives its operator (such as /op, /gamemode, /setblock on a server where the real player is
+     * not an operator) fail here and are filtered out of the mapping.
+     */
+    private boolean commandMayGoToTheRealServer(String command) {
+        CommandDispatcher<ClientSuggestionProvider> tree = realCommands;
+        if (tree == null) {
+            tree = real.getCommands();
+        }
+        String text = command.startsWith("/") ? command.substring(1) : command;
+        ClientSuggestionProvider source = real.getSuggestionsProvider();
+        try {
+            ParseResults<ClientSuggestionProvider> parsed = tree.parse(text, source);
+            if (!parsed.getExceptions().isEmpty() || parsed.getReader().canRead()) {
+                return false;
+            }
+            if (parsed.getContext().getNodes().isEmpty()) {
+                return false;
+            }
+            for (ParsedCommandNode<ClientSuggestionProvider> node : parsed.getContext().getNodes()) {
+                if (!node.getNode().canUse(source)) {
+                    return false;
+                }
+            }
+            return true;
+        } catch (RuntimeException failure) {
+            return false;
         }
     }
 
@@ -2126,8 +2806,8 @@ public final class SandboxSession {
     /** The session that speaks for the sandbox when the client says something through {@code listener}. */
     private static SandboxSession forTheSandbox(ClientPacketListener listener) {
         SandboxSession session = current;
-        return session != null && listener == session.real && (session.inCharge() || session.holding)
-                && session.localConnection != null ? session : null;
+        return session != null && session.realTraffic == 0 && listener == session.real
+                && (session.inCharge() || session.holding) && session.localConnection != null ? session : null;
     }
 
     /** One thing the player said while on the way into the sandbox. */
@@ -2162,12 +2842,17 @@ public final class SandboxSession {
         held.clear();
         for (Said words : said) {
             if (toTheRealServer) {
-                if (words.command()) {
-                    real.sendCommand(words.words());
-                } else {
-                    real.sendChat(words.words());
+                realTraffic++;
+                try {
+                    if (words.command()) {
+                        real.sendCommand(words.words());
+                    } else {
+                        real.sendChat(words.words());
+                    }
+                } finally {
+                    realTraffic--;
                 }
-            } else if (to != null && to.isConnected()) {
+            } else if (!sayToTheReal(words.command(), words.words()) && to != null && to.isConnected()) {
                 to.send(words.command() ? new ServerboundChatCommandPacket(words.words()) : chatPacket(words.words()));
             }
         }
@@ -2403,6 +3088,11 @@ public final class SandboxSession {
             active = false;
             makingMirrors = false;
             standingWord = null;
+            pendingRealTeleport = null;
+            commandFeedbackUntilNanos = 0L;
+            realTraffic = 0;
+            terrainPatches.clear();
+            realTerrainChunkKeys.clear();
             afterTakeOver.clear();
             putTheRealCommandsBack();
         } finally {
@@ -2536,6 +3226,7 @@ public final class SandboxSession {
             session.keepTheRealServerHearingOfTheBody();
             session.payWhatTheModsWaitFor();
             session.seeWhetherTheSandboxHasThemRiding();
+            session.maybeFinishRealTeleport();
             ToldInFull asking = session.told;
             if (asking != null) {
                 asking.askOn();
@@ -2573,6 +3264,10 @@ public final class SandboxSession {
         SandboxServer started = session.server;
         if (asking != null && started != null) {
             asking.giveWhatWaits(started.sandboxLevel());
+        }
+        if (started != null && !session.returning && session.inCharge()) {
+            session.patchTerrainOnServer(started);
+            started.generator().wakeOnServerTick(started.sandboxLevel());
         }
     }
 
@@ -2996,6 +3691,31 @@ public final class SandboxSession {
     /** The snapshot the sandbox was made from, or {@code null} until it was taken. */
     public WorldSnapshot snapshot() {
         return snapshot;
+    }
+
+    /** How many commands typed in the sandbox went to the real server as the real player. */
+    public int mappedRealCommands() {
+        return mappedRealCommands;
+    }
+
+    /** How many commands typed in the sandbox were filtered out as administrator commands. */
+    public int filteredAdminCommands() {
+        return filteredAdminCommands;
+    }
+
+    /** How many real-server teleports the sandbox followed. */
+    public int mappedRealTeleports() {
+        return mappedRealTeleports;
+    }
+
+    /** How many real-server terrain chunks were copied into the snapshot after the key. */
+    public int realTerrainChunks() {
+        return realTerrainChunks;
+    }
+
+    /** Whether a real-server teleport is waiting for the target chunk. */
+    public boolean waitingForRealTeleportTerrain() {
+        return pendingRealTeleport != null;
     }
 
     /** Where the body was left when the sandbox took over; {@code null} until then. */

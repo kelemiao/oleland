@@ -1,0 +1,519 @@
+package io.github.kelemiao.oleland.selftest;
+
+import io.github.kelemiao.oleland.OlelandConfig;
+import io.github.kelemiao.oleland.mixin.session.ChatComponentAccessor;
+import io.github.kelemiao.oleland.sandbox.SandboxManager;
+import io.github.kelemiao.oleland.sandbox.SandboxServer;
+import io.github.kelemiao.oleland.sandbox.SandboxSession;
+import io.github.kelemiao.oleland.selftest.SelfTestRun.Stage;
+import com.mojang.authlib.GameProfile;
+import net.minecraft.client.GuiMessage;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.multiplayer.ClientPacketListener;
+import net.minecraft.client.multiplayer.ClientSuggestionProvider;
+import net.minecraft.core.BlockPos;
+import net.minecraft.network.protocol.Packet;
+import net.minecraft.network.protocol.game.ClientboundAddEntityPacket;
+import net.minecraft.network.protocol.game.ClientboundMoveEntityPacket;
+import net.minecraft.network.protocol.game.ClientboundPlayerInfoRemovePacket;
+import net.minecraft.network.protocol.game.ClientboundPlayerInfoUpdatePacket;
+import net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.GameType;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.Vec3;
+
+import java.io.IOException;
+import java.lang.reflect.Field;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.EnumSet;
+import java.util.List;
+import java.util.UUID;
+
+/**
+ * Scenario "sync": the four real-server synchronization settings switched on (other players, chat,
+ * real world changes, mapped commands). The local test server is used for real packets: a command
+ * that changes the time, a command that teleports the player far outside the snapshot, chat, a
+ * console block change, and after the player is no longer an operator, an administrator command that
+ * must be filtered out and stay local.
+ *
+ * <p>The launcher writes all four settings as true into {@code config/oleland.properties} before the
+ * client starts. The player is made an operator by the launcher on joining, as in the other sandbox
+ * scenarios, and de-opped on the test's request before the filtering part.
+ */
+final class SyncTest implements Stage {
+    private static final int READY_WAIT_TICKS = 400;
+    private static final int ENTER_WAIT_TICKS = 200;
+    private static final int LEAVE_WAIT_TICKS = 200;
+    private static final int ACTION_WAIT_TICKS = 200;
+    private static final int DEOP_WAIT_TICKS = 200;
+    private static final int TARGET_DAY_TIME = 18000;
+    private static final String CHAT_WORD = "OLELAND-SYNC-CHAT-1";
+    private static final int FAR_CHUNKS = 125;
+
+    private enum Part {
+        READY, ENTERING, WORLD_BLOCK, OTHER_PLAYER, TIME_CMD, CHAT, TELEPORT, SWITCH, LEAVING_FOR_DEOP,
+        DEOPPING, FILTER_ENTERING, FILTER_CMD, FILTER_DONE, LEAVING_FINAL
+    }
+
+    private final SelfTestProperties properties;
+    private Part part = Part.READY;
+    private int partTicks;
+    private ClientPacketListener realListener;
+    private SandboxSession session;
+    private com.mojang.brigadier.CommandDispatcher<ClientSuggestionProvider> commandsBefore;
+    private com.mojang.brigadier.CommandDispatcher<ClientSuggestionProvider> commandsBeforeSecond;
+    private BlockPos worldBlockPos;
+    private BlockPos filterPos;
+    private Vec3 farTarget;
+    private long oldChunkKey;
+    private boolean requestedReturn;
+    private boolean configChecked;
+    private boolean sentWorldChangeState;
+    private boolean sentTimeCommand;
+    private boolean sentChat;
+    private boolean sentTeleport;
+    private boolean sentDeopState;
+    private boolean sentFilterCommand;
+    private boolean sentFilterDoneState;
+    private boolean sentFinalReturn;
+    private volatile long sandboxDayTime;
+    private volatile BlockState sandboxBlock = Blocks.VOID_AIR.defaultBlockState();
+    private final UUID phantomId = UUID.fromString("11111111-2222-3333-4444-555555555555");
+    private final int phantomEntityId = 987654;
+    private Vec3 phantomStart;
+    private volatile boolean phantomOnSandboxServer;
+
+    SyncTest(SelfTestProperties properties) {
+        this.properties = properties;
+    }
+
+    @Override
+    public String name() {
+        return "sync/" + part;
+    }
+
+    @Override
+    public long timeoutMillis() {
+        return 240_000L;
+    }
+
+    @Override
+    public Stage tick(Minecraft mc, SelfTestRun run) {
+        partTicks++;
+        switch (part) {
+            case READY -> {
+                if (!configChecked) {
+                    configChecked = true;
+                    configIsOn(run, mc);
+                }
+                SandboxSession ready = SandboxSession.parked();
+                if (ready != null && ready.isReady()) {
+                    realListener = mc.getConnection();
+                    commandsBefore = realListener.getCommands();
+                    boolean opened = SandboxManager.enter();
+                    run.check("sandbox-asked-for", opened || SandboxSession.current() != null,
+                            "opened=" + opened + ", current=" + SandboxSession.current() + ", failure=" + SandboxSession.lastFailure());
+                    go(Part.ENTERING);
+                } else if (partTicks > READY_WAIT_TICKS) {
+                    run.check("a-sandbox-is-ready", false, "no sandbox was made ready " + partTicks
+                            + " ticks after the join: " + (ready == null ? "none" : "one is still being made"));
+                }
+            }
+            case ENTERING -> {
+                SandboxSession open = SandboxSession.current();
+                if (open != null && open.inCharge()) {
+                    session = open;
+                    checkTheCommandTree(mc, run, "merged-command-tree");
+                    worldBlockPos = anAirSpotNear(mc);
+                    if (!sentWorldChangeState) {
+                        sentWorldChangeState = true;
+                        run.state("SYNC_BLOCK_AT", "x", Integer.toString(worldBlockPos.getX()),
+                                "y", Integer.toString(worldBlockPos.getY()), "z", Integer.toString(worldBlockPos.getZ()));
+                    }
+                    go(Part.WORLD_BLOCK);
+                } else if (partTicks > ENTER_WAIT_TICKS) {
+                    run.check("in-the-sandbox", false, "the sandbox did not take over in " + partTicks + " ticks: current=" + open
+                            + ", failure=" + SandboxSession.lastFailure());
+                }
+            }
+            case WORLD_BLOCK -> {
+                refreshTheSandboxServer(session.server(), worldBlockPos);
+                boolean shown = mc.level.getBlockState(worldBlockPos).is(Blocks.GOLD_BLOCK);
+                boolean inSandbox = sandboxBlock.is(Blocks.GOLD_BLOCK);
+                if (shown && inSandbox) {
+                    run.check("real-world-block-syncs-into-sandbox", true,
+                            "the gold block the real server put at " + worldBlockPos + " is on the screen and in the sandbox's world");
+                    phantomStart = mc.player.position().add(3.0, 0.0, 0.0);
+                    go(Part.OTHER_PLAYER);
+                } else if (partTicks > ACTION_WAIT_TICKS) {
+                    run.check("real-world-block-syncs-into-sandbox", false, "after " + partTicks + " ticks the block at " + worldBlockPos
+                            + " is on the screen " + mc.level.getBlockState(worldBlockPos) + " and in the sandbox " + sandboxBlock);
+                }
+            }
+            case OTHER_PLAYER -> {
+                if (partTicks == 1) {
+                    try {
+                        sendPlayerInfoUpdate();
+                        sendPacket(new ClientboundAddEntityPacket(phantomEntityId, phantomId, phantomStart.x, phantomStart.y,
+                                phantomStart.z, 0.0F, 0.0F, EntityType.PLAYER, 0, Vec3.ZERO, 0.0));
+                    } catch (ReflectiveOperationException failure) {
+                        run.check("other-player-info-made", false, "could not make a player info update packet: " + failure);
+                    }
+                    Entity phantom = mc.level.getEntity(phantomEntityId);
+                    run.check("other-player-shown-in-sandbox", phantom instanceof Player && phantom != mc.player,
+                            "a PlayerInfoUpdate and AddEntity for another player (id " + phantomEntityId + ") sent as the real server's were shown on the screen as "
+                                    + (phantom == null ? "nothing" : phantom.getClass().getSimpleName()) + " at " + (phantom == null ? "-" : phantom.position()));
+                } else if (partTicks == 2) {
+                    sendPacket(new ClientboundMoveEntityPacket.Pos(phantomEntityId, (short) 4096, (short) 0, (short) 0, false));
+                } else if (partTicks == 6) {
+                    Entity phantom = mc.level.getEntity(phantomEntityId);
+                    boolean moved = phantom != null && phantom instanceof Player && phantom.position().distanceTo(phantomStart) > 0.5;
+                    run.check("other-players-action-shown", moved, phantom == null ? "the other player is gone"
+                            : "the other player moved from " + phantomStart + " to " + phantom.position());
+                    sendPacket(new ClientboundRemoveEntitiesPacket(phantomEntityId));
+                } else if (partTicks == 7) {
+                    boolean gone = mc.level.getEntity(phantomEntityId) == null;
+                    run.check("other-player-removal-shown", gone, gone ? "the other player was removed from the screen"
+                            : "the other player is still on the screen at " + mc.level.getEntity(phantomEntityId));
+                    SandboxSession open = session;
+                    open.server().execute(() -> {
+                        try {
+                            phantomOnSandboxServer = open.server().sandboxLevel().getEntity(phantomEntityId) != null;
+                        } catch (RuntimeException ignored) {
+                        }
+                    });
+                } else if (partTicks == 8) {
+                    run.check("other-player-not-in-sandbox-world", !phantomOnSandboxServer,
+                            phantomOnSandboxServer ? "the sandbox server has an entity of the phantom other player's id"
+                                    : "the sandbox server has no entity of the other player's id; it was only shown on the screen");
+                    sendPacket(new ClientboundPlayerInfoRemovePacket(List.of(phantomId)));
+                    go(Part.TIME_CMD);
+                }
+            }
+            case TIME_CMD -> {
+                refreshTheSandboxServer(session.server(), null);
+                if (!sentTimeCommand) {
+                    sentTimeCommand = true;
+                    mc.player.connection.sendCommand("time set " + TARGET_DAY_TIME);
+                }
+                long sinceTargetClient = Math.floorMod(mc.level.getDayTime() - TARGET_DAY_TIME, 24000L);
+                long sinceTargetSandbox = Math.floorMod(sandboxDayTime - TARGET_DAY_TIME, 24000L);
+                boolean feedback = chatHas(mc, "Set the time to");
+                boolean timeShown = sinceTargetClient < 400 || sinceTargetClient > 24000 - 400;
+                boolean timeInSandbox = sinceTargetSandbox < 400 || sinceTargetSandbox > 24000 - 400;
+                if (timeShown && timeInSandbox && feedback && session.mappedRealCommands() >= 1) {
+                    run.check("mapped-command-time-and-feedback", true, "a mapped /time set " + TARGET_DAY_TIME
+                            + " is on the screen (day time " + mc.level.getDayTime() + "), in the sandbox (day time " + sandboxDayTime
+                            + "), its feedback is in the chat, and " + session.mappedRealCommands() + " command(s) went to the real server");
+                    go(Part.CHAT);
+                } else if (partTicks > ACTION_WAIT_TICKS) {
+                    run.check("mapped-command-time-and-feedback", false, "after " + partTicks + " ticks: client day time "
+                            + mc.level.getDayTime() + ", sandbox day time " + sandboxDayTime + ", feedback shown=" + feedback
+                            + ", mapped commands=" + session.mappedRealCommands());
+                }
+            }
+            case CHAT -> {
+                if (!sentChat) {
+                    sentChat = true;
+                    mc.player.connection.sendChat(CHAT_WORD);
+                    run.state("SYNC_CHAT_SENT");
+                }
+                boolean heardByReal = fileSays(properties.ackFile(), "chat-seen");
+                boolean shown = chatHas(mc, CHAT_WORD);
+                if (heardByReal && shown) {
+                    run.check("sandbox-chat-reaches-real-server-and-returns", true,
+                            "the real server received and broadcast '" + CHAT_WORD + "', and the sandbox shows it");
+                    go(Part.TELEPORT);
+                } else if (partTicks > ACTION_WAIT_TICKS) {
+                    run.check("sandbox-chat-reaches-real-server-and-returns", false, "after " + partTicks + " ticks: the real server saw it="
+                            + heardByReal + ", the chat shows it=" + shown);
+                }
+            }
+            case TELEPORT -> {
+                refreshTheSandboxServer(session.server(), null);
+                if (!sentTeleport) {
+                    sentTeleport = true;
+                    int x = (int) Math.floor(mc.player.getX()) + FAR_CHUNKS * 16 + 8;
+                    int y = -60;
+                    int z = (int) Math.floor(mc.player.getZ());
+                    farTarget = new Vec3(x + 0.5, y, z + 0.5);
+                    oldChunkKey = ChunkPos.asLong((int) Math.floor(mc.player.getX()) >> 4, (int) Math.floor(mc.player.getZ()) >> 4);
+                    mc.player.connection.sendCommand("tp @s " + x + " " + y + " " + z);
+                }
+                int targetChunkX = (int) Math.floor(farTarget.x) >> 4;
+                int targetChunkZ = (int) Math.floor(farTarget.z) >> 4;
+                BlockPos underTarget = new BlockPos(targetChunkX * 16 + 8, (int) Math.floor(farTarget.y) - 1, targetChunkZ * 16 + 8);
+                refreshTheSandboxServer(session.server(), underTarget);
+                var snapshot = session.snapshot();
+                boolean arrived = mc.player.position().distanceTo(farTarget) < 6.0;
+                boolean teleportMapped = session.mappedRealTeleports() >= 1;
+                boolean newTerrain = snapshot != null && snapshot.hasChunk(targetChunkX, targetChunkZ)
+                        && snapshot.addedChunkCount() >= 1 && session.realTerrainChunks() >= 1;
+                boolean oldKept = snapshot != null && snapshot.hasChunk(ChunkPos.getX(oldChunkKey), ChunkPos.getZ(oldChunkKey));
+                BlockState shownUnder = mc.level.getBlockState(underTarget);
+                BlockState sandboxUnder = sandboxBlock;
+                boolean terrainThere = !shownUnder.isAir() && shownUnder.equals(sandboxUnder);
+                if (arrived && teleportMapped && newTerrain && oldKept && terrainThere) {
+                    run.check("command-teleport-followed-with-new-terrain", true,
+                            "a mapped /tp moved the sandbox player to " + mc.player.position() + " near " + farTarget
+                                    + "; " + snapshot.addedChunkCount() + " new real terrain chunk(s) were added to the snapshot, the old centre chunk is kept, and both the screen and the sandbox have "
+                                    + shownUnder + " under the target (sandbox: " + sandboxUnder + ")");
+                    go(Part.SWITCH);
+                } else if (partTicks > ACTION_WAIT_TICKS * 2) {
+                    run.check("command-teleport-followed-with-new-terrain", false, "after " + partTicks + " ticks: player at "
+                            + mc.player.position() + " target " + farTarget + ", mapped teleports=" + session.mappedRealTeleports()
+                            + ", new terrain=" + newTerrain + " (added=" + (snapshot == null ? -1 : snapshot.addedChunkCount())
+                            + ", copied=" + session.realTerrainChunks() + "), old kept=" + oldKept + ", under target screen="
+                            + shownUnder + " sandbox=" + sandboxUnder + ", waiting=" + session.waitingForRealTeleportTerrain());
+                }
+            }
+            case SWITCH -> {
+                if (!requestedReturn) {
+                    requestedReturn = true;
+                    SandboxManager.requestReturn();
+                    return this;
+                }
+                if (SandboxManager.state() == SandboxManager.State.IDLE && SandboxSession.current() == null) {
+                    boolean restored = realListener.getCommands() == commandsBefore;
+                    run.check("commands-restored-after-leaving", restored, restored
+                            ? "the screen's command tree is the real server's again, the very same dispatcher as before the sandbox"
+                            : "the screen's command tree was not put back to the real server's dispatcher");
+                    SandboxSession finished = session;
+                    session = null;
+                    if (!sentDeopState) {
+                        sentDeopState = true;
+                        run.state("SYNC_DEOP");
+                        run.note("after leaving: " + finished.mappedRealCommands() + " mapped command(s), "
+                                + finished.mappedRealTeleports() + " mapped teleport(s), " + finished.realTerrainChunks()
+                                + " new terrain chunk(s), player at " + mc.player.position());
+                    }
+                    go(Part.DEOPPING);
+                } else if (partTicks > LEAVE_WAIT_TICKS) {
+                    run.check("left-the-sandbox", false, "still in the sandbox " + partTicks + " ticks after leaving was asked for: state="
+                            + SandboxManager.state() + ", current=" + SandboxSession.current());
+                }
+            }
+            case DEOPPING -> {
+                if (fileSays(properties.ackFile(), "deop-done") && partTicks >= 40) {
+                    String permissions = String.valueOf(mc.player.permissions());
+                    run.note("after deop the client's permissions are " + permissions);
+                    commandsBeforeSecond = realListener.getCommands();
+                    SandboxSession ready = SandboxSession.parked();
+                    if (ready != null && ready.isReady()) {
+                        boolean opened = SandboxManager.enter();
+                        run.check("second-sandbox-asked-for", opened || SandboxSession.current() != null,
+                                "opened=" + opened + ", current=" + SandboxSession.current() + ", failure=" + SandboxSession.lastFailure());
+                        go(Part.FILTER_ENTERING);
+                    } else if (partTicks > DEOP_WAIT_TICKS + READY_WAIT_TICKS) {
+                        run.check("second-sandbox-ready", false, "no sandbox was made ready " + partTicks + " ticks after the deop");
+                    }
+                } else if (partTicks > DEOP_WAIT_TICKS) {
+                    run.check("deop-heard", false, "the launcher did not say the player was de-opped within " + partTicks + " ticks");
+                }
+            }
+            case FILTER_ENTERING -> {
+                SandboxSession open = SandboxSession.current();
+                if (open != null && open.inCharge()) {
+                    session = open;
+                    checkTheCommandTree(mc, run, "merged-command-tree-without-real-op");
+                    filterPos = mc.player.blockPosition().east(4).above(2);
+                    mc.player.connection.sendCommand("setblock " + filterPos.getX() + " " + filterPos.getY() + " " + filterPos.getZ()
+                            + " minecraft:emerald_block");
+                    sentFilterCommand = true;
+                    go(Part.FILTER_CMD);
+                } else if (partTicks > ENTER_WAIT_TICKS) {
+                    run.check("in-the-second-sandbox", false, "the second sandbox did not take over in " + partTicks + " ticks: current=" + open
+                            + ", failure=" + SandboxSession.lastFailure());
+                }
+            }
+            case FILTER_CMD -> {
+                refreshTheSandboxServer(session.server(), filterPos);
+                boolean shown = mc.level.getBlockState(filterPos).is(Blocks.EMERALD_BLOCK);
+                boolean inSandbox = sandboxBlock.is(Blocks.EMERALD_BLOCK);
+                boolean filtered = session.filteredAdminCommands() >= 1;
+                boolean notMapped = session.mappedRealCommands() == 0;
+                if (sentFilterCommand && shown && inSandbox && filtered && notMapped) {
+                    run.check("admin-command-filtered-and-stays-local", true,
+                            "a /setblock sent with sync-server-commands on while the real player is not an operator changed "
+                                    + filterPos + " in the sandbox, was filtered out of the mapping (" + session.filteredAdminCommands()
+                                    + " filtered), and " + session.mappedRealCommands() + " commands went to the real server");
+                    go(Part.FILTER_DONE);
+                } else if (partTicks > ACTION_WAIT_TICKS) {
+                    run.check("admin-command-filtered-and-stays-local", false, "after " + partTicks + " ticks: on the screen "
+                            + mc.level.getBlockState(filterPos) + ", in the sandbox " + sandboxBlock + ", filtered="
+                            + session.filteredAdminCommands() + ", mapped=" + session.mappedRealCommands());
+                }
+            }
+            case FILTER_DONE -> {
+                if (!sentFilterDoneState) {
+                    sentFilterDoneState = true;
+                    run.state("SYNC_FILTER_DONE", "x", Integer.toString(filterPos.getX()), "y", Integer.toString(filterPos.getY()),
+                            "z", Integer.toString(filterPos.getZ()));
+                }
+                if (fileSays(properties.ackFile(), "filter-ok")) {
+                    run.check("filtered-command-did-not-reach-the-real-world", true,
+                            "the real server still has air at " + filterPos + " after the filtered /setblock stayed in the sandbox");
+                    go(Part.LEAVING_FINAL);
+                } else if (partTicks > ACTION_WAIT_TICKS) {
+                    run.check("filtered-command-did-not-reach-the-real-world", false,
+                            "the launcher did not confirm the real world was untouched at " + filterPos + " within " + partTicks + " ticks");
+                }
+            }
+            case LEAVING_FINAL -> {
+                if (!sentFinalReturn) {
+                    sentFinalReturn = true;
+                    SandboxManager.requestReturn();
+                    return this;
+                }
+                if (SandboxManager.state() == SandboxManager.State.IDLE && SandboxSession.current() == null) {
+                    boolean restored = realListener.getCommands() == commandsBeforeSecond;
+                    run.check("commands-restored-after-second-leaving", restored, restored
+                            ? "the screen's command tree is the real server's own dispatcher again"
+                            : "the screen's command tree was not put back to the real server's dispatcher after the second sandbox");
+                    return null;
+                } else if (partTicks > LEAVE_WAIT_TICKS) {
+                    run.check("left-the-second-sandbox", false, "still in the second sandbox " + partTicks + " ticks after leaving was asked for");
+                }
+            }
+        }
+        return this;
+    }
+
+    /** A spot near the player's feet-height that is air now, so a changed block can only come from the real server. */
+    private static BlockPos anAirSpotNear(Minecraft mc) {
+        BlockPos base = mc.player.blockPosition();
+        for (int dy = 2; dy <= 4; dy++) {
+            for (int dx = 2; dx <= 8; dx++) {
+                for (int dz = -2; dz <= 2; dz++) {
+                    BlockPos candidate = base.offset(dx, dy, dz);
+                    if (mc.level.getBlockState(candidate).isAir()) {
+                        return candidate;
+                    }
+                }
+            }
+        }
+        return base.east(3).above(2);
+    }
+
+    private boolean configIsOn(SelfTestRun run, Minecraft mc) {
+        Path file = mc.gameDirectory.toPath().resolve("config").resolve("oleland.properties");
+        String text = "";
+        try {
+            if (Files.isRegularFile(file)) {
+                text = Files.readString(file, StandardCharsets.UTF_8);
+            }
+        } catch (IOException e) {
+            text = "could not read: " + e;
+        }
+        boolean on = OlelandConfig.syncOtherPlayers() && OlelandConfig.syncServerChat()
+                && OlelandConfig.syncRealWorldChanges() && OlelandConfig.syncServerCommands()
+                && OlelandConfig.animation() == OlelandConfig.Animation.OFF;
+        run.check("all-sync-settings-on-from-the-file", on && text.contains("sync-other-players=true")
+                        && text.contains("sync-server-chat=true") && text.contains("sync-real-world-changes=true")
+                        && text.contains("sync-server-commands=true"),
+                "config " + file + ": loaded otherPlayers=" + OlelandConfig.syncOtherPlayers() + ", chat=" + OlelandConfig.syncServerChat()
+                        + ", worldChanges=" + OlelandConfig.syncRealWorldChanges() + ", commands=" + OlelandConfig.syncServerCommands()
+                        + ", animation=" + OlelandConfig.animation() + "; the file says: " + text.replace('\n', '|'));
+        return true;
+    }
+
+    /** Sends a synthetic packet as one of the real server's through the same dispatch every real packet takes. */
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private void sendPacket(Packet<?> packet) {
+        Packet raw = packet;
+        SandboxSession.dispatch(realListener, packet, () -> raw.handle(realListener));
+    }
+
+    @SuppressWarnings("unchecked")
+    private void sendPlayerInfoUpdate() throws ReflectiveOperationException {
+        ClientboundPlayerInfoUpdatePacket packet = new ClientboundPlayerInfoUpdatePacket(
+                EnumSet.of(ClientboundPlayerInfoUpdatePacket.Action.ADD_PLAYER),
+                List.<net.minecraft.server.level.ServerPlayer>of());
+        ClientboundPlayerInfoUpdatePacket.Entry entry = new ClientboundPlayerInfoUpdatePacket.Entry(phantomId,
+                new GameProfile(phantomId, "OlelandPhantom"), true, 0, GameType.SURVIVAL, null, true, 0, null);
+        Field actions = ClientboundPlayerInfoUpdatePacket.class.getDeclaredField("actions");
+        Field entries = ClientboundPlayerInfoUpdatePacket.class.getDeclaredField("entries");
+        actions.setAccessible(true);
+        entries.setAccessible(true);
+        actions.set(packet, EnumSet.of(ClientboundPlayerInfoUpdatePacket.Action.ADD_PLAYER));
+        entries.set(packet, List.of(entry));
+        sendPacket(packet);
+    }
+
+    private void checkTheCommandTree(Minecraft mc, SelfTestRun run, String name) {
+        var root = realListener.getCommands().getRoot();
+        boolean realCommand = root.getChild("list") != null && root.getChild("time") != null && root.getChild("me") != null;
+        boolean sandboxCommand = root.getChild("op") != null && root.getChild("setblock") != null;
+        var clientCommands = root.getChildren().stream()
+                .filter(node -> node.getName().startsWith("fabric-command-api-v2") || node.getName().startsWith("fcc"))
+                .map(node -> node.getName()).sorted().toList();
+        ClientPacketListener sandboxListener = session.sandboxListener();
+        boolean sandboxOwn = sandboxListener != null && sandboxListener.getCommands().getRoot().getChild("op") != null
+                && sandboxListener.getCommands().getRoot().getChild("setblock") != null;
+        run.note("client command nodes in the merged tree (none on the vanilla dev client): " + clientCommands);
+        run.check(name, realCommand && sandboxCommand && sandboxOwn,
+                "the screen's command tree has the real server's /list, /time and /me=" + realCommand + ", /op and /setblock="
+                        + sandboxCommand + ", the sandbox listener has /op and /setblock=" + sandboxOwn
+                        + "; real children: " + root.getChildren().stream().map(node -> node.getName()).sorted().toList());
+    }
+
+    /** Reads a value of the sandbox server on its own thread, without waiting for it on the client's thread. */
+    private void refreshTheSandboxServer(SandboxServer server, BlockPos blockPos) {
+        if (server == null || server.isShutdown()) {
+            return;
+        }
+        server.execute(() -> {
+            try {
+                sandboxDayTime = server.sandboxLevel().getDayTime();
+                if (blockPos != null) {
+                    sandboxBlock = server.sandboxLevel().getBlockState(blockPos);
+                }
+            } catch (RuntimeException ignored) {
+                // The server may be stopping; the checks time out with what they had.
+            }
+        });
+    }
+
+    private BlockState blockOnTheServer(SandboxServer server, BlockPos pos) {
+        BlockState[] found = new BlockState[1];
+        server.execute(() -> {
+            try {
+                found[0] = server.sandboxLevel().getBlockState(pos);
+            } catch (RuntimeException ignored) {
+            }
+        });
+        return found[0] == null ? Blocks.VOID_AIR.defaultBlockState() : found[0];
+    }
+
+    private static boolean chatHas(Minecraft mc, String word) {
+        for (GuiMessage message : ((ChatComponentAccessor) (Object) mc.gui.getChat()).oleland$allMessages()) {
+            if (message.content().getString().contains(word)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean fileSays(Path file, String word) {
+        if (file == null || !Files.isRegularFile(file)) {
+            return false;
+        }
+        try {
+            return Files.readString(file, StandardCharsets.UTF_8).contains(word);
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    private void go(Part next) {
+        part = next;
+        partTicks = 0;
+    }
+}

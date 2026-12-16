@@ -94,6 +94,12 @@ public final class SandboxManager {
             feedback("oleland.message.no_gliding");
             return false;
         }
+        // 真实玩家正在飞行（创造飞行悬空）时不能进入：留在真实服务器的肉体无法由 BodyMotion 模拟，
+        // 会一直悬停在半空，被服务器当成飞行中的玩家。普通跳跃与下落仍由 BodyMotion 接管。
+        if (!mc.player.isSpectator() && mc.player.getAbilities().flying && !mc.player.onGround()) {
+            feedback("oleland.message.flying");
+            return false;
+        }
 
         SandboxSession.clearFailure();
         OlelandConfig.Animation animation = OlelandConfig.animation();

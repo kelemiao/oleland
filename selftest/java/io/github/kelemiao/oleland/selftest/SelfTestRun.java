@@ -89,6 +89,7 @@ final class SelfTestRun {
                 SoakTest scenario = new SoakTest(properties, properties.soakSeconds() * 1000L);
                 yield new JoinWorld(properties, scenario::markers, scenario, true, false);
             }
+            case "sync" -> JoinWorld.forGold(properties, new SyncTest(properties));
             case "release" -> new ReleaseTest(properties);
             case "disconnect" -> new DisconnectTest();
             case "chat" -> new ChatTest();
