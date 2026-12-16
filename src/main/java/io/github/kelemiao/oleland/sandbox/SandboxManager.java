@@ -148,9 +148,12 @@ public final class SandboxManager {
             session = SandboxSession.current();
             if (session != null && session.inCharge()) {
                 state = State.ACTIVE;
-                // 沙盒接管、场景被“冻结”的这一刻：仿 JOJO 时停表现；GTA 动画按自己的时间轴走。
-                if (OlelandConfig.animation() == OlelandConfig.Animation.TIMESTOP) {
+                // 沙盒接管、场景被“冻结”的这一刻：仿 JOJO 时停表现；GTA 动画到这一刻才开始往下落。
+                OlelandConfig.Animation animation = OlelandConfig.animation();
+                if (animation == OlelandConfig.Animation.TIMESTOP) {
                     TimeStopEffect.trigger();
+                } else if (animation == OlelandConfig.Animation.GTA) {
+                    GtaAnimation.noteInCharge();
                 }
             } else if (session == null) {
                 state = State.IDLE;

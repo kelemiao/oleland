@@ -56,6 +56,7 @@ public final class GtaAnimation {
     private static long phaseEnteredNanos;
 
     private static boolean entering;
+    private static boolean inCharge;
     private static int travelTicks;
 
     private static Vec3 anchorFeet = Vec3.ZERO;
@@ -95,6 +96,7 @@ public final class GtaAnimation {
     private static void begin(LocalPlayer player, boolean isEntering, Vec3 destination, int travel) {
         Minecraft mc = Minecraft.getInstance();
         entering = isEntering;
+        inCharge = !isEntering;
         travelTicks = travel;
         anchorFeet = player.position();
         anchorEye = player.getEyePosition();
@@ -108,6 +110,11 @@ public final class GtaAnimation {
         phaseTicks = 0;
         phaseEnteredNanos = System.nanoTime();
         phase = Phase.EXIT_BODY;
+    }
+
+    /** 进入沙盒时沙盒server已经接管（inCharge）：这才是开始往下降的时机。 */
+    public static void noteInCharge() {
+        inCharge = true;
     }
 
     /** 沙盒那边已经换好世界：正式开始降落。 */
@@ -178,7 +185,10 @@ public final class GtaAnimation {
                 playStepSound(mc, PULL_STEP_SOUND_TICKS);
                 if (phaseTicks >= PULL_TICKS) {
                     if (entering) {
-                        enterPhase(Phase.ARRIVE_MASK);
+                        // 进入：等到沙盒接管（inCharge）才往下落，别在半空里等太久
+                        if (inCharge) {
+                            enterPhase(Phase.ARRIVE_MASK);
+                        }
                     } else {
                         enterPhase(Phase.TRAVEL);
                         playTravelSound(mc);
