@@ -22,6 +22,7 @@
     "session.ClientLoginListenerMixin",
     "session.ClientPacketListenerAccessor",
     "session.ClientPacketListenerMixin",
+    "session.ClientPlayNetworkAddonMixin",
     "session.ConnectionMixin",
     "session.ConnectionStateMixin",
     "session.CreeperAccessor",

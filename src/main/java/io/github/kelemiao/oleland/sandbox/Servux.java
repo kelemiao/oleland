@@ -375,6 +375,28 @@ public final class Servux {
         return answered.theirs() instanceof DiscardedPayload;
     }
 
+    /**
+     * The same for an answer that Fabric API hands straight to the channel's handlers: NEB takes its
+     * inner packets apart beside Oleland's packet route, so the answer never comes through
+     * {@link SandboxSession#dispatch}. Without this, a second-generation answer wrapped for MiniHUD's
+     * first-generation handler would be cast to the handler's payload type on the client thread.
+     */
+    public static boolean hearFromFabric(Answered answered) {
+        SandboxSession session = SandboxSession.current();
+        if (session != null) {
+            return session.hearServux(answered);
+        }
+        try {
+            Answer answer = read(answered.bytes());
+            if (answer != null && answer.saysWhatItIs()) {
+                learn(answer.tag());
+            }
+        } catch (IOException | RuntimeException failure) {
+            OlelandClient.LOGGER.warn("What came on Servux's channel is not an answer as this reads them", failure);
+        }
+        return answered.theirs() instanceof DiscardedPayload;
+    }
+
     /** What the mod that already owned the channel can decode from these bytes, if anything. */
     public static CustomPacketPayload theirsFor(byte[] bytes, FriendlyByteBuf source) {
         if (!(source instanceof RegistryFriendlyByteBuf registry) || toClientCodec == null) {
