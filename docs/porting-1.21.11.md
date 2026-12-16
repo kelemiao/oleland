@@ -188,7 +188,7 @@ Simulatica 的 `mixin/workshop/` 共 57 个文件。“Oleland 的处理”一�
 | 服务端 `/reload` 对在线玩家的影响 | ✂ | 1.21.11 的 `PlayerList.reloadResources` 广播一份新的标签（`ClientboundUpdateTagsPacket`），再给每人发配方和配方书；玩家不重新登录，世界也不重发。所以 `/reload` 之后真实世界、玩家、游戏模式都还是原来的对象，要跟上的只有标签：这个包在远程作用域里处理，`prepareTagReload` 被重定向到副本，退出沙盒时再从副本恢复 |
 | 窗口失去焦点 | ✂ | `GameRenderer.render` 在窗口失焦半秒后调用 `pauseGame(false)`（`pauseOnLostFocus`，默认开），沙盒里也一样，游戏会被置为暂停。这是原版单人式的行为，Oleland 不拦；自测入口把这个选项关掉，免得结果取决于测试窗口有没有在前台 |
 | 出生点的朝向 | ✂ | `PrimaryLevelData.setTagData` 存 `SpawnAngle` 时要求它在 ±180° 内，而玩家的 `getYRot()` 不归一，转几圈就超出去。沙盒的出生点取玩家的朝向之前先 `Mth.wrapDegrees`（俯仰角夹到 ±90°）。这是真人试用查出来的：自动化测试里玩家从不转视角 |
-| 服务器判定悬空 | ✂ | 1.21.11 的 `ServerGamePacketListenerImpl` 每收到一个移动包就重算 `clientIsFloating`：这一拍竖直位移不小于 −0.03125、碰撞箱（各向外 0.0625、向下再伸 0.55）里全是空气，且不在豁免状态（旁观、允许飞行、飘浮、鞘翅、激流）里；连续 80 拍就踢（"Flying is not enabled on this server"）。玩家不再发包时标记原样保留，所以留在半空的本体会被踢。现在的做法：进入沙盒后由 `SandboxSession.BodyMotion` 逐拍模拟本体的下落/滑翔（只在客户端、只发给真实服务器，每拍一个 `ServerboundMovePlayerPacket.Pos`），落地停稳后回到每秒一次的 `sayTheBodyStillStands`；0.2.8 曾改成等落地再进入（`bodyMayStandStill`/`enterWanted`），0.2.9 已去掉 |
+| 服务器判定悬空 | ✂ | 1.21.11 的 `ServerGamePacketListenerImpl` 每收到一个移动包就重算 `clientIsFloating`：这一拍竖直位移不小于 −0.03125、碰撞箱（各向外 0.0625、向下再伸 0.55）里全是空气，且不在豁免状态（旁观、允许飞行、飘浮、鞘翅、激流）里；连续 80 拍就踢（"Flying is not enabled on this server"）。玩家不再发包时标记原样保留，所以留在半空的本体会被踢。现在的做法：进入沙盒后由 `SandboxSession.BodyMotion` 逐拍模拟本体的下落/滑翔（只在客户端、只发给真实服务器，每拍一个 `ServerboundMovePlayerPacket.Pos`），落地停稳后回到每秒一次的 `sayTheBodyStillStands`；0.2.8 曾改成等落地再进入（`bodyMayStandStill`/`enterWanted`），0.2.9 已去掉；0.2.11 起滑翔/激流旋刺中直接拒绝进入（`isFallFlying`/`isAutoSpinAttack`） |
 
 ## 6. 尚未核对的事项
 
@@ -225,7 +225,7 @@ M2 另外新增的、参考里没有的东西：
 
 - **出站守卫**（`ConnectionMixin`、`SandboxSession.leaksToRealServer`）。沙盒显示期间，在真实会话的作用域之外发往真实连接的包，如果不是协议自身的应答，就丢掉并计数。保活、ping、tick 结束这三种应答放行，也不计数：测试服每 15 秒发一次保活，算进去的话停留期间这个数不可能是 0。计数给自测用，要求是 0。
 - **转服推迟**，见上表。
-- **悬空的身体**（`SandboxSession.BodyMotion`，0.2.9）。人走之后，留在真实服务器上的身体由客户端逐拍模拟：下落（重力 0.08、空气阻力）或滑翔（`updateFallFlyingMovement` 的公式，无输入），只做按轴的方块碰撞（不做上台阶），每拍用 `ServerboundMovePlayerPacket.Pos` 报位置；落地后水平速度乘 0.546 滑停，停稳（`vx²+vz² < 4e-8`）后回到每秒一次的 `sayTheBodyStillStands`。旁观/允许飞行/飘浮/乘客/睡觉/水中/岩浆/梯子上不模拟。0.2.8 的等待落地（`enterWanted`、`bodyMayStandStill`）已删除 — 见第 5 节“服务器判定悬空”。
+- **悬空的身体**（`SandboxSession.BodyMotion`，0.2.9）。人走之后，留在真实服务器上的身体由客户端逐拍模拟：下落（重力 0.08、空气阻力）或滑翔（`updateFallFlyingMovement` 的公式，无输入），只做按轴的方块碰撞（不做上台阶），每拍用 `ServerboundMovePlayerPacket.Pos` 报位置；落地后水平速度乘 0.546 滑停，停稳（`vx²+vz² < 4e-8`）后回到每秒一次的 `sayTheBodyStillStands`。旁观/允许飞行/飘浮/乘客/睡觉/水中/岩浆/梯子上不模拟。0.2.8 的等待落地（`enterWanted`、`bodyMayStandStill`）已删除 — 见第 5 节“服务器判定悬空”。**0.2.11：滑翔/激流旋刺（`isFallFlying`/`isAutoSpinAttack`）不再进入沙盒**——滑翔态进去再退出，真实服务器马上以 `multiplayer.disconnect.invalid_player_movement`（“收到了包含非法玩家移动的数据包”）踢人（0.2.10 实测 19:12:32）；`gliding`/`glideMovement` 的代码还留着但入口已堵。
 - **`selftest/audit-mixins.py`**。把每个 mixin 的注入点对到字节码上，不启动游戏。
 
 以上各项由自测的 `soak` 场景把关，做法见 `selftest/README.md`：停留期间服务器的聊天、标题、方块改动和 `/reload` 都不惊动沙盒；转服和被踢各在单独一次沙盒里试。

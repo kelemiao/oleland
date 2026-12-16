@@ -82,6 +82,12 @@ public final class SandboxManager {
             feedback("oleland.message.not_in_world");
             return false;
         }
+        // A body left gliding is not one the real server can be told about rightly: what the client is
+        // told to put back on leaving does not fit what the server last heard of it. Landing comes first.
+        if (mc.player.isFallFlying() || mc.player.isAutoSpinAttack()) {
+            feedback("oleland.message.no_gliding");
+            return false;
+        }
 
         SandboxSession.clearFailure();
         // 现在就把时停后处理链预热好，接管触发时第一帧不再现场编译着色器。

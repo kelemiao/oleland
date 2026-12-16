@@ -13,6 +13,7 @@ import net.minecraft.core.HolderLookup;
 import net.minecraft.network.protocol.game.ClientboundAddEntityPacket;
 import net.minecraft.network.syncher.SynchedEntityData;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntitySpawnReason;
 import net.minecraft.world.entity.EntityType;
@@ -56,9 +57,9 @@ import java.util.function.Consumer;
  * server's spawning them, see {@code SandboxSession.show}: the screen has them already.
  *
  * <p>What the client is not told stays unknown, and the mirror has what a fresh entity has: what a
- * villager has for sale, whom a mob is after, whether a mob is to stay when far away, and what it is
- * under the effect of, for of another entity the client is told only the particles and what they do to
- * its attributes. An attribute the real server never touched is not told either, and there the fresh
+ * villager has for sale, whom a mob is after, and whether a mob is to stay when far away. Of the effects
+ * a living one is under the client is told what the server sends of them, and that is given to the
+ * mirror as it is. An attribute the real server never touched is not told either, and there the fresh
  * one's is the same. Only what the server sends is here, and it sends its own selection of what an
  * entity is. Of what is not told, three things are shown all the same, and are read off the screen as
  * the game reads them off what it saves: {@link Untold}.
@@ -469,7 +470,8 @@ final class EntityMirrors {
      * What a living one is besides its synced data: how its body was turned, its attributes as the client
      * had them, each a copy with every modifier, and what it wore and held in each slot.
      */
-    private record Living(float yBodyRot, Map<Holder<Attribute>, AttributeInstance> attributes, Map<EquipmentSlot, ItemStack> equipment) {
+    private record Living(float yBodyRot, Map<Holder<Attribute>, AttributeInstance> attributes, Map<EquipmentSlot, ItemStack> equipment,
+                          List<MobEffectInstance> effects) {
         static Living of(LivingEntity entity) {
             Map<Holder<Attribute>, AttributeInstance> asTheyWere = new HashMap<>();
             for (AttributeInstance.Packed packed : entity.getAttributes().pack()) {
@@ -485,7 +487,11 @@ final class EntityMirrors {
                     worn.put(slot, stack.copy());
                 }
             }
-            return new Living(entity.yBodyRot, Map.copyOf(asTheyWere), worn);
+            List<MobEffectInstance> under = new ArrayList<>();
+            for (MobEffectInstance effect : entity.getActiveEffects()) {
+                under.add(new MobEffectInstance(effect));
+            }
+            return new Living(entity.yBodyRot, Map.copyOf(asTheyWere), worn, List.copyOf(under));
         }
 
         /**
@@ -494,6 +500,13 @@ final class EntityMirrors {
          * to it on the real server is the effect's, and of that the client is not told.
          */
         void giveTo(LivingEntity entity, SandboxTerms terms) {
+            // The screen is told of every effect a living one is under. Without them a mirror that had
+            // invisibility is told it has none the first time its data is put together for sending, see
+            // LivingEntity.updateInvisibilityStatus, and it comes into view. They go on before the
+            // attributes, so the attributes the screen has, effect and all, are the ones left standing.
+            for (MobEffectInstance effect : effects) {
+                entity.addEffect(new MobEffectInstance(effect));
+            }
             AttributeMap target = entity.getAttributes();
             for (AttributeInstance copy : attributes.values()) {
                 if (target.hasAttribute(copy.getAttribute())) {

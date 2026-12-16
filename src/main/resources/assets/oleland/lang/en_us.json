@@ -9,6 +9,7 @@
   "oleland.message.needs_remote_server": "The sandbox needs a connection to a server. Singleplayer is not supported yet.",
   "oleland.message.wait_for_ground": "The sandbox opens as soon as you are standing on something. The server would take a body left in mid-air for flying.",
   "oleland.message.entry_cancelled": "The sandbox is not opened.",
+  "oleland.message.no_gliding": "The sandbox does not open while gliding or spinning. Land first.",
   "oleland.message.local_connection_lost": "The sandbox was closed: %s",
   "oleland.message.sandbox_server_crashed": "its server crashed, so you are back in the real world. What you did in the sandbox is not kept.",
   "oleland.message.remote_disconnected": "The server disconnected while you were in the sandbox: %s",
