@@ -610,3 +610,17 @@ M2 另外新增的、参考里没有的东西：
 | `ServerCommonPacketListenerImpl` 在停服时的断开 | `PlayerList.removeAll()` 关掉每个玩家的连接 | 服务端的 tick 循环已经结束时没有人再调 `Connection.tick()`，所以服务端那边不记“lost connection”；客户端要靠自己发现连接断了 |
 
 还没有覆盖的：别的模组在 `SERVER_STOPPING`、`SERVER_STOPPED` 时做的事千差万别，带着 93 个模组的副本里只验证过“发出去没有坏事”；沙盒的服务端卡住不崩（tick 超过 `max-tick-time`）时是什么样，没有试过。
+
+### 9.16 真实服务器同步、Servux/NEB 兼容与映射传送（0.3.0）
+
+| 位置 | 1.21.11 / 依赖版本的事实 | 用法 |
+|---|---|---|
+| `net.fabricmc.fabric.impl.networking.PayloadTypeRegistryImpl` | `PLAY_C2S` / `PLAY_S2C` 的 `packetTypes` 是私有 `HashMap<Identifier, CustomPacketPayload.TypeAndCodec<B, ? extends CustomPacketPayload>>`；Fabric 的正常 register 重复 id 会抛 `IllegalArgumentException` | `PayloadTypeRegistryImplAccessor` 以擦除后的 `Map<Identifier, TypeAndCodec<?, ?>>` 读取该字段；所有模组注册完后的首个客户端 tick 把 `servux:entity_data` 原 codec 包进 `ServuxCodec`，保留原 codec 的对象 |
+| NEB 1.0.4+1.21.11 `AggregatedDecodePacket.decodeCustom` | 直接从 `PayloadTypeRegistryImpl.PLAY_S2C/C2S.get(type)` 取 codec，把 `RegistryFriendlyByteBuf` 切片传给 `decode`；`AggregatedEncodePacket.encodeCustom` 同样直接取 codec 编码 | 只 mixin 原版 `CustomPacketPayload$1` 不够；必须改 Fabric 注册表，否则 NEB 路径仍调用 MiniHUD 的旧 codec |
+| `ClientboundPlayerInfoUpdatePacket` | `actions` 与 `entries` 是私有 final 字段；构造器从不带服务端玩家集合生成空 `entries`；`entries()` 返回的列表不保证可变 | `PlayerInfoUpdatePacketAccessor` 用 `@Mutable @Accessor("entries")` 替换新包上的列表；过滤掉本玩家条目后再交给真实 listener，原包仍进延迟队列 |
+| `ClientboundPlayerInfoRemovePacket` | 是带 `profileIds()` 的 record，公开构造器接受 UUID 列表 | 过滤本 UUID 后按需构造新包 |
+| `CommandSourceStack.withPosition(Vec3)` / `withRotation(Vec2)` | 返回新的命令源对象；`withSuppressedOutput` 只抑制 `sendSuccess`/`sendFailure`，不会自动阻止聊天命令的广播 | 本地镜像指令使用冻结真实本体的坐标与朝向，根命令级排除聊天/视觉回执类命令，避免相对坐标与重复回执 |
+| `ChunkMap.markChunkPendingToSend(ServerPlayer, LevelChunk)` | 不把区块放入待发队列就不会给玩家发送后续该区块的更新，因为服务端只向“已收到整块”的玩家发变更 | 平时取消沙盒快照区块；真实新地形、以及映射传送后重新需要的快照区块放行，其余仍取消 |
+| `ClientboundLevelChunkWithLightPacket` 的 `getChunkData().getReadBuffer()` | 同一缓冲区稍后会由真实 listener 再读一次 | `WorldSnapshot.addFromPacket` 保存并在 finally 恢复 `readerIndex`，使复制与上屏都得到完整区块 |
+| NEB `PacketAggregationPacket.handle(Connection)` | 解压后通过 `connection.getPacketListener()` 直接调用成员包的 `Packet.handle`，绕过正常 `PacketProcessor` 入口；生产环境处理器名为中间名 | `Neb.hear` 暂时把连接上的 listener 换成只实现 `ClientGamePacketListener` 的动态代理，按“一个 `Packet` 参数且返回 void”识别成员处理器，再交回 `SandboxSession.dispatch` |
+| NotEnoughBandwidth zstd | `neb:packet_aggregation_packet` 包装的是该连接状态化 zstd 流的一帧；经 `Connection.send` 的真实/沙盒包必须保持原连接归属 | `toTheSandbox` 一律放行已生成的 NEB wrapper 和 `neb:*` 自身控制载荷；沙盒连接上的 NEB 握手丢弃，真实聚合包用真实连接拆包，保持上下文一致 |

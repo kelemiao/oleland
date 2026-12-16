@@ -14,6 +14,7 @@ Oleland 用全自动自测代替手工试玩。每次运行一个“场景”，
 | `java/.../selftest/SmokeTest.java` | 场景 `smoke` |
 | `java/.../selftest/SandboxTest.java` | 场景 `sandbox` |
 | `java/.../selftest/SoakTest.java` | 场景 `soak` |
+| `java/.../selftest/SyncTest.java` | 场景 `sync`：四项真实服务器同步、命令映射与过滤、传送新地形、红石掉落与 Servux 回归 |
 | `java/.../selftest/HeavyTest.java` | 场景 `heavy`：由副本的重场景启动器（属性文件写 `scenario=heavy`）启动，先 `/summon` 3800 个盔甲架再进沙盒，量 233 模组与 704 格高服务器上的进入/退出掉帧 |
 | `java/.../selftest/ModdedTest.java` | 场景 `modded`：自己进 NEB + 完整模组测试服，检查进沙盒、带组件装备（含服务器专有附魔与潜影盒内容）跨到沙盒服务端、破坏方块只到沙盒、40 秒真实服务器保活、真实更新保留、退出撤销 |
 | `java/.../selftest/ReleaseTest.java` | 场景 `release`：不用启动器，由 `release/launch.ps1` 在游戏目录副本里启动 |
@@ -34,7 +35,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File selftest\run-selftest.ps1
 
 | 参数 | 含义 |
 |---|---|
-| `-Scenario <名称>` | 要跑的场景：`smoke`（默认）、`sandbox` 或 `soak` |
+| `-Scenario <名称>` | 要跑的场景：`smoke`（默认）、`sandbox`、`soak` 或 `sync` |
 | `-StaySeconds <秒>` | `smoke`：客户端进入世界后停留多久，默认 10 秒 |
 | `-Iterations <次数>` | `sandbox`：打开并关闭沙盒多少轮，默认 20 |
 | `-SoakSeconds <秒>` | `soak`：沙盒开多久，期间测试服照常运转，默认 600 |
@@ -173,9 +174,24 @@ python -I selftest/audit-mixins.py <游戏 jar> <解包后的 Fabric API 类目�
 
 调试时用 `-SoakSeconds 30` 之类把停留缩短，整次运行不到两分钟；验收用默认的 600 秒。
 
+## `sync` 场景
+
+这个场景把 `config/oleland.properties` 中的四个同步开关全部打开，验证“沙盒只是映射，真实服务器包仍由真实玩家连接发出”。启动器先让测试玩家成为测试服操作员；场景依次检查：
+
+- **命令树**：进入后客户端看到真实服务器的 `/list`、`/time`、`/me` 与沙盒的 `/op`、`/setblock`，沙盒 listener 也保留自己的完整树；两次退出后都还原成原对象。
+- **真实世界改动**：启动器在真实服务器放一个金块，屏幕与沙盒服务端同时得到该方块。
+- **其他玩家只显示**：场景发送合成的 PlayerInfoUpdate、AddEntity、MoveEntity、RemoveEntities，屏幕出现、移动、移除该玩家，而沙盒服务端始终没有这个实体；包含自己条目的 PlayerInfoUpdate/Remove 会过滤掉自己再显示。
+- **指令映射与反馈**：输入 `/time set 18000`，要求真实服务器的回执显示在聊天栏、屏幕时间与沙盒服务端时间都改变，且计数确认命令确实经真实连接发送；随后 `/give @s minecraft:stone 2` 验证非方块类效果也镜像进沙盒玩家背包。
+- **聊天往返**：沙盒输入固定标记，启动器确认真实服务器收到并广播，客户端聊天栏收到真实服务器返回的同一句。
+- **跨缓存传送**：输入 `/tp @s` 到 125 个区块外，要求沙盒玩家跟随、快照新增真实地形区块、旧中心区块仍在；目标地形在屏幕与沙盒服务端一致。命令镜像不重复执行传送。
+- **管理员过滤**：启动器撤销玩家操作员权限后进入第二个沙盒，输入 `/setblock`；要求它只改变沙盒、计数确认被过滤，且真实世界该位置仍为空气。
+- **红石机器**：在第二个沙盒用 `setblock`/`item replace` 搭一个装钻石的发射器并给红石信号，必须按原版规则产生钻石掉落物。
+
+`run-selftest.ps1 -Scenario sync` 会自动写配置文件并在两次进入之间请求测试服 `deop`；不需要手动改设置。
+
 ## `release` 场景
 
-上面三个场景跑的都是开发环境里的客户端：类是 Mojang 的名字，由 Gradle 启动。玩家拿到手的 jar 不是这样：类和 mixin 的注解都换成了中间名，由启动器用玩家自己的 Java 启动，旁边还装着别的模组。0.1.0 和 0.1.1 的 jar 我只做过静态检查，第一次真跑是你带着 0.1.1 上服务器。这个场景补的就是这一步：**把打出来的 jar 放进一个照着真玩家安装搭出来的游戏目录副本里，照启动器的办法启动，进本机测试服开一次、退一次沙盒。**
+上面几个开发场景跑的都是开发环境里的客户端：类是 Mojang 的名字，由 Gradle 启动。玩家拿到手的 jar 不是这样：类和 mixin 的注解都换成了中间名，由启动器用玩家自己的 Java 启动，旁边还装着别的模组。0.1.0 和 0.1.1 的 jar 我只做过静态检查，第一次真跑是你带着 0.1.1 上服务器。这个场景补的就是这一步：**把打出来的 jar 放进一个照着真玩家安装搭出来的游戏目录副本里，照启动器的办法启动，进本机测试服开一次、退一次沙盒。**
 
 jar 用下面的命令打，自测的类和入口都在里面（平时打出来的 jar 没有）：
 

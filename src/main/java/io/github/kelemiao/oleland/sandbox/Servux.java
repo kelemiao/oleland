@@ -1,16 +1,21 @@
 package io.github.kelemiao.oleland.sandbox;
 
 import io.github.kelemiao.oleland.OlelandClient;
+import io.github.kelemiao.oleland.mixin.session.PayloadTypeRegistryImplAccessor;
 import io.netty.buffer.Unpooled;
+import net.fabricmc.fabric.impl.networking.PayloadTypeRegistryImpl;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.RegistryAccess;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.NbtAccounter;
 import net.minecraft.nbt.NbtIo;
 import net.minecraft.nbt.Tag;
 import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.network.PacketListener;
+import net.minecraft.network.RegistryFriendlyByteBuf;
+import net.minecraft.network.codec.StreamCodec;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.common.ServerboundCustomPayloadPacket;
 import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
@@ -24,6 +29,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.zip.GZIPInputStream;
@@ -89,6 +95,8 @@ public final class Servux {
     }
 
     private static final AtomicReference<ClientPacketListener> askedOn = new AtomicReference<>();
+    private static volatile ServuxCodec toServerCodec;
+    private static volatile ServuxCodec toClientCodec;
     private static volatile Telling telling = Telling.NOT_ASKED;
     private static volatile int version;
     private static volatile long cameToNanos;
@@ -121,6 +129,7 @@ public final class Servux {
      * server the client comes to. A server that says nothing is asked again, and then left alone.
      */
     static void tick() {
+        installCodecs();
         Minecraft mc = Minecraft.getInstance();
         ClientPacketListener listener = mc.getConnection();
         long now = System.nanoTime();
@@ -144,6 +153,44 @@ public final class Servux {
                 OlelandClient.LOGGER.debug("The server says nothing on Servux's channel: its entities are taken as the screen has them");
             }
         }
+    }
+
+    /**
+     * Installs Oleland's codec into Fabric's play registries after every mod has had its say. NEB
+     * takes custom payload codecs straight from these maps, so the vanilla codec mixin alone leaves
+     * NEB with MiniHUD's first-generation codec.
+     */
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    private static synchronized void installCodecs() {
+        if (toServerCodec != null && toClientCodec != null) {
+            return;
+        }
+        if (toServerCodec == null) {
+            toServerCodec = installCodec(PayloadTypeRegistryImpl.PLAY_C2S, true);
+        }
+        if (toClientCodec == null) {
+            toClientCodec = installCodec(PayloadTypeRegistryImpl.PLAY_S2C, false);
+        }
+    }
+
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    private static ServuxCodec installCodec(PayloadTypeRegistryImpl<?> registry, boolean toServer) {
+        Map<Identifier, CustomPacketPayload.TypeAndCodec<?, ?>> entries =
+                ((PayloadTypeRegistryImplAccessor) registry).oleland$packetTypes();
+        CustomPacketPayload.TypeAndCodec<?, ?> existing = entries.get(CHANNEL);
+        if (existing != null && existing.codec() instanceof ServuxCodec current) {
+            return current;
+        }
+        StreamCodec<RegistryFriendlyByteBuf, ? extends CustomPacketPayload> original =
+                existing == null ? null : (StreamCodec) existing.codec();
+        ServuxCodec replacement = new ServuxCodec(original, toServer);
+        CustomPacketPayload.Type type = existing == null
+                ? new CustomPacketPayload.Type<>(CHANNEL)
+                : existing.type();
+        entries.put(CHANNEL, new CustomPacketPayload.TypeAndCodec(type, replacement));
+        OlelandClient.LOGGER.debug("Servux: installed the compatible codec in Fabric's {} registry",
+                toServer ? "serverbound-payload" : "clientbound-payload");
+        return replacement;
     }
 
     private static void sayWhatItSpeaks(ClientPacketListener listener, long now) {
@@ -323,11 +370,22 @@ public final class Servux {
         } catch (IOException | RuntimeException failure) {
             OlelandClient.LOGGER.warn("What came on Servux's channel is not an answer as this reads them", failure);
         }
-        return dealtWith || answered.theirs() instanceof DiscardedPayload;
+        // When another mod owns the channel and decoded this payload, it must still receive it.
+        // Only a payload nobody claimed is ours alone to consume.
+        return answered.theirs() instanceof DiscardedPayload;
+    }
+
+    /** What the mod that already owned the channel can decode from these bytes, if anything. */
+    public static CustomPacketPayload theirsFor(byte[] bytes, FriendlyByteBuf source) {
+        if (!(source instanceof RegistryFriendlyByteBuf registry) || toClientCodec == null) {
+            return new DiscardedPayload(CHANNEL);
+        }
+        CustomPacketPayload theirs = toClientCodec.decodeOriginal(bytes, registry.registryAccess());
+        return theirs == null ? new DiscardedPayload(CHANNEL) : theirs;
     }
 
     /** The server has said what it is: from now its entities and block entities are asked for in full. */
-    private static boolean learn(CompoundTag whatItIs) {
+    static boolean learn(CompoundTag whatItIs) {
         if (telling != Telling.TELLS) {
             telling = Telling.TELLS;
             version = whatItIs == null ? SPEAKS : whatItIs.getIntOr("version", FIRST_GENERATION);

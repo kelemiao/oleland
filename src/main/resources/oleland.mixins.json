@@ -45,6 +45,8 @@
     "session.OptionsAccessor",
     "session.PacketMixin",
     "session.PendingTagsAccessor",
+    "session.PayloadTypeRegistryImplAccessor",
+    "session.PlayerInfoUpdatePacketAccessor",
     "session.PrepareSpawnTaskMixin",
     "session.RotateHeadPacketAccessor",
     "session.SectionBlocksUpdatePacketAccessor",

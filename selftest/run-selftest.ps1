@@ -281,6 +281,7 @@ class TestServer {
     [int]$ViewDistance
     [string]$LogPath
     [System.Diagnostics.Process]$Process
+    hidden [System.IO.Stream]$consoleInput
     hidden [System.Collections.Concurrent.ConcurrentQueue[string]]$output = [System.Collections.Concurrent.ConcurrentQueue[string]]::new()
     hidden [System.Management.Automation.PowerShell[]]$readers = @()
 
@@ -333,7 +334,15 @@ class TestServer {
         $startInfo.StandardOutputEncoding = [System.Text.Encoding]::UTF8
         $startInfo.StandardErrorEncoding = [System.Text.Encoding]::UTF8
         $this.Process = [System.Diagnostics.Process]::Start($startInfo)
-        $this.Process.StandardInput.AutoFlush = $true
+        # On Windows PowerShell, Process.Start writes a UTF-8 BOM to the redirected standard input
+        # before anything is sent (.NET Framework's StreamWriter flushes its preamble). The server's
+        # console reads the first line as U+FEFF + command and rejects it, so finish that BOM-only
+        # line with an empty line before the first real command. A plain newline is ignored when
+        # the runtime writes no BOM.
+        $this.consoleInput = $this.Process.StandardInput.BaseStream
+        [byte[]]$emptyLine = [System.Text.Encoding]::UTF8.GetBytes("`r`n")
+        $this.consoleInput.Write($emptyLine, 0, $emptyLine.Length)
+        $this.consoleInput.Flush()
         $this.readers = @(
             (Start-StreamReader $this.Process.StandardOutput $this.output),
             (Start-StreamReader $this.Process.StandardError $this.output)
@@ -366,7 +375,9 @@ class TestServer {
     }
 
     [void] Send([string]$Command) {
-        $this.Process.StandardInput.WriteLine($Command)
+        [byte[]]$bytes = [System.Text.Encoding]::UTF8.GetBytes($Command + "`r`n")
+        $this.consoleInput.Write($bytes, 0, $bytes.Length)
+        $this.consoleInput.Flush()
     }
 
     [void] Stop() {

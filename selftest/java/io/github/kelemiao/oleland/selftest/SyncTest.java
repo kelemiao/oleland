@@ -61,7 +61,7 @@ final class SyncTest implements Stage {
     private static final int FAR_CHUNKS = 125;
 
     private enum Part {
-        READY, ENTERING, WORLD_BLOCK, OTHER_PLAYER, REDSTONE_BUILD, REDSTONE_DROPPED, TIME_CMD, CHAT, TELEPORT,
+        READY, ENTERING, WORLD_BLOCK, OTHER_PLAYER, REDSTONE_BUILD, REDSTONE_DROPPED, TIME_CMD, COMMAND_EFFECT, CHAT, TELEPORT,
         SWITCH, LEAVING_FOR_DEOP, DEOPPING, FILTER_ENTERING, FILTER_CMD, FILTER_DONE, LEAVING_FINAL
     }
 
@@ -81,6 +81,7 @@ final class SyncTest implements Stage {
     private boolean configChecked;
     private boolean sentWorldChangeState;
     private boolean sentTimeCommand;
+    private boolean sentEffectCommand;
     private boolean sentChat;
     private boolean sentTeleport;
     private boolean sentDeopState;
@@ -245,11 +246,27 @@ final class SyncTest implements Stage {
                     run.check("mapped-command-time-and-feedback", true, "a mapped /time set " + TARGET_DAY_TIME
                             + " is on the screen (day time " + mc.level.getDayTime() + "), in the sandbox (day time " + sandboxDayTime
                             + "), its feedback is in the chat, and " + session.mappedRealCommands() + " command(s) went to the real server");
-                    go(Part.CHAT);
+                    go(Part.COMMAND_EFFECT);
                 } else if (partTicks > ACTION_WAIT_TICKS) {
                     run.check("mapped-command-time-and-feedback", false, "after " + partTicks + " ticks: client day time "
                             + mc.level.getDayTime() + ", sandbox day time " + sandboxDayTime + ", feedback shown=" + feedback
                             + ", mapped commands=" + session.mappedRealCommands());
+                }
+            }
+            case COMMAND_EFFECT -> {
+                if (!sentEffectCommand) {
+                    sentEffectCommand = true;
+                    mc.player.connection.sendCommand("give @s minecraft:stone 2");
+                }
+                boolean mirrored = mc.player.getInventory().contains(stack -> stack.is(Items.STONE));
+                if (mirrored && session.mappedRealCommands() >= 2) {
+                    run.check("mapped-command-effect-in-sandbox", true,
+                            "a mapped /give reached the real server and its item effect was mirrored into the sandbox player's inventory");
+                    go(Part.CHAT);
+                } else if (partTicks > ACTION_WAIT_TICKS) {
+                    run.check("mapped-command-effect-in-sandbox", false, "after " + partTicks
+                            + " ticks the sandbox inventory has stone=" + mirrored + ", mapped commands="
+                            + session.mappedRealCommands());
                 }
             }
             case CHAT -> {

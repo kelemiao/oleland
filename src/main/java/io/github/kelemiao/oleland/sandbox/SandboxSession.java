@@ -8,6 +8,7 @@ import io.github.kelemiao.oleland.mixin.session.LevelAccessor;
 import io.github.kelemiao.oleland.mixin.session.LocalPlayerInputAccessor;
 import io.github.kelemiao.oleland.mixin.session.MoveEntityPacketAccessor;
 import io.github.kelemiao.oleland.mixin.session.OptionsAccessor;
+import io.github.kelemiao.oleland.mixin.session.PlayerInfoUpdatePacketAccessor;
 import io.github.kelemiao.oleland.mixin.session.RotateHeadPacketAccessor;
 import io.github.kelemiao.oleland.snapshot.WorldSnapshot;
 import com.mojang.brigadier.CommandDispatcher;
@@ -28,6 +29,7 @@ import net.minecraft.client.multiplayer.ClientSuggestionProvider;
 import net.minecraft.client.multiplayer.LevelLoadTracker;
 import net.minecraft.client.multiplayer.PlayerInfo;
 import net.minecraft.client.player.LocalPlayer;
+import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.core.BlockPos;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.Connection;
@@ -104,6 +106,7 @@ import net.minecraft.network.protocol.game.ClientboundSetBorderWarningDistancePa
 import net.minecraft.network.protocol.game.ClientboundSetChunkCacheCenterPacket;
 import net.minecraft.network.protocol.game.ClientboundSetEquipmentPacket;
 import net.minecraft.network.protocol.game.ClientboundSetPassengersPacket;
+import net.minecraft.network.protocol.game.ClientboundSetPlayerTeamPacket;
 import net.minecraft.network.protocol.game.ClientboundSetSubtitleTextPacket;
 import net.minecraft.network.protocol.game.ClientboundSetTimePacket;
 import net.minecraft.network.protocol.game.ClientboundSetTitleTextPacket;
@@ -111,6 +114,7 @@ import net.minecraft.network.protocol.game.ClientboundSetTitlesAnimationPacket;
 import net.minecraft.network.protocol.game.ClientboundSoundEntityPacket;
 import net.minecraft.network.protocol.game.ClientboundStartConfigurationPacket;
 import net.minecraft.network.protocol.game.ClientboundSystemChatPacket;
+import net.minecraft.network.protocol.game.ClientboundTakeItemEntityPacket;
 import net.minecraft.network.protocol.game.ClientboundTeleportEntityPacket;
 import net.minecraft.network.protocol.game.ClientboundUpdateAttributesPacket;
 import net.minecraft.network.protocol.game.ClientboundUpdateMobEffectPacket;
@@ -153,9 +157,11 @@ import net.minecraft.world.phys.Vec3;
 import net.minecraft.core.Direction;
 import net.minecraft.util.Mth;
 import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.Vec2;
 import net.minecraft.world.phys.shapes.Shapes;
 import net.minecraft.world.phys.shapes.VoxelShape;
 
+import java.io.IOException;
 import java.lang.ref.WeakReference;
 import java.net.SocketAddress;
 import java.util.ArrayDeque;
@@ -170,6 +176,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.time.Instant;
@@ -495,6 +502,8 @@ public final class SandboxSession {
     private RealTeleport pendingRealTeleport;
     /** Real terrain chunks copied into the snapshot since the key, and which of them still need their loaded sandbox chunk patched. */
     private final Set<Long> realTerrainChunkKeys = ConcurrentHashMap.newKeySet();
+    /** Set once a mapped teleport can need sandbox chunks again, including old snapshot chunks. */
+    private volatile boolean realTeleportOpenedTerrain;
     private final Map<Long, WorldSnapshot.Chunk> terrainPatches = new ConcurrentHashMap<>();
     private int realTerrainChunks;
     private int mappedRealTeleports;
@@ -507,6 +516,17 @@ public final class SandboxSession {
 
     /** How long after a mapped command feedback of the real server is still shown. */
     private static final long COMMAND_FEEDBACK_NANOS = 5_000_000_000L;
+    /**
+     * Commands whose local execution would duplicate the real teleport flow or affect the sandbox
+     * server rather than its world.
+     */
+    private static final Set<String> NOT_RUN_LOCALLY = Set.of(
+            "tp", "teleport", "spreadplayers", "stop", "reload", "op", "deop", "kick",
+            "ban", "ban-ip", "pardon", "pardon-ip", "whitelist", "banlist", "save-all",
+            "save-off", "save-on", "forceload",
+            // These only say something through the real server, whose answer is shown already.
+            "say", "me", "tell", "msg", "w", "message", "tellraw", "teammsg", "tm",
+            "title", "list", "help", "?", "seed");
     /** How long a real teleport waits for the target chunk from the real server before the sandbox follows anyway. */
     private static final long TELEPORT_TERRAIN_WAIT_NANOS = 10_000_000_000L;
     private volatile DisconnectionDetails localFailure;
@@ -1724,7 +1744,7 @@ public final class SandboxSession {
             return;
         }
         if (packet instanceof ClientboundPlayerChatPacket chat) {
-            if (OlelandConfig.syncServerChat()) {
+            if (OlelandConfig.syncServerChat() || inCommandFeedbackWindow()) {
                 // Shown as the real server's listener does, which also keeps its chat chain and
                 // acknowledgement state in step exactly as vanilla would.
                 showReal(show);
@@ -1861,8 +1881,26 @@ public final class SandboxSession {
      *         state packets are shown and left to the caller to keep for the way back
      */
     private boolean showARealPlayersAction(Packet<?> packet, Runnable show) {
-        if (packet instanceof ClientboundPlayerInfoUpdatePacket || packet instanceof ClientboundPlayerInfoRemovePacket) {
-            showReal(show);
+        if (packet instanceof ClientboundPlayerInfoUpdatePacket update) {
+            List<ClientboundPlayerInfoUpdatePacket.Entry> others = update.entries().stream()
+                    .filter(entry -> !entry.profileId().equals(playerId)).toList();
+            if (others.size() == update.entries().size()) {
+                showReal(show);
+            } else if (!others.isEmpty()) {
+                ClientboundPlayerInfoUpdatePacket filtered =
+                        new ClientboundPlayerInfoUpdatePacket(update.actions(), List.of());
+                ((PlayerInfoUpdatePacketAccessor) filtered).oleland$entries(others);
+                showRealPacket(filtered);
+            }
+            return false;
+        }
+        if (packet instanceof ClientboundPlayerInfoRemovePacket remove) {
+            List<UUID> others = remove.profileIds().stream().filter(id -> !id.equals(playerId)).toList();
+            if (others.size() == remove.profileIds().size()) {
+                showReal(show);
+            } else if (!others.isEmpty()) {
+                showRealPacket(new ClientboundPlayerInfoRemovePacket(others));
+            }
             return false;
         }
         if (packet instanceof ClientboundAddEntityPacket added) {
@@ -1988,6 +2026,38 @@ public final class SandboxSession {
             }
             return false;
         }
+        if (packet instanceof ClientboundTakeItemEntityPacket taken) {
+            if (isOtherPlayerEntity(taken.getPlayerId())) {
+                showReal(show);
+                return true;
+            }
+            return false;
+        }
+        if (packet instanceof ClientboundSetPassengersPacket passengers) {
+            if (isOtherPlayerEntity(passengers.getVehicle()) || carriesAnOtherPlayer(passengers.getPassengers())) {
+                showReal(show);
+            }
+            return false;
+        }
+        if (packet instanceof ClientboundSetEntityLinkPacket link) {
+            if (isOtherPlayerEntity(link.getSourceId()) || isOtherPlayerEntity(link.getDestId())) {
+                showReal(show);
+            }
+            return false;
+        }
+        if (packet instanceof ClientboundSetPlayerTeamPacket) {
+            showReal(show);
+            return false;
+        }
+        return false;
+    }
+
+    private static boolean carriesAnOtherPlayer(int[] entityIds) {
+        for (int id : entityIds) {
+            if (isOtherPlayerEntity(id)) {
+                return true;
+            }
+        }
         return false;
     }
 
@@ -2103,6 +2173,7 @@ public final class SandboxSession {
             realTraffic--;
         }
         mappedRealTeleports++;
+        realTeleportOpenedTerrain = true;
         OlelandClient.LOGGER.info("Sandbox: the real server teleported the body to {} {} {} (looking {} / {}); the sandbox follows when the target chunk is at hand",
                 pos.x, pos.y, pos.z, yRot, xRot);
         pendingRealTeleport = new RealTeleport(pos.x, pos.y, pos.z, yRot, xRot, System.nanoTime());
@@ -2206,7 +2277,14 @@ public final class SandboxSession {
      */
     public static boolean sandboxChunkMayBeSent(ServerLevel level, ChunkPos pos) {
         SandboxSession session = ofServer(level.getServer());
-        return session != null && session.realTerrainChunkKeys.contains(pos.toLong());
+        if (session == null) {
+            return false;
+        }
+        if (session.realTerrainChunkKeys.contains(pos.toLong())) {
+            return true;
+        }
+        WorldSnapshot taken = session.snapshot;
+        return session.realTeleportOpenedTerrain && taken != null && taken.hasChunk(pos.x, pos.z);
     }
 
     /** On the sandbox server's thread: patches sandbox chunks that were loaded as void before real terrain came. */
@@ -2286,6 +2364,15 @@ public final class SandboxSession {
         ToldInFull asking = told;
         if (asking != null) {
             asking.hear(answered.bytes());
+        } else {
+            try {
+                Servux.Answer answer = Servux.read(answered.bytes());
+                if (answer != null && answer.saysWhatItIs()) {
+                    Servux.learn(answer.tag());
+                }
+            } catch (IOException failure) {
+                OlelandClient.LOGGER.warn("Sandbox: what came on Servux's channel is not an answer as this reads them", failure);
+            }
         }
         return true;
     }
@@ -2785,6 +2872,7 @@ public final class SandboxSession {
             } finally {
                 realTraffic--;
             }
+            mirrorTheCommandInTheSandbox(words);
             return true;
         }
         if (!OlelandConfig.syncServerChat()) {
@@ -2837,6 +2925,41 @@ public final class SandboxSession {
     private static ServerboundChatPacket chatPacket(String message) {
         return new ServerboundChatPacket(message, Instant.now(), 0L, null,
                 new LastSeenMessages.Update(0, new BitSet(), LastSeenMessages.Update.IGNORE_CHECKSUM));
+    }
+
+    private void mirrorTheCommandInTheSandbox(String command) {
+        String text = command.startsWith("/") ? command.substring(1) : command;
+        int end = text.indexOf(' ');
+        String root = (end < 0 ? text : text.substring(0, end)).toLowerCase(java.util.Locale.ROOT);
+        if (NOT_RUN_LOCALLY.contains(root)) {
+            return;
+        }
+        if (root.equals("execute") && text.matches("(?s).*\\brun\\s+(?:tp|teleport)\\b.*")) {
+            return;
+        }
+        SandboxServer started = server;
+        if (started == null) {
+            return;
+        }
+        started.execute(() -> {
+            if (returning || server != started) {
+                return;
+            }
+            try {
+                ServerPlayer player = theSandboxPlayer(started);
+                CommandSourceStack source = player.createCommandSourceStack().withSuppressedOutput();
+                Stance stance = body;
+                if (stance != null) {
+                    // The real command runs where the frozen real body is, not where the sandbox player
+                    // walked to. Relative coordinates and the command's default position must agree.
+                    source = source.withPosition(new Vec3(stance.x(), stance.y(), stance.z()))
+                            .withRotation(new Vec2(stance.xRot(), stance.yRot()));
+                }
+                started.getCommands().performPrefixedCommand(source, text);
+            } catch (RuntimeException failure) {
+                OlelandClient.LOGGER.warn("Sandbox: its server could not mirror the real command /{}", text, failure);
+            }
+        });
     }
 
     /** The session that speaks for the sandbox when the client says something through {@code listener}. */
@@ -3125,6 +3248,7 @@ public final class SandboxSession {
             makingMirrors = false;
             standingWord = null;
             pendingRealTeleport = null;
+            realTeleportOpenedTerrain = false;
             commandFeedbackUntilNanos = 0L;
             realTraffic = 0;
             terrainPatches.clear();

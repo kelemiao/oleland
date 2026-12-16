@@ -5,7 +5,6 @@ import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import io.github.kelemiao.oleland.sandbox.Servux;
 import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
-import net.minecraft.network.protocol.common.custom.DiscardedPayload;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
@@ -32,7 +31,7 @@ public abstract class CustomPayloadCodecMixin {
         if (Servux.CHANNEL.equals(channel)) {
             byte[] bytes = new byte[buf.readableBytes()];
             buf.readBytes(bytes);
-            return new Servux.Answered(bytes, new DiscardedPayload(Servux.CHANNEL));
+            return new Servux.Answered(bytes, Servux.theirsFor(bytes, buf));
         }
         buf.readerIndex(start);
         return original.call(buf);
