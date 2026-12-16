@@ -1,6 +1,6 @@
-package io.github.kelemiao.oleland.mixin.gta;
+package io.github.kelemiao.oleland.mixin.heaven;
 
-import io.github.kelemiao.oleland.gta.GtaAnimation;
+import io.github.kelemiao.oleland.heaven.HeavenAnimation;
 import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.network.protocol.game.ClientboundSetTimePacket;
 import org.spongepowered.asm.mixin.Mixin;
@@ -13,6 +13,6 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 public abstract class TimeSyncMixin {
     @Inject(method = "handleSetTime", at = @At("TAIL"))
     private void oleland$keepTheSkySpinning(ClientboundSetTimePacket packet, CallbackInfo ci) {
-        GtaAnimation.skyTimeTold();
+        HeavenAnimation.afterServerTime();
     }
 }

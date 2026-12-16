@@ -7,7 +7,7 @@ import net.minecraft.client.gui.components.CycleButton;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.Component;
 
-/** Oleland 设置界面：动画（关闭 / 时停 / GTA / 天堂制造）与四项真实服务器同步开关。 */
+/** Oleland 设置界面：动画（关闭 / 时停 / GTA / 天堂制造）、四项真实服务器同步开关与攻击其他玩家开关。 */
 public final class OlelandConfigScreen extends Screen {
     private final Screen parent;
 
@@ -32,8 +32,10 @@ public final class OlelandConfigScreen extends Screen {
                 OlelandConfig.syncRealWorldChanges(), OlelandConfig::setSyncRealWorldChanges));
         this.addRenderableWidget(toggle(x, y + 104, "oleland.config.sync_server_commands",
                 OlelandConfig.syncServerCommands(), OlelandConfig::setSyncServerCommands));
+        this.addRenderableWidget(toggle(x, y + 130, "oleland.config.attack_players",
+                OlelandConfig.attackPlayers(), OlelandConfig::setAttackPlayers));
         this.addRenderableWidget(Button.builder(Component.translatable("gui.done"), button -> this.onClose())
-                .bounds(x, y + 142, 200, 20)
+                .bounds(x, y + 168, 200, 20)
                 .build());
     }
 

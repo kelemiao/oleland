@@ -10,6 +10,7 @@ import io.github.kelemiao.oleland.mixin.session.MoveEntityPacketAccessor;
 import io.github.kelemiao.oleland.mixin.session.OptionsAccessor;
 import io.github.kelemiao.oleland.mixin.session.PlayerInfoUpdatePacketAccessor;
 import io.github.kelemiao.oleland.mixin.session.RotateHeadPacketAccessor;
+import io.github.kelemiao.oleland.mixin.session.ServerboundInteractPacketAccessor;
 import io.github.kelemiao.oleland.snapshot.WorldSnapshot;
 import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.ParseResults;
@@ -43,7 +44,10 @@ import net.minecraft.network.chat.RemoteChatSession;
 import net.minecraft.network.chat.SignedMessageBody;
 import net.minecraft.network.chat.SignedMessageLink;
 import net.minecraft.network.protocol.Packet;
+import net.minecraft.sounds.SoundEvents;
+import net.minecraft.sounds.SoundSource;
 import net.minecraft.util.ProblemReporter;
+import net.minecraft.world.InteractionHand;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
@@ -67,6 +71,7 @@ import net.minecraft.network.protocol.game.ClientboundBlockEventPacket;
 import net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket;
 import net.minecraft.network.protocol.game.ClientboundChangeDifficultyPacket;
 import net.minecraft.network.protocol.game.ClientboundChunkBatchFinishedPacket;
+import net.minecraft.network.protocol.game.ServerboundInteractPacket;
 import net.minecraft.network.protocol.game.ClientboundChunkBatchStartPacket;
 import net.minecraft.network.protocol.game.ClientboundClearTitlesPacket;
 import net.minecraft.network.protocol.game.ClientboundCommandSuggestionsPacket;
@@ -2615,6 +2620,17 @@ public final class SandboxSession {
             session.held.add(packet);
             return true;
         }
+        if (packet instanceof ServerboundInteractPacket interact) {
+            int target = ((ServerboundInteractPacketAccessor) interact).oleland$entityId();
+            if (isOtherPlayerEntity(target)) {
+                // 别的玩家在沙盒服务端里没有身体，这一下谁也接不住：按开关在屏幕上的影像上演出受击，
+                // 无论如何都不发给沙盒（它找不到实体）也不发给真实服务器（它在沙盒里不算数）。
+                if (OlelandConfig.attackPlayers()) {
+                    showTheHitOnOtherPlayer(interact, target);
+                }
+                return true;
+            }
+        }
         Connection local = session.localConnection;
         if (local == null) {
             // In charge without a way to the sandbox: the packet is dropped here, for the one thing it
@@ -2623,6 +2639,39 @@ public final class SandboxSession {
         }
         local.send(packet);
         return true;
+    }
+
+    /** 沙盒里打了别的玩家：服务端没有他们，就在屏幕上让他们的影像闪红、叫一声。 */
+    private static void showTheHitOnOtherPlayer(ServerboundInteractPacket interact, int target) {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.level == null || mc.player == null) {
+            return;
+        }
+        Entity other = mc.level.getEntity(target);
+        if (!(other instanceof Player)) {
+            return;
+        }
+        boolean[] attacking = {false};
+        interact.dispatch(new ServerboundInteractPacket.Handler() {
+            @Override
+            public void onInteraction(InteractionHand hand) {
+            }
+
+            @Override
+            public void onInteraction(InteractionHand hand, Vec3 location) {
+            }
+
+            @Override
+            public void onAttack() {
+                attacking[0] = true;
+            }
+        });
+        if (!attacking[0]) {
+            return;
+        }
+        other.animateHurt(mc.player.getYRot());
+        mc.level.playLocalSound(other.getX(), other.getY(), other.getZ(), SoundEvents.PLAYER_HURT,
+                SoundSource.PLAYERS, 1.0F, 0.8F + mc.level.random.nextFloat() * 0.4F, false);
     }
 
     /** Sends a question for the real server on the real connection, past the hold and past the sandbox, see {@link #toTheSandbox}. */
