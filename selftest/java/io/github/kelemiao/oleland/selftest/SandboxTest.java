@@ -338,6 +338,9 @@ final class SandboxTest implements Stage {
      * each have their own: the sandbox's player is to have the sword with the same enchantment.
      */
     private static final int ENCHANTED_LEVEL = 5;
+    /** A server-only enchantment from the launcher's test data pack, which a fresh vanilla sandbox would not have. */
+    private static final Identifier CUSTOM_ENCHANTMENT = Identifier.fromNamespaceAndPath("oleland", "frostbite");
+    private static final int CUSTOM_ENCHANTED_LEVEL = 3;
     /** What a player carries, not what they wear: the slots looked through for the sword. */
     private static final int SLOTS_CARRIED = 36;
     /**
@@ -724,6 +727,8 @@ final class SandboxTest implements Stage {
     private int swordSlot;
     private ServerReading<Integer> enchantmentOnServer;
     private boolean enchantmentAnswered;
+    private ServerReading<Integer> customEnchantmentOnServer;
+    private boolean customEnchantmentAnswered;
     /** A dropped stick the real server is asked to do away with in the tick of the key, which it does at once, and whether it was gone when the sandbox took over. */
     private Entity doomed;
     private Vec3 doomedWhere;
@@ -1129,7 +1134,8 @@ final class SandboxTest implements Stage {
                     // What an earlier run left of the sword with the enchantment goes first.
                     mc.getConnection().sendCommand("clear @s minecraft:diamond_sword");
                     mc.getConnection().sendCommand("give @s minecraft:stone 5");
-                    mc.getConnection().sendCommand("give @s minecraft:diamond_sword[minecraft:enchantments={\"minecraft:sharpness\":" + ENCHANTED_LEVEL + "}]");
+                    mc.getConnection().sendCommand("give @s minecraft:diamond_sword[minecraft:enchantments={\"minecraft:sharpness\":"
+                            + ENCHANTED_LEVEL + ",\"oleland:frostbite\":" + CUSTOM_ENCHANTED_LEVEL + "}]");
                     // The test world is kept between runs, and an earlier one may have stopped in the rainy
                     // iteration: the weather, the difficulty, the border and the player's effects are put back,
                     // and what the mob iteration summoned does not stay: an earlier run may have stopped in it.
@@ -1591,6 +1597,24 @@ final class SandboxTest implements Stage {
                         enchantmentAnswered = true;
                         run.check("sandbox-has-the-enchantment" + tag(), false, "the sandbox's server did not say in " + partTicks
                                 + " ticks what enchantment it has on the sword");
+                    }
+                }
+                if (!customEnchantmentAnswered && server != null) {
+                    // The server-only entry and the tag it refers to must both be in the sandbox registry.
+                    // Otherwise the whole stack would have lost the component while crossing into the world.
+                    customEnchantmentOnServer.ask(server, () -> theCustomEnchantmentOnTheServer(server));
+                    Integer level = customEnchantmentOnServer.take();
+                    if (level != null) {
+                        customEnchantmentAnswered = true;
+                        run.check("sandbox-has-the-server-enchantment" + tag(), level == CUSTOM_ENCHANTED_LEVEL,
+                                "the sandbox's server has oleland:frostbite " + level + " on the sword it has, "
+                                        + partTicks + " ticks after taking over; the client had " + CUSTOM_ENCHANTED_LEVEL
+                                        + " in slot " + swordSlot);
+                    } else if (partTicks > ACTION_WAIT_TICKS) {
+                        customEnchantmentAnswered = true;
+                        run.check("sandbox-has-the-server-enchantment" + tag(), false,
+                                "the sandbox's server did not say in " + partTicks
+                                        + " ticks what server-only enchantment it has on the sword");
                     }
                 }
                 if (mobIteration() && !entitiesAnswered && server != null) {
@@ -3314,6 +3338,8 @@ final class SandboxTest implements Stage {
         entitiesAnswered = false;
         enchantmentAnswered = false;
         enchantmentOnServer = new ServerReading<>();
+        customEnchantmentAnswered = false;
+        customEnchantmentOnServer = new ServerReading<>();
         if (mobIteration()) {
             // The entities of the real world are the same objects still: nothing of them was swapped as the sandbox took over.
             run.check("entities-kept#" + iteration, mc.level.getEntity(cow.getId()) == cow && mc.level.getEntity(stand.getId()) == stand
@@ -3801,6 +3827,21 @@ final class SandboxTest implements Stage {
             ItemStack stack = player.getInventory().getItem(i);
             if (stack.is(Items.DIAMOND_SWORD)) {
                 level = Math.max(level, EnchantmentHelper.getItemEnchantmentLevel(sharpness, stack));
+            }
+        }
+        return level;
+    }
+
+    /** The server-only enchantment on a diamond sword the sandbox's player carries. Read on the server's thread. */
+    private static int theCustomEnchantmentOnTheServer(SandboxServer server) {
+        ServerPlayer player = theSandboxPlayer(server);
+        Holder<Enchantment> custom = player.level().registryAccess().lookupOrThrow(Registries.ENCHANTMENT)
+                .getOrThrow(ResourceKey.create(Registries.ENCHANTMENT, CUSTOM_ENCHANTMENT));
+        int level = 0;
+        for (int i = 0; i < SLOTS_CARRIED; i++) {
+            ItemStack stack = player.getInventory().getItem(i);
+            if (stack.is(Items.DIAMOND_SWORD)) {
+                level = Math.max(level, EnchantmentHelper.getItemEnchantmentLevel(custom, stack));
             }
         }
         return level;

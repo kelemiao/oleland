@@ -117,6 +117,19 @@ public final class BlockEntityDataCompatRegression {
         if (parsedEnchantments == null || parsedEnchantments.getLevel(sharpness) != 5) {
             return "the known enchantment did not survive decoding: " + parsedEnchantments;
         }
+
+        CompoundTag trialSpawner = new CompoundTag();
+        trialSpawner.putString("id", "minecraft:trial_spawner");
+        trialSpawner.putString("normal_config", "oleland:missing/normal");
+        trialSpawner.putString("ominous_config", "oleland:missing/ominous");
+        trialSpawner.putInt("target_cooldown_length", 36000);
+        BlockEntityDataCompat.normalize(trialSpawner, registries);
+        if (trialSpawner.contains("normal_config") || trialSpawner.contains("ominous_config")) {
+            return "unknown server-only trial-spawner configurations were left in data the sandbox cannot decode: " + trialSpawner;
+        }
+        if (trialSpawner.getIntOr("target_cooldown_length", 0) != 36000) {
+            return "normalizing a trial spawner lost independent data: " + trialSpawner;
+        }
         return null;
     }
 }

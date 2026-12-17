@@ -1,0 +1,7 @@
+{
+  "pack": {
+    "description": "Server-only enchantment used to verify that sandbox registries follow the real server",
+    "min_format": 94,
+    "max_format": 94
+  }
+}

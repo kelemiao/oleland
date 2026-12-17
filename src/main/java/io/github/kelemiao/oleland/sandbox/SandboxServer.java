@@ -29,7 +29,10 @@ import net.minecraft.server.WorldLoader;
 import net.minecraft.server.WorldStem;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.progress.LoggingLevelLoadListener;
+import net.minecraft.server.packs.PackType;
+import net.minecraft.server.packs.repository.FolderRepositorySource;
 import net.minecraft.server.packs.repository.PackRepository;
+import net.minecraft.server.packs.repository.PackSource;
 import net.minecraft.server.packs.repository.ServerPacksSource;
 import net.minecraft.server.packs.resources.CloseableResourceManager;
 import net.minecraft.server.commands.DeOpCommands;
@@ -57,9 +60,11 @@ import net.minecraft.world.level.levelgen.WorldOptions;
 import net.minecraft.world.level.levelgen.flat.FlatLayerInfo;
 import net.minecraft.world.level.levelgen.flat.FlatLevelGeneratorSettings;
 import net.minecraft.world.level.storage.LevelData;
+import net.minecraft.world.level.storage.LevelResource;
 import net.minecraft.world.level.storage.LevelStorageSource;
 import net.minecraft.world.level.storage.PrimaryLevelData;
 import net.minecraft.world.level.storage.WorldData;
+import net.minecraft.world.level.validation.DirectoryValidator;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -422,7 +427,21 @@ public final class SandboxServer extends IntegratedServer {
         // chunks do not fit, and every chunk generation fails on it (run 1243, the user's server).
         ResourceKey<DimensionType> typeKey = builtinTypeOf(stemOf(pending.dimension));
         writeTheDimensionsType(pending, directory, typeKey);
-        PackRepository packs = ServerPacksSource.createPackRepository(storage);
+        // Custom enchantments, trial spawner configurations, trim materials and the other data-driven
+        // registries belong to the real server. A fresh vanilla pack repository has only vanilla's
+        // copies, which makes every server-only entry look unknown inside the sandbox.
+        Path registryPacks = RealRegistriesPack.prepare(pending.clientRegistries, root);
+        PackRepository packs;
+        if (registryPacks == null) {
+            packs = ServerPacksSource.createPackRepository(storage);
+        } else {
+            DirectoryValidator validator = storage.parent().getWorldDirValidator();
+            packs = new PackRepository(
+                    new ServerPacksSource(validator),
+                    new FolderRepositorySource(registryPacks, PackType.SERVER_DATA, PackSource.WORLD, validator),
+                    new FolderRepositorySource(storage.getLevelPath(LevelResource.DATAPACK_DIR),
+                            PackType.SERVER_DATA, PackSource.WORLD, validator));
+        }
         pending.packs = packs;
         WorldLoader.InitConfig initConfig = new WorldLoader.InitConfig(
                 new WorldLoader.PackConfig(packs, WorldDataConfiguration.DEFAULT, false, false),

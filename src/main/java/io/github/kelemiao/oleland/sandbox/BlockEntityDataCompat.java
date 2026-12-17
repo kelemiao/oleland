@@ -54,8 +54,30 @@ public final class BlockEntityDataCompat {
         if (tag == null || registries == null) {
             return;
         }
+        if ("minecraft:trial_spawner".equals(tag.getStringOr("id", ""))) {
+            // Trial-spawner configurations are server-side registry entries and are not sent to
+            // vanilla clients. A key the sandbox does not have would otherwise fail the whole
+            // block-entity decode. Omitting the field selects TrialSpawnerConfig.DEFAULT, which
+            // keeps the trial spawner present and functional instead of losing it.
+            omitUnknownTrialConfig(tag, registries, "normal_config");
+            omitUnknownTrialConfig(tag, registries, "ominous_config");
+        }
         RegistryOps<Tag> ops = registries.createSerializationContext(NbtOps.INSTANCE);
         normalizeTree(tag, ops, registries);
+    }
+
+    private static void omitUnknownTrialConfig(CompoundTag tag, HolderLookup.Provider registries, String field) {
+        Tag value = tag.get(field);
+        if (!(value instanceof StringTag configName)) {
+            return;
+        }
+        Identifier id = Identifier.tryParse(configName.value());
+        boolean known = id != null && registries.lookup(Registries.TRIAL_SPAWNER_CONFIG)
+                .flatMap(registry -> registry.get(ResourceKey.create(Registries.TRIAL_SPAWNER_CONFIG, id)))
+                .isPresent();
+        if (!known) {
+            tag.remove(field);
+        }
     }
 
     private static void normalizeTree(CompoundTag compound, RegistryOps<Tag> ops,

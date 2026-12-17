@@ -517,6 +517,20 @@ function Change-SoakTag {
     Set-Content -LiteralPath $file -Encoding Ascii -Value '{"values": ["minecraft:emerald_block"]}'
 }
 
+# A server-only enchantment and tag. The sandbox starts from vanilla packs, so finding and retaining
+# this enchantment after entering proves that the real server's data-driven registry crossed with it.
+function Install-RegistryTestDataPack {
+    $source = Join-Path (Join-Path $PSScriptRoot 'datapacks') 'oleland-registry-test'
+    $target = Join-Path $serverDir 'world\datapacks\oleland-registry-test'
+    if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force }
+    Copy-Item -LiteralPath $source -Destination $target -Recurse -Force
+}
+
+function Remove-RegistryTestDataPack {
+    $target = Join-Path $serverDir 'world\datapacks\oleland-registry-test'
+    if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force }
+}
+
 # What the test server does while the sandbox is open, at moments given as shares of the soak. The last
 # of them is well before the end, so that all of them are carried out whatever the server's pace.
 function New-SoakActions {
@@ -1005,6 +1019,7 @@ $server = $null
 try {
     Write-Log "Oleland self-test: scenario '$Scenario', Minecraft $minecraftVersion"
     if ($Scenario -eq 'soak') { Install-SoakDataPack }
+    if ($Scenario -eq 'sandbox' -or $Scenario -eq 'soak') { Install-RegistryTestDataPack }
     $server = Start-TestServer $ServerJar $javaPath
 
     if ($Scenario -eq 'soak') {
@@ -1089,5 +1104,6 @@ finally {
     if ($null -ne $server) { $server.Stop() }
     # Every scenario uses the same test world, which is not to keep the soak's tags.
     if ($Scenario -eq 'soak') { Remove-SoakDataPack }
+    if ($Scenario -eq 'sandbox' -or $Scenario -eq 'soak') { Remove-RegistryTestDataPack }
 }
 exit $exitCode
