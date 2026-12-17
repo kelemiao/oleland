@@ -1,5 +1,6 @@
 package io.github.kelemiao.oleland.sandbox;
 
+import carpet.CarpetServer;
 import com.mojang.brigadier.CommandDispatcher;
 import io.github.kelemiao.oleland.OlelandClient;
 import net.fabricmc.loader.api.FabricLoader;
@@ -22,6 +23,8 @@ public final class CarpetCompat {
      * only while a sandbox registers them again on its own dispatcher, after its world is ready.
      */
     private static final ThreadLocal<Boolean> REGISTERING_SANDBOX_COMMANDS = ThreadLocal.withInitial(() -> Boolean.FALSE);
+    private static final boolean PREPARED_CARPET = CarpetCompat.class.getClassLoader()
+            .getResource("oleland/carpet-compat.marker") != null;
 
     private CarpetCompat() {
     }
@@ -59,6 +62,17 @@ public final class CarpetCompat {
     /** Whether Carpet is allowed to manage this server: only the sandbox server's own lifetime. */
     public static boolean isCarpetServer(Object server) {
         return server instanceof SandboxServer;
+    }
+
+    /** Whether the packaged Carpet has Oleland's sandbox-aware conflict replacements. */
+    public static boolean isPreparedCarpet() {
+        return PREPARED_CARPET;
+    }
+
+    /** Whether the current call is running on a sandbox server's own thread. */
+    public static boolean isSandboxOperation() {
+        return CarpetServer.minecraft_server instanceof SandboxServer server
+                && Thread.currentThread() == server.getRunningThread();
     }
 
     /**

@@ -871,8 +871,11 @@ bundled here — only the shape of the acceleration curve was re-derived and wri
 Oleland embeds Carpet 1.4.194 as a nested Fabric mod jar. Oleland's own code only runs Carpet's
 server-side commands, rules, scripts and fake players inside the sandbox server through
 `io.github.kelemiao.oleland.sandbox.CarpetCompat` and `mixin/carpet/CarpetServerMixin`; the real
-server and real connection are kept free of Carpet's state. Carpet's own code and resources are
-shipped unmodified.
+server and real connection are kept free of Carpet's state. At build time Oleland removes Carpet's
+`StructureBlockEntity_limitsMixin` from the nested mixin config and provides a sandbox-scoped
+replacement in `CarpetStructureBlockCompatMixin`, so Carpet's structure-block rules remain on the
+sandbox server without conflicting with Tweakeroo. No Carpet source or resource other than that
+mixin configuration entry is changed.
 
 ### Licence text
 

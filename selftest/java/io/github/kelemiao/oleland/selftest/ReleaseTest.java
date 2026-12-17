@@ -4,6 +4,10 @@ import io.github.kelemiao.oleland.sandbox.SandboxManager;
 import io.github.kelemiao.oleland.sandbox.SandboxServer;
 import io.github.kelemiao.oleland.sandbox.SandboxSession;
 import io.github.kelemiao.oleland.selftest.SelfTestRun.Stage;
+import io.netty.buffer.Unpooled;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.util.Arrays;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.ConnectScreen;
@@ -14,17 +18,31 @@ import net.minecraft.client.multiplayer.ServerData;
 import net.minecraft.client.multiplayer.resolver.ServerAddress;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.network.FriendlyByteBuf;
+import net.minecraft.network.protocol.game.ServerboundSetStructureBlockPacket;
 import net.minecraft.resources.Identifier;
+import net.minecraft.util.ProblemReporter;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntitySpawnReason;
 import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.Mirror;
+import net.minecraft.world.level.block.Rotation;
+import net.minecraft.world.level.block.entity.StructureBlockEntity;
+import net.minecraft.world.level.block.state.properties.StructureMode;
+import net.minecraft.world.level.storage.TagValueInput;
+import net.minecraft.world.level.storage.ValueInput;
 import net.minecraft.server.level.ChunkHolder;
 import net.minecraft.server.level.ChunkMap;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Vec3i;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 /**
@@ -113,6 +131,8 @@ final class ReleaseTest implements Stage {
     private int settledTicks;
     /** Ticks after the settle began at which a sandbox was first seen ready; -1 until then. */
     private int readyAfter = -1;
+    /** Whether the structure-block compatibility with an installed Tweakeroo was checked already. */
+    private boolean tweakerooChecked;
 
     ReleaseTest(SelfTestProperties properties) {
         this.host = properties.host();
@@ -151,6 +171,7 @@ final class ReleaseTest implements Stage {
                     realListener = mc.getConnection();
                     realPlayer = mc.player;
                     realLevel = mc.level;
+                    checkTweakerooStructureBlocks(mc, run);
                     ServerWithoutTags.make(run, true);
                     part = Part.SETTLE;
                     partTicks = 0;
@@ -225,6 +246,9 @@ final class ReleaseTest implements Stage {
                 }
             }
             case IN_SANDBOX -> {
+                if (entry == 1 && partTicks == 5) {
+                    checkTweakerooRelatedCorners(mc, run);
+                }
                 if (entry == 1 && LOOK_AT_CHUNKS.contains(partTicks)) {
                     tickingChunks.put(partTicks, countTickingChunks(mc));
                 }
@@ -382,5 +406,176 @@ final class ReleaseTest implements Stage {
             }
         }
         return running;
+    }
+
+    /**
+     * ConditionalMixin disables Tweakeroo's two structure-block mixins when it sees embedded
+     * Carpet. This proves that the replacement still applies Tweakeroo's configured limit to
+     * block-entity storage and packet decoding, and leaves the vanilla limit when the feature is
+     * off. The configuration is restored before leaving this method.
+     */
+    private void checkTweakerooStructureBlocks(Minecraft mc, SelfTestRun run) {
+        if (tweakerooChecked) {
+            return;
+        }
+        tweakerooChecked = true;
+        if (!FabricLoader.getInstance().isModLoaded("tweakeroo")) {
+            run.note("Tweakeroo is not installed: structure-block compatibility is inactive");
+            return;
+        }
+        try {
+            Class<?> toggles = Class.forName("fi.dy.masa.tweakeroo.config.FeatureToggle");
+            Object toggle = toggles.getField("TWEAK_STRUCTURE_BLOCK_LIMIT").get(null);
+            Method enabled = toggle.getClass().getMethod("getBooleanValue");
+            Method setEnabled = toggle.getClass().getMethod("setBooleanValue", boolean.class);
+            Class<?> configs = Class.forName("fi.dy.masa.tweakeroo.config.Configs$Generic");
+            Field sizeField = configs.getField("STRUCTURE_BLOCK_MAX_SIZE");
+            Object sizeConfig = sizeField.get(null);
+            Method size = sizeConfig.getClass().getMethod("getIntegerValue");
+            Method setSize = sizeConfig.getClass().getMethod("setIntegerValue", int.class);
+            boolean oldEnabled = (Boolean) enabled.invoke(toggle);
+            int oldSize = (Integer) size.invoke(sizeConfig);
+            try {
+                setEnabled.invoke(toggle, false);
+                setSize.invoke(sizeConfig, 70);
+                checkStructureBlockLoad(mc, run, 48, "disabled");
+                checkStructureBlockPacket(run, 48, "disabled");
+                setEnabled.invoke(toggle, true);
+                checkStructureBlockLoad(mc, run, 70, "enabled");
+                checkStructureBlockPacket(run, 70, "enabled");
+            } finally {
+                setEnabled.invoke(toggle, oldEnabled);
+                setSize.invoke(sizeConfig, oldSize);
+            }
+        } catch (ReflectiveOperationException | RuntimeException failure) {
+            run.check("tweakeroo-structure-block-compat", false, "reflection failed: " + failure);
+        }
+    }
+
+    private static void checkStructureBlockLoad(Minecraft mc, SelfTestRun run, int expected, String state)
+            throws ReflectiveOperationException {
+        StructureBlockEntity entity = new StructureBlockEntity(
+                BlockPos.ZERO, Blocks.STRUCTURE_BLOCK.defaultBlockState());
+        CompoundTag tag = new CompoundTag();
+        tag.putInt("posX", 90);
+        tag.putInt("sizeX", 90);
+        var input = TagValueInput.create(ProblemReporter.DISCARDING, mc.level.registryAccess(), tag);
+        Method load = Arrays.stream(StructureBlockEntity.class.getDeclaredMethods())
+                .filter(method -> Arrays.equals(method.getParameterTypes(), new Class<?>[]{ValueInput.class}))
+                .filter(method -> method.getReturnType() == void.class)
+                .findFirst()
+                .orElseThrow(() -> new NoSuchMethodException("StructureBlockEntity.loadAdditional"));
+        load.setAccessible(true);
+        load.invoke(entity, input);
+        int values = entity.getStructurePos().getX();
+        int size = entity.getStructureSize().getX();
+        run.check("tweakeroo-structure-block-load-" + state, values == expected && size == expected,
+                "offset and size were " + values + " and " + size + " for configured maximum " + expected);
+    }
+
+    private static void checkStructureBlockPacket(SelfTestRun run, int expected, String state) {
+        var packet = new ServerboundSetStructureBlockPacket(
+                BlockPos.ZERO, StructureBlockEntity.UpdateType.UPDATE_DATA, StructureMode.DATA, "",
+                new BlockPos(70, 0, 0), new Vec3i(70, 1, 1), Mirror.NONE, Rotation.NONE, "",
+                false, false, false, false, 1.0F, 0L);
+        FriendlyByteBuf buffer = new FriendlyByteBuf(Unpooled.buffer());
+        ServerboundSetStructureBlockPacket.STREAM_CODEC.encode(buffer, packet);
+        var decoded = ServerboundSetStructureBlockPacket.STREAM_CODEC.decode(buffer);
+        int offset = decoded.getOffset().getX();
+        int size = decoded.getSize().getX();
+        run.check("tweakeroo-structure-block-packet-" + state, offset == expected && size == expected,
+                "decoded offset and size were " + offset + " and " + size + " for configured maximum " + expected);
+    }
+
+    /**
+     * Proves the replacement also restores Tweakeroo's wide corner search. The far corner is
+     * outside vanilla's two-block scan but inside the configured maximum.
+     */
+    private void checkTweakerooRelatedCorners(Minecraft mc, SelfTestRun run) {
+        if (!FabricLoader.getInstance().isModLoaded("tweakeroo") || SandboxSession.current().server() == null) {
+            return;
+        }
+        SandboxServer server = SandboxSession.current().server();
+        try {
+            server.submit(() -> checkTweakerooRelatedCornersOnServer(run)).get(30, TimeUnit.SECONDS);
+        } catch (Exception failure) {
+            run.check("tweakeroo-related-corners", false, "server task failed: " + failure);
+        }
+    }
+
+    private boolean checkTweakerooRelatedCornersOnServer(SelfTestRun run) {
+        Object toggle = null;
+        Method setEnabled = null;
+        boolean oldEnabled = false;
+        BlockPos host = null;
+        BlockPos far = null;
+        ServerLevel level = SandboxSession.current().server().sandboxLevel();
+        try {
+            Class<?> toggles = Class.forName("fi.dy.masa.tweakeroo.config.FeatureToggle");
+            toggle = toggles.getField("TWEAK_STRUCTURE_BLOCK_LIMIT").get(null);
+            Method enabled = toggle.getClass().getMethod("getBooleanValue");
+            setEnabled = toggle.getClass().getMethod("setBooleanValue", boolean.class);
+            oldEnabled = (Boolean) enabled.invoke(toggle);
+            Class<?> configs = Class.forName("fi.dy.masa.tweakeroo.config.Configs$Generic");
+            Object sizeConfig = configs.getField("STRUCTURE_BLOCK_MAX_SIZE").get(null);
+            Method size = sizeConfig.getClass().getMethod("getIntegerValue");
+            Method setSize = sizeConfig.getClass().getMethod("setIntegerValue", int.class);
+            int oldSize = (Integer) size.invoke(sizeConfig);
+            try {
+                setSize.invoke(sizeConfig, 70);
+                BlockPos playerPos = SandboxSession.current().server().getPlayerList().getPlayers().get(0).blockPosition();
+                int y = Math.min(level.getMaxY() - 2, playerPos.getY() + 5);
+                host = new BlockPos(playerPos.getX(), y, playerPos.getZ());
+                far = host.offset(20, 0, 0);
+                StructureBlockEntity source = placeStructureCorner(level, host);
+                placeStructureCorner(level, far);
+                setEnabled.invoke(toggle, false);
+                boolean vanillaFound = relatedCornersContain(source, host, far);
+                setEnabled.invoke(toggle, true);
+                boolean tweakerooFound = relatedCornersContain(source, host, far);
+                run.check("tweakeroo-related-corners", !vanillaFound && tweakerooFound,
+                        "far corner visible with vanilla=" + vanillaFound + ", with Tweakeroo=" + tweakerooFound);
+            } finally {
+                setEnabled.invoke(toggle, oldEnabled);
+                setSize.invoke(sizeConfig, oldSize);
+            }
+        } catch (ReflectiveOperationException | RuntimeException failure) {
+            run.check("tweakeroo-related-corners", false, "reflection failed: " + failure);
+            return false;
+        } finally {
+            if (host != null) {
+                level.setBlock(host, Blocks.AIR.defaultBlockState(), 3);
+            }
+            if (far != null) {
+                level.setBlock(far, Blocks.AIR.defaultBlockState(), 3);
+            }
+        }
+        return true;
+    }
+
+    private static StructureBlockEntity placeStructureCorner(ServerLevel level, BlockPos position) {
+        level.setBlock(position, Blocks.STRUCTURE_BLOCK.defaultBlockState(), 3);
+        StructureBlockEntity entity = (StructureBlockEntity) level.getBlockEntity(position);
+        if (entity == null) {
+            throw new IllegalStateException("no structure block entity at " + position);
+        }
+        entity.setStructureName("minecraft:oleland_selftest");
+        entity.setMode(StructureMode.CORNER);
+        return entity;
+    }
+
+    private static boolean relatedCornersContain(StructureBlockEntity source, BlockPos host, BlockPos far)
+            throws ReflectiveOperationException {
+        Method related = Arrays.stream(StructureBlockEntity.class.getDeclaredMethods())
+                .filter(method -> Arrays.equals(
+                        method.getParameterTypes(), new Class<?>[]{BlockPos.class, BlockPos.class}))
+                .filter(method -> method.getReturnType() == java.util.stream.Stream.class)
+                .findFirst()
+                .orElseThrow(() -> new NoSuchMethodException("StructureBlockEntity.getRelatedCorners"));
+        related.setAccessible(true);
+        try (var corners = (java.util.stream.Stream<BlockPos>) related.invoke(
+                source, host.offset(-2, -2, -2), host.offset(2, 2, 2))) {
+            return corners.anyMatch(far::equals);
+        }
     }
 }
