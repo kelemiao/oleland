@@ -53,14 +53,17 @@ final class EmfGuard {
         }
         boolean playerPresent = mc != null && mc.player != null;
         boolean pinRequested = playerPresent && GtaAnimation.shouldPinPlayerModel();
+        // 照 Oleda 的 flightActive：整段动画（包括镜头从天上降下来、模型不再被钉住的那几拍）里
+        // 都让 EMF 用原版模型，等动画播完再交还回去。
+        boolean flightActive = playerPresent && GtaAnimation.running();
         boolean stable = playerPresent && isStableForRelease(mc.player);
         boolean hadLease = leaseHeld;
-        boolean leaseHold = updateLease(pinRequested, playerPresent, stable);
+        boolean leaseHold = updateLease(pinRequested, flightActive, playerPresent, stable);
         boolean firstPerson = mc != null && mc.options != null && mc.options.getCameraType().isFirstPerson();
-        if (playerPresent && hadLease && !leaseHold && !pinRequested && firstPerson) {
+        if (playerPresent && hadLease && !leaseHold && !pinRequested && !flightActive && firstPerson) {
             waitForVisibleCamera = true;
         }
-        if (!playerPresent || pinRequested || !firstPerson) {
+        if (!playerPresent || pinRequested || flightActive || !firstPerson) {
             waitForVisibleCamera = false;
         }
         Object player = playerPresent && (leaseHold || waitForVisibleCamera) ? mc.player : null;
@@ -88,13 +91,14 @@ final class EmfGuard {
         }
     }
 
-    private static boolean updateLease(boolean pinRequested, boolean playerPresent, boolean stable) {
+    private static boolean updateLease(boolean pinRequested, boolean flightActive, boolean playerPresent,
+                                       boolean stable) {
         if (!playerPresent) {
             leaseHeld = false;
             stableTicks = 0;
             return false;
         }
-        if (pinRequested) {
+        if (pinRequested || flightActive) {
             leaseHeld = true;
             stableTicks = 0;
             return true;
