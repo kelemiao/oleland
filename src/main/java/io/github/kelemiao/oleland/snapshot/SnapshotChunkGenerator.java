@@ -1,20 +1,22 @@
 package io.github.kelemiao.oleland.snapshot;
 
-import io.netty.buffer.Unpooled;
+import io.github.kelemiao.oleland.mixin.session.DiodeBlockInvoker;
+import io.github.kelemiao.oleland.mixin.session.RedstoneTorchBlockInvoker;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.core.Registry;
 import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.registries.Registries;
-import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.WorldGenRegion;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.StructureManager;
 import net.minecraft.world.level.block.BasePressurePlateBlock;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.ButtonBlock;
+import net.minecraft.world.level.block.ComparatorBlock;
 import net.minecraft.world.level.block.DiodeBlock;
 import net.minecraft.world.level.block.ObserverBlock;
 import net.minecraft.world.level.block.RedstoneTorchBlock;
@@ -121,18 +123,13 @@ public final class SnapshotChunkGenerator extends FlatLevelSource {
             throw new IllegalStateException("The sandbox has " + target.length + " sections per column, the snapshot "
                     + source.length);
         }
-        FriendlyByteBuf buffer = new FriendlyByteBuf(Unpooled.buffer());
-        try {
-            for (int i = 0; i < target.length; i++) {
-                buffer.clear();
-                source[i].write(buffer);
-                target[i].read(buffer);
-                // The block states are shared registries and can be taken over as they are. The biomes
-                // below are replaced, because the snapshot's belong to the world it was taken in.
-                target[i] = new LevelChunkSection(target[i].getStates(), withLocalBiomes(source[i]));
-            }
-        } finally {
-            buffer.release();
+        for (int i = 0; i < target.length; i++) {
+            // Copy only the block states. A whole section's biomes are numbered by the registry of the
+            // world they came from, which may have more or other entries than the sandbox's local
+            // data-pack registry (the real server can have custom biomes); copying them by value fails
+            // with "No value with id". The biomes are replaced by key below. Block states use the
+            // game's global registry, which is the same in both worlds, so they can be copied directly.
+            target[i] = new LevelChunkSection(source[i].getStates().copy(), withLocalBiomes(source[i]));
         }
     }
 
@@ -248,7 +245,7 @@ public final class SnapshotChunkGenerator extends FlatLevelSource {
      * on the sandbox server's thread. A block's state is read now: one the sandbox changed since is
      * left to the sandbox's own logic.
      */
-    public void wakeOnServerTick(ServerLevel level) {
+    public void wakeOnServerTick(ServerLevel level, boolean holdComparators) {
         if (toWake.isEmpty()) {
             return;
         }
@@ -266,9 +263,23 @@ public final class SnapshotChunkGenerator extends FlatLevelSource {
                 continue;
             }
             BlockState state = level.getBlockState(pos);
+            Block block = state.getBlock();
+            if ((block instanceof DiodeBlock || block instanceof RedstoneTorchBlock) && !neighboursLoaded(level, pos)) {
+                // A diode or torch decides from the signals around it. With a neighbour chunk not
+                // loaded yet the signals read as zero, which would look like a state that needs
+                // changing and could pulse a quiet machine. Wait until the neighbours are there.
+                toWake.add(pos);
+                continue;
+            }
+            if (holdComparators && block instanceof ComparatorBlock) {
+                // A comparator's output can depend on a container whose contents only arrive from Servux
+                // after entry. Let it keep its snapshot state until that data is given.
+                toWake.add(pos);
+                continue;
+            }
+            wakeQueued.remove(pos.asLong());
             boolean woke = false;
-            if (needsWake(state)) {
-                Block block = state.getBlock();
+            if (needsWakeNow(level, pos, state)) {
                 if (!level.getBlockTicks().hasScheduledTick(pos, block)) {
                     level.scheduleTick(pos, block, wakeDelay(state));
                     woke = true;
@@ -286,6 +297,44 @@ public final class SnapshotChunkGenerator extends FlatLevelSource {
                 budget--;
             }
         }
+    }
+
+    private static boolean neighboursLoaded(ServerLevel level, BlockPos pos) {
+        int chunkX = pos.getX() >> 4;
+        int chunkZ = pos.getZ() >> 4;
+        var chunks = level.getChunkSource();
+        return chunks.getChunkNow(chunkX + 1, chunkZ) != null
+                && chunks.getChunkNow(chunkX - 1, chunkZ) != null
+                && chunks.getChunkNow(chunkX, chunkZ + 1) != null
+                && chunks.getChunkNow(chunkX, chunkZ - 1) != null;
+    }
+
+    /**
+     * Whether this block right now is caught in the middle of a scheduled action. Scheduling a tick on
+     * a DiodeBlock whose POWERED state already agrees with its input, or on a stable redstone torch,
+     * would make vanilla's tick handler treat it as a pending transition and fire it once. That would
+     * pulse every quiet repeater/comparator when the sandbox is entered. Only components whose state
+     * disagrees with what their inputs say are scheduled.
+     */
+    private static boolean needsWakeNow(ServerLevel level, BlockPos pos, BlockState state) {
+        Block block = state.getBlock();
+        if (block instanceof DiodeBlock diode) {
+            if (diode.isLocked(level, pos, state)) {
+                return false;
+            }
+            boolean powered = state.getValue(BlockStateProperties.POWERED);
+            return powered != ((DiodeBlockInvoker) (Object) diode).oleland$shouldTurnOn(level, pos, state);
+        }
+        if (block instanceof RedstoneTorchBlock torch) {
+            boolean lit = state.getValue(BlockStateProperties.LIT);
+            boolean signal = ((RedstoneTorchBlockInvoker) (Object) torch).oleland$hasNeighborSignal(level, pos, state);
+            return lit == signal;
+        }
+        if (block instanceof ObserverBlock || block instanceof ButtonBlock
+                || block instanceof BasePressurePlateBlock || block instanceof TripWireBlock) {
+            return state.hasProperty(BlockStateProperties.POWERED) && state.getValue(BlockStateProperties.POWERED);
+        }
+        return block instanceof TripWireHookBlock;
     }
 
     /**
@@ -307,9 +356,10 @@ public final class SnapshotChunkGenerator extends FlatLevelSource {
         return local;
     }
 
-    /** The biome as the sandbox world knows it; the original when the sandbox does not have it. */
+    /** The biome as the sandbox world knows it; local plains when the sandbox does not have it. */
     private Holder<Biome> localBiome(Holder<Biome> biome) {
-        return biome.unwrapKey().flatMap(biomes::get).<Holder<Biome>>map(local -> local).orElse(biome);
+        return biome.unwrapKey().flatMap(biomes::get).<Holder<Biome>>map(local -> local)
+                .orElseGet(containers::defaultBiome);
     }
 
     /** The snapshot did not include any mobs, so nothing is placed when a chunk is generated. */

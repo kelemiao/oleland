@@ -12,6 +12,8 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.client.multiplayer.ClientSuggestionProvider;
 import net.minecraft.core.BlockPos;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.ListTag;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.game.ClientboundAddEntityPacket;
 import net.minecraft.network.protocol.game.ClientboundMoveEntityPacket;
@@ -26,7 +28,9 @@ import net.minecraft.world.item.Items;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.entity.ChestBlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 
@@ -61,7 +65,7 @@ final class SyncTest implements Stage {
     private static final int FAR_CHUNKS = 125;
 
     private enum Part {
-        READY, ENTERING, WORLD_BLOCK, OTHER_PLAYER, REDSTONE_BUILD, REDSTONE_DROPPED, TIME_CMD, COMMAND_EFFECT, CHAT, TELEPORT,
+        READY, PLACE_REPEATER, PREPARE_FAR, ENTERING, STABLE_REPEATER, WORLD_BLOCK, OTHER_PLAYER, REDSTONE_BUILD, REDSTONE_DROPPED, TIME_CMD, COMMAND_EFFECT, CHAT, TELEPORT,
         SWITCH, LEAVING_FOR_DEOP, DEOPPING, FILTER_ENTERING, FILTER_CMD, FILTER_DONE, LEAVING_FINAL
     }
 
@@ -73,8 +77,10 @@ final class SyncTest implements Stage {
     private com.mojang.brigadier.CommandDispatcher<ClientSuggestionProvider> commandsBefore;
     private com.mojang.brigadier.CommandDispatcher<ClientSuggestionProvider> commandsBeforeSecond;
     private BlockPos worldBlockPos;
+    private BlockPos stableRepeaterPos;
     private BlockPos filterPos;
     private BlockPos dropperPos;
+    private BlockPos farChest;
     private Vec3 farTarget;
     private long oldChunkKey;
     private boolean requestedReturn;
@@ -88,6 +94,9 @@ final class SyncTest implements Stage {
     private boolean sentFilterCommand;
     private boolean sentFilterDoneState;
     private boolean sentFinalReturn;
+    private boolean repeaterPoweredSeen;
+    private PretendServux pretend;
+    private volatile String sandboxChestItem = "";
     private volatile long sandboxDayTime;
     private volatile BlockState sandboxBlock = Blocks.VOID_AIR.defaultBlockState();
     private final UUID phantomId = UUID.fromString("11111111-2222-3333-4444-555555555555");
@@ -112,6 +121,9 @@ final class SyncTest implements Stage {
     @Override
     public Stage tick(Minecraft mc, SelfTestRun run) {
         partTicks++;
+        if (pretend != null) {
+            pretend.answer();
+        }
         switch (part) {
             case READY -> {
                 if (!configChecked) {
@@ -120,15 +132,44 @@ final class SyncTest implements Stage {
                 }
                 SandboxSession ready = SandboxSession.parked();
                 if (ready != null && ready.isReady()) {
+                    stableRepeaterPos = mc.player.blockPosition().east(12).above(4);
+                    mc.player.connection.sendCommand("setblock " + stableRepeaterPos.getX() + " " + stableRepeaterPos.getY()
+                            + " " + stableRepeaterPos.getZ() + " minecraft:repeater[facing=east,delay=1,powered=false]");
+                    go(Part.PLACE_REPEATER);
+                } else if (partTicks > READY_WAIT_TICKS) {
+                    run.check("a-sandbox-is-ready", false, "no sandbox was made ready " + partTicks
+                            + " ticks after the join: " + (ready == null ? "none" : "one is still being made"));
+                }
+            }
+            case PLACE_REPEATER -> {
+                BlockState placed = mc.level.getBlockState(stableRepeaterPos);
+                if (placed.is(Blocks.REPEATER) && !placed.getValue(BlockStateProperties.POWERED)) {
+                    int targetX = (int) Math.floor(mc.player.getX()) + FAR_CHUNKS * 16 + 8;
+                    int targetZ = (int) Math.floor(mc.player.getZ());
+                    farTarget = new Vec3(targetX + 0.5, -60.0, targetZ + 0.5);
+                    farChest = new BlockPos(targetX + 2, -60, targetZ);
                     realListener = mc.getConnection();
                     commandsBefore = realListener.getCommands();
+                    mc.player.connection.sendCommand("forceload add " + targetX + " " + targetZ);
+                    go(Part.PREPARE_FAR);
+                } else if (partTicks > ACTION_WAIT_TICKS) {
+                    run.check("stable-repeater-placed", false, "the test repeater was not at " + stableRepeaterPos
+                            + " after " + partTicks + " ticks: " + placed);
+                }
+            }
+            case PREPARE_FAR -> {
+                if (partTicks == 5 || partTicks == 12 || partTicks == 19) {
+                    mc.player.connection.sendCommand("setblock " + farChest.getX() + " " + farChest.getY() + " "
+                            + farChest.getZ() + " minecraft:chest");
+                }
+                if (partTicks == 22) {
+                    pretend = new PretendServux(2, mc.level.registryAccess(), realListener);
+                    pretend.of(farChest, chestTold());
+                    pretend.saysWhatItIs();
                     boolean opened = SandboxManager.enter();
                     run.check("sandbox-asked-for", opened || SandboxSession.current() != null,
                             "opened=" + opened + ", current=" + SandboxSession.current() + ", failure=" + SandboxSession.lastFailure());
                     go(Part.ENTERING);
-                } else if (partTicks > READY_WAIT_TICKS) {
-                    run.check("a-sandbox-is-ready", false, "no sandbox was made ready " + partTicks
-                            + " ticks after the join: " + (ready == null ? "none" : "one is still being made"));
                 }
             }
             case ENTERING -> {
@@ -136,6 +177,23 @@ final class SyncTest implements Stage {
                 if (open != null && open.inCharge()) {
                     session = open;
                     checkTheCommandTree(mc, run, "merged-command-tree");
+                    go(Part.STABLE_REPEATER);
+                } else if (partTicks > ENTER_WAIT_TICKS) {
+                    run.check("in-the-sandbox", false, "the sandbox did not take over in " + partTicks + " ticks: current=" + open
+                            + ", failure=" + SandboxSession.lastFailure());
+                }
+            }
+            case STABLE_REPEATER -> {
+                refreshTheSandboxServer(session.server(), stableRepeaterPos);
+                BlockState state = sandboxBlock;
+                if (state.is(Blocks.REPEATER) && state.getValue(BlockStateProperties.POWERED)) {
+                    repeaterPoweredSeen = true;
+                }
+                if (partTicks >= 30) {
+                    run.check("stable-repeater-stays-off", state.is(Blocks.REPEATER)
+                                    && !state.getValue(BlockStateProperties.POWERED) && !repeaterPoweredSeen,
+                            "the unpowered repeater placed before the key is " + state
+                                    + "; it was ever powered in the sandbox: " + repeaterPoweredSeen);
                     worldBlockPos = anAirSpotNear(mc);
                     if (!sentWorldChangeState) {
                         sentWorldChangeState = true;
@@ -143,9 +201,6 @@ final class SyncTest implements Stage {
                                 "y", Integer.toString(worldBlockPos.getY()), "z", Integer.toString(worldBlockPos.getZ()));
                     }
                     go(Part.WORLD_BLOCK);
-                } else if (partTicks > ENTER_WAIT_TICKS) {
-                    run.check("in-the-sandbox", false, "the sandbox did not take over in " + partTicks + " ticks: current=" + open
-                            + ", failure=" + SandboxSession.lastFailure());
                 }
             }
             case WORLD_BLOCK -> {
@@ -290,10 +345,9 @@ final class SyncTest implements Stage {
                 refreshTheSandboxServer(session.server(), null);
                 if (!sentTeleport) {
                     sentTeleport = true;
-                    int x = (int) Math.floor(mc.player.getX()) + FAR_CHUNKS * 16 + 8;
-                    int y = -60;
-                    int z = (int) Math.floor(mc.player.getZ());
-                    farTarget = new Vec3(x + 0.5, y, z + 0.5);
+                    int x = (int) Math.floor(farTarget.x);
+                    int y = (int) Math.floor(farTarget.y);
+                    int z = (int) Math.floor(farTarget.z);
                     oldChunkKey = ChunkPos.asLong((int) Math.floor(mc.player.getX()) >> 4, (int) Math.floor(mc.player.getZ()) >> 4);
                     mc.player.connection.sendCommand("tp @s " + x + " " + y + " " + z);
                 }
@@ -301,6 +355,7 @@ final class SyncTest implements Stage {
                 int targetChunkZ = (int) Math.floor(farTarget.z) >> 4;
                 BlockPos underTarget = new BlockPos(targetChunkX * 16 + 8, (int) Math.floor(farTarget.y) - 1, targetChunkZ * 16 + 8);
                 refreshTheSandboxServer(session.server(), underTarget);
+                refreshFarChest(session.server(), farChest);
                 var snapshot = session.snapshot();
                 boolean arrived = mc.player.position().distanceTo(farTarget) < 6.0;
                 boolean teleportMapped = session.mappedRealTeleports() >= 1;
@@ -310,18 +365,21 @@ final class SyncTest implements Stage {
                 BlockState shownUnder = mc.level.getBlockState(underTarget);
                 BlockState sandboxUnder = sandboxBlock;
                 boolean terrainThere = !shownUnder.isAir() && shownUnder.equals(sandboxUnder);
-                if (arrived && teleportMapped && newTerrain && oldKept && terrainThere) {
+                boolean chestSynced = sandboxChestItem.contains("diamond");
+                if (arrived && teleportMapped && newTerrain && oldKept && terrainThere && chestSynced) {
                     run.check("command-teleport-followed-with-new-terrain", true,
                             "a mapped /tp moved the sandbox player to " + mc.player.position() + " near " + farTarget
                                     + "; " + snapshot.addedChunkCount() + " new real terrain chunk(s) were added to the snapshot, the old centre chunk is kept, and both the screen and the sandbox have "
-                                    + shownUnder + " under the target (sandbox: " + sandboxUnder + ")");
+                                    + shownUnder + " under the target (sandbox: " + sandboxUnder
+                                    + "), and the new area's chest is synced from Servux (" + sandboxChestItem + ")");
                     go(Part.SWITCH);
                 } else if (partTicks > ACTION_WAIT_TICKS * 2) {
                     run.check("command-teleport-followed-with-new-terrain", false, "after " + partTicks + " ticks: player at "
                             + mc.player.position() + " target " + farTarget + ", mapped teleports=" + session.mappedRealTeleports()
                             + ", new terrain=" + newTerrain + " (added=" + (snapshot == null ? -1 : snapshot.addedChunkCount())
                             + ", copied=" + session.realTerrainChunks() + "), old kept=" + oldKept + ", under target screen="
-                            + shownUnder + " sandbox=" + sandboxUnder + ", waiting=" + session.waitingForRealTeleportTerrain()
+                            + shownUnder + " sandbox=" + sandboxUnder + ", new-area chest=" + sandboxChestItem
+                            + " (Servux told " + session.inFull().toldOfBlocks() + " block(s)), waiting=" + session.waitingForRealTeleportTerrain()
                             + ", sandbox packets: centers=" + session.chunkCentersFromSandbox() + " chunks="
                             + session.chunksFromSandbox() + " dropped=" + session.chunksDroppedFromSandbox()
                             + " batches=" + session.chunkBatchesFromSandbox()
@@ -552,6 +610,36 @@ final class SyncTest implements Stage {
             }
         });
         return found[0] == null ? Blocks.VOID_AIR.defaultBlockState() : found[0];
+    }
+
+    private void refreshFarChest(SandboxServer server, BlockPos pos) {
+        if (server == null || server.isShutdown() || pos == null) {
+            return;
+        }
+        server.execute(() -> {
+            try {
+                var level = server.sandboxLevel();
+                var chunk = level.getChunkSource().getChunkNow(pos.getX() >> 4, pos.getZ() >> 4);
+                if (chunk != null && chunk.getBlockEntity(pos) instanceof ChestBlockEntity chest) {
+                    sandboxChestItem = chest.getItem(0).toString();
+                }
+            } catch (RuntimeException ignored) {
+                // The server may be stopping; the checks time out with what they had.
+            }
+        });
+    }
+
+    private static CompoundTag chestTold() {
+        CompoundTag told = new CompoundTag();
+        told.putString("id", "minecraft:chest");
+        ListTag items = new ListTag();
+        CompoundTag diamond = new CompoundTag();
+        diamond.putByte("Slot", (byte) 0);
+        diamond.putString("id", "minecraft:diamond");
+        diamond.putInt("count", 3);
+        items.add(diamond);
+        told.put("Items", items);
+        return told;
     }
 
     private static boolean chatHas(Minecraft mc, String word) {

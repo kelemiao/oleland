@@ -507,6 +507,14 @@ public final class SandboxSession {
     private final Set<Long> realTerrainChunkKeys = ConcurrentHashMap.newKeySet();
     /** Set once a mapped teleport can need sandbox chunks again, including old snapshot chunks. */
     private volatile boolean realTeleportOpenedTerrain;
+    /**
+     * Terrain arriving from the real server is only taken into the snapshot around a real teleport, and
+     * only for a short while. The server may still be streaming the chunks of the ordinary view when the
+     * sandbox is entered; taking those would patch chunks the sandbox already has and set off machines.
+     */
+    private long realTerrainWindowUntilNanos;
+    private int realTerrainCentreChunkX;
+    private int realTerrainCentreChunkZ;
     private final Map<Long, WorldSnapshot.Chunk> terrainPatches = new ConcurrentHashMap<>();
     private int realTerrainChunks;
     private int mappedRealTeleports;
@@ -519,6 +527,9 @@ public final class SandboxSession {
 
     /** How long after a mapped command feedback of the real server is still shown. */
     private static final long COMMAND_FEEDBACK_NANOS = 5_000_000_000L;
+    /** How long after a real-server teleport new terrain chunks are taken into the snapshot, and how far around its target. */
+    private static final long REAL_TERRAIN_WINDOW_NANOS = 15_000_000_000L;
+    private static final int REAL_TERRAIN_RADIUS_CHUNKS = 32;
     /**
      * Commands whose local execution would duplicate the real teleport flow or affect the sandbox
      * server rather than its world.
@@ -1794,11 +1805,9 @@ public final class SandboxSession {
                 return;
             }
             if (packet instanceof ClientboundLevelChunkWithLightPacket chunk) {
-                applyNewRealTerrain(chunk, show);
-            } else if (packet instanceof ClientboundLightUpdatePacket light) {
-                if (realTerrainChunkKeys.contains(ChunkPos.asLong(light.getX(), light.getZ()))) {
-                    showReal(show);
-                }
+                applyNewRealTerrain(chunk);
+            } else if (packet instanceof ClientboundLightUpdatePacket) {
+                // Light for new terrain is deferred too; the sandbox server sends its own chunk with light.
             } else if (packet instanceof ClientboundSetTimePacket time && inCommandFeedbackWindow()) {
                 applyRealTime(time);
                 showReal(show);
@@ -2075,7 +2084,9 @@ public final class SandboxSession {
             BlockPos pos = update.getPos();
             BlockState state = update.getBlockState();
             showReal(show);
-            withSandboxServer(started -> started.sandboxLevel().setBlock(pos, state, 3));
+            // A mirrored change is already the real server's result: update the sandbox's copy and its
+            // screen, without letting sandbox-side neighbour updates run the machine a second time.
+            withSandboxServer(started -> started.sandboxLevel().setBlock(pos, state, 2));
         } else if (packet instanceof ClientboundSectionBlocksUpdatePacket section) {
             List<BlockPos> positions = new ArrayList<>();
             List<BlockState> states = new ArrayList<>();
@@ -2087,7 +2098,7 @@ public final class SandboxSession {
             withSandboxServer(started -> {
                 ServerLevel level = started.sandboxLevel();
                 for (int i = 0; i < positions.size(); i++) {
-                    level.setBlock(positions.get(i), states.get(i), 3);
+                    level.setBlock(positions.get(i), states.get(i), 2);
                 }
             });
         } else if (packet instanceof ClientboundBlockEntityDataPacket data) {
@@ -2117,6 +2128,7 @@ public final class SandboxSession {
         }
         CompoundTag asItIs = blockEntity.saveWithFullMetadata(level.registryAccess());
         asItIs.merge(tag.copy());
+        BlockEntityDataCompat.normalize(asItIs);
         try (ProblemReporter.ScopedCollector collector = new ProblemReporter.ScopedCollector(blockEntity.problemPath(), OlelandClient.LOGGER)) {
             blockEntity.loadWithComponents(TagValueInput.create(collector, level.registryAccess(), asItIs));
         }
@@ -2129,7 +2141,15 @@ public final class SandboxSession {
      * arranges for a sandbox chunk already loaded as void to be patched. Old snapshot chunks are
      * never replaced.
      */
-    private void applyNewRealTerrain(ClientboundLevelChunkWithLightPacket packet, Runnable show) {
+    private void applyNewRealTerrain(ClientboundLevelChunkWithLightPacket packet) {
+        // Only a real-server teleport opens new terrain. Chunks the real server keeps streaming for the
+        // ordinary view after the key are deferred like every other real-world packet; patching them into
+        // the snapshot later would overwrite sandbox chunks and wake their machines.
+        if (System.nanoTime() > realTerrainWindowUntilNanos
+                || Math.abs(packet.getX() - realTerrainCentreChunkX) > REAL_TERRAIN_RADIUS_CHUNKS
+                || Math.abs(packet.getZ() - realTerrainCentreChunkZ) > REAL_TERRAIN_RADIUS_CHUNKS) {
+            return;
+        }
         WorldSnapshot taken = snapshot;
         if (taken == null || taken.hasChunk(packet.getX(), packet.getZ())) {
             return;
@@ -2138,22 +2158,26 @@ public final class SandboxSession {
         if (mc.level == null) {
             return;
         }
-        // Copy from the packet's buffer before showing it to the real listener, which reads the same buffer.
         WorldSnapshot.Chunk added = taken.addFromPacket(packet, mc.level);
         if (added == null) {
             return;
         }
-        showReal(show);
         boolean wasNew = !realTerrainChunkKeys.contains(ChunkPos.asLong(packet.getX(), packet.getZ()));
         if (wasNew) {
             long key = ChunkPos.asLong(packet.getX(), packet.getZ());
             realTerrainChunkKeys.add(key);
             realTerrainChunks++;
             terrainPatches.put(key, added);
-        }
-        if (wasNew) {
-            OlelandClient.LOGGER.info("Sandbox: real-server terrain chunk {}, {} loaded into the snapshot ({} added since the key, {} chunks in it)",
-                    packet.getX(), packet.getZ(), realTerrainChunks, taken.chunkCount());
+            realTerrainWindowUntilNanos = Math.max(realTerrainWindowUntilNanos,
+                    System.nanoTime() + REAL_TERRAIN_WINDOW_NANOS);
+            ToldInFull asking = told;
+            if (asking != null) {
+                asking.coverNewTerrain(added, packet.getX(), packet.getZ());
+            }
+            if (realTerrainChunks <= 3 || realTerrainChunks % 50 == 0) {
+                OlelandClient.LOGGER.info("Sandbox: real-server terrain chunk {}, {} loaded into the snapshot ({} added since the key, {} chunks in it)",
+                        packet.getX(), packet.getZ(), realTerrainChunks, taken.chunkCount());
+            }
         }
         maybeFinishRealTeleport();
     }
@@ -2182,6 +2206,9 @@ public final class SandboxSession {
         }
         mappedRealTeleports++;
         realTeleportOpenedTerrain = true;
+        realTerrainWindowUntilNanos = System.nanoTime() + REAL_TERRAIN_WINDOW_NANOS;
+        realTerrainCentreChunkX = ((int) Math.floor(pos.x)) >> 4;
+        realTerrainCentreChunkZ = ((int) Math.floor(pos.z)) >> 4;
         OlelandClient.LOGGER.info("Sandbox: the real server teleported the body to {} {} {} (looking {} / {}); the sandbox follows when the target chunk is at hand",
                 pos.x, pos.y, pos.z, yRot, xRot);
         pendingRealTeleport = new RealTeleport(pos.x, pos.y, pos.z, yRot, xRot, System.nanoTime());
@@ -3263,6 +3290,7 @@ public final class SandboxSession {
             standingWord = null;
             pendingRealTeleport = null;
             realTeleportOpenedTerrain = false;
+            realTerrainWindowUntilNanos = 0L;
             commandFeedbackUntilNanos = 0L;
             realTraffic = 0;
             terrainPatches.clear();
@@ -3441,7 +3469,7 @@ public final class SandboxSession {
         }
         if (started != null && !session.returning && session.inCharge()) {
             session.patchTerrainOnServer(started);
-            started.generator().wakeOnServerTick(started.sandboxLevel());
+            started.generator().wakeOnServerTick(started.sandboxLevel(), asking != null && asking.holdsComparators());
         }
     }
 

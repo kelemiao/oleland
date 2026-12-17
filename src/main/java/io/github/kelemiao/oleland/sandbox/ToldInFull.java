@@ -1,6 +1,7 @@
 package io.github.kelemiao.oleland.sandbox;
 
 import io.github.kelemiao.oleland.OlelandClient;
+import io.github.kelemiao.oleland.snapshot.WorldSnapshot;
 import net.minecraft.advancements.criterion.NbtPredicate;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.BlockPos;
@@ -26,6 +27,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -70,6 +72,8 @@ final class ToldInFull {
     private static final int TRIED_EVERY_TICKS = 20;
     /** How many answers may wait at most for what they were said of: a server that answers and answers of what never comes is not to fill the memory. */
     private static final int MOST_KEPT_WAITING = 4096;
+    /** How long comparators are held for block entity answers after a key or a teleport. */
+    private static final long BLOCKS_WAIT_NANOS = 8_000_000_000L;
     /**
      * What an answer says that the sandbox has truer. Where an entity is and how it is on its way was
      * taken off the screen as the sandbox took over, and has gone on from there; what it rides and what
@@ -91,6 +95,12 @@ final class ToldInFull {
     private final EntityMirrors mirrors;
     /** The chunks of the screen that are not looked through yet, the nearest first. The client's thread only. */
     private final Deque<ChunkPos> toLookThrough = new ArrayDeque<>();
+    /** Chunks of the screen that were not there when looked through; tried again next tick. */
+    private final Deque<ChunkPos> screenChunksNotThereYet = new ArrayDeque<>();
+    /** Terrain received after a teleport whose block entities are to be asked of as well. */
+    private final Deque<NewTerrain> newTerrainToLookThrough = new ArrayDeque<>();
+    /** Block positions already asked of. Client thread only. */
+    private final Set<Long> blocksAsked = new HashSet<>();
     /** What is to go to the real server yet. The client's thread only. */
     private final Deque<byte[]> toAsk = new ArrayDeque<>();
     /** Of which entities it has asked: what is answered of another was not asked for here. */
@@ -109,10 +119,16 @@ final class ToldInFull {
     private final AtomicInteger notRead = new AtomicInteger();
     /** Answers waiting for what they were said of, see the two maps below. */
     private final AtomicInteger waiting = new AtomicInteger();
+    /** Block entity questions asked whose answer has not been given yet; bounds how long comparators wait. */
+    private final AtomicInteger blocksPending = new AtomicInteger();
+    private volatile long blocksDeadlineNanos = System.nanoTime() + BLOCKS_WAIT_NANOS;
     /** Answers for a block whose chunk the sandbox's server has not loaded, by chunk. The sandbox server's thread only. */
     private final Map<Long, List<Servux.Answer>> waitingForAChunk = new HashMap<>();
     /** Answers for an entity the sandbox's server has not made yet, or could not, by id. The sandbox server's thread only. */
     private final Map<Integer, List<Servux.Answer>> waitingForAnEntity = new HashMap<>();
+
+    private record NewTerrain(WorldSnapshot.Chunk chunk, int chunkX, int chunkZ) {
+    }
 
     private ToldInFull(ClientLevel screen, EntityMirrors mirrors, BlockPos centre, int radius, SandboxSession session, int version) {
         this.screen = screen;
@@ -166,12 +182,28 @@ final class ToldInFull {
         if (over) {
             return;
         }
+        if (!screenChunksNotThereYet.isEmpty()) {
+            toLookThrough.addAll(screenChunksNotThereYet);
+            screenChunksNotThereYet.clear();
+        }
+        if (!newTerrainToLookThrough.isEmpty()) {
+            long urgentUntil = System.nanoTime() + 200_000L;
+            while (!newTerrainToLookThrough.isEmpty() && System.nanoTime() < urgentUntil) {
+                lookThroughNewTerrain();
+            }
+        }
         for (int sent = 0; sent < QUESTIONS_A_TICK; sent++) {
             byte[] question = toAsk.poll();
             if (question == null) {
                 long until = System.nanoTime() + LOOKING_NANOS_A_TICK;
-                while (toAsk.isEmpty() && !toLookThrough.isEmpty() && System.nanoTime() < until) {
-                    lookThroughAChunk();
+                while (toAsk.isEmpty() && System.nanoTime() < until) {
+                    if (!toLookThrough.isEmpty()) {
+                        lookThroughAChunk();
+                    } else if (!newTerrainToLookThrough.isEmpty()) {
+                        lookThroughNewTerrain();
+                    } else {
+                        break;
+                    }
                 }
                 question = toAsk.poll();
                 if (question == null) {
@@ -187,10 +219,28 @@ final class ToldInFull {
         ChunkPos where = toLookThrough.poll();
         LevelChunk chunk = screen.getChunkSource().getChunk(where.x, where.z, ChunkStatus.FULL, false);
         if (chunk == null || chunk.isEmpty()) {
+            screenChunksNotThereYet.add(where);
             return;
         }
-        LevelChunkSection[] sections = chunk.getSections();
-        int least = screen.getMinY();
+        askAboutBlockEntities(where.x, where.z, chunk.getSections(), screen.getMinY(), false);
+    }
+
+    void coverNewTerrain(WorldSnapshot.Chunk chunk, int chunkX, int chunkZ) {
+        if (over || chunk == null) {
+            return;
+        }
+        blocksDeadlineNanos = Math.max(blocksDeadlineNanos, System.nanoTime() + BLOCKS_WAIT_NANOS);
+        newTerrainToLookThrough.add(new NewTerrain(chunk, chunkX, chunkZ));
+    }
+
+    private void lookThroughNewTerrain() {
+        NewTerrain next = newTerrainToLookThrough.poll();
+        if (next != null) {
+            askAboutBlockEntities(next.chunkX, next.chunkZ, next.chunk.sections(), screen.getMinY(), true);
+        }
+    }
+
+    private void askAboutBlockEntities(int chunkX, int chunkZ, LevelChunkSection[] sections, int least, boolean urgent) {
         for (int i = 0; i < sections.length; i++) {
             LevelChunkSection section = sections[i];
             // Asked of the palette first: of most sections no block has a block entity.
@@ -202,8 +252,18 @@ final class ToldInFull {
                 for (int z = 0; z < 16; z++) {
                     for (int x = 0; x < 16; x++) {
                         if (section.getBlockState(x, y, z).hasBlockEntity()) {
-                            toAsk.add(Servux.ofABlock(new BlockPos(where.getBlockX(x), baseY + y, where.getBlockZ(z)), version));
+                            BlockPos pos = new BlockPos((chunkX << 4) + x, baseY + y, (chunkZ << 4) + z);
+                            if (!blocksAsked.add(pos.asLong())) {
+                                continue;
+                            }
+                            byte[] question = Servux.ofABlock(pos, version);
+                            if (urgent) {
+                                toAsk.addFirst(question);
+                            } else {
+                                toAsk.addLast(question);
+                            }
                             askedOfBlocks.incrementAndGet();
+                            blocksPending.incrementAndGet();
                         }
                     }
                 }
@@ -286,7 +346,19 @@ final class ToldInFull {
         ServerChunkCache chunks = level.getChunkSource();
         for (Iterator<Map.Entry<Long, List<Servux.Answer>>> it = waitingForAChunk.entrySet().iterator(); it.hasNext();) {
             Map.Entry<Long, List<Servux.Answer>> waiting = it.next();
-            if (chunks.getChunkNow(ChunkPos.getX(waiting.getKey()), ChunkPos.getZ(waiting.getKey())) == null) {
+            LevelChunk chunk = chunks.getChunkNow(ChunkPos.getX(waiting.getKey()), ChunkPos.getZ(waiting.getKey()));
+            if (chunk == null) {
+                continue;
+            }
+            boolean ready = true;
+            for (Servux.Answer answer : waiting.getValue()) {
+                if (answer.isOfABlock() && chunk.getBlockEntity(answer.block()) == null) {
+                    // The chunk may have been generated before its terrain was patched, without the block entity.
+                    ready = false;
+                    break;
+                }
+            }
+            if (!ready) {
                 continue;
             }
             it.remove();
@@ -316,11 +388,16 @@ final class ToldInFull {
             if (answer.isOfAnEntity()) {
                 tellOfEntity(level, answer.entityId(), answer.tag());
             } else if (answer.isOfABlock()) {
-                tellOfBlock(level, answer.block(), answer.tag());
+                if (tellOfBlock(level, answer.block(), answer.tag())) {
+                    blocksPending.decrementAndGet();
+                }
             }
         } catch (RuntimeException | Error failure) {
             // The sandbox's server is to go on whatever one answer does.
             notRead.incrementAndGet();
+            if (answer.isOfABlock()) {
+                blocksPending.decrementAndGet();
+            }
             OlelandClient.LOGGER.warn("Sandbox: what the real server said in full of {} could not be given to the sandbox",
                     answer.isOfAnEntity() ? "entity " + answer.entityId() : "the block entity at " + answer.block(), failure);
         }
@@ -373,36 +450,48 @@ final class ToldInFull {
         return entity != null ? entity : mirrors.made(id);
     }
 
-    private void tellOfBlock(ServerLevel level, BlockPos pos, CompoundTag told) {
+    private boolean tellOfBlock(ServerLevel level, BlockPos pos, CompoundTag told) {
         if (over || told == null) {
-            return;
+            return true;
         }
         LevelChunk chunk = level.getChunkSource().getChunkNow(pos.getX() >> 4, pos.getZ() >> 4);
         if (chunk == null) {
             // The sandbox's server has not loaded it yet; it is given when it has, see giveWhatWaits.
             keepWaiting(waitingForAChunk, ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4), new Servux.Answer(-1, pos, told));
-            return;
+            return false;
         }
         BlockEntity blockEntity = chunk.getBlockEntity(pos);
         if (blockEntity == null) {
-            return;
+            // The chunk may be loaded without its patched terrain yet. Keep the answer until the block entity is there.
+            keepWaiting(waitingForAChunk, ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4), new Servux.Answer(-1, pos, told));
+            return false;
         }
         if (!String.valueOf(BlockEntityType.getKey(blockEntity.getType())).equals(told.getStringOr("id", ""))) {
             notRead.incrementAndGet();
-            return;
+            return true;
         }
         CompoundTag asItIs = blockEntity.saveWithFullMetadata(level.registryAccess());
         for (String key : OF_THE_BLOCK_APART) {
             told.remove(key);
         }
         asItIs.merge(told);
+        BlockEntityDataCompat.normalize(asItIs);
         // As the game gives a block entity what is saved of it, without the word to its neighbours: what
         // is in a chest was in it as far as the screen could tell, and nothing around is to be woken.
         try (ProblemReporter.ScopedCollector collector = new ProblemReporter.ScopedCollector(blockEntity.problemPath(), OlelandClient.LOGGER)) {
             blockEntity.loadWithComponents(TagValueInput.create(collector, level.registryAccess(), asItIs));
         }
         blockEntity.setChanged();
+        // A comparator reading this container was told the snapshot's empty copy before. Tell it the
+        // real contents have come, so it updates once instead of firing on the empty copy at entry.
+        level.updateNeighbourForOutputSignal(pos, blockEntity.getBlockState().getBlock());
         toldOfBlocks.incrementAndGet();
+        return true;
+    }
+
+    /** Whether block entity answers are still on their way, so comparators should keep their snapshot state. */
+    boolean holdsComparators() {
+        return !over && blocksPending.get() > 0 && System.nanoTime() < blocksDeadlineNanos;
     }
 
     /** On leaving: nothing more is asked or given. */

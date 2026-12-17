@@ -47,6 +47,7 @@ public final class OlelandConfig {
     private static final String FILE_NAME = "oleland.properties";
     private static final String ANIMATION = "animation";
     private static final String CHAT_SYNC = "chat-sync";
+    private static final String SANDBOX_HUD = "sandbox-hud";
     /** 0.2.12 及以前的键：只有开 / 关，读到 true 即当作时停动画。 */
     private static final String OLD_TIME_STOP_ANIMATION = "timestop-animation";
     /** 本轮 WIP 曾用过的聊天同步键，仅在 chat-sync 缺失时兼容读取。 */
@@ -74,6 +75,8 @@ public final class OlelandConfig {
             # server's command feedback in the sandbox and apply their effects to the sandbox. Commands
             # the real player may not use (administrator commands) are filtered out and stay local.
             sync-server-commands=%s
+            # Show the "in sandbox" badge and the mod version at the top of the screen.
+            sandbox-hud=%s
             """;
 
     private static volatile Animation animation = Animation.OFF;
@@ -81,6 +84,7 @@ public final class OlelandConfig {
     private static volatile boolean syncOtherPlayers;
     private static volatile boolean syncRealWorldChanges;
     private static volatile boolean syncServerCommands;
+    private static volatile boolean sandboxHud = true;
 
     private OlelandConfig() {
     }
@@ -97,6 +101,7 @@ public final class OlelandConfig {
         boolean otherPlayers = false;
         boolean realWorldChanges = false;
         boolean serverCommands = false;
+        boolean hud = true;
         if (Files.isRegularFile(path)) {
             Properties properties = new Properties();
             try (Reader reader = Files.newBufferedReader(path, StandardCharsets.UTF_8)) {
@@ -121,14 +126,19 @@ public final class OlelandConfig {
             otherPlayers = readBoolean(properties, SYNC_OTHER_PLAYERS);
             realWorldChanges = readBoolean(properties, SYNC_REAL_WORLD_CHANGES);
             serverCommands = readBoolean(properties, SYNC_SERVER_COMMANDS);
+            String hudValue = properties.getProperty(SANDBOX_HUD);
+            if (hudValue != null) {
+                hud = !"false".equalsIgnoreCase(hudValue.trim());
+            }
         } else {
-            write(Animation.OFF, true, false, false, false);
+            write(Animation.OFF, true, false, false, false, true);
         }
         animation = found;
         chatSync = chat;
         syncOtherPlayers = otherPlayers;
         syncRealWorldChanges = realWorldChanges;
         syncServerCommands = serverCommands;
+        sandboxHud = hud;
     }
 
     private static boolean readBoolean(Properties properties, String key) {
@@ -189,13 +199,24 @@ public final class OlelandConfig {
         save();
     }
 
+    /** Whether the sandbox badge and version are drawn at the top of the screen. */
+    public static boolean sandboxHud() {
+        return sandboxHud;
+    }
+
+    /** Turns the top-of-screen sandbox marker on or off. */
+    public static void setSandboxHud(boolean enabled) {
+        sandboxHud = enabled;
+        save();
+    }
+
     /** Writes every current setting back to the settings file. */
     private static void save() {
-        write(animation, chatSync, syncOtherPlayers, syncRealWorldChanges, syncServerCommands);
+        write(animation, chatSync, syncOtherPlayers, syncRealWorldChanges, syncServerCommands, sandboxHud);
     }
 
     private static void write(Animation animation, boolean chat, boolean otherPlayers,
-                              boolean realWorldChanges, boolean serverCommands) {
+                              boolean realWorldChanges, boolean serverCommands, boolean hud) {
         Path path = path();
         try {
             Path parent = path.getParent();
@@ -203,7 +224,7 @@ public final class OlelandConfig {
                 Files.createDirectories(parent);
             }
             Files.writeString(path, FILE_TEXT.formatted(animation.id(), chat, otherPlayers,
-                    realWorldChanges, serverCommands), StandardCharsets.UTF_8);
+                    realWorldChanges, serverCommands, hud), StandardCharsets.UTF_8);
         } catch (IOException failure) {
             OlelandClient.LOGGER.warn("Oleland: could not write its settings file {}", path, failure);
         }

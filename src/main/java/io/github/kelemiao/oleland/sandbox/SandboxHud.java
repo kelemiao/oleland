@@ -4,6 +4,7 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.network.chat.Component;
+import io.github.kelemiao.oleland.OlelandConfig;
 
 /** 沙盒里屏幕上的「沙盒中」标识。 */
 public final class SandboxHud {
@@ -11,6 +12,9 @@ public final class SandboxHud {
     }
 
     public static void render(GuiGraphics graphics) {
+        if (!OlelandConfig.sandboxHud()) {
+            return;
+        }
         if (SandboxManager.state() != SandboxManager.State.ACTIVE) {
             return;
         }

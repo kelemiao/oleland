@@ -1,8 +1,11 @@
 package io.github.kelemiao.oleland.snapshot;
 
+import io.github.kelemiao.oleland.sandbox.BlockEntityDataCompat;
+
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.HolderLookup;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
@@ -11,6 +14,7 @@ import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.entity.BlockEntityType;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
@@ -209,8 +213,19 @@ public final class WorldSnapshot {
         }
         List<BlockEntityData> blockEntities = new ArrayList<>();
         packet.getChunkData().getBlockEntitiesTagsConsumer(chunkX, chunkZ).accept((pos, type, tag) -> {
-            if (pos != null && tag != null) {
-                blockEntities.add(new BlockEntityData(pos.immutable(), tag.copy()));
+            if (pos != null && type != null) {
+                // The chunk packet's tag is the server's update tag: it leaves out the block entity's
+                // kind, which comes as a field of its own, and is empty for some block entities. Put
+                // the kind back so the sandbox's own loader accepts it.
+                CompoundTag copy = tag == null ? new CompoundTag() : tag.copy();
+                if (!copy.contains("id")) {
+                    var typeKey = BuiltInRegistries.BLOCK_ENTITY_TYPE.getKey(type);
+                    if (typeKey != null) {
+                        copy.putString("id", typeKey.toString());
+                    }
+                }
+                BlockEntityDataCompat.normalize(copy);
+                blockEntities.add(new BlockEntityData(pos.immutable(), copy));
             }
         });
         Chunk copy = new Chunk(sections, List.copyOf(blockEntities));
