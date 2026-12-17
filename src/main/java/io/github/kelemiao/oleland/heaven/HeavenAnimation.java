@@ -11,8 +11,9 @@ import net.minecraft.sounds.SoundEvent;
  *
  * <p>做法照 jcraft-eoe 的时间加速（{@code TimeAccelStatePacket.applyAcceleration}）：速度沿
  * {@code 3x·√(1 − x²)} 走（x = 0 与 x = 1 处为 0，x = 1/√2 处最大），它的积分是
- * {@code (x² − 1)·√(1 − x²) + 1}；整段 {@link #DURATION_TICKS} 拍（15 秒，jcraft 的
- * {@code mih_time_acceleration_duration} 默认 300 拍）里天空多走整数个昼夜，所以播完时昼夜相位
+ * {@code (x² − 1)·√(1 − x²) + 1}；进入时整段 {@link #DURATION_TICKS_ENTERING} 拍（15 秒，jcraft 的
+ * {@code mih_time_acceleration_duration} 默认 300 拍），离开时整段 {@link #DURATION_TICKS_LEAVING} 拍
+ * （7.5 秒，更快）；每段里天空多走整数个昼夜，所以播完时昼夜相位
  * 和开头一样，不会跳。进入时走 10 个昼夜（{@link #SPIN_TICKS_ENTERING}），离开时只走 1 个昼夜
  * （{@link #SPIN_TICKS_LEAVING}）。
  *
@@ -21,8 +22,10 @@ import net.minecraft.sounds.SoundEvent;
  * 片段正好在拍点上收住），加速走到头时同时停掉。
  */
 public final class HeavenAnimation {
-    /** 整段加速的时长，拍：jcraft-eoe 的 mih_time_acceleration_duration 默认 300 拍（15 秒）。 */
-    private static final int DURATION_TICKS = 300;
+    /** 进入时整段加速的时长，拍：jcraft-eoe 的 mih_time_acceleration_duration 默认 300 拍（15 秒）。 */
+    private static final int DURATION_TICKS_ENTERING = 300;
+    /** 离开时整段加速的时长，拍：150（7.5 秒），比进入快一倍。 */
+    private static final int DURATION_TICKS_LEAVING = 150;
     /** 进入时天空走过的时间，tick：24000 的 10 倍（10 个昼夜，结束相位与开头相同）。 */
     private static final long SPIN_TICKS_ENTERING = 240_000L;
     /** 离开时天空走过的时间，tick：24000（1 个昼夜，结束相位与开头相同）。 */
@@ -40,6 +43,8 @@ public final class HeavenAnimation {
     private static long offset;
     /** 这一次加速里天空总共要走的时间，tick。 */
     private static long spinTicks = SPIN_TICKS_ENTERING;
+    /** 这一次加速整段的时长，拍。 */
+    private static int durationTicks = DURATION_TICKS_ENTERING;
     /** 正在放的 BGM；没放时为 null。 */
     private static HeavenMusic music;
 
@@ -63,6 +68,7 @@ public final class HeavenAnimation {
         startedNanos = System.nanoTime();
         offset = 0L;
         spinTicks = entering ? SPIN_TICKS_ENTERING : SPIN_TICKS_LEAVING;
+        durationTicks = entering ? DURATION_TICKS_ENTERING : DURATION_TICKS_LEAVING;
         running = true;
         if (entering) {
             playMusic(mc);
@@ -114,7 +120,7 @@ public final class HeavenAnimation {
     }
 
     private static void spinTheSky(Minecraft mc) {
-        double x = Math.min(1.0, (System.nanoTime() - startedNanos) / (DURATION_TICKS * 50_000_000.0));
+        double x = Math.min(1.0, (System.nanoTime() - startedNanos) / (durationTicks * 50_000_000.0));
         long wanted = Math.round(spinCurve(x) * spinTicks);
         long extra = wanted - offset;
         if (extra != 0L) {
@@ -135,7 +141,7 @@ public final class HeavenAnimation {
         if (music == null) {
             return;
         }
-        double left = (1.0 - x) * DURATION_TICKS;
+        double left = (1.0 - x) * durationTicks;
         double r = Math.min(1.0, left / FADE_TICKS);
         music.fadeTo((float) (r * r));
     }

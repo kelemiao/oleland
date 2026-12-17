@@ -851,3 +851,7 @@ Oleland 借鉴（仿制）这套内核，把它移植到 1.21.11，并把内容�
 
 - **淡出。** `HeavenAnimation` 加 `FADE_TICKS = 40`（最后 2 秒）：`spinTheSky` 里算完 `x` 后调 `fadeMusic(x)`，剩 `(1 − x) × DURATION_TICKS` 拍，`r = min(1, left / FADE_TICKS)`，音量 = `r * r`；到 `x >= 1` 时音量已经是 0，再 `stopMusic`。
 - **为什么要换实例类。** 原生 `SimpleSoundInstance` 只在起播时把音量设给声道一次；`SoundEngine.tickInGameSound` 每拍调 `calculateVolume` 的只有 `TickableSoundInstance`。所以新 `heaven/HeavenMusic extends AbstractSoundInstance implements TickableSoundInstance`（`volume 1`、`pitch 1`、`Attenuation.NONE`、相对声源、`SoundSource.RECORDS`，与原 `SimpleSoundInstance` 同参），`fadeTo(v)` 改 `volume`，`stopNow()` 置 `stopped` 让引擎下一拍关掉它。
+
+### 24.16 天堂制造：离开的加速更快（0.3.10，2026-12-17）
+
+- `heaven/HeavenAnimation.java` 把时长拆成 `DURATION_TICKS_ENTERING = 300`（15 秒）与 `DURATION_TICKS_LEAVING = 150`（7.5 秒），`begin(entering)` 按进入 / 离开设 `durationTicks`，`spinTheSky` 的 `x` 与 `fadeMusic` 的剩余拍数都用它。离开不再拖 15 秒，天空仍然走整数个昼夜（24000 tick），结束时相位与开头相同。
