@@ -22,12 +22,12 @@ public abstract class TweakerooStructureBlockPacketMixin {
                     from = @At(
                             value = "FIELD",
                             opcode = Opcodes.PUTFIELD,
-                            target = "Lnet/minecraft/class_2875;field_13080:Ljava/lang/String;"
+                            target = "Lnet/minecraft/network/protocol/game/ServerboundSetStructureBlockPacket;name:Ljava/lang/String;"
                     ),
                     to = @At(
                             value = "FIELD",
                             opcode = Opcodes.PUTFIELD,
-                            target = "Lnet/minecraft/class_2875;field_13081:Lnet/minecraft/class_2415;"
+                            target = "Lnet/minecraft/network/protocol/game/ServerboundSetStructureBlockPacket;mirror:Lnet/minecraft/world/level/block/Mirror;"
                     )
             ),
             constant = {@Constant(intValue = -48), @Constant(intValue = 48)},

@@ -21,7 +21,7 @@ import java.util.stream.Stream;
 public abstract class CarpetStructureBlockCompatMixin {
     @Redirect(
             method = "loadAdditional(Lnet/minecraft/world/level/storage/ValueInput;)V",
-            at = @At(value = "INVOKE", target = "Lnet/minecraft/class_3532;method_15340(III)I")
+            at = @At(value = "INVOKE", target = "Lnet/minecraft/util/Mth;clamp(III)I")
     )
     private int oleland$structureBlockLimit(int value, int minimum, int maximum) {
         int tweakerooLimit = TweakerooCompat.structureBlockLimit();
@@ -55,7 +55,7 @@ public abstract class CarpetStructureBlockCompatMixin {
             method = "saveStructure(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/resources/Identifier;Lnet/minecraft/core/BlockPos;Lnet/minecraft/core/Vec3i;ZLjava/lang/String;ZLjava/util/List;)Z",
             at = @At(
                     value = "INVOKE",
-                    target = "Lnet/minecraft/class_3499;method_15174(Lnet/minecraft/class_1937;Lnet/minecraft/class_2338;Lnet/minecraft/class_2382;ZLjava/util/List;)V"
+                    target = "Lnet/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplate;fillFromWorld(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/core/Vec3i;ZLjava/util/List;)V"
             ),
             index = 4
     )
