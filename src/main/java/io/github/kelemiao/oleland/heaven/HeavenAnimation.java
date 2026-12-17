@@ -4,8 +4,10 @@ import io.github.kelemiao.oleland.OlelandClient;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.resources.sounds.SimpleSoundInstance;
 import net.minecraft.client.resources.sounds.SoundInstance;
+import net.minecraft.client.sounds.SoundEngine;
 import net.minecraft.resources.Identifier;
 import net.minecraft.sounds.SoundEvent;
+import net.minecraft.sounds.SoundSource;
 
 /**
  * 天堂制造（Made in Heaven）：进入 / 离开沙盒时，屏幕上的天空从原速慢慢变快，快到顶点后再慢慢慢下来。
@@ -94,8 +96,13 @@ public final class HeavenAnimation {
         if (mc.getSoundManager() == null) {
             return;
         }
-        music = SimpleSoundInstance.forUI(MUSIC, 1.0F, 1.0F);
-        mc.getSoundManager().play(music);
+        // 走“唱片机 / 音符盒”一栏（SoundSource.RECORDS）而不是 forUI 的“用户界面”一栏：
+        // 玩家把“音乐”关掉时也要听得见。响度与位置 = 相对、无衰减（和 forUI 的写法一样，只换栏目）。
+        music = new SimpleSoundInstance(MUSIC.location(), SoundSource.RECORDS, 1.0F, 1.0F,
+                SoundInstance.createUnseededRandom(), false, 0, SoundInstance.Attenuation.NONE,
+                0.0, 0.0, 0.0, true);
+        SoundEngine.PlayResult played = mc.getSoundManager().play(music);
+        OlelandClient.LOGGER.info("Heaven: the BGM begins to play: {}", played);
     }
 
     private static void stopMusic(Minecraft mc) {
