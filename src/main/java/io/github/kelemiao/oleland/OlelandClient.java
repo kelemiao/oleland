@@ -39,7 +39,7 @@ import java.util.Map;
 public final class OlelandClient implements ClientModInitializer {
 
     public static final String MOD_ID = "oleland";
-    public static final String VERSION = /*$ mod_version*/"0.3.5";
+    public static final String VERSION = /*$ mod_version*/"0.3.6";
     public static final String MINECRAFT_VERSION = /*$ minecraft*/"1.21.11";
     public static final Logger LOGGER = LoggerFactory.getLogger("Oleland");
 
@@ -63,6 +63,8 @@ public final class OlelandClient implements ClientModInitializer {
         for (Map.Entry<Identifier, SoundEvent> sound : TimeStopEffect.SOUNDS.entrySet()) {
             Registry.register(BuiltInRegistries.SOUND_EVENT, sound.getKey(), sound.getValue());
         }
+        // 天堂制造的 BGM（Crucified 的 15 秒片段）：assets/oleland/sounds/heaven_crucified.ogg
+        Registry.register(BuiltInRegistries.SOUND_EVENT, HeavenAnimation.MUSIC_ID, HeavenAnimation.MUSIC);
         // Worlds of sandboxes that an earlier run of the game left behind, because it crashed or was killed.
         int removed = SandboxServer.removeLeftovers();
         if (removed > 0) {

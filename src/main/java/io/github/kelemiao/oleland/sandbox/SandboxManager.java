@@ -108,9 +108,9 @@ public final class SandboxManager {
         SandboxSession.clearFailure();
         OlelandConfig.Animation animation = OlelandConfig.animation();
         if (animation == OlelandConfig.Animation.HEAVEN) {
-            // 天堂制造：先把屏幕上的天空放快（15 秒），播完由 tick() 接着去开沙盒。
+            // 天堂制造：先把屏幕上的天空放快（15 秒，走 10 个昼夜，并放 BGM），播完由 tick() 接着去开沙盒。
             state = State.SPINNING;
-            HeavenAnimation.begin();
+            HeavenAnimation.begin(true);
             return true;
         }
         if (animation == OlelandConfig.Animation.TIMESTOP) {
@@ -278,8 +278,8 @@ public final class SandboxManager {
                 // 回到真实世界、时间重新流动：时停回落表现（音效 + 后处理 + 黑边）。
                 TimeStopEffect.triggerExit();
             } else if (OlelandConfig.animation() == OlelandConfig.Animation.HEAVEN) {
-                // 天堂制造：回到真实世界，屏幕上的天空再按同一条曲线加速一次。
-                HeavenAnimation.begin();
+                // 天堂制造：回到真实世界，屏幕上的天空再按同一条曲线加速一次（只走 1 个昼夜，不放 BGM）。
+                HeavenAnimation.begin(false);
             } else if (OlelandConfig.animation().cameraFlight() && GtaAnimation.arrived()) {
                 // GTA：回到真实世界，镜头还在天上——对准本体的位置降下去。
                 GtaAnimation.startArrival(Minecraft.getInstance().player);

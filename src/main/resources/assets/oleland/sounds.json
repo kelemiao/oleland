@@ -34,5 +34,14 @@
         "stream": false
       }
     ]
+  },
+  "heaven_crucified": {
+    "subtitle": "oleland.subtitle.heaven_crucified",
+    "sounds": [
+      {
+        "name": "oleland:heaven_crucified",
+        "stream": false
+      }
+    ]
   }
 }

@@ -1,6 +1,11 @@
 package io.github.kelemiao.oleland.heaven;
 
+import io.github.kelemiao.oleland.OlelandClient;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.resources.sounds.SimpleSoundInstance;
+import net.minecraft.client.resources.sounds.SoundInstance;
+import net.minecraft.resources.Identifier;
+import net.minecraft.sounds.SoundEvent;
 
 /**
  * 天堂制造（Made in Heaven）：进入 / 离开沙盒时，屏幕上的天空从原速慢慢变快，快到顶点后再慢慢慢下来。
@@ -8,21 +13,34 @@ import net.minecraft.client.Minecraft;
  * <p>做法照 jcraft-eoe 的时间加速（{@code TimeAccelStatePacket.applyAcceleration}）：速度沿
  * {@code 3x·√(1 − x²)} 走（x = 0 与 x = 1 处为 0，x = 1/√2 处最大），它的积分是
  * {@code (x² − 1)·√(1 − x²) + 1}；整段 {@link #DURATION_TICKS} 拍（15 秒，jcraft 的
- * {@code mih_time_acceleration_duration} 默认 300 拍）里天空多走 {@link #SPIN_TICKS} 个 tick ——
- * 24000（一昼夜）的 10 倍，所以播完时昼夜相位和开头一样，不会跳。
+ * {@code mih_time_acceleration_duration} 默认 300 拍）里天空多走整数个昼夜，所以播完时昼夜相位
+ * 和开头一样，不会跳。进入时走 10 个昼夜（{@link #SPIN_TICKS_ENTERING}），离开时只走 1 个昼夜
+ * （{@link #SPIN_TICKS_LEAVING}）。
  *
  * <p>它只拨屏幕上的天空（{@code ClientLevel} 的 dayTime，客户端自己的时钟），不碰镜头，也不碰玩家。
+ * 进入时顺带放 BGM（{@code oleland:heaven_crucified}，Army of Lovers 的 Crucified 的 15 秒片段，
+ * 片段正好在拍点上收住），加速走到头时同时停掉。
  */
 public final class HeavenAnimation {
     /** 整段加速的时长，拍：jcraft-eoe 的 mih_time_acceleration_duration 默认 300 拍（15 秒）。 */
     private static final int DURATION_TICKS = 300;
-    /** 播完前天空走过的时间，tick：24000 的 10 倍（10 个昼夜，结束相位与开头相同）。 */
-    private static final long SPIN_TICKS = 240_000L;
+    /** 进入时天空走过的时间，tick：24000 的 10 倍（10 个昼夜，结束相位与开头相同）。 */
+    private static final long SPIN_TICKS_ENTERING = 240_000L;
+    /** 离开时天空走过的时间，tick：24000（1 个昼夜，结束相位与开头相同）。 */
+    private static final long SPIN_TICKS_LEAVING = 24_000L;
+
+    /** 进入沙盒时放的 BGM（Crucified）。 */
+    public static final Identifier MUSIC_ID = Identifier.fromNamespaceAndPath(OlelandClient.MOD_ID, "heaven_crucified");
+    public static final SoundEvent MUSIC = SoundEvent.createVariableRangeEvent(MUSIC_ID);
 
     private static boolean running;
     private static long startedNanos;
     /** 已经加到屏幕天空上的时间，tick。 */
     private static long offset;
+    /** 这一次加速里天空总共要走的时间，tick。 */
+    private static long spinTicks = SPIN_TICKS_ENTERING;
+    /** 正在放的 BGM；没放时为 null。 */
+    private static SoundInstance music;
 
     private HeavenAnimation() {
     }
@@ -31,15 +49,23 @@ public final class HeavenAnimation {
         return running;
     }
 
-    /** 从此刻起让屏幕上的天空按曲线加速，到点时自己停下。 */
-    public static void begin() {
+    /**
+     * 从此刻起让屏幕上的天空按曲线加速，到点时自己停下。
+     *
+     * @param entering true：进入沙盒（放 BGM，天空走 10 个昼夜）；false：离开沙盒（只走 1 个昼夜）
+     */
+    public static void begin(boolean entering) {
         Minecraft mc = Minecraft.getInstance();
         if (mc == null || mc.level == null) {
             return;
         }
         startedNanos = System.nanoTime();
         offset = 0L;
+        spinTicks = entering ? SPIN_TICKS_ENTERING : SPIN_TICKS_LEAVING;
         running = true;
+        if (entering) {
+            playMusic(mc);
+        }
         spinTheSky(mc);
     }
 
@@ -47,6 +73,7 @@ public final class HeavenAnimation {
     public static void stop() {
         running = false;
         offset = 0L;
+        stopMusic(Minecraft.getInstance());
     }
 
     /** 每客户端 tick 都调（不管沙盒开没开）。 */
@@ -62,18 +89,38 @@ public final class HeavenAnimation {
         spinTheSky(mc);
     }
 
+    private static void playMusic(Minecraft mc) {
+        stopMusic(mc);
+        if (mc.getSoundManager() == null) {
+            return;
+        }
+        music = SimpleSoundInstance.forUI(MUSIC, 1.0F, 1.0F);
+        mc.getSoundManager().play(music);
+    }
+
+    private static void stopMusic(Minecraft mc) {
+        if (music == null) {
+            return;
+        }
+        if (mc != null && mc.getSoundManager() != null) {
+            mc.getSoundManager().stop(music);
+        }
+        music = null;
+    }
+
     private static void spinTheSky(Minecraft mc) {
         double x = Math.min(1.0, (System.nanoTime() - startedNanos) / (DURATION_TICKS * 50_000_000.0));
-        long wanted = Math.round(spinCurve(x) * SPIN_TICKS);
+        long wanted = Math.round(spinCurve(x) * spinTicks);
         long extra = wanted - offset;
         if (extra != 0L) {
             offset = wanted;
             mc.level.getLevelData().setDayTime(mc.level.getLevelData().getDayTime() + extra);
         }
         if (x >= 1.0) {
-            // 曲线走完：天空只多走了整十个昼夜，可以让服务器的时间重新说了算。
+            // 曲线走完：天空只多走了整数个昼夜，可以让服务器的时间重新说了算；BGM 也正好在拍点上收住。
             running = false;
             offset = 0L;
+            stopMusic(mc);
         }
     }
 
