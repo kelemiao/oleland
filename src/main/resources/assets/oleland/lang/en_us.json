@@ -44,6 +44,7 @@
   "oleland.config.sync_other_players": "Sync other players",
   "oleland.config.sync_real_world_changes": "Sync real world changes",
   "oleland.config.sync_server_commands": "Sync server commands",
+  "oleland.config.attack_players": "Attack other players in the sandbox",
   "oleland.config.sandbox_hud": "Sandbox HUD",
   "oleland.config.on": "On",
   "oleland.config.off": "Off"

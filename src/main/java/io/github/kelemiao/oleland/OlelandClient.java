@@ -5,6 +5,7 @@ import io.github.kelemiao.oleland.compat.OlelandConfigScreen;
 import io.github.kelemiao.oleland.compat.OlelandExitScreen;
 import io.github.kelemiao.oleland.export.LitematicExport;
 import io.github.kelemiao.oleland.gta.GtaAnimation;
+import io.github.kelemiao.oleland.heaven.HeavenAnimation;
 import io.github.kelemiao.oleland.sandbox.SandboxManager;
 import io.github.kelemiao.oleland.sandbox.SandboxServer;
 import io.github.kelemiao.oleland.sandbox.SandboxSession;
@@ -38,7 +39,7 @@ import java.util.Map;
 public final class OlelandClient implements ClientModInitializer {
 
     public static final String MOD_ID = "oleland";
-    public static final String VERSION = /*$ mod_version*/"0.3.0";
+    public static final String VERSION = /*$ mod_version*/"0.3.3";
     public static final String MINECRAFT_VERSION = /*$ minecraft*/"1.21.11";
     public static final Logger LOGGER = LoggerFactory.getLogger("Oleland");
 
@@ -164,8 +165,8 @@ public final class OlelandClient implements ClientModInitializer {
         if (!pressed) {
             return;
         }
-        // GTA 动画播放期间不响应这个键。
-        if (GtaAnimation.running()) {
+        // GTA 动画、天堂制造的天空加速播放期间不响应这个键。
+        if (GtaAnimation.running() || HeavenAnimation.running()) {
             return;
         }
         // 快捷键未绑定时，这个键改成打开设置界面（README「操作方式」）。
@@ -202,6 +203,11 @@ public final class OlelandClient implements ClientModInitializer {
             GtaAnimation.tickEveryTick();
         } catch (RuntimeException | Error failure) {
             LOGGER.error("Oleland: the animation guard failed while ticking", failure);
+        }
+        try {
+            HeavenAnimation.tickEveryTick();
+        } catch (RuntimeException | Error failure) {
+            LOGGER.error("Oleland: the sky time acceleration failed while ticking", failure);
         }
     }
 }

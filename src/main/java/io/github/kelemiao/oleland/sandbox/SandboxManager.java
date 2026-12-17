@@ -4,6 +4,7 @@ import io.github.kelemiao.oleland.OlelandClient;
 import io.github.kelemiao.oleland.OlelandConfig;
 import io.github.kelemiao.oleland.compat.OlelandExitScreen;
 import io.github.kelemiao.oleland.gta.GtaAnimation;
+import io.github.kelemiao.oleland.heaven.HeavenAnimation;
 import io.github.kelemiao.oleland.timestop.TimeStopEffect;
 import net.minecraft.client.Minecraft;
 import net.minecraft.network.chat.Component;
@@ -14,7 +15,8 @@ import net.minecraft.world.phys.Vec3;
  *
  * <p>Closing is only requested here and carried out at the end of the client tick, because it may be
  * requested from inside packet handling, where the player must not be moved about. The state is
- * IDLE → OPENING → ACTIVE → RETURNING → IDLE. While OPENING the game goes on: the player plays the real
+ * IDLE → OPENING → ACTIVE → RETURNING → IDLE (天堂制造先在 SPINNING 里播完天空的时间加速，
+ * 才走 OPENING). While OPENING the game goes on: the player plays the real
  * world until the sandbox is in charge. Whatever goes wrong while opening ends in IDLE with the real
  * world as it was. An entry may be asked for in mid-air: the body's motion goes on being told to the
  * real server until it comes to rest there. Derived from Simulatica's {@code WorkshopManager} (MIT,
@@ -23,6 +25,8 @@ import net.minecraft.world.phys.Vec3;
 public final class SandboxManager {
     public enum State {
         IDLE,
+        /** 天堂制造：天空的时间正在加速，播完才真的去开沙盒。 */
+        SPINNING,
         OPENING,
         ACTIVE,
         RETURNING
@@ -103,12 +107,24 @@ public final class SandboxManager {
 
         SandboxSession.clearFailure();
         OlelandConfig.Animation animation = OlelandConfig.animation();
+        if (animation == OlelandConfig.Animation.HEAVEN) {
+            // 天堂制造：先把屏幕上的天空放快（15 秒），播完由 tick() 接着去开沙盒。
+            state = State.SPINNING;
+            HeavenAnimation.begin();
+            return true;
+        }
         if (animation == OlelandConfig.Animation.TIMESTOP) {
             // 现在就把时停后处理链预热好，接管触发时第一帧不再现场编译着色器。
             TimeStopEffect.warm(mc);
         } else if (animation.cameraFlight()) {
             GtaAnimation.beginEnter(mc.player);
         }
+        return openTheSandbox();
+    }
+
+    /** 真的动手开沙盒（接管由 tick() 看着到账）。 */
+    private static boolean openTheSandbox() {
+        SandboxSession.clearFailure();
         state = State.OPENING;
         try {
             SandboxSession.open();
@@ -148,6 +164,21 @@ public final class SandboxManager {
             }
             fail("drive the sandbox", failure);
             returnRequested = true;
+        }
+
+        if (state == State.SPINNING) {
+            // 天堂制造：天空加速的那段里什么都不做，播完才去开沙盒；这中间下了线就作罢。
+            Minecraft mc = Minecraft.getInstance();
+            if (mc.player == null || mc.level == null) {
+                state = State.IDLE;
+                HeavenAnimation.stop();
+                return;
+            }
+            if (HeavenAnimation.running()) {
+                return;
+            }
+            openTheSandbox();
+            return;
         }
 
         if (state == State.OPENING) {
@@ -246,6 +277,9 @@ public final class SandboxManager {
             } else if (OlelandConfig.animation() == OlelandConfig.Animation.TIMESTOP) {
                 // 回到真实世界、时间重新流动：时停回落表现（音效 + 后处理 + 黑边）。
                 TimeStopEffect.triggerExit();
+            } else if (OlelandConfig.animation() == OlelandConfig.Animation.HEAVEN) {
+                // 天堂制造：回到真实世界，屏幕上的天空再按同一条曲线加速一次。
+                HeavenAnimation.begin();
             } else if (OlelandConfig.animation().cameraFlight() && GtaAnimation.arrived()) {
                 // GTA：回到真实世界，镜头还在天上——对准本体的位置降下去。
                 GtaAnimation.startArrival(Minecraft.getInstance().player);

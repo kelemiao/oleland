@@ -675,13 +675,13 @@ final class EntityMirrors {
             // An armor stand keeps whether it is invisible to itself as well (ArmorStand.invisible),
             // not only in the flags the screen was told: the first data sync looks at its own field
             // (ArmorStand.updateInvisibilityStatus) and would put it back into view.
+            // 数据里的隐身（标志位 5）先记下来：updateDataBeforeSync 会按 activeEffects 重算隐身，
+            // 只靠效果隐身的（潜影贝）在没有效果时会被它 setInvisible(false)，之后要按原样补回来。
+            boolean wasInvisible = entity.isInvisible();
             if (entity instanceof LivingEntity livingEntity) {
-                // 效果与标志都写好了：立刻按它们重算一次隐身（LivingEntity.updateInvisibilityStatus）。
-                // 不重算，服务端第一次把数据发给客户端时才会算，改成按 activeEffects 判断有没有隐身效果，
-                // 潜影贝这类只靠效果隐身的就会在那里被 setInvisible(false) 变回可见。
                 livingEntity.updateDataBeforeSync();
             }
-            if (entity.isInvisible()) {
+            if (wasInvisible) {
                 entity.setInvisible(true);
             }
             untold.giveTo(entity);

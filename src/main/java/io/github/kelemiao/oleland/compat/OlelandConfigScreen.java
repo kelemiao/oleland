@@ -7,7 +7,7 @@ import net.minecraft.client.gui.components.CycleButton;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.Component;
 
-/** Oleland 设置界面：动画（关闭 / 时停 / GTA / 天堂制造）与四项真实服务器同步开关。 */
+/** Oleland 设置界面：动画（关闭 / 时停 / GTA / 天堂制造）、四项真实服务器同步开关与攻击其他玩家开关。 */
 public final class OlelandConfigScreen extends Screen {
     private final Screen parent;
 
@@ -19,23 +19,25 @@ public final class OlelandConfigScreen extends Screen {
     @Override
     protected void init() {
         int x = this.width / 2 - 100;
-        int y = this.height / 2 - 100;
+        int y = this.height / 2 - 90;
         this.addRenderableWidget(CycleButton.builder(OlelandConfigScreen::animationLabel, OlelandConfig.animation())
                 .withValues(OlelandConfig.Animation.values())
                 .create(x, y, 200, 20, Component.translatable("oleland.config.animation"),
                         (button, value) -> OlelandConfig.setAnimation(value)));
-        this.addRenderableWidget(toggle(x, y + 26, "oleland.config.chat_sync",
+        this.addRenderableWidget(toggle(x, y + 24, "oleland.config.chat_sync",
                 OlelandConfig.chatSync(), OlelandConfig::setChatSync));
-        this.addRenderableWidget(toggle(x, y + 52, "oleland.config.sync_other_players",
+        this.addRenderableWidget(toggle(x, y + 48, "oleland.config.sync_other_players",
                 OlelandConfig.syncOtherPlayers(), OlelandConfig::setSyncOtherPlayers));
-        this.addRenderableWidget(toggle(x, y + 78, "oleland.config.sync_real_world_changes",
+        this.addRenderableWidget(toggle(x, y + 72, "oleland.config.sync_real_world_changes",
                 OlelandConfig.syncRealWorldChanges(), OlelandConfig::setSyncRealWorldChanges));
-        this.addRenderableWidget(toggle(x, y + 104, "oleland.config.sync_server_commands",
+        this.addRenderableWidget(toggle(x, y + 96, "oleland.config.sync_server_commands",
                 OlelandConfig.syncServerCommands(), OlelandConfig::setSyncServerCommands));
-        this.addRenderableWidget(toggle(x, y + 130, "oleland.config.sandbox_hud",
+        this.addRenderableWidget(toggle(x, y + 120, "oleland.config.attack_players",
+                OlelandConfig.attackPlayers(), OlelandConfig::setAttackPlayers));
+        this.addRenderableWidget(toggle(x, y + 144, "oleland.config.sandbox_hud",
                 OlelandConfig.sandboxHud(), OlelandConfig::setSandboxHud));
         this.addRenderableWidget(Button.builder(Component.translatable("gui.done"), button -> this.onClose())
-                .bounds(x, y + 160, 200, 20)
+                .bounds(x, y + 168, 200, 20)
                 .build());
     }
 
@@ -62,7 +64,7 @@ public final class OlelandConfigScreen extends Screen {
     @Override
     public void render(GuiGraphics graphics, int mouseX, int mouseY, float partialTick) {
         super.render(graphics, mouseX, mouseY, partialTick);
-        graphics.drawCenteredString(this.font, this.title, this.width / 2, this.height / 2 - 122, 0xFFFFFFFF);
+        graphics.drawCenteredString(this.font, this.title, this.width / 2, this.height / 2 - 112, 0xFFFFFFFF);
     }
 
     @Override

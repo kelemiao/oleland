@@ -38,9 +38,9 @@ public final class OlelandConfig {
             return name().toLowerCase(Locale.ROOT);
         }
 
-        /** 是否用 GTA 风格的飞行镜头：GTA 动画本身，以及借它镜头的「天堂制造」。 */
+        /** 是否用 GTA 风格的飞行镜头：只有 GTA 动画。天堂制造与它无关，是天空的时间加速。 */
         public boolean cameraFlight() {
-            return this == GTA || this == HEAVEN;
+            return this == GTA;
         }
     }
 
@@ -55,12 +55,13 @@ public final class OlelandConfig {
     private static final String SYNC_OTHER_PLAYERS = "sync-other-players";
     private static final String SYNC_REAL_WORLD_CHANGES = "sync-real-world-changes";
     private static final String SYNC_SERVER_COMMANDS = "sync-server-commands";
+    private static final String ATTACK_PLAYERS = "attack-players";
 
     private static final String FILE_TEXT = """
             # Oleland settings.
             # The animation played when the sandbox takes over and when it gives the player back:
             # off, timestop (JOJO time stop), gta (GrandTeleport-style camera flight) or
-            # heaven (Made in Heaven: the same flight while the sky's time spins). Off by default.
+            # heaven (Made in Heaven: the sky's time spins fast, days and nights going by). Off by default.
             animation=%s
             # Whether the real server's chat still comes to the screen in the sandbox and what is
             # typed goes to the real server; commands still run in the sandbox. On by default.
@@ -75,6 +76,9 @@ public final class OlelandConfig {
             # server's command feedback in the sandbox and apply their effects to the sandbox. Commands
             # the real player may not use (administrator commands) are filtered out and stay local.
             sync-server-commands=%s
+            # Whether hitting another player in the sandbox answers there. Other players have no body of
+            # their own in the sandbox's server, so the hit is shown on their picture on the screen.
+            attack-players=%s
             # Show the "in sandbox" badge and the mod version at the top of the screen.
             sandbox-hud=%s
             """;
@@ -85,6 +89,7 @@ public final class OlelandConfig {
     private static volatile boolean syncRealWorldChanges;
     private static volatile boolean syncServerCommands;
     private static volatile boolean sandboxHud = true;
+    private static volatile boolean attackPlayers = true;
 
     private OlelandConfig() {
     }
@@ -102,6 +107,7 @@ public final class OlelandConfig {
         boolean realWorldChanges = false;
         boolean serverCommands = false;
         boolean hud = true;
+        boolean attack = true;
         if (Files.isRegularFile(path)) {
             Properties properties = new Properties();
             try (Reader reader = Files.newBufferedReader(path, StandardCharsets.UTF_8)) {
@@ -130,8 +136,12 @@ public final class OlelandConfig {
             if (hudValue != null) {
                 hud = !"false".equalsIgnoreCase(hudValue.trim());
             }
+            String attackValue = properties.getProperty(ATTACK_PLAYERS);
+            if (attackValue != null) {
+                attack = !"false".equalsIgnoreCase(attackValue.trim());
+            }
         } else {
-            write(Animation.OFF, true, false, false, false, true);
+            write(Animation.OFF, true, false, false, false, true, true);
         }
         animation = found;
         chatSync = chat;
@@ -139,6 +149,7 @@ public final class OlelandConfig {
         syncRealWorldChanges = realWorldChanges;
         syncServerCommands = serverCommands;
         sandboxHud = hud;
+        attackPlayers = attack;
     }
 
     private static boolean readBoolean(Properties properties, String key) {
@@ -210,13 +221,27 @@ public final class OlelandConfig {
         save();
     }
 
+    /**
+     * 沙盒里打其他玩家时，是否在他们的影像上演出受击。他们在沙盒服务端里没有身体，
+     * 打了本来什么都不会发生；开着就在屏幕上闪红、叫一声。
+     */
+    public static boolean attackPlayers() {
+        return attackPlayers;
+    }
+
+    /** 切换「沙盒中可攻击其他玩家」并立刻写回配置文件。 */
+    public static void setAttackPlayers(boolean enabled) {
+        attackPlayers = enabled;
+        save();
+    }
+
     /** Writes every current setting back to the settings file. */
     private static void save() {
-        write(animation, chatSync, syncOtherPlayers, syncRealWorldChanges, syncServerCommands, sandboxHud);
+        write(animation, chatSync, syncOtherPlayers, syncRealWorldChanges, syncServerCommands, attackPlayers, sandboxHud);
     }
 
     private static void write(Animation animation, boolean chat, boolean otherPlayers,
-                              boolean realWorldChanges, boolean serverCommands, boolean hud) {
+                              boolean realWorldChanges, boolean serverCommands, boolean attack, boolean hud) {
         Path path = path();
         try {
             Path parent = path.getParent();
@@ -224,7 +249,7 @@ public final class OlelandConfig {
                 Files.createDirectories(parent);
             }
             Files.writeString(path, FILE_TEXT.formatted(animation.id(), chat, otherPlayers,
-                    realWorldChanges, serverCommands, hud), StandardCharsets.UTF_8);
+                    realWorldChanges, serverCommands, attack, hud), StandardCharsets.UTF_8);
         } catch (IOException failure) {
             OlelandClient.LOGGER.warn("Oleland: could not write its settings file {}", path, failure);
         }
