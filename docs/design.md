@@ -896,3 +896,10 @@ Oleland 借鉴（仿制）这套内核，把它移植到 1.21.11，并把内容�
 - **原因。** 同一个方块位置可能先收到一条类型不符的 Servux 回答（测试中是桶的标签，随后才是箱子的标签）。`ToldInFull.tellOfBlock` 原先在检查类型之前就把这条回答写进 `WorldSnapshot.putBlockEntity`，随后正确的箱子回答到达时，`initiallyLoaded` 以被污染的桶标签为基线，发现 `Items` 与当前空箱子的保存值不同，便误认为玩家改过这个容器而拒绝服务器给的真实物品；结果箱子在沙盒里仍是空的。`sandbox` 第 8 轮 `told-in-full` 因此失败。
 - **修法。** `tellOfBlock` 在写入快照前先拿回答的 `id` 与快照基线、已加载方块实体的真实类型比对；类型不符或该位置已经不再是方块实体时记为未读取并返回，不再覆盖快照。这样后续正确类型的回答仍会以原客户端的箱子标签作为基线，正常补入物品并保留玩家改动。
 - **回归。** `sandbox` 完整 20 轮场景由失败恢复为 PASS，`told-in-full#8`、`what-the-sandbox-knows-better#8` 以及退出恢复全部通过；`sync` 场景同时复用 Servux 晚到握手回归，不受影响。
+
+### 24.23 运行中的红石机器进入沙盒后可被破坏与红石更新停止（0.3.17，2026-12-18）
+
+- **复现与原因。** `sync` 场景在真实服务器上放一对互相面对的观察者作为持续运行的时钟，进入沙盒后机器仍会以真实服务器的持续方块更新驱动。沙盒配置同时打开了真实世界变更同步，`SandboxSession.applyRealWorldChange` 原先无条件把真实服务器的每个方块更新和方块事件应用到沙盒并显示到屏幕；玩家在沙盒里破坏元件或用红石更新停掉机器时，真实服务器仍在 ticking 的同一位置随后发来的状态又把它覆盖回来，所以表现为破坏无效、一直保持进入时的运行状态。真实客户端日志里的 40 余个 `minecraft:piston` 移动方块实体还在 `blockState` 上出现 `\"minecraft:cobblestone\"` 与 `{id:\"minecraft:piston\",properties:{...}}` 两种非 1.21.11 规范格式，解码失败后移动活塞的 `movedState` 会落回空气，运行中的活塞机器进沙盒后也会失常。
+- **沙盒改动优先。** `LevelMixin` 在沙盒服务端 `Level.setBlock` 前通知 `SandboxSession.sandboxBlockAboutToChange`，把沙盒自己改过的方块位置（玩家破坏/放置、沙盒命令、沙盒内红石与方块实体更新）记入会话级 `sandboxChangedPositions`。`applyRealWorldChange` 收到真实服务器的方块更新、区段批量更新或方块事件时，对已归沙盒所有的位置忽略真实状态，不再覆盖玩家改动或复活已停掉的机器；未改过的位置仍按设置同步真实服务器变化。真实服务器镜像写入沙盒时通过线程局部 `REPLAYING_REAL_BLOCK` 标记，避免把镜像拷贝误记为沙盒改动。区段批量更新若混有沙盒所有的位置，屏幕在处理真实包后于同一客户端 tick 用保留的沙盒状态覆盖这些位置，避免闪烁。
+- **移动活塞 NBT 兼容。** `BlockEntityDataCompat.normalize` 对 `id` 为 `minecraft:piston` 的方块实体检查 `blockState`：字符串形式按方块 id 转成 `{Name}`，`{id, properties}` 形式转成规范的 `{Name, Properties}`（属性值统一转成字符串，字节布尔转 `true`/`false`），未知方块 id 删除该字段以回退默认状态。`BlockEntityDataCompatRegression` 新增两种格式到 `BlockState.CODEC` 的解析验证。
+- **回归。** `sync` 场景新增 `real-observer-clock-running`、`entered-machine-keeps-running-in-sandbox`、`sandbox-break-stops-real-running-machine`：真实服务器观察者时钟先运行两拍以上再进沙盒，进入后确认沙盒仍在时钟运行，再只破坏沙盒内的一个观察者；之后 20 拍屏幕保持空气，期间真实服务器持续发来的数十次方块更新被识别为沙盒所有并忽略。`sandbox` 完整 20 轮场景 PASS（含移动活塞 NBT 回归与既有实体、Servux、命令树、退出恢复检查）。

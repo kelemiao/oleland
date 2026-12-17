@@ -72,7 +72,7 @@ final class SyncTest implements Stage {
     private static final int FAR_CHUNKS = 125;
 
     private enum Part {
-        READY, PLACE_REPEATER, PREPARE_FAR, ENTERING, STABLE_REPEATER, WORLD_BLOCK, OTHER_PLAYER, REDSTONE_BUILD, REDSTONE_DROPPED, TIME_CMD, COMMAND_EFFECT, CHAT, TELEPORT,
+        READY, PLACE_REPEATER, PREPARE_FAR, ENTERING, STABLE_REPEATER, CLOCK_BREAK, WORLD_BLOCK, OTHER_PLAYER, REDSTONE_BUILD, REDSTONE_DROPPED, TIME_CMD, COMMAND_EFFECT, CHAT, TELEPORT,
         SWITCH, LEAVING_FOR_DEOP, DEOPPING, FILTER_ENTERING, FILTER_CMD, FILTER_DONE, LEAVING_FINAL
     }
 
@@ -85,6 +85,13 @@ final class SyncTest implements Stage {
     private com.mojang.brigadier.CommandDispatcher<ClientSuggestionProvider> commandsBeforeSecond;
     private BlockPos worldBlockPos;
     private BlockPos stableRepeaterPos;
+    private BlockPos clockA;
+    private BlockPos clockB;
+    private Boolean clockLastPowered;
+    private int clockToggleChanges;
+    private boolean clockRunningSeen;
+    private boolean clockBroken;
+    private int clockAirTicks;
     private BlockPos filterPos;
     private BlockPos dropperPos;
     private BlockPos farChest;
@@ -168,6 +175,12 @@ final class SyncTest implements Stage {
                     realListener = mc.getConnection();
                     commandsBefore = realListener.getCommands();
                     mc.player.connection.sendCommand("forceload add " + targetX + " " + targetZ);
+                    clockA = stableRepeaterPos.west(6).above(4);
+                    clockB = clockA.east();
+                    mc.player.connection.sendCommand("setblock " + clockA.getX() + " " + clockA.getY() + " " + clockA.getZ()
+                            + " minecraft:observer[facing=east]");
+                    mc.player.connection.sendCommand("setblock " + clockB.getX() + " " + clockB.getY() + " " + clockB.getZ()
+                            + " minecraft:observer[facing=west]");
                     go(Part.PREPARE_FAR);
                 } else if (partTicks > ACTION_WAIT_TICKS) {
                     run.check("stable-repeater-placed", false, "the test repeater was not at " + stableRepeaterPos
@@ -181,7 +194,20 @@ final class SyncTest implements Stage {
                     mc.player.connection.sendCommand("setblock " + editedFarChest.getX() + " " + editedFarChest.getY() + " "
                             + editedFarChest.getZ() + " minecraft:chest");
                 }
-                if (partTicks == 22) {
+                if (clockA != null) {
+                    BlockState observer = mc.level.getBlockState(clockA);
+                    if (observer.is(Blocks.OBSERVER)) {
+                        boolean powered = observer.getValue(BlockStateProperties.POWERED);
+                        if (clockLastPowered == null) {
+                            clockLastPowered = powered;
+                        } else if (clockLastPowered != powered) {
+                            clockLastPowered = powered;
+                            clockToggleChanges++;
+                        }
+                    }
+                }
+                clockRunningSeen = clockToggleChanges >= 2;
+                if (partTicks >= 22 && clockRunningSeen) {
                     pretend = new PretendServux(2, mc.level.registryAccess(), realListener);
                     pretend.of(farChest, chestTold("remote-untouched", mc.level.registryAccess()));
                     pretend.of(editedFarChest, chestTold("remote-edited", mc.level.registryAccess()));
@@ -189,6 +215,10 @@ final class SyncTest implements Stage {
                     run.check("sandbox-asked-for", opened || SandboxSession.current() != null,
                             "opened=" + opened + ", current=" + SandboxSession.current() + ", failure=" + SandboxSession.lastFailure());
                     go(Part.ENTERING);
+                } else if (partTicks > ACTION_WAIT_TICKS) {
+                    run.check("real-observer-clock-running", false, "the observer clock on the real server did not toggle in "
+                            + partTicks + " ticks: A=" + (clockA == null ? "none" : mc.level.getBlockState(clockA))
+                            + " B=" + (clockB == null ? "none" : mc.level.getBlockState(clockB)));
                 }
             }
             case ENTERING -> {
@@ -219,7 +249,63 @@ final class SyncTest implements Stage {
                         run.state("SYNC_BLOCK_AT", "x", Integer.toString(worldBlockPos.getX()),
                                 "y", Integer.toString(worldBlockPos.getY()), "z", Integer.toString(worldBlockPos.getZ()));
                     }
-                    go(Part.WORLD_BLOCK);
+                    clockLastPowered = null;
+                    clockToggleChanges = 0;
+                    clockBroken = false;
+                    clockAirTicks = 0;
+                    run.check("real-observer-clock-running", clockRunningSeen,
+                            "the observer clock on the real server toggled before entering the sandbox");
+                    go(Part.CLOCK_BREAK);
+                }
+            }
+            case CLOCK_BREAK -> {
+                BlockState clockState = mc.level.getBlockState(clockA);
+                if (!clockBroken) {
+                    if (clockState.is(Blocks.OBSERVER)) {
+                        boolean powered = clockState.getValue(BlockStateProperties.POWERED);
+                        if (clockLastPowered == null) {
+                            clockLastPowered = powered;
+                        } else if (clockLastPowered != powered) {
+                            clockLastPowered = powered;
+                            clockToggleChanges++;
+                        }
+                    }
+                    if (clockToggleChanges >= 2) {
+                        clockBroken = true;
+                        SandboxSession open = session;
+                        open.server().execute(() -> {
+                            try {
+                                open.server().sandboxLevel().setBlock(clockA, Blocks.AIR.defaultBlockState(), 3);
+                            } catch (RuntimeException ignored) {
+                            }
+                        });
+                    } else if (partTicks > ACTION_WAIT_TICKS) {
+                        run.check("entered-machine-keeps-running-in-sandbox", false,
+                                "the observer clock did not keep toggling after entry: " + clockState
+                                        + " toggles=" + clockToggleChanges);
+                    }
+                } else {
+                    if (mc.level.getBlockState(clockA).isAir()) {
+                        clockAirTicks++;
+                    } else {
+                        clockAirTicks = 0;
+                    }
+                    if (clockAirTicks >= 20 && session.ownedRealUpdatesIgnored() > 0) {
+                        run.check("entered-machine-keeps-running-in-sandbox", true,
+                                "an observer clock running on the real server kept toggling in the sandbox before it was broken");
+                        run.check("sandbox-break-stops-real-running-machine", true,
+                                "breaking one observer in the sandbox stayed air for " + clockAirTicks
+                                        + " ticks while the real server kept toggling it ("
+                                        + session.ownedRealUpdatesIgnored()
+                                        + " real-server updates for sandbox-owned positions were ignored)");
+                        go(Part.WORLD_BLOCK);
+                    } else if (partTicks > ACTION_WAIT_TICKS * 2) {
+                        run.check("sandbox-break-stops-real-running-machine", false,
+                                "after breaking the observer in the sandbox it is " + mc.level.getBlockState(clockA)
+                                        + " on screen, air ticks=" + clockAirTicks + ", real updates ignored="
+                                        + session.ownedRealUpdatesIgnored() + ", A=" + mc.level.getBlockState(clockA)
+                                        + ", B=" + mc.level.getBlockState(clockB));
+                    }
                 }
             }
             case WORLD_BLOCK -> {

@@ -26,5 +26,6 @@ public abstract class LevelMixin {
     private void oleland$beforeTheBlockChanges(BlockPos pos, BlockState state, int flags, int maxUpdateDepth,
             CallbackInfoReturnable<Boolean> cir) {
         SandboxSession.blockAboutToChange((Level) (Object) this, pos, state);
+        SandboxSession.sandboxBlockAboutToChange((Level) (Object) this, pos, state);
     }
 }

@@ -1,6 +1,7 @@
 package io.github.kelemiao.oleland.sandbox;
 
 import com.mojang.serialization.DataResult;
+import net.minecraft.core.Direction;
 import net.minecraft.core.Holder;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.core.RegistryAccess;
@@ -16,6 +17,9 @@ import net.minecraft.world.item.Items;
 import net.minecraft.world.item.enchantment.Enchantment;
 import net.minecraft.world.item.enchantment.Enchantments;
 import net.minecraft.world.item.enchantment.ItemEnchantments;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.piston.PistonBaseBlock;
+import net.minecraft.world.level.block.state.BlockState;
 
 /**
  * Regression checks for block-entity and nested item data received from a server whose data pack
@@ -129,6 +133,38 @@ public final class BlockEntityDataCompatRegression {
         }
         if (trialSpawner.getIntOr("target_cooldown_length", 0) != 36000) {
             return "normalizing a trial spawner lost independent data: " + trialSpawner;
+        }
+
+        CompoundTag stringPiston = new CompoundTag();
+        stringPiston.putString("id", "minecraft:piston");
+        stringPiston.putString("blockState", "minecraft:cobblestone");
+        BlockEntityDataCompat.normalize(stringPiston, registries);
+        DataResult<BlockState> stringState = BlockState.CODEC.parse(ops, stringPiston.get("blockState"));
+        if (stringState.result().isEmpty() || !stringState.result().get().equals(Blocks.COBBLESTONE.defaultBlockState())) {
+            return "a piston's blockState given as a block id did not become the canonical state: "
+                    + stringPiston + " (" + stringState.error().map(DataResult.Error::message).orElse("no result") + ")";
+        }
+
+        CompoundTag mappedPiston = new CompoundTag();
+        mappedPiston.putString("id", "minecraft:piston");
+        CompoundTag legacyState = new CompoundTag();
+        legacyState.putString("id", "minecraft:piston");
+        CompoundTag legacyProperties = new CompoundTag();
+        legacyProperties.putString("extended", "false");
+        legacyProperties.putString("facing", "up");
+        legacyState.put("properties", legacyProperties);
+        mappedPiston.put("blockState", legacyState);
+        BlockEntityDataCompat.normalize(mappedPiston, registries);
+        DataResult<BlockState> mappedState = BlockState.CODEC.parse(ops, mappedPiston.get("blockState"));
+        BlockState expectedPiston = Blocks.PISTON.defaultBlockState()
+                .setValue(PistonBaseBlock.EXTENDED, false)
+                .setValue(PistonBaseBlock.FACING, Direction.UP);
+        if (mappedState.result().isEmpty() || !mappedState.result().get().equals(expectedPiston)) {
+            return "a piston's blockState given as {id, properties} did not become the canonical state: "
+                    + mappedPiston + " (" + mappedState.error().map(DataResult.Error::message).orElse("no result") + ")";
+        }
+        if (!mappedPiston.getCompound("blockState").map(canonical -> canonical.contains("Properties")).orElse(false)) {
+            return "the piston's normalized state lost its properties: " + mappedPiston;
         }
         return null;
     }

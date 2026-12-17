@@ -528,6 +528,19 @@ public final class SandboxSession {
     private int realTerrainCentreChunkX;
     private int realTerrainCentreChunkZ;
     private final Map<Long, WorldSnapshot.Chunk> terrainPatches = new ConcurrentHashMap<>();
+    /**
+     * Positions the sandbox's own world changed (player, command, redstone, block entities). Once the
+     * sandbox has changed a position, the real server's continuing state at that position must not
+     * overwrite it; otherwise a machine still running on the real server would resurrect every block
+     * the player broke or every component the sandbox's own redstone turned off.
+     */
+    private final Set<Long> sandboxChangedPositions = ConcurrentHashMap.newKeySet();
+    private int ownedRealUpdatesIgnored;
+    /**
+     * Greater than zero while a block update of the real server is being copied into the sandbox.
+     * Such a copy is not a change the sandbox made and must not mark the position as sandbox-owned.
+     */
+    private static final ThreadLocal<Integer> REPLAYING_REAL_BLOCK = ThreadLocal.withInitial(() -> 0);
     private int realTerrainChunks;
     private int patchedTerrainChunks;
     private volatile long lastPatchedTerrainChunkKey = Long.MIN_VALUE;
@@ -2175,22 +2188,47 @@ public final class SandboxSession {
         if (packet instanceof ClientboundBlockUpdatePacket update) {
             BlockPos pos = update.getPos();
             BlockState state = update.getBlockState();
+            if (sandboxOwns(pos)) {
+                ownedRealUpdatesIgnored++;
+                return;
+            }
             showReal(show);
             // A mirrored change is already the real server's result: update the sandbox's copy and its
             // screen, without letting sandbox-side neighbour updates run the machine a second time.
-            withSandboxServer(started -> started.sandboxLevel().setBlock(pos, state, 2));
+            withSandboxServerReplayingReal(started -> started.sandboxLevel().setBlock(pos, state, 2));
         } else if (packet instanceof ClientboundSectionBlocksUpdatePacket section) {
             List<BlockPos> positions = new ArrayList<>();
             List<BlockState> states = new ArrayList<>();
+            List<BlockPos> owned = new ArrayList<>();
+            List<BlockState> kept = new ArrayList<>();
+            Minecraft mc = Minecraft.getInstance();
             section.runUpdates((pos, state) -> {
-                positions.add(pos.immutable());
+                BlockPos immutable = pos.immutable();
+                positions.add(immutable);
                 states.add(state);
+                if (sandboxOwns(immutable)) {
+                    owned.add(immutable);
+                    kept.add(mc.level == null ? state : mc.level.getBlockState(immutable));
+                }
             });
-            showReal(show);
-            withSandboxServer(started -> {
+            if (owned.isEmpty()) {
+                showReal(show);
+            } else {
+                // The screen has the sandbox's state for the owned positions. The real packet may also
+                // carry changes for other positions in the same section, so show it and put the owned
+                // positions back in the same client tick.
+                showReal(show);
+                for (int i = 0; i < owned.size(); i++) {
+                    real.handleBlockUpdate(new ClientboundBlockUpdatePacket(owned.get(i), kept.get(i)));
+                }
+                ownedRealUpdatesIgnored += owned.size();
+            }
+            withSandboxServerReplayingReal(started -> {
                 ServerLevel level = started.sandboxLevel();
                 for (int i = 0; i < positions.size(); i++) {
-                    level.setBlock(positions.get(i), states.get(i), 2);
+                    if (!sandboxOwns(positions.get(i))) {
+                        level.setBlock(positions.get(i), states.get(i), 2);
+                    }
                 }
             });
         } else if (packet instanceof ClientboundBlockEntityDataPacket data) {
@@ -2201,12 +2239,29 @@ public final class SandboxSession {
             withSandboxServer(started -> applyBlockEntityData(started.sandboxLevel(), pos, type, tag));
         } else if (packet instanceof ClientboundBlockEventPacket event) {
             BlockPos pos = event.getPos();
+            if (sandboxOwns(pos)) {
+                ownedRealUpdatesIgnored++;
+                return;
+            }
             var block = event.getBlock();
             int b0 = event.getB0();
             int b1 = event.getB1();
             // The sandbox's server runs the event and sends it to the screen itself, one event only.
             withSandboxServer(started -> started.sandboxLevel().blockEvent(pos, block, b0, b1));
         }
+    }
+
+    /** Runs an action of the sandbox's server that copies real-server state, without marking it as sandbox-owned. */
+    private void withSandboxServerReplayingReal(java.util.function.Consumer<SandboxServer> action) {
+        withSandboxServer(started -> {
+            int depth = REPLAYING_REAL_BLOCK.get();
+            REPLAYING_REAL_BLOCK.set(depth + 1);
+            try {
+                action.accept(started);
+            } finally {
+                REPLAYING_REAL_BLOCK.set(depth);
+            }
+        });
     }
 
     private static void applyBlockEntityData(ServerLevel level, BlockPos pos,
@@ -2674,6 +2729,29 @@ public final class SandboxSession {
             return;
         }
         session.undo.chunkAboutToChange(pos.getX() >> 4, pos.getZ() >> 4);
+    }
+
+    /**
+     * Called before the sandbox's own server changes a block. Remembers the position as sandbox-owned,
+     * unless the change is merely a real-server block update being replayed into the sandbox.
+     */
+    public static void sandboxBlockAboutToChange(Level level, BlockPos pos, BlockState state) {
+        SandboxSession session = current;
+        if (session == null || !session.active || session.returning || session.server == null
+                || level.getServer() != session.server || REPLAYING_REAL_BLOCK.get() > 0) {
+            return;
+        }
+        if (!(level instanceof ServerLevel serverLevel)
+                || serverLevel.getChunkSource().getChunkNow(pos.getX() >> 4, pos.getZ() >> 4) == null
+                || serverLevel.getBlockState(pos) == state) {
+            return;
+        }
+        session.sandboxChangedPositions.add(pos.asLong());
+    }
+
+    /** Whether the sandbox has changed this position, so the real server's state must not overwrite it. */
+    private boolean sandboxOwns(BlockPos pos) {
+        return sandboxChangedPositions.contains(pos.asLong());
     }
 
     /** Whether a screen the sandbox's logging in wants to show is to be left out. */
@@ -4140,6 +4218,11 @@ public final class SandboxSession {
     /** How many already-loaded sandbox chunks were patched with real terrain after a teleport. */
     public int patchedTerrainChunks() {
         return patchedTerrainChunks;
+    }
+
+    /** How many real-server block/event updates were ignored because the sandbox had changed that position. */
+    public int ownedRealUpdatesIgnored() {
+        return ownedRealUpdatesIgnored;
     }
 
     /** The key ({@code ChunkPos.asLong}) of the last chunk patched with real terrain, or {@code Long.MIN_VALUE}. */

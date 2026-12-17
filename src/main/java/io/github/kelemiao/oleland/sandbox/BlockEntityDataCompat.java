@@ -32,6 +32,9 @@ public final class BlockEntityDataCompat {
         if (tag == null) {
             return;
         }
+        if ("minecraft:piston".equals(tag.getStringOr("id", ""))) {
+            normalizeMovingPistonState(tag);
+        }
         if (tag.get("sherds") instanceof CompoundTag map) {
             ListTag list = new ListTag();
             for (String side : SHERD_SIDES) {
@@ -41,6 +44,62 @@ public final class BlockEntityDataCompat {
             }
             tag.put("sherds", list);
         }
+    }
+
+    /**
+     * A moving piston's {@code blockState} is a {@code BlockState.CODEC} value in vanilla NBT
+     * ({@code {Name, Properties}}), but some server implementations send it as a plain block id or in
+     * the {@code {id, properties}} form. Both variants failed to decode, which reset the moved block to
+     * air and left pistons in the middle of a stroke unusable. Convert them back to the canonical form;
+     * an unknown block id is dropped so the block entity falls back to its default state.
+     */
+    private static void normalizeMovingPistonState(CompoundTag tag) {
+        Tag raw = tag.get("blockState");
+        if (raw == null) {
+            return;
+        }
+        if (raw instanceof CompoundTag state && state.contains("Name")) {
+            return;
+        }
+        String id;
+        CompoundTag properties = null;
+        if (raw instanceof StringTag name) {
+            id = name.value();
+        } else if (raw instanceof CompoundTag state) {
+            id = state.getStringOr("id", "");
+            if (state.get("properties") instanceof CompoundTag props) {
+                properties = props;
+            }
+        } else {
+            tag.remove("blockState");
+            return;
+        }
+        Identifier blockId = Identifier.tryParse(id);
+        if (blockId == null || BuiltInRegistries.BLOCK.getValue(blockId) == null) {
+            tag.remove("blockState");
+            return;
+        }
+        CompoundTag canonical = new CompoundTag();
+        canonical.putString("Name", id);
+        if (properties != null && !properties.isEmpty()) {
+            CompoundTag out = new CompoundTag();
+            for (String key : properties.keySet()) {
+                Tag value = properties.get(key);
+                if (value instanceof StringTag text) {
+                    out.putString(key, text.value());
+                } else if (value instanceof NumericTag number) {
+                    if (value instanceof net.minecraft.nbt.ByteTag byteTag) {
+                        out.putString(key, byteTag.value() != 0 ? "true" : "false");
+                    } else {
+                        out.putString(key, String.valueOf(number.box()));
+                    }
+                }
+            }
+            if (!out.isEmpty()) {
+                canonical.put("Properties", out);
+            }
+        }
+        tag.put("blockState", canonical);
     }
 
     /**
