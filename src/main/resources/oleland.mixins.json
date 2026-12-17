@@ -53,7 +53,6 @@
     "session.PrepareSpawnTaskMixin",
     "session.RedstoneTorchBlockInvoker",
     "session.RotateHeadPacketAccessor",
-    "session.SectionBlocksUpdatePacketAccessor",
     "session.ServerboundInteractPacketAccessor",
     "session.ServerDisconnectMixin",
     "session.ServerGamePacketListenerImplMixin",

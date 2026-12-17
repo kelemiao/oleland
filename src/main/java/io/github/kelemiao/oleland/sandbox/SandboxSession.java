@@ -1364,6 +1364,9 @@ public final class SandboxSession {
             // Nothing of the sandbox is shown once leaving has begun.
             return;
         }
+        if (isXaeroPacket(packet)) {
+            return;
+        }
         if (packet instanceof ClientboundCustomPayloadPacket custom && Neb.isNebPayload(custom.payload())) {
             // NEB is not spoken to on the sandbox's memory connection: its client handlers reach for
             // {@code context.player().connection.connection}, which while a sandbox is open is still
@@ -2452,6 +2455,14 @@ public final class SandboxSession {
      */
     public static void dispatch(PacketListener listener, Packet<?> packet, Runnable show) {
         Neb.observe(listener, packet);
+        Connection owner = ownerOf(listener);
+        SandboxSession byConnection = owner == null ? null : owning(owner);
+        if (byConnection != null && isXaeroPacket(packet)) {
+            // XAero's server side gives every world a random level id. The sandbox is not a world of its
+            // own: accepting this id splits the real server's map into a new mw$... folder. None of
+            // XAero's server-to-client messages may cross the sandbox connection.
+            return;
+        }
         if (packet instanceof ClientboundCustomPayloadPacket custom && custom.payload() instanceof Servux.Answered answered) {
             // Of Servux's channel, see Servux. Whether it is dealt with here is said there.
             if (Servux.hear(listener, answered)) {
@@ -2471,8 +2482,6 @@ public final class SandboxSession {
                 return;
             }
         }
-        Connection owner = ownerOf(listener);
-        SandboxSession byConnection = owner == null ? null : owning(owner);
         if (byConnection != null) {
             byConnection.route(listener, packet, show);
             return;
@@ -2554,6 +2563,28 @@ public final class SandboxSession {
     public static Connection ownerOf(PacketListener listener) {
         WeakReference<Connection> reference = listenerOwners.get(listener);
         return reference == null ? null : reference.get();
+    }
+
+    /** Whether {@code listener} belongs to a sandbox connection, including the background one. */
+    public static boolean isSandboxListener(PacketListener listener) {
+        Connection connection = ownerOf(listener);
+        return connection != null && owning(connection) != null;
+    }
+
+    /** Whether the screen is showing the sandbox rather than the real server's world. */
+    public static boolean isSandboxInCharge() {
+        SandboxSession session = current;
+        return session != null && session.inCharge();
+    }
+
+    private static boolean isXaeroPacket(Packet<?> packet) {
+        if (!(packet instanceof ClientboundCustomPayloadPacket custom)) {
+            return false;
+        }
+        String namespace = custom.payload().type().id().getNamespace();
+        return namespace.equals("xaeroworldmap")
+                || namespace.equals("xaerominimap")
+                || namespace.equals("xaerolib");
     }
 
     public static void rememberListener(Connection connection, PacketListener listener) {

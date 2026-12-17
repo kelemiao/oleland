@@ -26,7 +26,8 @@
     "modmenu": "*"
   },
   "mixins": [
-    "oleland.mixins.json"
+    "oleland.mixins.json",
+    "oleland.xaero.mixins.json"
   ],
   "depends": {
     "fabricloader": ">=${loader}",

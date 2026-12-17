@@ -12,6 +12,7 @@ import io.github.kelemiao.oleland.mixin.session.MinecraftAccessor;
 import io.github.kelemiao.oleland.mixin.session.OptionsAccessor;
 import io.github.kelemiao.oleland.sandbox.FabricCurrentAddons;
 import io.github.kelemiao.oleland.sandbox.FrameClock;
+import io.github.kelemiao.oleland.sandbox.DeferredPacketsRegression;
 import io.github.kelemiao.oleland.sandbox.PacketRoutes;
 import io.github.kelemiao.oleland.sandbox.RemoteTransient;
 import io.github.kelemiao.oleland.sandbox.SandboxManager;
@@ -60,12 +61,15 @@ import net.minecraft.network.Connection;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.contents.TranslatableContents;
 import net.minecraft.network.protocol.Packet;
+import net.minecraft.network.protocol.common.ClientboundCustomPayloadPacket;
 import net.minecraft.network.protocol.common.ServerboundCustomPayloadPacket;
+import net.minecraft.network.protocol.common.custom.DiscardedPayload;
 import net.minecraft.network.protocol.configuration.ServerConfigurationPacketListener;
 import net.minecraft.network.protocol.game.ClientboundLoginPacket;
 import net.minecraft.network.protocol.game.ClientboundSetTimePacket;
 import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
 import net.minecraft.resources.ResourceKey;
+import net.minecraft.resources.Identifier;
 import net.minecraft.server.level.ChunkTrackingView;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.MinecraftServer;
@@ -861,6 +865,9 @@ final class SandboxTest implements Stage {
     private boolean changeChecked;
     /** Whether the block above the emerald marker, where a stone is placed in the sandbox, was seen to be air. */
     private boolean roomChecked;
+    private boolean deferredPacketsChecked;
+    private boolean xaeroPayloadChecked;
+    private boolean xaeroParkedPayloadChecked;
     private boolean leftoverChecked;
     /** Where the player stood when the markers were taken down, and whether they have been moved to where the player stands since. */
     private BlockPos markersFrom;
@@ -1083,6 +1090,13 @@ final class SandboxTest implements Stage {
                     // wherever they stood when they came into the world, and moved the markers by the difference.
                     markersMoved = true;
                     markers = JoinWorld.movedTo(markers, markersFrom, mc);
+                }
+                if (!deferredPacketsChecked) {
+                    deferredPacketsChecked = true;
+                    String failure = DeferredPacketsRegression.failure(mc.level, mc.player.blockPosition());
+                    run.check("deferred-section-updates", failure == null, failure == null
+                            ? "all three positions in a section update survived and the later update won"
+                            : failure);
                 }
                 if (!roomChecked) {
                     // Above the emerald marker is where a stone is placed in the sandbox. The launcher clears
@@ -1447,6 +1461,16 @@ final class SandboxTest implements Stage {
             }
             case IN_SANDBOX -> {
                 requireInSandbox(mc, run);
+                if (!xaeroPayloadChecked) {
+                    xaeroPayloadChecked = true;
+                    SandboxSession session = SandboxSession.current();
+                    boolean[] shown = {false};
+                    Packet<?> id = new ClientboundCustomPayloadPacket(
+                            new DiscardedPayload(Identifier.fromNamespaceAndPath("xaeroworldmap", "main")));
+                    SandboxSession.dispatch(session.sandboxListener(), id, () -> shown[0] = true);
+                    run.check("xaero-channel-kept-out#" + iteration, !shown[0],
+                            "the sandbox's XAero channel " + (shown[0] ? "reached the client" : "was kept out"));
+                }
                 if (quickAgain && !quickSecond) {
                     // The first of the two quick entries: it was taken at once, and is left again after a few
                     // ticks, so that the one after it is still being made when the key comes again, see QUICK.
@@ -2295,6 +2319,15 @@ final class SandboxTest implements Stage {
         }
         if (!readyNow(mc, run, ready, "sandbox-ready-before-the-key#" + iteration)) {
             return false;
+        }
+        if (!xaeroParkedPayloadChecked) {
+            xaeroParkedPayloadChecked = true;
+            boolean[] shown = {false};
+            Packet<?> id = new ClientboundCustomPayloadPacket(
+                    new DiscardedPayload(Identifier.fromNamespaceAndPath("xaeroworldmap", "main")));
+            SandboxSession.dispatch(ready.sandboxListener(), id, () -> shown[0] = true);
+            run.check("xaero-channel-kept-out-while-parked", !shown[0],
+                    "the parked sandbox's XAero channel " + (shown[0] ? "reached the client" : "was kept out"));
         }
         // It was made although the server has not got tags its world was read against, and what it read
         // stayed out of the game's registries, see ServerWithoutTags.

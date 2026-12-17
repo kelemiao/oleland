@@ -1,0 +1,20 @@
+{
+  "required": false,
+  "minVersion": "0.8",
+  "package": "io.github.kelemiao.oleland.mixin.xaero",
+  "plugin": "io.github.kelemiao.oleland.mixin.xaero.XaeroMixinPlugin",
+  "compatibilityLevel": "${java}",
+  "environment": "client",
+  "mixins": [],
+  "client": [
+    "XaeroMinimapCoreMixin",
+    "XaeroMinimapWorldStateUpdaterMixin",
+    "XaeroMinimapWriterMixin",
+    "XaeroWorldMapCoreMixin",
+    "XaeroWorldMapProcessorMixin",
+    "XaeroWorldMapWriterMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 0
+  }
+}

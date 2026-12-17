@@ -2,9 +2,7 @@ package io.github.kelemiao.oleland.sandbox;
 
 import io.github.kelemiao.oleland.mixin.session.MoveEntityPacketAccessor;
 import io.github.kelemiao.oleland.mixin.session.RotateHeadPacketAccessor;
-import io.github.kelemiao.oleland.mixin.session.SectionBlocksUpdatePacketAccessor;
 import net.minecraft.core.BlockPos;
-import net.minecraft.core.SectionPos;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket;
 import net.minecraft.network.protocol.game.ClientboundEntityPositionSyncPacket;
@@ -68,7 +66,7 @@ final class DeferredPackets {
     private static final List<String> PER_ENTITY = List.of(
             "move", "sync", "teleport", "head", "data", "equipment", "attributes", "passengers", "link");
     /** What a chunk that is sent again makes true on its own. */
-    private static final List<String> PER_CHUNK = List.of("light", "block", "section");
+    private static final List<String> PER_CHUNK = List.of("light", "block");
 
     private final List<Entry> order = new ArrayList<>();
     private final Map<Object, Entry> latest = new HashMap<>();
@@ -104,7 +102,18 @@ final class DeferredPackets {
 
     /** Keeps a packet, where it came, unless a later one is to take its place. */
     void keep(Packet<?> packet) {
+        if (packet instanceof ClientboundSectionBlocksUpdatePacket section) {
+            received++;
+            // A section packet may carry unrelated changes at many positions. Keeping it whole under
+            // one key makes the next packet for the same section erase all the others.
+            section.runUpdates((pos, state) -> keepOne(new ClientboundBlockUpdatePacket(pos.immutable(), state)));
+            return;
+        }
         received++;
+        keepOne(packet);
+    }
+
+    private void keepOne(Packet<?> packet) {
         Object key = keyOf(packet);
         if (key == null) {
             order.add(new Entry(null, packet));
@@ -194,11 +203,6 @@ final class DeferredPackets {
                 if (inChunk(update.getPos().getX(), update.getPos().getZ(), chunkX, chunkZ)) {
                     queue.forget(entry.key);
                 }
-            } else if (entry.packet instanceof ClientboundSectionBlocksUpdatePacket section) {
-                SectionPos sectionPos = ((SectionBlocksUpdatePacketAccessor) section).oleland$sectionPos();
-                if (inChunk(sectionPos.getX(), sectionPos.getZ(), chunkX, chunkZ)) {
-                    queue.forget(entry.key);
-                }
             }
         }
         queue.forget(List.of("light", chunkX, chunkZ));
@@ -278,9 +282,6 @@ final class DeferredPackets {
         }
         if (packet instanceof ClientboundBlockUpdatePacket block) {
             return List.of("block", block.getPos());
-        }
-        if (packet instanceof ClientboundSectionBlocksUpdatePacket section) {
-            return List.of("section", ((SectionBlocksUpdatePacketAccessor) section).oleland$sectionPos());
         }
         return null;
     }
