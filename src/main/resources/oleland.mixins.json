@@ -6,6 +6,7 @@
   "environment": "client",
   "mixins": [],
   "client": [
+    "carpet.CarpetServerMixin",
     "gta.CameraAccessor",
     "gta.EntityRenderDispatcherMixin",
     "gta.EntityRendererMixin",

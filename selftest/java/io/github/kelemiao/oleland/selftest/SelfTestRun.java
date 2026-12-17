@@ -91,6 +91,7 @@ final class SelfTestRun {
             }
             case "sync" -> JoinWorld.forGold(properties, new SyncTest(properties));
             case "camera" -> JoinWorld.forGold(properties, new CameraTest());
+            case "carpet" -> JoinWorld.forGold(properties, new CarpetTest());
             case "release" -> new ReleaseTest(properties);
             case "disconnect" -> new DisconnectTest();
             case "chat" -> new ChatTest();

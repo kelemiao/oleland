@@ -14,6 +14,7 @@ import io.github.kelemiao.oleland.mixin.session.ServerboundInteractPacketAccesso
 import io.github.kelemiao.oleland.snapshot.WorldSnapshot;
 import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.ParseResults;
+import com.mojang.brigadier.builder.ArgumentBuilder;
 import com.mojang.brigadier.context.ParsedCommandNode;
 import com.mojang.brigadier.tree.CommandNode;
 import com.mojang.brigadier.tree.RootCommandNode;
@@ -1580,9 +1581,12 @@ public final class SandboxSession {
 
     /**
      * The real server's command tree (with the commands client mods add to it) and the sandbox's own
-     * commands in one tree. The real server's commands keep their nodes, so their arguments, custom
-     * suggestions and redirects are exactly the server's; the sandbox only adds names the real server
-     * has not, such as `/op` when the real player is not an operator. Neither original tree is modified.
+     * commands in one tree. A root only the real server has keeps its node, so its arguments, custom
+     * suggestions and redirects are exactly the server's. A root only the sandbox has is added as is.
+     * Where both have the same root, such as {@code /carpet} when the real server runs Carpet too, a
+     * fresh copy of the real node carries both sets of subcommands: the real one keeps its own
+     * meanings, and names only the sandbox has (for example Carpet's {@code /player}, {@code /script}
+     * or {@code /tick} extensions) are added beside them. Neither original tree is modified.
      *
      * <p>Used on the client thread only.
      */
@@ -1591,7 +1595,8 @@ public final class SandboxSession {
             CommandDispatcher<ClientSuggestionProvider> sandboxServer) {
         RootCommandNode<ClientSuggestionProvider> root = new RootCommandNode<>();
         for (CommandNode<ClientSuggestionProvider> child : realServer.getRoot().getChildren()) {
-            root.addChild(child);
+            CommandNode<ClientSuggestionProvider> sandboxChild = sandboxServer.getRoot().getChild(child.getName());
+            root.addChild(sandboxChild == null ? child : mergeNodes(child, sandboxChild));
         }
         for (CommandNode<ClientSuggestionProvider> child : sandboxServer.getRoot().getChildren()) {
             if (root.getChild(child.getName()) == null) {
@@ -1599,6 +1604,38 @@ public final class SandboxSession {
             }
         }
         return new CommandDispatcher<>(root);
+    }
+
+    /**
+     * A copy of {@code primary} with the subcommands of {@code extra} added where no child of that
+     * name exists yet; a child both have is merged in turn. Returns {@code primary} untouched when
+     * {@code extra} has nothing to add, so a copy is only made along paths that really grow.
+     */
+    private static CommandNode<ClientSuggestionProvider> mergeNodes(
+            CommandNode<ClientSuggestionProvider> primary,
+            CommandNode<ClientSuggestionProvider> extra) {
+        if (primary == extra || extra.getChildren().isEmpty()) {
+            return primary;
+        }
+        ArgumentBuilder<ClientSuggestionProvider, ?> builder = primary.createBuilder();
+        for (CommandNode<ClientSuggestionProvider> child : primary.getChildren()) {
+            builder.then(child);
+        }
+        boolean changed = false;
+        for (CommandNode<ClientSuggestionProvider> child : extra.getChildren()) {
+            CommandNode<ClientSuggestionProvider> existing = primary.getChild(child.getName());
+            if (existing == null) {
+                builder.then(child);
+                changed = true;
+            } else {
+                CommandNode<ClientSuggestionProvider> merged = mergeNodes(existing, child);
+                if (merged != existing) {
+                    builder.then(merged);
+                    changed = true;
+                }
+            }
+        }
+        return changed ? builder.build() : primary;
     }
 
     /**
@@ -4096,6 +4133,11 @@ public final class SandboxSession {
      */
     private static boolean letGoOfTheLoad(SandboxServer.Pending loading) {
         loading.giveUp();
+        // The loading thread sees the giving up at once, or as soon as its step of the load returns,
+        // and clears away the world it was loading. Let it finish before the game closes, so that a
+        // load still in flight is not left behind; one that takes too long is still swept up at the
+        // next start.
+        loading.awaitDone(5_000L);
         SandboxServer startedMeanwhile = loading.started();
         if (startedMeanwhile == null) {
             return loading.isDone();

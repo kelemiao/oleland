@@ -76,6 +76,13 @@ public final class OlelandClient implements ClientModInitializer {
                 break;
             }
         }
+        if (FabricLoader.getInstance().isModLoaded("carpet")) {
+            // Carpet keeps rules, its script server and connected players in process-wide static state.
+            // Two sandbox servers with Carpet at once would overwrite each other even when no mod
+            // complains about two servers, so start the next sandbox's server only after the last
+            // one has ended.
+            SandboxSession.oneServerAtATime("Carpet is embedded and keeps server-wide state");
+        }
 
         // Unbound by default. Pressing it opens the sandbox, or leaves it again while it is open. Held down,
         // it is one press; while the sandbox is on its way in or out it is not answered.

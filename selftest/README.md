@@ -17,6 +17,7 @@ Oleland 用全自动自测代替手工试玩。每次运行一个“场景”，
 | `java/.../selftest/SyncTest.java` | 场景 `sync`：四项真实服务器同步、命令映射与过滤、传送新地形、红石掉落与 Servux 回归 |
 | `java/.../selftest/HeavyTest.java` | 场景 `heavy`：先 `/summon` 3800 个盔甲架再进沙盒，检查沙盒服务端收齐全部实体，并量进入/退出掉帧 |
 | `java/.../selftest/CameraTest.java` | 场景 `camera`：验证客户端独占相机在沙盒内关闭后不会在退出时被错误恢复 |
+| `java/.../selftest/CarpetTest.java` | 场景 `carpet`：验证内嵌 Carpet 只在沙盒服务端启用，规则、命令、假人、脚本、tick rate 有效且退出后清理，第二个沙盒从默认状态开始 |
 | `java/.../selftest/ModdedTest.java` | 场景 `modded`：自己进 NEB + 完整模组测试服，检查进沙盒、带组件装备（含服务器专有附魔与潜影盒内容）跨到沙盒服务端、破坏方块只到沙盒、40 秒真实服务器保活、真实更新保留、退出撤销 |
 | `java/.../selftest/ReleaseTest.java` | 场景 `release`：不用启动器，由 `release/launch.ps1` 在游戏目录副本里启动 |
 | `java/.../selftest/ServerWithoutTags.java` | 把测试服扮成缺标签的服务器（`sandbox`、`soak`、`release` 共用） |
@@ -36,7 +37,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File selftest\run-selftest.ps1
 
 | 参数 | 含义 |
 |---|---|
-| `-Scenario <名称>` | 要跑的场景：`smoke`（默认）、`sandbox`、`soak`、`sync`、`camera` 或 `heavy` |
+| `-Scenario <名称>` | 要跑的场景：`smoke`（默认）、`sandbox`、`soak`、`sync`、`camera`、`carpet` 或 `heavy` |
 | `-StaySeconds <秒>` | `smoke`：客户端进入世界后停留多久，默认 10 秒 |
 | `-Iterations <次数>` | `sandbox`：打开并关闭沙盒多少轮，默认 20 |
 | `-SoakSeconds <秒>` | `soak`：沙盒开多久，期间测试服照常运转，默认 600 |

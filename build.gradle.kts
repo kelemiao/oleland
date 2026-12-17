@@ -49,6 +49,11 @@ dependencies {
     // ModMenu is optional at run time (listed under "suggests"); its API is needed only to compile
     // the entrypoint that adds Oleland's settings screen to ModMenu's mod list.
     modCompileOnly("maven.modrinth:modmenu:${sc.properties["deps.modmenu"]}")
+
+    // Carpet is embedded so the sandbox server has the complete singleplayer Carpet command and rule
+    // set even when the player is connected to a server that does not have Carpet installed.
+    modImplementation("maven.modrinth:carpet:${sc.properties["deps.carpet"]}")
+    include("maven.modrinth:carpet:${sc.properties["deps.carpet"]}")
 }
 
 loom {

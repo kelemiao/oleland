@@ -28,6 +28,7 @@ import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.WorldLoader;
 import net.minecraft.server.WorldStem;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.level.progress.LoggingLevelLoadListener;
 import net.minecraft.server.packs.PackType;
 import net.minecraft.server.packs.repository.FolderRepositorySource;
@@ -78,8 +79,11 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 
@@ -206,6 +210,7 @@ public final class SandboxServer extends IntegratedServer {
             getPlayerList().setSimulationDistance(PARKED_DISTANCE);
             opThePlayer();
             allowTheCommandsOfARunningServer();
+            CarpetCompat.registerSandboxCommands(this);
             initialized = true;
         }
         return ready;
@@ -309,6 +314,22 @@ public final class SandboxServer extends IntegratedServer {
         /** Whether the world is loaded and its server started, or it could not be. */
         boolean isDone() {
             return launched.isDone();
+        }
+
+        /**
+         * Waits up to the given time for the loading thread to be done with this world: the world
+         * loaded and its server started, or the world cleared away after it was given up. Used when
+         * the game closes so that a load still in flight is not reported as a world left behind.
+         */
+        boolean awaitDone(long millis) {
+            try {
+                launched.get(millis, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            } catch (ExecutionException | TimeoutException ignored) {
+                // The failure, or the world left behind, is looked at by the caller.
+            }
+            return isDone();
         }
 
         /** The server, once it is started; {@code null} until then, and if none was. */
@@ -769,6 +790,7 @@ public final class SandboxServer extends IntegratedServer {
      */
     @Override
     public void stopServer() {
+        CarpetCompat.serverStopping(this);
         saidToTheMods(() -> ServerLifecycleEvents.SERVER_STOPPING.invoker().onServerStopping(this), "stopping");
         packetProcessor().close();
         if (isRecordingMetrics()) {
@@ -779,6 +801,9 @@ public final class SandboxServer extends IntegratedServer {
         PlayerList players = getPlayerList();
         if (players != null) {
             players.removeAll();
+            for (ServerPlayer player : List.copyOf(players.getPlayers())) {
+                players.remove(player);
+            }
         }
         for (ServerLevel level : getAllLevels()) {
             try {
@@ -795,6 +820,7 @@ public final class SandboxServer extends IntegratedServer {
             OlelandClient.LOGGER.error("Could not unlock the sandbox world at {}", directory, failure);
         }
         saidToTheMods(() -> ServerLifecycleEvents.SERVER_STOPPED.invoker().onServerStopped(this), "stopped");
+        CarpetCompat.serverStopped(this);
     }
 
     /**
