@@ -13,6 +13,7 @@ import io.github.kelemiao.oleland.mixin.session.OptionsAccessor;
 import io.github.kelemiao.oleland.sandbox.FabricCurrentAddons;
 import io.github.kelemiao.oleland.sandbox.FrameClock;
 import io.github.kelemiao.oleland.sandbox.DeferredPacketsRegression;
+import io.github.kelemiao.oleland.sandbox.BlockEntityDataCompatRegression;
 import io.github.kelemiao.oleland.sandbox.PacketRoutes;
 import io.github.kelemiao.oleland.sandbox.RemoteTransient;
 import io.github.kelemiao.oleland.sandbox.SandboxManager;
@@ -866,6 +867,7 @@ final class SandboxTest implements Stage {
     /** Whether the block above the emerald marker, where a stone is placed in the sandbox, was seen to be air. */
     private boolean roomChecked;
     private boolean deferredPacketsChecked;
+    private boolean blockEntityDataCompatChecked;
     private boolean xaeroPayloadChecked;
     private boolean xaeroParkedPayloadChecked;
     private boolean leftoverChecked;
@@ -1096,6 +1098,13 @@ final class SandboxTest implements Stage {
                     String failure = DeferredPacketsRegression.failure(mc.level, mc.player.blockPosition());
                     run.check("deferred-section-updates", failure == null, failure == null
                             ? "all three positions in a section update survived and the later update won"
+                            : failure);
+                }
+                if (!blockEntityDataCompatChecked) {
+                    blockEntityDataCompatChecked = true;
+                    String failure = BlockEntityDataCompatRegression.failure(mc.level.registryAccess());
+                    run.check("servux-nested-item-components", failure == null, failure == null
+                            ? "unknown enchantments and item components were removed while known data and removal markers survived"
                             : failure);
                 }
                 if (!roomChecked) {

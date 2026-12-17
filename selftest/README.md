@@ -15,7 +15,7 @@ Oleland 用全自动自测代替手工试玩。每次运行一个“场景”，
 | `java/.../selftest/SandboxTest.java` | 场景 `sandbox` |
 | `java/.../selftest/SoakTest.java` | 场景 `soak` |
 | `java/.../selftest/SyncTest.java` | 场景 `sync`：四项真实服务器同步、命令映射与过滤、传送新地形、红石掉落与 Servux 回归 |
-| `java/.../selftest/HeavyTest.java` | 场景 `heavy`：由副本的重场景启动器（属性文件写 `scenario=heavy`）启动，先 `/summon` 3800 个盔甲架再进沙盒，量 233 模组与 704 格高服务器上的进入/退出掉帧 |
+| `java/.../selftest/HeavyTest.java` | 场景 `heavy`：先 `/summon` 3800 个盔甲架再进沙盒，检查沙盒服务端收齐全部实体，并量进入/退出掉帧 |
 | `java/.../selftest/ModdedTest.java` | 场景 `modded`：自己进 NEB + 完整模组测试服，检查进沙盒、带组件装备（含服务器专有附魔与潜影盒内容）跨到沙盒服务端、破坏方块只到沙盒、40 秒真实服务器保活、真实更新保留、退出撤销 |
 | `java/.../selftest/ReleaseTest.java` | 场景 `release`：不用启动器，由 `release/launch.ps1` 在游戏目录副本里启动 |
 | `java/.../selftest/ServerWithoutTags.java` | 把测试服扮成缺标签的服务器（`sandbox`、`soak`、`release` 共用） |
@@ -35,7 +35,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File selftest\run-selftest.ps1
 
 | 参数 | 含义 |
 |---|---|
-| `-Scenario <名称>` | 要跑的场景：`smoke`（默认）、`sandbox`、`soak` 或 `sync` |
+| `-Scenario <名称>` | 要跑的场景：`smoke`（默认）、`sandbox`、`soak`、`sync` 或 `heavy` |
 | `-StaySeconds <秒>` | `smoke`：客户端进入世界后停留多久，默认 10 秒 |
 | `-Iterations <次数>` | `sandbox`：打开并关闭沙盒多少轮，默认 20 |
 | `-SoakSeconds <秒>` | `soak`：沙盒开多久，期间测试服照常运转，默认 600 |
@@ -188,6 +188,14 @@ python -I selftest/audit-mixins.py <游戏 jar> <解包后的 Fabric API 类目�
 - **红石机器**：在第二个沙盒用 `setblock`/`item replace` 搭一个装钻石的发射器并给红石信号，必须按原版规则产生钻石掉落物。
 
 `run-selftest.ps1 -Scenario sync` 会自动写配置文件并在两次进入之间请求测试服 `deop`；不需要手动改设置。
+
+## `heavy` 场景
+
+这个场景先把真实世界填满 3800 个实体，再请求进入沙盒，验证海量实体不会把接管帧卡住，也不会在进入时丢掉镜像。场景从客户端自己连接测试服，需要启动器先把测试玩家设为操作员；`run-selftest.ps1 -Scenario heavy` 已包含这部分准备。
+
+- **实体齐全**：接管后同时检查屏幕和沙盒服务端，非玩家实体数量必须一致（`all-entities-in-sandbox`）。
+- **进入和退出停顿**：用 `FrameClock` 量从按键前到接管后 40 拍、以及退出后 20 拍的最长帧间隔，上限都是 100 毫秒（`no-stutter-when-entering`、`no-stutter-when-leaving`）。
+- 场景还会记录接管耗时、实体数和最长帧间隔，方便和旧版本或海量实体场景比较。
 
 ## `release` 场景
 

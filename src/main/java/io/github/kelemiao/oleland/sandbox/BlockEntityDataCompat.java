@@ -1,8 +1,24 @@
 package io.github.kelemiao.oleland.sandbox;
 
+import com.mojang.serialization.Codec;
+import net.minecraft.core.HolderLookup;
+import net.minecraft.core.component.DataComponentType;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.core.registries.Registries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.ListTag;
+import net.minecraft.nbt.NbtOps;
+import net.minecraft.nbt.NumericTag;
 import net.minecraft.nbt.StringTag;
+import net.minecraft.nbt.Tag;
+import net.minecraft.resources.Identifier;
+import net.minecraft.resources.RegistryOps;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.enchantment.Enchantment;
+
+import java.util.ArrayList;
+
 /**
  * Small adaptations so block entity data from a real server can be loaded by this generation of the game.
  */
@@ -25,5 +41,165 @@ public final class BlockEntityDataCompat {
             }
             tag.put("sherds", list);
         }
+    }
+
+    /**
+     * Also removes item components which this world's registries cannot read. A server's data pack
+     * can define enchantments which the local sandbox world does not have; an unknown entry inside a
+     * component makes the whole item stack fail to decode, and in a container that failure used to
+     * print a long serialization error for every affected slot. Keeping the item and every known
+     * component is much closer to what the real server had, and costs no repeated decoder warnings.
+     */
+    public static void normalize(CompoundTag tag, HolderLookup.Provider registries) {
+        if (tag == null || registries == null) {
+            return;
+        }
+        RegistryOps<Tag> ops = registries.createSerializationContext(NbtOps.INSTANCE);
+        normalizeTree(tag, ops, registries);
+    }
+
+    private static void normalizeTree(CompoundTag compound, RegistryOps<Tag> ops,
+                                       HolderLookup.Provider registries) {
+        normalize(compound);
+        for (String key : new ArrayList<>(compound.keySet())) {
+            Tag child = compound.get(key);
+            if (child instanceof CompoundTag nested) {
+                normalizeTree(nested, ops, registries);
+                if (looksLikeItemStack(nested)) {
+                    CompoundTag safe = normalizeItemStack(nested, ops, registries);
+                    if (safe == null) {
+                        compound.remove(key);
+                    } else {
+                        compound.put(key, safe);
+                    }
+                }
+            } else if (child instanceof ListTag list) {
+                normalizeList(list, ops, registries);
+            }
+        }
+    }
+
+    private static void normalizeList(ListTag list, RegistryOps<Tag> ops,
+                                       HolderLookup.Provider registries) {
+        for (int i = list.size() - 1; i >= 0; i--) {
+            Tag element = list.get(i);
+            if (!(element instanceof CompoundTag nested)) {
+                continue;
+            }
+            normalizeTree(nested, ops, registries);
+            if (!looksLikeItemStack(nested)) {
+                continue;
+            }
+            CompoundTag safe = normalizeItemStack(nested, ops, registries);
+            if (safe == null) {
+                list.remove(i);
+            } else {
+                list.set(i, safe);
+            }
+        }
+    }
+
+    /**
+     * An NBT compound that is an item stack rather than, for example, a decorated pot's side tag.
+     * The latter only has an id; a stack also says how many there are, which slot it is in, or what
+     * components it carries.
+     */
+    private static boolean looksLikeItemStack(CompoundTag tag) {
+        return tag.get("id") instanceof StringTag
+                && (tag.contains("count") || tag.contains("components") || tag.contains("Slot"));
+    }
+
+    private static CompoundTag normalizeItemStack(CompoundTag stack, RegistryOps<Tag> ops,
+                                                  HolderLookup.Provider registries) {
+        Identifier itemId = Identifier.tryParse(stack.getStringOr("id", ""));
+        if (itemId == null || BuiltInRegistries.ITEM.getValue(itemId) == null) {
+            return null;
+        }
+        if (stack.get("components") instanceof CompoundTag components) {
+            boolean changed = false;
+            for (String rawKey : new ArrayList<>(components.keySet())) {
+                boolean removal = rawKey.startsWith("!");
+                String key = removal ? rawKey.substring(1) : rawKey;
+                Identifier componentId = Identifier.tryParse(key);
+                DataComponentType<?> type = componentId == null
+                        ? null : BuiltInRegistries.DATA_COMPONENT_TYPE.getValue(componentId);
+                Tag value = components.get(rawKey);
+                if (type == null || value == null) {
+                    components.remove(rawKey);
+                    changed = true;
+                    continue;
+                }
+                if (removal) {
+                    // "!minecraft:foo" removes a component from the item's defaults. It carries an
+                    // empty value rather than the component's value codec, so checking that value
+                    // with the component codec would delete every legitimate removal.
+                    continue;
+                }
+                if (isEnchantmentComponent(key)
+                        && value instanceof CompoundTag enchantments
+                        && pruneEnchantments(enchantments, registries)) {
+                    changed = true;
+                }
+                if (!componentMayLoad(type, value, ops)) {
+                    components.remove(rawKey);
+                    changed = true;
+                }
+            }
+            if (components.isEmpty()) {
+                stack.remove("components");
+                changed = true;
+            }
+            if (changed && ItemStack.CODEC.parse(ops, stack).result().isEmpty()) {
+                return withoutComponents(stack, ops);
+            }
+            return stack;
+        }
+        return ItemStack.CODEC.parse(ops, stack).result().isPresent() ? stack : null;
+    }
+
+    private static CompoundTag withoutComponents(CompoundTag stack, RegistryOps<Tag> ops) {
+        CompoundTag bare = stack.copy();
+        bare.remove("components");
+        return ItemStack.CODEC.parse(ops, bare).result().isPresent() ? bare : null;
+    }
+
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    private static boolean componentMayLoad(DataComponentType type, Tag value, RegistryOps<Tag> ops) {
+        try {
+            Codec codec = type.codec();
+            return codec == null || codec.parse(ops, value).result().isPresent();
+        } catch (RuntimeException | LinkageError incompatible) {
+            return false;
+        }
+    }
+
+    private static boolean isEnchantmentComponent(String id) {
+        return "minecraft:enchantments".equals(id) || "minecraft:stored_enchantments".equals(id);
+    }
+
+    private static boolean pruneEnchantments(CompoundTag enchantments,
+                                             HolderLookup.Provider registries) {
+        Tag levels = enchantments.get("levels");
+        if (levels instanceof CompoundTag map) {
+            return pruneEnchantmentLevels(map, registries);
+        }
+        return pruneEnchantmentLevels(enchantments, registries);
+    }
+
+    private static boolean pruneEnchantmentLevels(CompoundTag map,
+                                                  HolderLookup.Provider registries) {
+        HolderLookup.RegistryLookup<Enchantment> enchantmentRegistry =
+                registries.lookupOrThrow(Registries.ENCHANTMENT);
+        boolean changed = false;
+        for (String key : new ArrayList<>(map.keySet())) {
+            Tag value = map.get(key);
+            Identifier id = Identifier.tryParse(key);
+            if (id == null || !(value instanceof NumericTag) || enchantmentRegistry.get(
+                    ResourceKey.create(Registries.ENCHANTMENT, id)).isEmpty()) {
+                map.remove(key);
+                changed = true;
+            }
+        }
+        return changed;
     }
 }

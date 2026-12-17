@@ -30,7 +30,7 @@ public abstract class XaeroMinimapCoreMixin {
 
     @Inject(method = "chunkUpdateCallback", at = @At("HEAD"), cancellable = true)
     private static void oleland$keepTheRealMap(int chunkX, int chunkZ, CallbackInfo ci) {
-        if (SandboxSession.isSandboxInCharge()) {
+        if (SandboxSession.isSandboxInCharge() || SandboxSession.isHandlingSandboxPacket()) {
             ci.cancel();
         }
     }

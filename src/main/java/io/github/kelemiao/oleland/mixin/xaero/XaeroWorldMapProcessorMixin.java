@@ -13,7 +13,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 public abstract class XaeroWorldMapProcessorMixin {
     @Inject(method = "onServerLevelId", at = @At("HEAD"), cancellable = true)
     private void oleland$keepTheRealLevelId(int id, CallbackInfo ci) {
-        if (SandboxSession.isSandboxInCharge()) {
+        if (SandboxSession.isSandboxInCharge() || SandboxSession.isHandlingSandboxPacket()) {
             ci.cancel();
         }
     }

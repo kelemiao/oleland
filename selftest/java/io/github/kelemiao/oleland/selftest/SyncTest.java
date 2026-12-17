@@ -12,8 +12,11 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.client.multiplayer.ClientSuggestionProvider;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.RegistryAccess;
 import net.minecraft.nbt.CompoundTag;
-import net.minecraft.nbt.ListTag;
+import net.minecraft.nbt.NbtOps;
+import net.minecraft.network.chat.Component;
+import net.minecraft.network.chat.ComponentSerialization;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.game.ClientboundAddEntityPacket;
 import net.minecraft.network.protocol.game.ClientboundMoveEntityPacket;
@@ -24,6 +27,7 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.GameType;
@@ -81,6 +85,7 @@ final class SyncTest implements Stage {
     private BlockPos filterPos;
     private BlockPos dropperPos;
     private BlockPos farChest;
+    private BlockPos editedFarChest;
     private Vec3 farTarget;
     private long oldChunkKey;
     private boolean requestedReturn;
@@ -96,7 +101,13 @@ final class SyncTest implements Stage {
     private boolean sentFinalReturn;
     private boolean repeaterPoweredSeen;
     private PretendServux pretend;
-    private volatile String sandboxChestItem = "";
+    private volatile String untouchedChestItem = "";
+    private volatile String untouchedChestName = "";
+    private volatile String editedChestItem = "";
+    private volatile String editedChestName = "";
+    private volatile boolean farChestEditApplied;
+    private volatile boolean farChestEditRequested;
+    private boolean lateServuxHandshakeSent;
     private volatile long sandboxDayTime;
     private volatile BlockState sandboxBlock = Blocks.VOID_AIR.defaultBlockState();
     private final UUID phantomId = UUID.fromString("11111111-2222-3333-4444-555555555555");
@@ -148,6 +159,7 @@ final class SyncTest implements Stage {
                     int targetZ = (int) Math.floor(mc.player.getZ());
                     farTarget = new Vec3(targetX + 0.5, -60.0, targetZ + 0.5);
                     farChest = new BlockPos(targetX + 2, -60, targetZ);
+                    editedFarChest = new BlockPos(targetX + 5, -60, targetZ);
                     realListener = mc.getConnection();
                     commandsBefore = realListener.getCommands();
                     mc.player.connection.sendCommand("forceload add " + targetX + " " + targetZ);
@@ -161,11 +173,13 @@ final class SyncTest implements Stage {
                 if (partTicks == 5 || partTicks == 12 || partTicks == 19) {
                     mc.player.connection.sendCommand("setblock " + farChest.getX() + " " + farChest.getY() + " "
                             + farChest.getZ() + " minecraft:chest");
+                    mc.player.connection.sendCommand("setblock " + editedFarChest.getX() + " " + editedFarChest.getY() + " "
+                            + editedFarChest.getZ() + " minecraft:chest");
                 }
                 if (partTicks == 22) {
                     pretend = new PretendServux(2, mc.level.registryAccess(), realListener);
-                    pretend.of(farChest, chestTold());
-                    pretend.saysWhatItIs();
+                    pretend.of(farChest, chestTold("remote-untouched", mc.level.registryAccess()));
+                    pretend.of(editedFarChest, chestTold("remote-edited", mc.level.registryAccess()));
                     boolean opened = SandboxManager.enter();
                     run.check("sandbox-asked-for", opened || SandboxSession.current() != null,
                             "opened=" + opened + ", current=" + SandboxSession.current() + ", failure=" + SandboxSession.lastFailure());
@@ -355,7 +369,7 @@ final class SyncTest implements Stage {
                 int targetChunkZ = (int) Math.floor(farTarget.z) >> 4;
                 BlockPos underTarget = new BlockPos(targetChunkX * 16 + 8, (int) Math.floor(farTarget.y) - 1, targetChunkZ * 16 + 8);
                 refreshTheSandboxServer(session.server(), underTarget);
-                refreshFarChest(session.server(), farChest);
+                refreshFarChests(session.server());
                 var snapshot = session.snapshot();
                 boolean arrived = mc.player.position().distanceTo(farTarget) < 6.0;
                 boolean teleportMapped = session.mappedRealTeleports() >= 1;
@@ -365,20 +379,43 @@ final class SyncTest implements Stage {
                 BlockState shownUnder = mc.level.getBlockState(underTarget);
                 BlockState sandboxUnder = sandboxBlock;
                 boolean terrainThere = !shownUnder.isAir() && shownUnder.equals(sandboxUnder);
-                boolean chestSynced = sandboxChestItem.contains("diamond");
-                if (arrived && teleportMapped && newTerrain && oldKept && terrainThere && chestSynced) {
+                boolean movedIntoCrowd = arrived && teleportMapped && newTerrain && oldKept && terrainThere;
+                if (movedIntoCrowd && !lateServuxHandshakeSent) {
+                    if (!farChestEditRequested && !farChestEditApplied) {
+                        farChestEditRequested = true;
+                        requestSandboxChestEdit(session.server(), editedFarChest);
+                    }
+                    if (farChestEditApplied) {
+                        pretend.saysWhatItIs();
+                        lateServuxHandshakeSent = true;
+                    }
+                }
+                boolean untouchedSynced = untouchedChestItem.contains("diamond")
+                        && "remote-untouched".equals(untouchedChestName);
+                boolean editedPreserved = editedChestItem.contains("gold_ingot")
+                        && "remote-edited".equals(editedChestName);
+                if (movedIntoCrowd && lateServuxHandshakeSent && untouchedSynced && editedPreserved) {
                     run.check("command-teleport-followed-with-new-terrain", true,
                             "a mapped /tp moved the sandbox player to " + mc.player.position() + " near " + farTarget
                                     + "; " + snapshot.addedChunkCount() + " new real terrain chunk(s) were added to the snapshot, the old centre chunk is kept, and both the screen and the sandbox have "
                                     + shownUnder + " under the target (sandbox: " + sandboxUnder
-                                    + "), and the new area's chest is synced from Servux (" + sandboxChestItem + ")");
+                                    + ")");
+                    run.check("late-servux-syncs-new-terrain-containers", true,
+                            "a Servux handshake first sent after the teleport filled the untouched new-terrain chest with "
+                                    + untouchedChestItem + " and CustomName=" + untouchedChestName);
+                    run.check("late-servux-keeps-sandbox-edits", true,
+                            "the sandbox player's gold ingot and the remote CustomName both survived the late answer ("
+                                    + editedChestItem + ", CustomName=" + editedChestName + ")");
                     go(Part.SWITCH);
                 } else if (partTicks > ACTION_WAIT_TICKS * 2) {
                     run.check("command-teleport-followed-with-new-terrain", false, "after " + partTicks + " ticks: player at "
                             + mc.player.position() + " target " + farTarget + ", mapped teleports=" + session.mappedRealTeleports()
                             + ", new terrain=" + newTerrain + " (added=" + (snapshot == null ? -1 : snapshot.addedChunkCount())
                             + ", copied=" + session.realTerrainChunks() + "), old kept=" + oldKept + ", under target screen="
-                            + shownUnder + " sandbox=" + sandboxUnder + ", new-area chest=" + sandboxChestItem
+                            + shownUnder + " sandbox=" + sandboxUnder + ", untouched chest=" + untouchedChestItem
+                            + " CustomName=" + untouchedChestName + ", edited chest=" + editedChestItem
+                            + " CustomName=" + editedChestName + ", edit applied=" + farChestEditApplied
+                            + ", late handshake=" + lateServuxHandshakeSent
                             + " (Servux told " + session.inFull().toldOfBlocks() + " block(s)), waiting=" + session.waitingForRealTeleportTerrain()
                             + ", sandbox packets: centers=" + session.chunkCentersFromSandbox() + " chunks="
                             + session.chunksFromSandbox() + " dropped=" + session.chunksDroppedFromSandbox()
@@ -612,16 +649,22 @@ final class SyncTest implements Stage {
         return found[0] == null ? Blocks.VOID_AIR.defaultBlockState() : found[0];
     }
 
-    private void refreshFarChest(SandboxServer server, BlockPos pos) {
-        if (server == null || server.isShutdown() || pos == null) {
+    private void refreshFarChests(SandboxServer server) {
+        if (server == null || server.isShutdown()) {
             return;
         }
         server.execute(() -> {
             try {
                 var level = server.sandboxLevel();
-                var chunk = level.getChunkSource().getChunkNow(pos.getX() >> 4, pos.getZ() >> 4);
-                if (chunk != null && chunk.getBlockEntity(pos) instanceof ChestBlockEntity chest) {
-                    sandboxChestItem = chest.getItem(0).toString();
+                String[] untouched = observedChest(level, farChest);
+                if (untouched != null) {
+                    untouchedChestItem = untouched[0];
+                    untouchedChestName = untouched[1];
+                }
+                String[] edited = observedChest(level, editedFarChest);
+                if (edited != null) {
+                    editedChestItem = edited[0];
+                    editedChestName = edited[1];
                 }
             } catch (RuntimeException ignored) {
                 // The server may be stopping; the checks time out with what they had.
@@ -629,16 +672,45 @@ final class SyncTest implements Stage {
         });
     }
 
-    private static CompoundTag chestTold() {
-        CompoundTag told = new CompoundTag();
-        told.putString("id", "minecraft:chest");
-        ListTag items = new ListTag();
-        CompoundTag diamond = new CompoundTag();
-        diamond.putByte("Slot", (byte) 0);
-        diamond.putString("id", "minecraft:diamond");
-        diamond.putInt("count", 3);
-        items.add(diamond);
-        told.put("Items", items);
+    private static String[] observedChest(net.minecraft.server.level.ServerLevel level, BlockPos pos) {
+        var chunk = level.getChunkSource().getChunkNow(pos.getX() >> 4, pos.getZ() >> 4);
+        if (chunk == null || !(chunk.getBlockEntity(pos) instanceof ChestBlockEntity chest)) {
+            return null;
+        }
+        Component name = chest.getCustomName();
+        return new String[]{chest.getItem(0).toString(), name == null ? "" : name.getString()};
+    }
+
+    private void requestSandboxChestEdit(SandboxServer server, BlockPos pos) {
+        if (server == null || server.isShutdown()) {
+            farChestEditRequested = false;
+            return;
+        }
+        server.execute(() -> {
+            try {
+                var level = server.sandboxLevel();
+                var chunk = level.getChunkSource().getChunkNow(pos.getX() >> 4, pos.getZ() >> 4);
+                if (chunk == null || !(chunk.getBlockEntity(pos) instanceof ChestBlockEntity chest)) {
+                    farChestEditRequested = false;
+                    return;
+                }
+                chest.setItem(0, new ItemStack(Items.GOLD_INGOT, 2));
+                chest.setChanged();
+                farChestEditApplied = true;
+            } catch (RuntimeException failure) {
+                farChestEditRequested = false;
+                io.github.kelemiao.oleland.OlelandClient.LOGGER.warn("Sync test could not edit a sandbox chest", failure);
+            }
+        });
+    }
+
+    private static CompoundTag chestTold(String customName, RegistryAccess registries) {
+        ChestBlockEntity sample = new ChestBlockEntity(BlockPos.ZERO, Blocks.CHEST.defaultBlockState());
+        sample.setItem(0, new ItemStack(Items.DIAMOND, 3));
+        CompoundTag told = sample.saveWithFullMetadata(registries);
+        var ops = registries.createSerializationContext(NbtOps.INSTANCE);
+        told.put("CustomName", ComponentSerialization.CODEC.encodeStart(ops, Component.literal(customName))
+                .getOrThrow(message -> new IllegalStateException(message)));
         return told;
     }
 

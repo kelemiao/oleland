@@ -1,0 +1,122 @@
+package io.github.kelemiao.oleland.sandbox;
+
+import com.mojang.serialization.DataResult;
+import net.minecraft.core.Holder;
+import net.minecraft.core.HolderLookup;
+import net.minecraft.core.RegistryAccess;
+import net.minecraft.core.component.DataComponents;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.ListTag;
+import net.minecraft.nbt.NbtOps;
+import net.minecraft.nbt.Tag;
+import net.minecraft.resources.RegistryOps;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
+import net.minecraft.world.item.enchantment.Enchantment;
+import net.minecraft.world.item.enchantment.Enchantments;
+import net.minecraft.world.item.enchantment.ItemEnchantments;
+
+/**
+ * Regression checks for block-entity and nested item data received from a server whose data pack
+ * has registries the sandbox does not. Run inside the client, where real registry access exists.
+ */
+public final class BlockEntityDataCompatRegression {
+    private BlockEntityDataCompatRegression() {
+    }
+
+    /**
+     * Returns a failure description, or {@code null} when an unknown enchantment and component are
+     * removed without losing the sword, its known enchantment, its damage, or a removal marker.
+     */
+    public static String failure(RegistryAccess registries) {
+        RegistryOps<Tag> ops = registries.createSerializationContext(NbtOps.INSTANCE);
+        HolderLookup.RegistryLookup<Enchantment> enchantmentRegistry = registries.lookupOrThrow(Registries.ENCHANTMENT);
+        Holder<Enchantment> sharpness = enchantmentRegistry.getOrThrow(Enchantments.SHARPNESS);
+
+        ItemStack original = new ItemStack(Items.DIAMOND_SWORD);
+        original.set(DataComponents.DAMAGE, 17);
+        ItemEnchantments.Mutable enchantments = new ItemEnchantments.Mutable(ItemEnchantments.EMPTY);
+        enchantments.set(sharpness, 5);
+        original.set(DataComponents.STORED_ENCHANTMENTS, enchantments.toImmutable());
+
+        DataResult<Tag> encodedResult = ItemStack.CODEC.encodeStart(ops, original);
+        if (encodedResult.result().isEmpty() || !(encodedResult.result().get() instanceof CompoundTag encoded)) {
+            return "the test sword could not be encoded: " + encodedResult.error().map(DataResult.Error::message).orElse("no result");
+        }
+        if (!(encoded.get("components") instanceof CompoundTag components)) {
+            return "the encoded sword has no components compound: " + encoded;
+        }
+        CompoundTag stored = components.getCompound("minecraft:stored_enchantments").orElse(null);
+        if (stored == null) {
+            return "the encoded sword has no stored enchantments: " + components;
+        }
+        CompoundTag levels = stored.getCompound("levels").orElse(stored);
+        levels.putInt("oleland_test:not_in_this_world", 2);
+        stored.putInt("oleland_test:not_in_this_world", 2);
+        components.put("oleland_test:not_a_component", new CompoundTag());
+        components.putString("minecraft:unbreakable", "not-a-boolean");
+        components.put("!minecraft:repair_cost", new CompoundTag());
+        components.put("!oleland_test:not_a_removal", new CompoundTag());
+
+        CompoundTag chest = new CompoundTag();
+        chest.putString("id", "minecraft:chest");
+        ListTag items = new ListTag();
+        items.add(encoded);
+        chest.put("Items", items);
+
+        BlockEntityDataCompat.normalize(chest, registries);
+        ListTag normalizedItems = chest.getList("Items").orElse(null);
+        if (normalizedItems == null || normalizedItems.size() != 1
+                || !(normalizedItems.get(0) instanceof CompoundTag normalized)) {
+            return "normalization lost or removed the sword from the container: " + chest;
+        }
+        CompoundTag normalizedComponents = normalized.getCompound("components").orElse(null);
+        if (normalizedComponents == null) {
+            return "normalization removed every component from the sword: " + normalized;
+        }
+        if (normalizedComponents.contains("oleland_test:not_a_component")) {
+            return "the unknown component was not removed";
+        }
+        if (normalizedComponents.contains("!oleland_test:not_a_removal")) {
+            return "the unknown removal component was not removed";
+        }
+        if (!normalizedComponents.contains("!minecraft:repair_cost")) {
+            return "the valid removal component was removed";
+        }
+        CompoundTag normalizedStored = normalizedComponents.getCompound("minecraft:stored_enchantments").orElse(null);
+        if (normalizedStored == null) {
+            return "normalization removed the stored enchantments component";
+        }
+        CompoundTag normalizedLevels = normalizedStored.getCompound("levels").orElse(normalizedStored);
+        if (normalizedLevels.contains("oleland_test:not_in_this_world")
+                || normalizedStored.contains("oleland_test:not_in_this_world")) {
+            return "the unknown enchantment was not removed: " + normalizedStored;
+        }
+        if (normalizedLevels.getIntOr("minecraft:sharpness", 0) != 5
+                && normalizedStored.getIntOr("minecraft:sharpness", 0) != 5) {
+            return "the known sharpness enchantment was lost: " + normalizedStored;
+        }
+
+        DataResult<ItemStack> parsedResult = ItemStack.CODEC.parse(ops, normalized);
+        if (parsedResult.result().isEmpty()) {
+            return "the normalized sword still does not decode: "
+                    + parsedResult.error().map(DataResult.Error::message).orElse("no result");
+        }
+        ItemStack parsed = parsedResult.result().get();
+        if (parsed.get(DataComponents.DAMAGE) == null || parsed.get(DataComponents.DAMAGE) != 17) {
+            return "the known damage component did not survive: " + parsed.get(DataComponents.DAMAGE);
+        }
+        if (parsed.get(DataComponents.UNBREAKABLE) != null) {
+            return "the malformed known component was not removed";
+        }
+        if (parsed.get(DataComponents.REPAIR_COST) != null) {
+            return "the removal marker did not remove the default repair cost: " + parsed.get(DataComponents.REPAIR_COST);
+        }
+        ItemEnchantments parsedEnchantments = parsed.get(DataComponents.STORED_ENCHANTMENTS);
+        if (parsedEnchantments == null || parsedEnchantments.getLevel(sharpness) != 5) {
+            return "the known enchantment did not survive decoding: " + parsedEnchantments;
+        }
+        return null;
+    }
+}

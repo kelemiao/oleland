@@ -6,9 +6,9 @@ import net.minecraft.advancements.criterion.NbtPredicate;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.BlockPos;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.Tag;
 import net.minecraft.network.protocol.common.ServerboundCustomPayloadPacket;
 import net.minecraft.server.level.ServerLevel;
-import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.util.ProblemReporter;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
@@ -31,11 +31,11 @@ import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -68,8 +68,13 @@ final class ToldInFull {
     private static final int QUESTIONS_A_TICK = 40;
     /** How long the screen's chunks may be looked through for block entities in a tick. */
     private static final long LOOKING_NANOS_A_TICK = 1_000_000L;
-    /** How often, in ticks of the sandbox's server, what waits for a chunk of the sandbox is tried again. */
-    private static final int TRIED_EVERY_TICKS = 20;
+    /** New terrain of a teleport is looked through before the ordinary chunks, for a little longer. */
+    private static final long NEW_TERRAIN_LOOKING_NANOS_A_TICK = 2_000_000L;
+    /** How many answers the sandbox server's thread handles before it gives the rest of its tick back. */
+    private static final int ANSWERS_A_TURN = 128;
+    private static final long ANSWERS_TIME_A_TICK_NANOS = 4_000_000L;
+    /** The client stops sending questions when this many answers are already waiting for the server's thread. */
+    private static final int MOST_ANSWERS_WAITING = 2048;
     /** How many answers may wait at most for what they were said of: a server that answers and answers of what never comes is not to fill the memory. */
     private static final int MOST_KEPT_WAITING = 4096;
     /** How long comparators are held for block entity answers after a key or a teleport. */
@@ -95,8 +100,6 @@ final class ToldInFull {
     private final EntityMirrors mirrors;
     /** The chunks of the screen that are not looked through yet, the nearest first. The client's thread only. */
     private final Deque<ChunkPos> toLookThrough = new ArrayDeque<>();
-    /** Chunks of the screen that were not there when looked through; tried again next tick. */
-    private final Deque<ChunkPos> screenChunksNotThereYet = new ArrayDeque<>();
     /** Terrain received after a teleport whose block entities are to be asked of as well. */
     private final Deque<NewTerrain> newTerrainToLookThrough = new ArrayDeque<>();
     /** Block positions already asked of. Client thread only. */
@@ -107,8 +110,8 @@ final class ToldInFull {
     private final Set<Integer> asked = ConcurrentHashMap.newKeySet();
     /** What came and is not read yet; handed from the client's thread to the sandbox server's. */
     private final ConcurrentLinkedQueue<byte[]> answers = new ConcurrentLinkedQueue<>();
-    /** Whether the sandbox server's thread is to read what came, or is reading it. */
-    private final AtomicBoolean reading = new AtomicBoolean();
+    /** How many answers are in {@link #answers}, for the client's back-pressure. */
+    private final AtomicInteger queuedAnswers = new AtomicInteger();
     /** Set on leaving: nothing more is asked, and nothing more is given. */
     private volatile boolean over;
     private final AtomicInteger askedOfEntities = new AtomicInteger();
@@ -122,8 +125,8 @@ final class ToldInFull {
     /** Block entity questions asked whose answer has not been given yet; bounds how long comparators wait. */
     private final AtomicInteger blocksPending = new AtomicInteger();
     private volatile long blocksDeadlineNanos = System.nanoTime() + BLOCKS_WAIT_NANOS;
-    /** Answers for a block whose chunk the sandbox's server has not loaded, by chunk. The sandbox server's thread only. */
-    private final Map<Long, List<Servux.Answer>> waitingForAChunk = new HashMap<>();
+    /** Whether the screen's chunks still have block entities not yet asked of. Written on the client thread. */
+    private volatile boolean lookingForBlocks = true;
     /** Answers for an entity the sandbox's server has not made yet, or could not, by id. The sandbox server's thread only. */
     private final Map<Integer, List<Servux.Answer>> waitingForAnEntity = new HashMap<>();
 
@@ -154,24 +157,52 @@ final class ToldInFull {
      *
      * @return {@code null} when the server does not tell in full
      */
-    static ToldInFull ask(EntityMirrors mirrors, ClientLevel screen, Entity player, int radius, SandboxSession session) {
-        if (!Servux.tells()) {
-            return null;
-        }
+    static ToldInFull ask(EntityMirrors mirrors, ClientLevel screen, Entity player, int radius,
+                          SandboxSession session) {
+        return Servux.tells() ? make(mirrors, screen, player, radius, session) : null;
+    }
+
+    /** Starts asking now if the server only said it tells in full after the sandbox began. Client thread. */
+    static ToldInFull startNow(EntityMirrors mirrors, ClientLevel screen, Entity player, int radius,
+                               SandboxSession session) {
+        return Servux.tells() ? make(mirrors, screen, player, radius, session) : null;
+    }
+
+    private static ToldInFull make(EntityMirrors mirrors, ClientLevel screen, Entity player, int radius,
+                                   SandboxSession session) {
         ToldInFull asking = new ToldInFull(screen, mirrors, player.blockPosition(), radius, session, Servux.version());
-        List<Entity> near = new ArrayList<>();
+        asking.askOfTheEntities(player, true);
+        return asking;
+    }
+
+    /**
+     * Adds the entities that came to the screen between the key and the takeover, or that were already
+     * there when a late Servux handshake started asking. Client thread.
+     */
+    void includeNewEntities(Entity player) {
+        if (!over) {
+            askOfTheEntities(player, false);
+        }
+    }
+
+    private void askOfTheEntities(Entity player, boolean nearestFirst) {
+        List<Entity> entityList = new ArrayList<>();
         for (Entity entity : screen.entitiesForRendering()) {
             if (mirrors.has(entity.getId())) {
-                near.add(entity);
+                entityList.add(entity);
             }
         }
-        near.sort(Comparator.comparingDouble(player::distanceToSqr));
-        for (Entity entity : near) {
-            asking.asked.add(entity.getId());
-            asking.toAsk.add(Servux.ofAnEntity(entity.getId(), asking.version));
+        if (nearestFirst) {
+            entityList.sort(Comparator.comparingDouble(player::distanceToSqr));
         }
-        asking.askedOfEntities.set(near.size());
-        return asking;
+        for (Entity entity : entityList) {
+            int id = entity.getId();
+            if (!asked.add(id)) {
+                continue;
+            }
+            toAsk.add(Servux.ofAnEntity(id, version));
+            askedOfEntities.incrementAndGet();
+        }
     }
 
     /**
@@ -182,17 +213,28 @@ final class ToldInFull {
         if (over) {
             return;
         }
-        if (!screenChunksNotThereYet.isEmpty()) {
-            toLookThrough.addAll(screenChunksNotThereYet);
-            screenChunksNotThereYet.clear();
-        }
+        long now = System.nanoTime();
         if (!newTerrainToLookThrough.isEmpty()) {
-            long urgentUntil = System.nanoTime() + 200_000L;
+            long urgentUntil = now + NEW_TERRAIN_LOOKING_NANOS_A_TICK;
             while (!newTerrainToLookThrough.isEmpty() && System.nanoTime() < urgentUntil) {
                 lookThroughNewTerrain();
             }
         }
+        long lookingUntil = now + LOOKING_NANOS_A_TICK;
+        while (!toLookThrough.isEmpty() && System.nanoTime() < lookingUntil) {
+            lookThroughAChunk();
+        }
+        if (toLookThrough.isEmpty() && newTerrainToLookThrough.isEmpty()) {
+            lookingForBlocks = false;
+        }
+        if (queuedAnswers.get() >= MOST_ANSWERS_WAITING) {
+            // Let the sandbox server's thread catch up instead of piling answers into memory.
+            return;
+        }
         for (int sent = 0; sent < QUESTIONS_A_TICK; sent++) {
+            if (queuedAnswers.get() >= MOST_ANSWERS_WAITING) {
+                return;
+            }
             byte[] question = toAsk.poll();
             if (question == null) {
                 long until = System.nanoTime() + LOOKING_NANOS_A_TICK;
@@ -202,6 +244,7 @@ final class ToldInFull {
                     } else if (!newTerrainToLookThrough.isEmpty()) {
                         lookThroughNewTerrain();
                     } else {
+                        lookingForBlocks = false;
                         break;
                     }
                 }
@@ -219,7 +262,6 @@ final class ToldInFull {
         ChunkPos where = toLookThrough.poll();
         LevelChunk chunk = screen.getChunkSource().getChunk(where.x, where.z, ChunkStatus.FULL, false);
         if (chunk == null || chunk.isEmpty()) {
-            screenChunksNotThereYet.add(where);
             return;
         }
         askAboutBlockEntities(where.x, where.z, chunk.getSections(), screen.getMinY(), false);
@@ -229,6 +271,7 @@ final class ToldInFull {
         if (over || chunk == null) {
             return;
         }
+        lookingForBlocks = true;
         blocksDeadlineNanos = Math.max(blocksDeadlineNanos, System.nanoTime() + BLOCKS_WAIT_NANOS);
         newTerrainToLookThrough.add(new NewTerrain(chunk, chunkX, chunkZ));
     }
@@ -241,6 +284,7 @@ final class ToldInFull {
     }
 
     private void askAboutBlockEntities(int chunkX, int chunkZ, LevelChunkSection[] sections, int least, boolean urgent) {
+        boolean askedAny = false;
         for (int i = 0; i < sections.length; i++) {
             LevelChunkSection section = sections[i];
             // Asked of the palette first: of most sections no block has a block entity.
@@ -264,10 +308,17 @@ final class ToldInFull {
                             }
                             askedOfBlocks.incrementAndGet();
                             blocksPending.incrementAndGet();
+                            askedAny = true;
                         }
                     }
                 }
             }
+        }
+        if (askedAny) {
+            // Comparators must not be freed because a large world took longer than eight seconds
+            // just to ask all of its block entities. The grace period starts after the last question
+            // has been queued, so a busy server still has time to answer the tail.
+            blocksDeadlineNanos = Math.max(blocksDeadlineNanos, System.nanoTime() + BLOCKS_WAIT_NANOS);
         }
     }
 
@@ -279,32 +330,31 @@ final class ToldInFull {
         if (over || bytes.length > Servux.MOST_AN_ANSWER_IS) {
             return;
         }
+        queuedAnswers.incrementAndGet();
         answers.add(bytes);
-        readWhatCame();
+        if (over) {
+            answers.clear();
+            queuedAnswers.set(0);
+        }
     }
 
-    private void readWhatCame() {
-        SandboxServer started = session.server();
-        if (started == null) {
-            // Left already: what came is for nobody.
-            answers.clear();
+    /**
+     * The sandbox server's thread, once per tick: reads a bounded part of the answers that came and
+     * gives them, then what waits for an entity is given if the sandbox's server has made it since.
+     * How much is bounded by both a count and a time budget, so a server with thousands of block
+     * entities cannot stop one tick for all of them.
+     */
+    void giveWhatWaits(ServerLevel level) {
+        if (over) {
             return;
         }
-        if (reading.compareAndSet(false, true)) {
-            started.execute(() -> {
-                reading.set(false);
-                takeWhatCame();
-                if (!answers.isEmpty()) {
-                    readWhatCame();
-                }
-            });
-        }
-    }
-
-    /** The sandbox server's thread: reads all that came and gives it. */
-    private void takeWhatCame() {
+        long until = System.nanoTime() + ANSWERS_TIME_A_TICK_NANOS;
+        int handled = 0;
         byte[] bytes;
-        while (!over && (bytes = answers.poll()) != null) {
+        while (!over && handled < ANSWERS_A_TURN && System.nanoTime() < until
+                && (bytes = answers.poll()) != null) {
+            queuedAnswers.updateAndGet(waiting -> Math.max(0, waiting - 1));
+            handled++;
             Servux.Answer answer;
             try {
                 answer = Servux.read(bytes);
@@ -315,53 +365,23 @@ final class ToldInFull {
             if (answer != null) {
                 SandboxServer started = session.server();
                 if (started != null && !over) {
-                    give(answer, started.sandboxLevel());
+                    give(answer, level);
                 }
             }
         }
-    }
-
-    /**
-     * The sandbox server's thread, once per tick: what waits for an entity is given if the sandbox's
-     * server has made it since, and what waits for a chunk now and then, if the chunk has come.
-     */
-    void giveWhatWaits(ServerLevel level) {
-        if (over) {
+        if (waitingForAnEntity.isEmpty() || System.nanoTime() >= until) {
             return;
         }
-        if (!waitingForAnEntity.isEmpty()) {
-            for (Iterator<Map.Entry<Integer, List<Servux.Answer>>> it = waitingForAnEntity.entrySet().iterator(); it.hasNext();) {
-                Map.Entry<Integer, List<Servux.Answer>> waiting = it.next();
-                if (theMirror(level, waiting.getKey()) == null) {
-                    continue;
-                }
-                // Taken out before it is given, for it is put back if it is to wait still.
-                it.remove();
-                giveWhatWaited(waiting.getValue(), level);
-            }
-        }
-        if (waitingForAChunk.isEmpty() || level.getServer().getTickCount() % TRIED_EVERY_TICKS != 0) {
-            return;
-        }
-        ServerChunkCache chunks = level.getChunkSource();
-        for (Iterator<Map.Entry<Long, List<Servux.Answer>>> it = waitingForAChunk.entrySet().iterator(); it.hasNext();) {
-            Map.Entry<Long, List<Servux.Answer>> waiting = it.next();
-            LevelChunk chunk = chunks.getChunkNow(ChunkPos.getX(waiting.getKey()), ChunkPos.getZ(waiting.getKey()));
-            if (chunk == null) {
+        int waited = 0;
+        for (Iterator<Map.Entry<Integer, List<Servux.Answer>>> it = waitingForAnEntity.entrySet().iterator();
+             it.hasNext() && waited < ANSWERS_A_TURN && System.nanoTime() < until;) {
+            Map.Entry<Integer, List<Servux.Answer>> waiting = it.next();
+            if (theMirror(level, waiting.getKey()) == null) {
                 continue;
             }
-            boolean ready = true;
-            for (Servux.Answer answer : waiting.getValue()) {
-                if (answer.isOfABlock() && chunk.getBlockEntity(answer.block()) == null) {
-                    // The chunk may have been generated before its terrain was patched, without the block entity.
-                    ready = false;
-                    break;
-                }
-            }
-            if (!ready) {
-                continue;
-            }
+            // Taken out before it is given, for it is put back if it is to wait still.
             it.remove();
+            waited += waiting.getValue().size();
             giveWhatWaited(waiting.getValue(), level);
         }
     }
@@ -389,18 +409,22 @@ final class ToldInFull {
                 tellOfEntity(level, answer.entityId(), answer.tag());
             } else if (answer.isOfABlock()) {
                 if (tellOfBlock(level, answer.block(), answer.tag())) {
-                    blocksPending.decrementAndGet();
+                    blockQuestionDone();
                 }
             }
         } catch (RuntimeException | Error failure) {
             // The sandbox's server is to go on whatever one answer does.
             notRead.incrementAndGet();
             if (answer.isOfABlock()) {
-                blocksPending.decrementAndGet();
+                blockQuestionDone();
             }
             OlelandClient.LOGGER.warn("Sandbox: what the real server said in full of {} could not be given to the sandbox",
                     answer.isOfAnEntity() ? "entity " + answer.entityId() : "the block entity at " + answer.block(), failure);
         }
+    }
+
+    private void blockQuestionDone() {
+        blocksPending.updateAndGet(pending -> Math.max(0, pending - 1));
     }
 
     private void tellOfEntity(ServerLevel level, int id, CompoundTag told) {
@@ -427,10 +451,12 @@ final class ToldInFull {
             return;
         }
         CompoundTag asItIs = NbtPredicate.getEntityTagToCompare(entity);
+        CompoundTag overlay = told.copy();
         for (String key : KEPT_APART) {
-            told.remove(key);
+            overlay.remove(key);
         }
-        asItIs.merge(told);
+        asItIs.merge(overlay);
+        BlockEntityDataCompat.normalize(asItIs, level.registryAccess());
         UUID uuid = entity.getUUID();
         try (ProblemReporter.ScopedCollector collector = new ProblemReporter.ScopedCollector(entity.problemPath(), OlelandClient.LOGGER)) {
             entity.load(TagValueInput.create(collector, entity.registryAccess(), asItIs));
@@ -454,28 +480,73 @@ final class ToldInFull {
         if (over || told == null) {
             return true;
         }
-        LevelChunk chunk = level.getChunkSource().getChunkNow(pos.getX() >> 4, pos.getZ() >> 4);
+        int chunkX = pos.getX() >> 4;
+        int chunkZ = pos.getZ() >> 4;
+        CompoundTag full = told.copy();
+        BlockEntityDataCompat.normalize(full, level.registryAccess());
+        WorldSnapshot taken = session.snapshot();
+        LevelChunk chunk = level.getChunkSource().getChunkNow(chunkX, chunkZ);
+        CompoundTag baseline = chunk == null || taken == null ? null : taken.blockEntityTag(chunkX, chunkZ, pos);
+        if (baseline != null) {
+            BlockEntityDataCompat.normalize(baseline, level.registryAccess());
+        }
+        boolean stored = taken != null && taken.putBlockEntity(chunkX, chunkZ, pos, full);
         if (chunk == null) {
-            // The sandbox's server has not loaded it yet; it is given when it has, see giveWhatWaits.
-            keepWaiting(waitingForAChunk, ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4), new Servux.Answer(-1, pos, told));
-            return false;
+            // The generator will use the complete data when this far chunk is finally loaded.
+            if (!stored) {
+                notRead.incrementAndGet();
+            }
+            return true;
         }
         BlockEntity blockEntity = chunk.getBlockEntity(pos);
         if (blockEntity == null) {
-            // The chunk may be loaded without its patched terrain yet. Keep the answer until the block entity is there.
-            keepWaiting(waitingForAChunk, ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4), new Servux.Answer(-1, pos, told));
-            return false;
+            BlockState state = chunk.getBlockState(pos);
+            if (!state.hasBlockEntity()) {
+                notRead.incrementAndGet();
+                return true;
+            }
+            // A loaded chunk can be waiting for its real terrain to be patched. The snapshot now has
+            // this answer, so either the patch uses it or a block entity made from it is put in now.
+            WorldSnapshot.Chunk data = taken == null ? null : taken.chunk(chunkX, chunkZ);
+            blockEntity = data == null ? null
+                    : taken.loadBlockEntity(new WorldSnapshot.BlockEntityData(pos, full), state, level.registryAccess());
+            if (blockEntity == null) {
+                notRead.incrementAndGet();
+                return true;
+            }
+            chunk.setBlockEntity(blockEntity);
         }
-        if (!String.valueOf(BlockEntityType.getKey(blockEntity.getType())).equals(told.getStringOr("id", ""))) {
+        if (!String.valueOf(BlockEntityType.getKey(blockEntity.getType())).equals(full.getStringOr("id", ""))) {
             notRead.incrementAndGet();
             return true;
         }
         CompoundTag asItIs = blockEntity.saveWithFullMetadata(level.registryAccess());
+        CompoundTag initial = initiallyLoaded(level, pos, chunk.getBlockState(pos), baseline,
+                full.getStringOr("id", ""));
+        CompoundTag overlay = full.copy();
         for (String key : OF_THE_BLOCK_APART) {
-            told.remove(key);
+            overlay.remove(key);
         }
-        asItIs.merge(told);
-        BlockEntityDataCompat.normalize(asItIs);
+        boolean changed = false;
+        for (String key : overlay.keySet()) {
+            // A block entity the sandbox has already changed since the key keeps that change. An
+            // answer can arrive many seconds after entry when there are thousands of containers,
+            // and rolling back what the player did in that time would be worse than missing an
+            // initial item.
+            if (initial != null && !Objects.equals(asItIs.get(key), initial.get(key))) {
+                continue;
+            }
+            Tag replacement = overlay.get(key);
+            if (!Objects.equals(asItIs.get(key), replacement)) {
+                asItIs.put(key, replacement);
+                changed = true;
+            }
+        }
+        if (!changed) {
+            toldOfBlocks.incrementAndGet();
+            return true;
+        }
+        BlockEntityDataCompat.normalize(asItIs, level.registryAccess());
         // As the game gives a block entity what is saved of it, without the word to its neighbours: what
         // is in a chest was in it as far as the screen could tell, and nothing around is to be woken.
         try (ProblemReporter.ScopedCollector collector = new ProblemReporter.ScopedCollector(blockEntity.problemPath(), OlelandClient.LOGGER)) {
@@ -489,15 +560,44 @@ final class ToldInFull {
         return true;
     }
 
+    /**
+     * The block entity as the sandbox loaded it from the client's partial snapshot, saved the same
+     * way {@link #tellOfBlock} saves the live one. A chest the client knew nothing about has no
+     * "Items" in the snapshot but saves an empty "Items" list here; comparing the raw tags would
+     * mistake that equivalent empty inventory for a player edit and refuse the real contents.
+     */
+    private static CompoundTag initiallyLoaded(ServerLevel level, BlockPos pos, BlockState state,
+                                                CompoundTag baseline, String typeId) {
+        CompoundTag initialTag = baseline == null ? new CompoundTag() : baseline.copy();
+        if (initialTag.getStringOr("id", "").isEmpty()) {
+            initialTag.putString("id", typeId);
+        }
+        try {
+            BlockEntity initial = BlockEntity.loadStatic(pos, state, initialTag, level.registryAccess());
+            if (initial == null) {
+                return baseline;
+            }
+            CompoundTag saved = initial.saveWithFullMetadata(level.registryAccess());
+            BlockEntityDataCompat.normalize(saved, level.registryAccess());
+            return saved;
+        } catch (RuntimeException ignored) {
+            // The live entity is still updated from what both tags have in common.
+            return baseline;
+        }
+    }
+
     /** Whether block entity answers are still on their way, so comparators should keep their snapshot state. */
     boolean holdsComparators() {
-        return !over && blocksPending.get() > 0 && System.nanoTime() < blocksDeadlineNanos;
+        return !over && (lookingForBlocks || blocksPending.get() > 0) && System.nanoTime() < blocksDeadlineNanos;
     }
 
     /** On leaving: nothing more is asked or given. */
     void end() {
         over = true;
+        lookingForBlocks = false;
         answers.clear();
+        queuedAnswers.set(0);
+        blocksPending.set(0);
     }
 
     /** How much was asked and how much was heard; for the log and the self-test. */

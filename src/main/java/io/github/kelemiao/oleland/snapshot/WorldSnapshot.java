@@ -176,6 +176,49 @@ public final class WorldSnapshot {
         return chunks.containsKey(ChunkPos.asLong(chunkX, chunkZ));
     }
 
+    /** The client-known data of one block entity, or {@code null} if the snapshot does not have it. */
+    public CompoundTag blockEntityTag(int chunkX, int chunkZ, BlockPos pos) {
+        Chunk chunk = chunks.get(ChunkPos.asLong(chunkX, chunkZ));
+        if (chunk == null) {
+            return null;
+        }
+        for (BlockEntityData saved : chunk.blockEntities()) {
+            if (saved.pos().equals(pos)) {
+                return saved.tag().copy();
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Gives the snapshot the complete data the real server sent for a block entity. The chunk may
+     * not have been generated in the sandbox yet, in which case this is the copy its generator will
+     * use later. The map is concurrent and the chunk records are immutable, so generation workers
+     * see either the previous complete record or this one.
+     *
+     * @return whether the chunk was in the snapshot
+     */
+    public boolean putBlockEntity(int chunkX, int chunkZ, BlockPos pos, CompoundTag tag) {
+        long key = ChunkPos.asLong(chunkX, chunkZ);
+        BlockEntityData replacement = new BlockEntityData(pos.immutable(), tag.copy());
+        return chunks.computeIfPresent(key, (ignored, chunk) -> {
+            List<BlockEntityData> blockEntities = new ArrayList<>(chunk.blockEntities().size() + 1);
+            boolean replaced = false;
+            for (BlockEntityData saved : chunk.blockEntities()) {
+                if (saved.pos().equals(pos)) {
+                    blockEntities.add(replacement);
+                    replaced = true;
+                } else {
+                    blockEntities.add(saved);
+                }
+            }
+            if (!replaced) {
+                blockEntities.add(replacement);
+            }
+            return new Chunk(chunk.sections(), List.copyOf(blockEntities));
+        }) != null;
+    }
+
     /**
      * Copies a chunk the real server has just sent (new terrain around a command teleport) straight
      * from its packet into the snapshot. This does not depend on the client's chunk cache keeping it:
@@ -295,6 +338,8 @@ public final class WorldSnapshot {
      * @return the entity, or {@code null} if its type or its data is unknown
      */
     public BlockEntity loadBlockEntity(BlockEntityData data, BlockState state, HolderLookup.Provider registries) {
-        return BlockEntity.loadStatic(data.pos(), state, data.tag(), registries);
+        CompoundTag tag = data.tag().copy();
+        BlockEntityDataCompat.normalize(tag, registries);
+        return BlockEntity.loadStatic(data.pos(), state, tag, registries);
     }
 }

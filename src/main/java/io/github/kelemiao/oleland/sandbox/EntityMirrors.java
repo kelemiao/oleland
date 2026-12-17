@@ -91,6 +91,8 @@ final class EntityMirrors {
     private boolean makingLogged;
     /** The same for those the real server made in the meantime, see {@link #catchUp}. */
     private final Map<Integer, Entity> preparedLate = new HashMap<>();
+    /** How many of the late mirrors have been made; used on the client's thread only. */
+    private int lateMakingAt;
     /** The registries as the client has them, which are the real server's: what was taken down is said in their terms. */
     private final HolderLookup.Provider clientRegistries;
 
@@ -248,27 +250,55 @@ final class EntityMirrors {
         return false;
     }
 
-    /** On the client's thread, as the sandbox takes over: those the real server made in the meantime, see {@link #catchUp}. */
-    void makeTheLateOnes(ServerLevel level) {
-        makeThem(late, level, preparedLate);
-    }
-
-    /** One that cannot be made is gone without, and said of. */
-    private void makeThem(List<Mirror> which, ServerLevel level, Map<Integer, Entity> into) {
-        // In the terms of the sandbox's own registries, or its server cannot write a word of what was taken down.
-        SandboxTerms terms = new SandboxTerms(clientRegistries, level.registryAccess());
-        for (Mirror mirror : which) {
-            if (into.containsKey(mirror.id())) {
-                continue;
+    /**
+     * On the client's thread, as the sandbox takes over: makes a bounded batch of the entities the
+     * real server added between the key and the takeover, see {@link #catchUp}. Like the first ones
+     * these stay on the client's thread, in bounded batches, so a busy server cannot hold a frame
+     * with thousands of late arrivals.
+     *
+     * @return whether all late entities have been made (or could not be, and were said of)
+     */
+    boolean makeSomeLate(ServerLevel level, long budgetNanos, Consumer<Entity> made) {
+        if (lateMakingAt >= late.size()) {
+            return true;
+        }
+        if (makingTerms == null) {
+            makingTerms = new SandboxTerms(clientRegistries, level.registryAccess());
+        }
+        long until = System.nanoTime() + budgetNanos;
+        while (lateMakingAt < late.size()) {
+            Mirror mirror = late.get(lateMakingAt++);
+            if (!preparedLate.containsKey(mirror.id())) {
+                try {
+                    Entity entity = mirror.make(level, makingTerms);
+                    preparedLate.put(mirror.id(), entity);
+                    made.accept(entity);
+                } catch (RuntimeException failure) {
+                    OlelandClient.LOGGER.warn("Sandbox: the sandbox's server has no {} with id {}: {}", mirror.type(), mirror.id(),
+                            failure.toString());
+                }
             }
-            try {
-                into.put(mirror.id(), mirror.make(level, terms));
-            } catch (RuntimeException failure) {
-                OlelandClient.LOGGER.warn("Sandbox: the sandbox's server has no {} with id {}: {}", mirror.type(), mirror.id(),
-                        failure.toString());
+            if (System.nanoTime() >= until) {
+                break;
             }
         }
-        OlelandClient.LOGGER.info("Sandbox: {} entities are made for the sandbox on the {}", into.size(), Thread.currentThread().getName());
+        return lateMakingAt >= late.size();
+    }
+
+    /** On the sandbox server's thread, once all late mirrors are in its level: their owners, leashes and vehicles. */
+    void linkTheLateOnes(Entity sandboxPlayer) {
+        Map<Integer, Entity> known = new HashMap<>(made);
+        for (Mirror mirror : late) {
+            Entity entity = made.get(mirror.id());
+            if (entity != null) {
+                mirror.link(entity, known, sandboxPlayer);
+            }
+        }
+    }
+
+    /** How many late entities were made, for the log. */
+    int lateMade() {
+        return preparedLate.size();
     }
 
     /**
@@ -297,37 +327,6 @@ final class EntityMirrors {
                 mirror.link(entity, known, sandboxPlayer);
             }
         }
-    }
-
-    /** On the sandbox server's thread, as the sandbox takes over: those the real server made in the meantime, see {@link #catchUp}. */
-    void putTheLateOnesOn(ServerLevel level, Entity sandboxPlayer) {
-        putOn(late, preparedLate, level, sandboxPlayer);
-    }
-
-    private void putOn(List<Mirror> which, Map<Integer, Entity> prepared, ServerLevel level, Entity sandboxPlayer) {
-        Map<Integer, Entity> made = new HashMap<>();
-        List<Entity> fresh = new ArrayList<>(which.size());
-        for (Mirror mirror : which) {
-            Entity entity = prepared.get(mirror.id());
-            if (entity != null) {
-                made.put(mirror.id(), entity);
-                fresh.add(entity);
-            }
-        }
-        // What was made before is among them too: one the real server made in the meantime may ride one
-        // of the first, or be tied to it.
-        Map<Integer, Entity> known = new HashMap<>(this.made);
-        known.putAll(made);
-        for (Mirror mirror : which) {
-            Entity entity = made.get(mirror.id());
-            if (entity != null) {
-                mirror.link(entity, known, sandboxPlayer);
-            }
-        }
-        for (Entity entity : fresh) {
-            level.addFreshEntity(entity);
-        }
-        this.made.putAll(made);
     }
 
     /**

@@ -408,6 +408,13 @@ public final class SandboxSession {
     private static boolean screenThunderMoved;
     /** Set while a packet of the sandbox's connection, from before it is in charge, is handled. */
     private static int quietPackets;
+    /**
+     * True while a packet of any sandbox connection is being handed on, on the thread doing it.
+     * XAero's callbacks do not all receive the connection that caused them; this marks even the
+     * parked and pre-takeover connections so they cannot feed their temporary world into the
+     * real server's map session.
+     */
+    private static final ThreadLocal<Boolean> SANDBOX_PACKET = ThreadLocal.withInitial(() -> false);
 
     /**
      * The game events of the sandbox that are of its own session and never of the world on the screen:
@@ -570,6 +577,10 @@ public final class SandboxSession {
     private long makingMirrorsStartedNanos;
     private long lastMirrorMakingNanos;
     private long mirrorMakingNanos;
+    /** Late arrivals are made in bounded batches after takeover, never all in one frame. Client thread only. */
+    private boolean makingLateMirrors;
+    private long lastLateMirrorMakingNanos;
+    private long lateMirrorMakingNanos;
     /** How long the sandbox's server took to put the mirrors in its level, and in how many batches; for the log. */
     private final java.util.concurrent.atomic.AtomicLong puttingMirrorsNanos = new java.util.concurrent.atomic.AtomicLong();
     private final java.util.concurrent.atomic.AtomicInteger puttingMirrorBatches = new java.util.concurrent.atomic.AtomicInteger();
@@ -915,6 +926,7 @@ public final class SandboxSession {
         holdingSinceNanos = tookInNanos;
         makingMirrorsStartedNanos = tookInNanos;
         lastMirrorMakingNanos = tookInNanos;
+        makingLateMirrors = false;
         settledTries = 0;
         mirrorMakingNanos = 0L;
         // Made here and not on the sandbox server's thread: the constructor of an entity may need what only a
@@ -978,6 +990,54 @@ public final class SandboxSession {
             return;
         }
         makeTheMirrors(started, started.sandboxLevel(), MIRROR_MAKING_NANOS);
+    }
+
+    /**
+     * On the client's thread: makes as many of the entities the real server added between the key
+     * and takeover as fit in the time given, then hands that batch to the sandbox server. Once all
+     * are made, links their owners, leashes and vehicles on the server thread.
+     */
+    private void makeTheLateMirrors(SandboxServer started, ServerLevel level, long budgetNanos) {
+        EntityMirrors entities = mirrors;
+        if (entities == null) {
+            makingLateMirrors = false;
+            return;
+        }
+        List<Entity> fresh = new ArrayList<>();
+        long began = System.nanoTime();
+        boolean all = entities.makeSomeLate(level, budgetNanos, fresh::add);
+        long now = System.nanoTime();
+        lastLateMirrorMakingNanos = now;
+        lateMirrorMakingNanos += now - began;
+        if (!fresh.isEmpty()) {
+            started.execute(() -> {
+                if (returning || server != started) {
+                    return;
+                }
+                entities.putOnTheWayIn(fresh, started.sandboxLevel());
+            });
+        }
+        if (all) {
+            makingLateMirrors = false;
+            started.execute(() -> {
+                if (returning || server != started) {
+                    return;
+                }
+                entities.linkTheLateOnes(theSandboxPlayer(started));
+            });
+            OlelandClient.LOGGER.info("Sandbox: {} late entities are made in batches ({} ms of work); they are linked on its server",
+                    entities.lateMade(), lateMirrorMakingNanos / 1_000_000L);
+        }
+    }
+
+    /** Makes a bounded batch of late entities; called from frames and, if frames stop, from ticks. */
+    private void makeTheLateMirrors() {
+        SandboxServer started = server;
+        if (!makingLateMirrors || started == null || started.isShutdown() || returning || !inCharge()) {
+            makingLateMirrors = false;
+            return;
+        }
+        makeTheLateMirrors(started, started.sandboxLevel(), MIRROR_MAKING_NANOS);
     }
 
     /**
@@ -1192,10 +1252,6 @@ public final class SandboxSession {
             boolean late = entities.hasLateOnes();
             if (!gone.isEmpty() || late) {
                 SandboxServer started = server;
-                if (late) {
-                    // Made here, on this thread, as the first ones are, see beginTakeIn.
-                    entities.makeTheLateOnes(started.sandboxLevel());
-                }
                 started.execute(() -> {
                     ServerLevel its = started.sandboxLevel();
                     for (int id : gone) {
@@ -1204,11 +1260,26 @@ public final class SandboxSession {
                             stray.discard();
                         }
                     }
-                    if (late) {
-                        entities.putTheLateOnesOn(its, theSandboxPlayer(started));
-                    }
                 });
+                if (late) {
+                    // Like the first mirrors, these are made on the client's thread in bounded batches.
+                    // A server that kept spawning while the entry was prepared must not turn the
+                    // takeover frame into a pause over every late arrival.
+                    makingLateMirrors = true;
+                    lastLateMirrorMakingNanos = System.nanoTime();
+                    makeTheLateMirrors(started, started.sandboxLevel(), MIRROR_MAKING_NANOS);
+                }
             }
+        }
+        // The real server may have made more entities while the way in was prepared, and the first
+        // Servux handshake may have arrived after the key. Ask for what is now here too.
+        ToldInFull asking = told;
+        if (asking == null) {
+            asking = ToldInFull.startNow(mirrors, mc.level, player, loadedRadius(mc), this);
+            told = asking;
+        }
+        if (asking != null) {
+            asking.includeNewEntities(player);
         }
 
         long stepCatch = System.nanoTime();
@@ -2136,7 +2207,7 @@ public final class SandboxSession {
         }
         CompoundTag asItIs = blockEntity.saveWithFullMetadata(level.registryAccess());
         asItIs.merge(tag.copy());
-        BlockEntityDataCompat.normalize(asItIs);
+        BlockEntityDataCompat.normalize(asItIs, level.registryAccess());
         try (ProblemReporter.ScopedCollector collector = new ProblemReporter.ScopedCollector(blockEntity.problemPath(), OlelandClient.LOGGER)) {
             blockEntity.loadWithComponents(TagValueInput.create(collector, level.registryAccess(), asItIs));
         }
@@ -2179,6 +2250,16 @@ public final class SandboxSession {
             realTerrainWindowUntilNanos = Math.max(realTerrainWindowUntilNanos,
                     System.nanoTime() + REAL_TERRAIN_WINDOW_NANOS);
             ToldInFull asking = told;
+            if (asking == null && Servux.tells() && mirrors != null) {
+                Minecraft client = Minecraft.getInstance();
+                if (client.level != null && client.player != null) {
+                    asking = ToldInFull.startNow(mirrors, client.level, client.player, loadedRadius(client), this);
+                    told = asking;
+                    if (asking != null) {
+                        asking.includeNewEntities(client.player);
+                    }
+                }
+            }
             if (asking != null) {
                 asking.coverNewTerrain(added, packet.getX(), packet.getZ());
             }
@@ -2345,8 +2426,13 @@ public final class SandboxSession {
             if (loaded == null) {
                 continue;
             }
+            WorldSnapshot.Chunk current = snapshot.chunk(chunkX, chunkZ);
+            if (current == null) {
+                it.remove();
+                continue;
+            }
             try {
-                started.generator().patchLoadedChunk(level, loaded, entry.getValue(), snapshot);
+                started.generator().patchLoadedChunk(level, loaded, current, snapshot);
             } catch (RuntimeException failure) {
                 OlelandClient.LOGGER.warn("Sandbox: could not patch the loaded chunk {}, {} with real terrain", chunkX, chunkZ, failure);
             }
@@ -2407,15 +2493,24 @@ public final class SandboxSession {
         ToldInFull asking = told;
         if (asking != null) {
             asking.hear(answered.bytes());
-        } else {
-            try {
-                Servux.Answer answer = Servux.read(answered.bytes());
-                if (answer != null && answer.saysWhatItIs()) {
-                    Servux.learn(answer.tag());
+            return true;
+        }
+        try {
+            Servux.Answer answer = Servux.read(answered.bytes());
+            if (answer != null && answer.saysWhatItIs()) {
+                Servux.learn(answer.tag());
+                Minecraft client = Minecraft.getInstance();
+                if (!returning && mirrors != null && client.level != null && client.player != null) {
+                    ToldInFull started = ToldInFull.startNow(mirrors, client.level, client.player,
+                            loadedRadius(client), this);
+                    told = started;
+                    if (started != null) {
+                        started.includeNewEntities(client.player);
+                    }
                 }
-            } catch (IOException failure) {
-                OlelandClient.LOGGER.warn("Sandbox: what came on Servux's channel is not an answer as this reads them", failure);
             }
+        } catch (IOException failure) {
+            OlelandClient.LOGGER.warn("Sandbox: what came on Servux's channel is not an answer as this reads them", failure);
         }
         return true;
     }
@@ -2483,7 +2578,13 @@ public final class SandboxSession {
             }
         }
         if (byConnection != null) {
-            byConnection.route(listener, packet, show);
+            boolean previous = SANDBOX_PACKET.get();
+            SANDBOX_PACKET.set(true);
+            try {
+                byConnection.route(listener, packet, show);
+            } finally {
+                SANDBOX_PACKET.set(previous);
+            }
             return;
         }
         SandboxSession session = current;
@@ -2569,6 +2670,11 @@ public final class SandboxSession {
     public static boolean isSandboxListener(PacketListener listener) {
         Connection connection = ownerOf(listener);
         return connection != null && owning(connection) != null;
+    }
+
+    /** Whether this thread is currently handling a packet of any sandbox connection. */
+    public static boolean isHandlingSandboxPacket() {
+        return SANDBOX_PACKET.get();
     }
 
     /** Whether the screen is showing the sandbox rather than the real server's world. */
@@ -3249,6 +3355,8 @@ public final class SandboxSession {
      */
     private void giveUp() {
         returning = true;
+        makingMirrors = false;
+        makingLateMirrors = false;
         endAsking();
         // A real server that is gone cannot be handed what the player said while the sandbox was prepared.
         releaseTheHold(realConnection.isConnected());
@@ -3367,6 +3475,7 @@ public final class SandboxSession {
             // the real server's, as they were before the sandbox.
             active = false;
             makingMirrors = false;
+            makingLateMirrors = false;
             standingWord = null;
             pendingRealTeleport = null;
             realTeleportOpenedTerrain = false;
@@ -3490,6 +3599,9 @@ public final class SandboxSession {
         if (session.makingMirrors) {
             session.makeTheMirrors();
         }
+        if (session.makingLateMirrors) {
+            session.makeTheLateMirrors();
+        }
     }
 
     public static void tick() {
@@ -3504,6 +3616,10 @@ public final class SandboxSession {
                 // No frame has come for a while, the window not being drawn: the work goes on in the tick
                 // instead, so that the way in does not run out of time.
                 session.makeTheMirrors();
+            }
+            if (session.makingLateMirrors
+                    && System.nanoTime() - session.lastLateMirrorMakingNanos > MIRROR_MAKING_NO_FRAME_NANOS) {
+                session.makeTheLateMirrors();
             }
             session.keepTheRealServerHearingOfTheBody();
             session.payWhatTheModsWaitFor();

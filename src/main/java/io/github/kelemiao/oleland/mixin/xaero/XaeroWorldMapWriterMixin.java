@@ -13,7 +13,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 public abstract class XaeroWorldMapWriterMixin {
     @Inject(method = "onRender", at = @At("HEAD"), cancellable = true)
     private void oleland$freezeTheRealMap(CallbackInfo ci) {
-        if (SandboxSession.isSandboxInCharge()) {
+        if (SandboxSession.isSandboxInCharge() || SandboxSession.isHandlingSandboxPacket()) {
             ci.cancel();
         }
     }

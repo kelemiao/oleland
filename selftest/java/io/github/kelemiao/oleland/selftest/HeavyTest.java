@@ -10,6 +10,7 @@ import net.minecraft.client.gui.screens.DisconnectedScreen;
 import net.minecraft.client.multiplayer.ServerData;
 import net.minecraft.client.multiplayer.resolver.ServerAddress;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.player.Player;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -70,6 +71,8 @@ final class HeavyTest implements Stage {
     private long pauseEntering;
     private long pauseLeaving;
     private long chargeMillis;
+    private boolean sandboxCountAsked;
+    private volatile int sandboxEntities = -1;
 
     @Override
     public String name() {
@@ -176,14 +179,32 @@ final class HeavyTest implements Stage {
                 }
             }
             case IN -> {
-                if (ticks >= AFTER_ENTER_TICKS) {
+                if (!sandboxCountAsked && ticks >= AFTER_ENTER_TICKS - 5) {
+                    sandboxCountAsked = true;
+                    SandboxSession openForCount = SandboxSession.current();
+                    if (openForCount != null) {
+                        openForCount.server().execute(() -> {
+                            int count = 0;
+                            for (Entity entity : openForCount.server().sandboxLevel().getAllEntities()) {
+                                if (!(entity instanceof Player)) {
+                                    count++;
+                                }
+                            }
+                            sandboxEntities = count;
+                        });
+                    }
+                }
+                if (ticks >= AFTER_ENTER_TICKS && sandboxEntities >= 0) {
                     pauseEntering = FrameClock.longestPauseMillis();
+                    int onScreen = others(mc);
+                    run.check("all-entities-in-sandbox", sandboxEntities == onScreen,
+                            "the screen has " + onScreen + " entities and the sandbox server has " + sandboxEntities);
                     run.check("no-stutter-when-entering", pauseEntering <= FRAME_LIMIT_MILLIS,
-                            "with " + others(mc) + " entities on the screen the longest the screen went without a new frame from the key to "
+                            "with " + onScreen + " entities on the screen the longest the screen went without a new frame from the key to "
                                     + AFTER_ENTER_TICKS + " ticks after the sandbox took charge was " + pauseEntering + " ms; the sandbox was in charge "
                                     + chargeMillis + " ms after the key");
                     run.note("heavy entry: in charge " + chargeMillis + " ms after the key, longest pause " + pauseEntering
-                            + " ms, " + others(mc) + " entities");
+                            + " ms, " + onScreen + " entities");
                     FrameClock.mark();
                     SandboxManager.requestReturn();
                     go(Part.LEAVING);

@@ -18,7 +18,8 @@ test server is a direct child of this script.
 The scenario to run: "smoke" joins the test server and checks that the connection works in both
 directions; "sandbox" opens and closes the sandbox a number of times and checks the sandbox and the
 real world each time; "soak" keeps the sandbox open for some minutes while the test server goes on,
-then tries a transfer and a kick from inside sandboxes.
+then tries a transfer and a kick from inside sandboxes; "heavy" fills the world with thousands of
+entities before entering the sandbox and checks entry, exit and frame pauses.
 
 .PARAMETER Iterations
 "sandbox": how often the sandbox is opened and closed. 20 by default.
@@ -65,7 +66,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File selftest\run-selftest.ps1 -S
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('smoke', 'sandbox', 'soak', 'sync', 'singleplayer', 'export', 'litematica')]
+    [ValidateSet('smoke', 'sandbox', 'soak', 'sync', 'heavy', 'singleplayer', 'export', 'litematica')]
     [string]$Scenario = 'smoke',
 
     [ValidateRange(60, 7200)]
@@ -97,7 +98,7 @@ Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
 # The scenarios that exist so far. Later milestones extend this table.
-$implementedScenarios = @('smoke', 'sandbox', 'soak', 'sync')
+$implementedScenarios = @('smoke', 'sandbox', 'soak', 'sync', 'heavy')
 if ($implementedScenarios -notcontains $Scenario) {
     throw "Scenario '$Scenario' does not exist yet. Available: $($implementedScenarios -join ', ')."
 }
@@ -703,6 +704,12 @@ function Invoke-Client {
             }
             foreach ($line in (Read-NewStatusLines $statusFile ([ref]$seenStatusLines))) {
                 Write-Host "  $line"
+                if ($Scenario -eq 'heavy' -and $line -match '^STATE STAGE name=heavy/SETTLE$') {
+                    # The heavy scenario clears and fills the world through client commands, so the
+                    # test player has to be a server operator before it leaves SETTLE.
+                    $Server.Send("op $playerName")
+                    [void]$Server.WaitForOutput('operator', 30)
+                }
                 if ($line -match '^STATE IN_WORLD markerX=(-?\d+) markerY=(-?\d+) markerZ=(-?\d+)') {
                     $marker = @{ X = [int]$Matches[1]; Y = [int]$Matches[2]; Z = [int]$Matches[3] }
                     $reportedFrom = $null

@@ -851,3 +851,13 @@ Oleland 借鉴（仿制）这套内核，把它移植到 1.21.11，并把内容�
 
 - **淡出。** `HeavenAnimation` 加 `FADE_TICKS = 40`（最后 2 秒）：`spinTheSky` 里算完 `x` 后调 `fadeMusic(x)`，剩 `(1 − x) × DURATION_TICKS` 拍，`r = min(1, left / FADE_TICKS)`，音量 = `r * r`；到 `x >= 1` 时音量已经是 0，再 `stopMusic`。
 - **为什么要换实例类。** 原生 `SimpleSoundInstance` 只在起播时把音量设给声道一次；`SoundEngine.tickInGameSound` 每拍调 `calculateVolume` 的只有 `TickableSoundInstance`。所以新 `heaven/HeavenMusic extends AbstractSoundInstance implements TickableSoundInstance`（`volume 1`、`pitch 1`、`Attenuation.NONE`、相对声源、`SoundSource.RECORDS`，与原 `SimpleSoundInstance` 同参），`fadeTo(v)` 改 `volume`，`stopNow()` 置 `stopped` 让引擎下一拍关掉它。
+
+### 24.16 晚到 Servux、传送新地形容器、幽灵方块与海量实体（0.3.10，2026-12-17）
+
+- **晚到握手和传送后的新区块容器。** `SandboxSession` 在 Servux 第一次注册回答到达时，如果还没有 `ToldInFull`，会立即创建同步器并补充当前实体问题；真实服务器因命令传送而发送新地形时，也会在触发新地形后按需创建同步器并调用 `coverNewTerrain`。方块实体回答不再依赖沙盒区块已经加载：`WorldSnapshot.putBlockEntity` 把完整数据原子写进不可变区块记录，后期生成时 `SnapshotChunkGenerator` 直接使用；如果区块已加载但方块实体缺失，则从快照与回答构造并放回区块。`patchTerrainOnServer` 每次重试都读取快照最新区块，避免已到达的迟到方块实体数据被旧补丁覆盖。
+- **延迟回答不覆盖玩家改动。** `ToldInFull.tellOfBlock` 以初始快照构造同格式的“刚加载时”标签，逐字段比较当前方块实体与初始状态；玩家已经改过的字段保留，迟到回答只补仍然等于初始值的字段。空箱子原先在快照里没有 `Items`，但加载后保存会写出空列表，直接比较原始 NBT 会把等价空箱子误判为玩家修改；`initiallyLoaded` 用同样的保存方式得到基线，解决了这个问题。比较器在方块实体问题发出后刷新截止时间，并一直保持到所有回答处理完或等待上限，避免大规模容器回答未完时进入沙盒就先 tick 比较器。
+- **回答与实体创建限流。** 客户端的 Servux 问题仍按每拍最多 40 条发送，找方块实体的线程扫描按每拍 1 毫秒（新地形 2 毫秒）限时；服务端线程每拍最多处理 128 条回答、4 毫秒。客户端待处理回答达到 2048 条时暂时停问，形成背压，防止海量回包在客户端和服务端之间堆积。实体镜像本来就按每帧 8 毫秒创建；0.3.10 又把按键到接管之间才出现的迟到实体改为 `EntityMirrors.makeSomeLate`，同样在客户端线程分帧创建，再分批交给沙盒服务端入世界并在全部到达后连接骑乘、拴绳和主人关系。
+- **嵌套物品组件的兼容清理。** `BlockEntityDataCompat.normalize` 递归扫描方块实体、容器和物品栈：删除未知物品、数据组件类型和未知附魔，移除当前注册表 codec 无法读取的损坏组件；合法的 `!component` 移除标记保留，未知移除标记删除。这样服务器数据包里有本地沙盒没有的附魔或组件时，单个坏条目不会让整个容器解析失败。新增 `BlockEntityDataCompatRegression` 覆盖 1.21.11 剑、已知/未知附魔、未知/损坏组件以及合法和非法移除标记。
+- **幽灵方块与 XAero 路由。** 保留 0.3.4 的区块段批量更新展开逻辑；`sync` 场景继续覆盖真实方块、容器和机器掉落，`deferred-section-updates` 覆盖同段多坐标加后续单方块更新。XAero 的六处可选 mixin 都同时检查 `isSandboxInCharge()` 与 `isHandlingSandboxPacket()`，使后台待命连接、进入途中和实际接管期间的 XAero 回调、世界 ID 和写盘都被隔离；真实连接在离开沙盒后继续使用同一张原服务器地图，不生成 `mw$...` 目录。
+- **HUD 设置。** 顶部“沙盒中”和版本号由 `OlelandConfig.sandboxHud()` 控制，设置界面新增“顶部沙盒标识”（`sandbox-hud`，默认开启）；关闭后 `SandboxHud.render` 直接返回，不绘制这两项。
+- **回归结果（2026-12-17）。** `sandbox` 2 轮 PASS，包含 `deferred-section-updates`、`servux-nested-item-components`、晚到实体与退出恢复；`sync` PASS，包含晚到 Servux 握手、传送后新区块的两个容器、玩家改动保留、命令树/红石/新地形回归；`heavy` 在本机 3800 实体场景 PASS，463 毫秒接管，进入最长断帧 56 毫秒，退出 31 毫秒，并核对沙盒服务端实体数等于屏幕。Mixin 字节码审计覆盖 47 个 session mixin 的 94 个注入点/成员，0 问题。
