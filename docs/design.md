@@ -846,3 +846,8 @@ Oleland 借鉴（仿制）这套内核，把它移植到 1.21.11，并把内容�
 
 - **听不到 BGM 的根因。** 0.3.6/0.3.7 的 `heaven_crucified.ogg` 是从带内嵌封面的 mp3 直接转的，ffmpeg 把封面图一并编成了 **theora 视频流** 塞进同一个 ogg（ffprobe 里 index 0 theora、index 1 vorbis）。Minecraft 的 ogg 解码器只认单个 vorbis 流，读不出来就整段静音——`mc.getSoundManager().play(...)` 仍返回 `STARTED`，日志看不出异常。音量分类（`SoundSource.RECORDS`）、音效设置、Sound Physics、soundcontroller 都已排除。
 - **修法。** 重编时加 `-vn -map 0:a:0 -map_metadata -1`，输出单流 vorbis（44.1 kHz 立体声 15.000 s，235580 B，ffprobe index 0 只有 vorbis）。`SimpleSoundInstance` 的构造参数与播放路径不变。
+
+### 24.15 天堂制造 BGM 淡出（0.3.9，2026-12-17）
+
+- **淡出。** `HeavenAnimation` 加 `FADE_TICKS = 40`（最后 2 秒）：`spinTheSky` 里算完 `x` 后调 `fadeMusic(x)`，剩 `(1 − x) × DURATION_TICKS` 拍，`r = min(1, left / FADE_TICKS)`，音量 = `r * r`；到 `x >= 1` 时音量已经是 0，再 `stopMusic`。
+- **为什么要换实例类。** 原生 `SimpleSoundInstance` 只在起播时把音量设给声道一次；`SoundEngine.tickInGameSound` 每拍调 `calculateVolume` 的只有 `TickableSoundInstance`。所以新 `heaven/HeavenMusic extends AbstractSoundInstance implements TickableSoundInstance`（`volume 1`、`pitch 1`、`Attenuation.NONE`、相对声源、`SoundSource.RECORDS`，与原 `SimpleSoundInstance` 同参），`fadeTo(v)` 改 `volume`，`stopNow()` 置 `stopped` 让引擎下一拍关掉它。

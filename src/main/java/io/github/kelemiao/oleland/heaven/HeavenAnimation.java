@@ -2,12 +2,9 @@ package io.github.kelemiao.oleland.heaven;
 
 import io.github.kelemiao.oleland.OlelandClient;
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.resources.sounds.SimpleSoundInstance;
-import net.minecraft.client.resources.sounds.SoundInstance;
 import net.minecraft.client.sounds.SoundEngine;
 import net.minecraft.resources.Identifier;
 import net.minecraft.sounds.SoundEvent;
-import net.minecraft.sounds.SoundSource;
 
 /**
  * 天堂制造（Made in Heaven）：进入 / 离开沙盒时，屏幕上的天空从原速慢慢变快，快到顶点后再慢慢慢下来。
@@ -30,6 +27,8 @@ public final class HeavenAnimation {
     private static final long SPIN_TICKS_ENTERING = 240_000L;
     /** 离开时天空走过的时间，tick：24000（1 个昼夜，结束相位与开头相同）。 */
     private static final long SPIN_TICKS_LEAVING = 24_000L;
+    /** BGM 在加速走完前的最后多少拍淡出，tick：40（2 秒）。 */
+    private static final int FADE_TICKS = 40;
 
     /** 进入沙盒时放的 BGM（Crucified）。 */
     public static final Identifier MUSIC_ID = Identifier.fromNamespaceAndPath(OlelandClient.MOD_ID, "heaven_crucified");
@@ -42,7 +41,7 @@ public final class HeavenAnimation {
     /** 这一次加速里天空总共要走的时间，tick。 */
     private static long spinTicks = SPIN_TICKS_ENTERING;
     /** 正在放的 BGM；没放时为 null。 */
-    private static SoundInstance music;
+    private static HeavenMusic music;
 
     private HeavenAnimation() {
     }
@@ -98,9 +97,7 @@ public final class HeavenAnimation {
         }
         // 走“唱片机 / 音符盒”一栏（SoundSource.RECORDS）而不是 forUI 的“用户界面”一栏：
         // 玩家把“音乐”关掉时也要听得见。响度与位置 = 相对、无衰减（和 forUI 的写法一样，只换栏目）。
-        music = new SimpleSoundInstance(MUSIC.location(), SoundSource.RECORDS, 1.0F, 1.0F,
-                SoundInstance.createUnseededRandom(), false, 0, SoundInstance.Attenuation.NONE,
-                0.0, 0.0, 0.0, true);
+        music = new HeavenMusic();
         SoundEngine.PlayResult played = mc.getSoundManager().play(music);
         OlelandClient.LOGGER.info("Heaven: the BGM begins to play: {}", played);
     }
@@ -109,6 +106,7 @@ public final class HeavenAnimation {
         if (music == null) {
             return;
         }
+        music.stopNow();
         if (mc != null && mc.getSoundManager() != null) {
             mc.getSoundManager().stop(music);
         }
@@ -123,12 +121,23 @@ public final class HeavenAnimation {
             offset = wanted;
             mc.level.getLevelData().setDayTime(mc.level.getLevelData().getDayTime() + extra);
         }
+        fadeMusic(x);
         if (x >= 1.0) {
-            // 曲线走完：天空只多走了整数个昼夜，可以让服务器的时间重新说了算；BGM 也正好在拍点上收住。
+            // 曲线走完：天空只多走了整数个昼夜，可以让服务器的时间重新说了算；BGM 这时候也已经淡到没声了。
             running = false;
             offset = 0L;
             stopMusic(mc);
         }
+    }
+
+    /** 加速的最后 {@link #FADE_TICKS} 拍把 BGM 音量从 1 淡到 0（平方曲线，尾巴收得更缓）。 */
+    private static void fadeMusic(double x) {
+        if (music == null) {
+            return;
+        }
+        double left = (1.0 - x) * DURATION_TICKS;
+        double r = Math.min(1.0, left / FADE_TICKS);
+        music.fadeTo((float) (r * r));
     }
 
     /** 加速曲线（速度 3x·√(1 − x²) 的积分，0→1）：两头慢，中间快；与 jcraft-eoe 的积分式相同。 */
