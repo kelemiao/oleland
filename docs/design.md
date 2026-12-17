@@ -855,3 +855,7 @@ Oleland 借鉴（仿制）这套内核，把它移植到 1.21.11，并把内容�
 ### 24.16 天堂制造：离开的加速更快（0.3.10，2026-12-17）
 
 - `heaven/HeavenAnimation.java` 把时长拆成 `DURATION_TICKS_ENTERING = 300`（15 秒）与 `DURATION_TICKS_LEAVING = 150`（7.5 秒），`begin(entering)` 按进入 / 离开设 `durationTicks`，`spinTheSky` 的 `x` 与 `fadeMusic` 的剩余拍数都用它。离开不再拖 15 秒，天空仍然走整数个昼夜（24000 tick），结束时相位与开头相同。
+
+### 24.17 GTA 动画：EMF 模型锁整段动画都握着（0.3.11，2026-12-17）
+- **照 Oleda 的 `flightActive` 抄。** Oleda 的 `EmfPinnedModelGuard` 除了 `pinRequested = shouldPinLocalPlayerModel()` 之外还有一个 `flightActive = LocalFlightManager.isCompatibilityHoldActive()`（整个飞行状态机期间为真），`LANDING_LEASE.update` 里 `pinRequested || flightActive` 都持锁，`waitForVisibleCamera` 的守卫也要 `!flightActive`。我们的 `gta.EmfGuard` 之前只有 `pinRequested`，锁在 `TRAVEL → ARRIVE_MASK`（模型不再被钉住）后就开始数 10 拍稳定拍然后放开——正好在镜头从 60.5 格降下来、最看得见玩家的那几拍把 EMF 自定义模型换回来。
+- **改动。** `EmfGuard.tick` 加 `boolean flightActive = playerPresent && GtaAnimation.running();`，`updateLease(pinRequested, flightActive, playerPresent, stable)` 里 `if (pinRequested || flightActive)` 就 `leaseHeld = true; stableTicks = 0; return true;`；`waitForVisibleCamera` 的两处判断都加 `flightActive`（置 true 要 `!flightActive`，置 false 要 `flightActive` 时清掉）。这样整个动画（EXIT_BODY → ENTER）都被 `lockEntityToVanillaModel` 锁着，动画 stop 后仍是老规矩：站稳 10 拍且回到第一人称才解锁、`refreshCustomModel`、`resumeCustomAnimations`。
