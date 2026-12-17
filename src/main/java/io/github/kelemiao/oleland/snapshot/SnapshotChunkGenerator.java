@@ -7,6 +7,7 @@ import net.minecraft.core.Holder;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.core.Registry;
 import net.minecraft.core.RegistryAccess;
+import net.minecraft.core.SectionPos;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.WorldGenRegion;
@@ -27,8 +28,10 @@ import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.world.level.biome.Biome;
+import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.material.Fluid;
 import net.minecraft.world.level.material.FluidState;
+import net.minecraft.world.level.lighting.LevelLightEngine;
 import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
@@ -40,6 +43,7 @@ import net.minecraft.world.level.levelgen.blending.Blender;
 import net.minecraft.world.level.levelgen.flat.FlatLevelGeneratorSettings;
 
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -156,8 +160,47 @@ public final class SnapshotChunkGenerator extends FlatLevelSource {
         copySections(chunk, data);
         chunk.clearAllBlockEntities();
         putBlockEntities(chunk, data, taken, registries);
+        updateHeightmaps(chunk);
+        relightPatchedChunk(level, chunk);
         chunk.markUnsaved();
         collectWakeups(chunk, data);
+    }
+
+    /** Recomputes the chunk's heightmaps after its sections were replaced in place. */
+    private static void updateHeightmaps(LevelChunk chunk) {
+        Set<Heightmap.Types> types = new HashSet<>();
+        for (Map.Entry<Heightmap.Types, Heightmap> entry : chunk.getHeightmaps()) {
+            types.add(entry.getKey());
+        }
+        if (!types.isEmpty()) {
+            Heightmap.primeHeightmaps(chunk, types);
+        }
+    }
+
+    /**
+     * Tells the light engine that the patched chunk's sections changed. Sky light is checked at the
+     * top block of every column (which is what casts the shadow of the new terrain); block light
+     * sources are propagated through the chunk. The engine runs the actual updates on its own thread
+     * and sends light packets once it is done.
+     */
+    private void relightPatchedChunk(ServerLevel level, LevelChunk chunk) {
+        LevelLightEngine light = level.getChunkSource().getLightEngine();
+        LevelChunkSection[] sections = chunk.getSections();
+        for (int i = 0; i < sections.length; i++) {
+            int sectionY = chunk.getSectionYFromSectionIndex(i);
+            light.updateSectionStatus(SectionPos.of(chunk.getPos(), sectionY), sections[i].hasOnlyAir());
+        }
+        light.propagateLightSources(chunk.getPos());
+        int minX = chunk.getPos().getMinBlockX();
+        int minZ = chunk.getPos().getMinBlockZ();
+        for (int z = 0; z < 16; z++) {
+            for (int x = 0; x < 16; x++) {
+                int height = chunk.getHeight(Heightmap.Types.WORLD_SURFACE, x, z);
+                if (height > chunk.getMinY()) {
+                    light.checkBlock(new BlockPos(minX + x, height - 1, minZ + z));
+                }
+            }
+        }
     }
 
     /**

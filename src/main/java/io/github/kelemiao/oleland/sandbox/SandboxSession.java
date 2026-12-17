@@ -529,6 +529,8 @@ public final class SandboxSession {
     private int realTerrainCentreChunkZ;
     private final Map<Long, WorldSnapshot.Chunk> terrainPatches = new ConcurrentHashMap<>();
     private int realTerrainChunks;
+    private int patchedTerrainChunks;
+    private volatile long lastPatchedTerrainChunkKey = Long.MIN_VALUE;
     private int mappedRealTeleports;
     private int mappedRealCommands;
     private int filteredAdminCommands;
@@ -1714,13 +1716,17 @@ public final class SandboxSession {
         }
         if (packet instanceof ClientboundLevelChunkWithLightPacket chunk) {
             Minecraft mc = Minecraft.getInstance();
-            if (mc.level == null || mc.level.getChunkSource().getChunk(chunk.getX(), chunk.getZ(),
+            boolean replacement = realTerrainChunkKeys.contains(ChunkPos.asLong(chunk.getX(), chunk.getZ()));
+            if (replacement || mc.level == null || mc.level.getChunkSource().getChunk(chunk.getX(), chunk.getZ(),
                     net.minecraft.world.level.chunk.status.ChunkStatus.FULL, false) == null) {
                 // The client has no chunk there: one around a place a command teleported the player to,
                 // where the real server's copy was ignored by the client's cache while the player was
                 // still back at the old centre. The sandbox's chunk is the snapshot's real terrain and is
-                // shown as any server's newly sent chunk. Chunks the screen already has stay the real
-                // server's, as before.
+                // shown as any server's newly sent chunk. A chunk copied in from the real server after a
+                // teleport is also shown when the client still has an older copy of it: the sandbox's
+                // chunk may have been loaded as void before the real terrain arrived and then patched,
+                // and dropping the patched copy would leave collision on the server with nothing drawn.
+                // Any other chunk the screen already has stays the real server's, as before.
                 chunksFromSandbox++;
                 if (chunksFromSandbox <= 3 || chunksFromSandbox % 50 == 0) {
                     OlelandClient.LOGGER.info("Sandbox: chunk {} {} shown (#{}, player at {})",
@@ -2440,6 +2446,19 @@ public final class SandboxSession {
             }
             try {
                 started.generator().patchLoadedChunk(level, loaded, current, snapshot);
+                ServerPlayer player = theSandboxPlayer(started);
+                if (player != null && player.level() == level
+                        && level.getChunkSource().chunkMap.isChunkTracked(player, chunkX, chunkZ)) {
+                    // The client may already have the void copy of this chunk (or none at all): resend the
+                    // patched chunk so its mesh and collision are both the real terrain again.
+                    player.connection.chunkSender.markChunkPendingToSend(loaded);
+                    patchedTerrainChunks++;
+                    lastPatchedTerrainChunkKey = key;
+                    if (patchedTerrainChunks <= 3 || patchedTerrainChunks % 50 == 0) {
+                        OlelandClient.LOGGER.info("Sandbox: patched loaded void chunk {}, {} with real terrain and queued it to be resent (#{})",
+                                chunkX, chunkZ, patchedTerrainChunks);
+                    }
+                }
             } catch (RuntimeException failure) {
                 OlelandClient.LOGGER.warn("Sandbox: could not patch the loaded chunk {}, {} with real terrain", chunkX, chunkZ, failure);
             }
@@ -4116,6 +4135,16 @@ public final class SandboxSession {
     /** How many real-server terrain chunks were copied into the snapshot after the key. */
     public int realTerrainChunks() {
         return realTerrainChunks;
+    }
+
+    /** How many already-loaded sandbox chunks were patched with real terrain after a teleport. */
+    public int patchedTerrainChunks() {
+        return patchedTerrainChunks;
+    }
+
+    /** The key ({@code ChunkPos.asLong}) of the last chunk patched with real terrain, or {@code Long.MIN_VALUE}. */
+    public long lastPatchedTerrainChunkKey() {
+        return lastPatchedTerrainChunkKey;
     }
 
     /** Whether a real-server teleport is waiting for the target chunk. */

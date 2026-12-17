@@ -883,3 +883,10 @@ Oleland 借鉴（仿制）这套内核，把它移植到 1.21.11，并把内容�
 - **接入和缓存。** 包放进 `SandboxServer.root()/real-registries-cache`，由 `FolderRepositorySource` 直接作为世界数据包源加载，不再每个沙盒复制数百个文件进临时世界；同一 `RegistryAccess` 的对象在多次进出沙盒之间复用，进程首次准备时清掉上次遗留的缓存。世界里仍保留 `oleland-dimension-type` 包，真实服务器高度使用的维度类型继续按原逻辑覆盖沙盒维度类型。
 - **客户端看不到的数据。** 动态注册表是同步注册表的上限：只存在于服务器、从未下发给客户端的配置本来就没有可复制的定义。`BlockEntityDataCompat` 对 `minecraft:trial_spawner` 的 `normal_config` / `ominous_config` 检查沙盒注册表，缺失的资源键从方块实体标签里省去，让原版加载路径采用 `TrialSpawnerConfig.DEFAULT`，避免整座方块实体因一个未同步键被丢弃；服务器的自定义试炼配置无法凭空还原，但区块、方块实体和原版生成行为都保持可用。
 - **回归。** 新增 `selftest/datapacks/oleland-registry-test`，只在测试服定义 `oleland:frostbite` 附魔和它引用的 `#oleland:frostbite_supported` 物品标签。`sandbox` 场景每轮给玩家一把带原版锋利 5 与服务器独有 `oleland:frostbite` 3 的钻石剑，进入后在沙盒服务端线程读取实物，断言两个附魔都还在（`sandbox-has-the-enchantment`、`sandbox-has-the-server-enchantment`）；`BlockEntityDataCompatRegression` 同时验证缺失的试炼生成器配置会被省去且独立字段不变。完整 `sandbox` 场景（含实体、Servux、传送、退出恢复）PASS；多次进出复用了同一份缓存，后续进入恢复 19 毫秒左右的稳定帧间隔。
+
+### 24.21 传送后空区块补丁的重新发送与渲染刷新（0.3.15，2026-12-18）
+
+- **原因。** 真实服务器用指令把玩家传送出缓存后，沙盒服务端只等目标中心区块到齐就让沙盒玩家跟过去，随后以更大视野加载周围区块。此时周围真实地形还在分批从真实服务器到达，`SnapshotChunkGenerator` 会先把这些区块生成成空区块；等真实地形进入快照，`patchTerrainOnServer` 再原地补丁已加载的区块。补丁此前只改服务端的 `LevelChunk`，既没有把新内容重新发给客户端，也没有刷新高度图与光照；客户端手里仍是空区块，于是服务端有地形和碰撞，画面却是一片空。`sync` 自测日志显示一次远距离传送会触发上百个这样的补丁区块。
+- **重新发送补丁区块。** `SandboxSession.patchTerrainOnServer` 在补丁完成后通过 `PlayerChunkSender.markChunkPendingToSend` 把该区块重新排进沙盒服务端的发送批次（仅对当前玩家追踪范围内的区块）；区块包走原版批处理和批次确认。客户端分发处在遇到真实传送后复制过的新地形区块时，即使客户端已持有该坐标的旧/空区块，也会接受沙盒发来的整块数据，而不是按“屏幕已有区块”丢掉；其他普通沙盒区块仍保持原规则。
+- **高度图与光照。** `SnapshotChunkGenerator.patchLoadedChunk` 重算区块已有的全部高度图类型，并用 `updateSectionStatus`、`propagateLightSources` 与每列最高非空气方块处的 `checkBlock` 通知光照引擎重新计算被替换地形投下的天光阴影和光源。区块标记为未保存，并继续收集中途红石/流体的 wakeup。
+- **回归。** `sync` 场景新增 `teleported-patched-chunks-are-drawn`：等待至少一个已加载空区块被打上真实地形补丁，采样其中一个补丁区块，断言客户端上的方块与快照真实地形一致、该区块段已编译出可渲染网格。实测一次传送产生 213 个新地形区块、118 个空转实地形的补丁区块，抽检的补丁区块在屏幕上为草方块且网格已渲染；`command-teleport-followed-with-new-terrain`、`teleported-terrain-is-drawn`、晚到 Servux 同步与退出恢复同时 PASS。

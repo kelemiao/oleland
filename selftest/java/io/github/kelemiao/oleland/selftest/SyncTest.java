@@ -2,6 +2,7 @@ package io.github.kelemiao.oleland.selftest;
 
 import io.github.kelemiao.oleland.OlelandConfig;
 import io.github.kelemiao.oleland.mixin.session.ChatComponentAccessor;
+import io.github.kelemiao.oleland.mixin.session.LevelRendererAccessor;
 import io.github.kelemiao.oleland.sandbox.SandboxManager;
 import io.github.kelemiao.oleland.sandbox.SandboxServer;
 import io.github.kelemiao.oleland.sandbox.SandboxSession;
@@ -12,6 +13,7 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.client.multiplayer.ClientSuggestionProvider;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.SectionPos;
 import net.minecraft.core.RegistryAccess;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.NbtOps;
@@ -35,6 +37,7 @@ import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.entity.ChestBlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.BlockStateProperties;
+import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 
@@ -88,6 +91,8 @@ final class SyncTest implements Stage {
     private BlockPos editedFarChest;
     private Vec3 farTarget;
     private long oldChunkKey;
+    private long patchedChunkKey = Long.MIN_VALUE;
+    private BlockPos patchedSample;
     private boolean requestedReturn;
     private boolean configChecked;
     private boolean sentWorldChangeState;
@@ -371,6 +376,37 @@ final class SyncTest implements Stage {
                 refreshTheSandboxServer(session.server(), underTarget);
                 refreshFarChests(session.server());
                 var snapshot = session.snapshot();
+                if (patchedChunkKey == Long.MIN_VALUE && session.patchedTerrainChunks() >= 1) {
+                    patchedChunkKey = session.lastPatchedTerrainChunkKey();
+                }
+                boolean patchedDrawn = false;
+                if (patchedChunkKey != Long.MIN_VALUE && snapshot != null) {
+                    int patchChunkX = ChunkPos.getX(patchedChunkKey);
+                    int patchChunkZ = ChunkPos.getZ(patchedChunkKey);
+                    var patchChunk = mc.level.getChunkSource().getChunk(patchChunkX, patchChunkZ,
+                            net.minecraft.world.level.chunk.status.ChunkStatus.FULL, false);
+                    if (patchChunk != null && patchedSample == null) {
+                        search:
+                        for (int z = 0; z < 16; z++) {
+                            for (int x = 0; x < 16; x++) {
+                                int worldX = patchChunkX * 16 + x;
+                                int worldZ = patchChunkZ * 16 + z;
+                                int height = mc.level.getHeight(Heightmap.Types.MOTION_BLOCKING, worldX, worldZ);
+                                BlockPos candidate = new BlockPos(worldX, height - 1, worldZ);
+                                if (height > mc.level.getMinY() && !mc.level.getBlockState(candidate).isAir()) {
+                                    patchedSample = candidate;
+                                    break search;
+                                }
+                            }
+                        }
+                    }
+                    if (patchedSample != null) {
+                        BlockState expected = snapshot.getBlockState(patchedSample);
+                        BlockState actual = mc.level.getBlockState(patchedSample);
+                        patchedDrawn = !expected.isAir() && actual.equals(expected)
+                                && sectionHasTerrainMesh(mc, patchedSample);
+                    }
+                }
                 boolean arrived = mc.player.position().distanceTo(farTarget) < 6.0;
                 boolean teleportMapped = session.mappedRealTeleports() >= 1;
                 boolean newTerrain = snapshot != null && snapshot.hasChunk(targetChunkX, targetChunkZ)
@@ -379,6 +415,7 @@ final class SyncTest implements Stage {
                 BlockState shownUnder = mc.level.getBlockState(underTarget);
                 BlockState sandboxUnder = sandboxBlock;
                 boolean terrainThere = !shownUnder.isAir() && shownUnder.equals(sandboxUnder);
+                boolean terrainDrawn = sectionHasTerrainMesh(mc, underTarget);
                 boolean movedIntoCrowd = arrived && teleportMapped && newTerrain && oldKept && terrainThere;
                 if (movedIntoCrowd && !lateServuxHandshakeSent) {
                     if (!farChestEditRequested && !farChestEditApplied) {
@@ -394,12 +431,20 @@ final class SyncTest implements Stage {
                         && "remote-untouched".equals(untouchedChestName);
                 boolean editedPreserved = editedChestItem.contains("gold_ingot")
                         && "remote-edited".equals(editedChestName);
-                if (movedIntoCrowd && lateServuxHandshakeSent && untouchedSynced && editedPreserved) {
+                if (movedIntoCrowd && terrainDrawn && patchedDrawn && lateServuxHandshakeSent && untouchedSynced && editedPreserved) {
                     run.check("command-teleport-followed-with-new-terrain", true,
                             "a mapped /tp moved the sandbox player to " + mc.player.position() + " near " + farTarget
                                     + "; " + snapshot.addedChunkCount() + " new real terrain chunk(s) were added to the snapshot, the old centre chunk is kept, and both the screen and the sandbox have "
                                     + shownUnder + " under the target (sandbox: " + sandboxUnder
                                     + ")");
+                    run.check("teleported-terrain-is-drawn", true,
+                            "the chunk section under the teleport target has a compiled mesh with renderable layers at "
+                                    + underTarget);
+                    run.check("teleported-patched-chunks-are-drawn", true,
+                            session.patchedTerrainChunks() + " already-loaded void chunk(s) were patched with real terrain "
+                                    + "and resent; the sampled patched chunk " + ChunkPos.getX(patchedChunkKey) + ", "
+                                    + ChunkPos.getZ(patchedChunkKey) + " has " + mc.level.getBlockState(patchedSample)
+                                    + " on screen and a compiled mesh");
                     run.check("late-servux-syncs-new-terrain-containers", true,
                             "a Servux handshake first sent after the teleport filled the untouched new-terrain chest with "
                                     + untouchedChestItem + " and CustomName=" + untouchedChestName);
@@ -412,7 +457,12 @@ final class SyncTest implements Stage {
                             + mc.player.position() + " target " + farTarget + ", mapped teleports=" + session.mappedRealTeleports()
                             + ", new terrain=" + newTerrain + " (added=" + (snapshot == null ? -1 : snapshot.addedChunkCount())
                             + ", copied=" + session.realTerrainChunks() + "), old kept=" + oldKept + ", under target screen="
-                            + shownUnder + " sandbox=" + sandboxUnder + ", untouched chest=" + untouchedChestItem
+                            + shownUnder + " sandbox=" + sandboxUnder + ", drawn=" + terrainDrawn
+                            + ", patched=" + session.patchedTerrainChunks() + " drawn=" + patchedDrawn
+                            + ", patched chunk=" + (patchedChunkKey == Long.MIN_VALUE ? "none"
+                                    : ChunkPos.getX(patchedChunkKey) + "," + ChunkPos.getZ(patchedChunkKey))
+                            + ", patched sample=" + patchedSample
+                            + ", untouched chest=" + untouchedChestItem
                             + " CustomName=" + untouchedChestName + ", edited chest=" + editedChestItem
                             + " CustomName=" + editedChestName + ", edit applied=" + farChestEditApplied
                             + ", late handshake=" + lateServuxHandshakeSent
@@ -613,6 +663,17 @@ final class SyncTest implements Stage {
                 "the screen's command tree has the real server's /list, /time and /me=" + realCommand + ", /op and /setblock="
                         + sandboxCommand + ", the sandbox listener has /op and /setblock=" + sandboxOwn
                         + "; real children: " + root.getChildren().stream().map(node -> node.getName()).sorted().toList());
+    }
+
+    /** Whether the renderer has compiled a non-empty mesh for the section containing {@code pos}. */
+    private static boolean sectionHasTerrainMesh(Minecraft mc, BlockPos pos) {
+        long node = SectionPos.asLong(pos.getX() >> 4, pos.getY() >> 4, pos.getZ() >> 4);
+        for (var section : ((LevelRendererAccessor) mc.levelRenderer).oleland$viewArea().sections) {
+            if (section != null && section.getSectionNode() == node) {
+                return section.getSectionMesh().hasRenderableLayers();
+            }
+        }
+        return false;
     }
 
     /** Reads a value of the sandbox server on its own thread, without waiting for it on the client's thread. */
