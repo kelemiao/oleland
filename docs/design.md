@@ -890,3 +890,9 @@ Oleland 借鉴（仿制）这套内核，把它移植到 1.21.11，并把内容�
 - **重新发送补丁区块。** `SandboxSession.patchTerrainOnServer` 在补丁完成后通过 `PlayerChunkSender.markChunkPendingToSend` 把该区块重新排进沙盒服务端的发送批次（仅对当前玩家追踪范围内的区块）；区块包走原版批处理和批次确认。客户端分发处在遇到真实传送后复制过的新地形区块时，即使客户端已持有该坐标的旧/空区块，也会接受沙盒发来的整块数据，而不是按“屏幕已有区块”丢掉；其他普通沙盒区块仍保持原规则。
 - **高度图与光照。** `SnapshotChunkGenerator.patchLoadedChunk` 重算区块已有的全部高度图类型，并用 `updateSectionStatus`、`propagateLightSources` 与每列最高非空气方块处的 `checkBlock` 通知光照引擎重新计算被替换地形投下的天光阴影和光源。区块标记为未保存，并继续收集中途红石/流体的 wakeup。
 - **回归。** `sync` 场景新增 `teleported-patched-chunks-are-drawn`：等待至少一个已加载空区块被打上真实地形补丁，采样其中一个补丁区块，断言客户端上的方块与快照真实地形一致、该区块段已编译出可渲染网格。实测一次传送产生 213 个新地形区块、118 个空转实地形的补丁区块，抽检的补丁区块在屏幕上为草方块且网格已渲染；`command-teleport-followed-with-new-terrain`、`teleported-terrain-is-drawn`、晚到 Servux 同步与退出恢复同时 PASS。
+
+### 24.22 Servux 错误类型回答不再污染快照基线（0.3.16，2026-12-18）
+
+- **原因。** 同一个方块位置可能先收到一条类型不符的 Servux 回答（测试中是桶的标签，随后才是箱子的标签）。`ToldInFull.tellOfBlock` 原先在检查类型之前就把这条回答写进 `WorldSnapshot.putBlockEntity`，随后正确的箱子回答到达时，`initiallyLoaded` 以被污染的桶标签为基线，发现 `Items` 与当前空箱子的保存值不同，便误认为玩家改过这个容器而拒绝服务器给的真实物品；结果箱子在沙盒里仍是空的。`sandbox` 第 8 轮 `told-in-full` 因此失败。
+- **修法。** `tellOfBlock` 在写入快照前先拿回答的 `id` 与快照基线、已加载方块实体的真实类型比对；类型不符或该位置已经不再是方块实体时记为未读取并返回，不再覆盖快照。这样后续正确类型的回答仍会以原客户端的箱子标签作为基线，正常补入物品并保留玩家改动。
+- **回归。** `sandbox` 完整 20 轮场景由失败恢复为 PASS，`told-in-full#8`、`what-the-sandbox-knows-better#8` 以及退出恢复全部通过；`sync` 场景同时复用 Servux 晚到握手回归，不受影响。

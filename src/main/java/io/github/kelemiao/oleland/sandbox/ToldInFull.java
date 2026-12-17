@@ -490,6 +490,29 @@ final class ToldInFull {
         if (baseline != null) {
             BlockEntityDataCompat.normalize(baseline, level.registryAccess());
         }
+        String toldId = full.getStringOr("id", "");
+        if (baseline != null) {
+            String baselineId = baseline.getStringOr("id", "");
+            if (!baselineId.isEmpty() && !baselineId.equals(toldId)) {
+                // An answer of another kind of block entity for this position must not replace what the
+                // snapshot knows; doing so would also poison the baseline used below to keep sandbox edits.
+                notRead.incrementAndGet();
+                return true;
+            }
+        }
+        if (chunk != null) {
+            BlockState stateNow = chunk.getBlockState(pos);
+            if (!stateNow.hasBlockEntity()) {
+                notRead.incrementAndGet();
+                return true;
+            }
+            BlockEntity current = chunk.getBlockEntity(pos);
+            if (current != null
+                    && !String.valueOf(BlockEntityType.getKey(current.getType())).equals(toldId)) {
+                notRead.incrementAndGet();
+                return true;
+            }
+        }
         boolean stored = taken != null && taken.putBlockEntity(chunkX, chunkZ, pos, full);
         if (chunk == null) {
             // The generator will use the complete data when this far chunk is finally loaded.
