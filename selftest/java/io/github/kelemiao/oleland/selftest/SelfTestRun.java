@@ -90,6 +90,7 @@ final class SelfTestRun {
                 yield new JoinWorld(properties, scenario::markers, scenario, true, false);
             }
             case "sync" -> JoinWorld.forGold(properties, new SyncTest(properties));
+            case "camera" -> JoinWorld.forGold(properties, new CameraTest());
             case "release" -> new ReleaseTest(properties);
             case "disconnect" -> new DisconnectTest();
             case "chat" -> new ChatTest();

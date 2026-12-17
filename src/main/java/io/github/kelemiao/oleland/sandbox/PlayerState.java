@@ -39,10 +39,10 @@ record PlayerState(List<ItemStack> inventory, int selectedSlot, ItemStack carrie
                    int experienceLevel, float experienceProgress, int totalExperience,
                    List<MobEffectInstance> effects, List<SynchedEntityData.DataValue<?>> entityData,
                    GameType mode, Abilities abilities, Map<Identifier, Object> cooldowns,
-                   Entity camera, Entity vehicle, List<GuiMessage> chat, List<String> chatHistory) {
+                   Entity camera, boolean restoreCamera, Entity vehicle, List<GuiMessage> chat, List<String> chatHistory) {
 
     /** Takes the player down as they are now. */
-    static PlayerState capture(Minecraft mc) {
+    static PlayerState capture(Minecraft mc, boolean restoreCamera) {
         LocalPlayer player = mc.player;
         Inventory inventory = player.getInventory();
         List<ItemStack> items = new ArrayList<>();
@@ -69,7 +69,7 @@ record PlayerState(List<ItemStack> inventory, int selectedSlot, ItemStack carrie
                 player.experienceLevel, player.experienceProgress, player.totalExperience,
                 List.copyOf(effects), List.copyOf(EntityMirrors.everyValue(player.getEntityData())),
                 mc.gameMode.getPlayerMode(), abilities, cooldownsOf(player),
-                mc.getCameraEntity(), player.getVehicle(), List.copyOf(chat.oleland$allMessages()),
+                mc.getCameraEntity(), restoreCamera, player.getVehicle(), List.copyOf(chat.oleland$allMessages()),
                 List.copyOf(chat.oleland$recentChat()));
     }
 
@@ -137,7 +137,7 @@ record PlayerState(List<ItemStack> inventory, int selectedSlot, ItemStack carrie
         live.clear();
         live.putAll(cooldowns);
 
-        mc.setCameraEntity(camera != null && !camera.isRemoved() ? camera : player);
+        mc.setCameraEntity(restoreCamera && camera != null && !camera.isRemoved() ? camera : player);
         if (vehicle != null && !vehicle.isRemoved() && vehicle != player) {
             // The real server still has the body in it; the client gets back in on its own.
             // force: leaving the sandbox called stopRiding, which leaves 60 ticks of boardingCooldown behind.

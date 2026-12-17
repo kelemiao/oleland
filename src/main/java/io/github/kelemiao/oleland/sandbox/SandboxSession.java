@@ -1221,7 +1221,14 @@ public final class SandboxSession {
         }
         long phase = System.nanoTime();
 
-        playerState = PlayerState.capture(mc);
+        Entity cameraAtTakeOver = mc.getCameraEntity();
+        EntityMirrors knownEntities = mirrors;
+        boolean cameraFromRealServer = cameraAtTakeOver == player
+                || cameraAtTakeOver != null && !(cameraAtTakeOver instanceof LocalPlayer)
+                && (cameraAtTakeOver instanceof Player
+                ? mc.getConnection().getPlayerInfo(cameraAtTakeOver.getUUID()) != null
+                : knownEntities != null && knownEntities.has(cameraAtTakeOver.getId()));
+        playerState = PlayerState.capture(mc, cameraFromRealServer);
         if (player.isFallFlying()) {
             // The wings are the body's, left behind in the real world. The sandbox's own player never took
             // off and will never tell the screen otherwise, so the client is made to stop gliding now;

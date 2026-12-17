@@ -869,3 +869,9 @@ Oleland 借鉴（仿制）这套内核，把它移植到 1.21.11，并把内容�
 - **幽灵方块与 XAero 路由。** 保留 0.3.4 的区块段批量更新展开逻辑；`sync` 场景继续覆盖真实方块、容器和机器掉落，`deferred-section-updates` 覆盖同段多坐标加后续单方块更新。XAero 的六处可选 mixin 都同时检查 `isSandboxInCharge()` 与 `isHandlingSandboxPacket()`，使后台待命连接、进入途中和实际接管期间的 XAero 回调、世界 ID 和写盘都被隔离；真实连接在离开沙盒后继续使用同一张原服务器地图，不生成 `mw$...` 目录。
 - **HUD 设置。** 顶部“沙盒中”和版本号由 `OlelandConfig.sandboxHud()` 控制，设置界面新增“顶部沙盒标识”（`sandbox-hud`，默认开启）；关闭后 `SandboxHud.render` 直接返回，不绘制这两项。
 - **回归结果（2026-12-17）。** `sandbox` 2 轮 PASS，包含 `deferred-section-updates`、`servux-nested-item-components`、晚到实体与退出恢复；`sync` PASS，包含晚到 Servux 握手、传送后新区块的两个容器、玩家改动保留、命令树/红石/新地形回归；`heavy` 在本机 3800 实体场景 PASS，488 毫秒接管，进入最长断帧 80 毫秒，退出 27 毫秒，并核对沙盒服务端实体数等于屏幕。Mixin 字节码审计覆盖 47 个 session mixin 的 94 个注入点/成员，0 问题。
+
+### 24.19 客户端灵魂出窍相机不跨沙盒恢复（0.3.13，2026-12-17）
+
+- **原因。** Tweakeroo 的灵魂出窍会把 `Minecraft.cameraEntity` 替换成一个客户端自己的临时 `LocalPlayer`（`CameraEntity`），并不在真实服务器的实体表里。进入沙盒时 `PlayerState` 把该对象保存下来；玩家在沙盒里关闭出窍后，客户端相机已经回到玩家，但退出时 `PlayerState.restore` 仍然无条件把进入前的旧相机对象设回去，形成“出窍已经关闭、视角却还停在出窍位置”的状态。
+- **根因修复。** `PlayerState` 现在只保存一个“退出时是否恢复相机”的布尔值。`SandboxSession.takeOverNow` 仅在相机是本地玩家、真实服务器玩家（不是客户端自建的 `LocalPlayer`）或 `EntityMirrors` 中真实服务器同步实体时允许恢复；任何客户端模组独占相机实体都不再跨沙盒恢复。退出时恢复目标不是服务器控制相机就回到本地玩家，原版服务器 `/spectate` 等真实相机仍保持原行为。这同时覆盖采用独立相机实体的自由视角/灵魂出窍模组，不依赖 Tweakeroo 类名。
+- **回归。** 新增独立 `camera` 场景：把非服务器实体设为客户端相机并进入沙盒，在沙盒内把相机切回本地玩家后退出，`client-camera-not-restored` 验证最终相机仍是本地玩家。`camera` PASS；`sandbox` 同时复跑 PASS，原版玩家相机、进出、恢复与既有全部检查不变。
