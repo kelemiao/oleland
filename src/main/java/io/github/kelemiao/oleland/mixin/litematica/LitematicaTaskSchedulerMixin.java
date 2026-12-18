@@ -1,7 +1,6 @@
 package io.github.kelemiao.oleland.mixin.litematica;
 
-import io.github.kelemiao.oleland.sandbox.SandboxServer;
-import io.github.kelemiao.oleland.sandbox.SandboxSession;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -16,17 +15,19 @@ import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Keeps Litematica's server tasks off any thread but the one whose world they change.
+ * Runs Litematica's server tasks only on the thread of the server that owns the world they change.
  * <p>
- * Litematica runs one task scheduler for the singleplayer server, and its {@code MinecraftServer} mixin
- * ticks that scheduler from every server's tick — the real integrated server's and the sandbox's alike.
- * The tasks each hold the level they were made for. A task of the sandbox run by the real server's thread
- * (or a task of the real world run by the sandbox's thread) writes chunks from a thread that is not that
- * level's main thread, and C2ME throws "Async chunk modification" (or "Async entity load").
+ * Litematica keeps one task scheduler for the singleplayer server, and its {@code MinecraftServer} mixin
+ * ticks that scheduler from every server's tick — the real integrated server's, the sandbox's, and a
+ * sandbox that is being started or stopped. Each chunk task holds the level it was made for (possibly a
+ * sandbox level of a session that has since been left). A task run by a thread that is not the main
+ * thread of that level's server writes chunks from the wrong thread, and C2ME throws
+ * "Async chunk modification" (or "Async entity load").
  * <p>
+ * So before running the list, look at the world of every chunk task: if its server's main thread is not
+ * the current thread, hold the whole list back for this tick. The task is then run on the next tick of
+ * the thread that owns its world (if that server still ticks), or not at all when it has stopped.
  * The client's own scheduler (the non-server instance) is left alone: it runs on the client thread.
- * The whole task list is held back whenever a task of another world is in it, so the task is simply
- * run on the next tick of the server whose world it belongs to.
  */
 @Pseudo
 @Mixin(targets = "fi.dy.masa.litematica.scheduler.TaskScheduler")
@@ -40,32 +41,21 @@ public abstract class LitematicaTaskSchedulerMixin {
         if (!oleland$isTheServers()) {
             return;
         }
-        SandboxSession session = SandboxSession.current();
-        if (session == null) {
-            session = SandboxSession.parked();
-        }
-        if (session == null) {
-            return;
-        }
-        SandboxServer server = session.server();
-        if (server == null) {
-            return;
-        }
-        Thread running = server.getRunningThread();
-        ServerLevel sandbox = server.sandboxLevel();
-        boolean sandboxThread = running != null && Thread.currentThread() == running;
-        boolean current = SandboxSession.current() == session && !session.isReturning();
-        if (sandboxThread) {
-            if (!current) {
-                hold(ci, "the sandbox's thread, but the sandbox is not the one in charge");
-            } else if (oleland$aTaskOfAnotherWorld(sandbox)) {
-                hold(ci, "the sandbox's thread, but a task is of another world");
-            } else if (SAID_RAN.compareAndSet(false, true)) {
-                LOGGER.info("Litematica's server tasks are being run by the sandbox's own thread");
+        boolean any = false;
+        for (Object world : oleland$taskWorlds()) {
+            if (!(world instanceof ServerLevel level)) {
+                continue;
             }
-        } else if (SandboxSession.current() != null || oleland$aTaskOfTheSandbox(sandbox)) {
-            hold(ci, "not the sandbox's thread (" + Thread.currentThread().getName()
-                    + "), but the tasks are the sandbox's");
+            any = true;
+            MinecraftServer server = level.getServer();
+            if (server != null && !server.isSameThread()) {
+                hold(ci, "a task is of " + level.dimension().identifier() + ", whose server runs on another thread, not "
+                        + Thread.currentThread().getName());
+                return;
+            }
+        }
+        if (any && SAID_RAN.compareAndSet(false, true)) {
+            LOGGER.info("Litematica's server tasks are being run by the thread of the world they belong to");
         }
     }
 
@@ -85,24 +75,6 @@ public abstract class LitematicaTaskSchedulerMixin {
         } catch (ReflectiveOperationException | RuntimeException e) {
             return true;
         }
-    }
-
-    private boolean oleland$aTaskOfAnotherWorld(Object sandbox) {
-        for (Object world : oleland$taskWorlds()) {
-            if (world != null && world != sandbox) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private boolean oleland$aTaskOfTheSandbox(Object sandbox) {
-        for (Object world : oleland$taskWorlds()) {
-            if (world == sandbox) {
-                return true;
-            }
-        }
-        return false;
     }
 
     /** The {@code world} of every chunk task in the list, taken through a snapshot of it. */

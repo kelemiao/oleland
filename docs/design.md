@@ -983,3 +983,9 @@ Oleland 借鉴（仿制）这套内核，把它移植到 1.21.11，并把内容�
 - **原因。** `LitematicaMixinPlugin.onLoad/shouldApplyMixin` 打了 `OlelandClient.LOGGER` 日志，触发 OlelandClient 类初始化，它的静态引用把 `class_437`（Screen）等客户端类提前加载；那发生在所有 mixin 准备之前。
 - **修法。** 插件与 `LitematicaTaskSchedulerMixin` 各用 `LoggerFactory.getLogger("Oleland")` 自己的日志，不再引用 OlelandClient。
 - **验证。** javac、remap、打包 0.3.28；启动日志应有 `Litematica mixins are loaded: litematica=true malilib=true` 且无启动异常。
+
+### 24.36 Litematica 服务器任务只由任务自己那个世界的服务器线程跑（0.3.29，2026-12-18）
+- **现象。** 0.3.28 下在创造里粘贴投影并进入/退出沙盒，23:28:16 再次 `ConcurrentModificationException: Async chunk modification` 崩溃（`SchematicPlacingUtils.placeBlocksWithinChunk` ← `TaskPasteSchematicPerChunkDirect.processChunk` ← `TaskScheduler.runTasks`，这次是在退出沙盒之后、真实整合服务器的 Server thread 上）。全日志只出现过一次 `Litematica's server tasks are held back`，从未出现放行。
+- **原因。** 0.3.27/28 的拦截看的是 `SandboxSession.current()/parked()`：退出沙盒后两者都是 null，mixin 直接 return 放行；残留的粘贴任务拿着的仍是刚停掉的沙盒 ServerLevel，被真实整合服务器线程 tick 执行，该世界的 ChunkMap 主线程不是当前线程，C2ME 就抛异常。
+- **修法。** `LitematicaTaskSchedulerMixin` 不再看会话，只看每个 chunk 任务的 `world`：它是 `ServerLevel` 时取该 level 的服务器，`server.isSameThread()`（= `Thread.currentThread() == getRunningThread()`，MinecraftServer 的 `serverThread` 字段）为假就把整列任务拦下；全部属于本线程才放行（首次各打一条日志）。属于已停服务器的任务永远不会再被跑。
+- **验证。** javac、remap、打包 0.3.29；启动后日志有 `Litematica mixins are loaded` 与两条 mixin applied；进/退沙盒粘贴投影不再崩。
