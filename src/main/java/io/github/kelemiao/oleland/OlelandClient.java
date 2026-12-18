@@ -15,6 +15,7 @@ import net.fabricmc.fabric.api.client.command.v2.ClientCommandManager;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerChunkEvents;
 import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
@@ -82,7 +83,9 @@ public final class OlelandClient implements ClientModInitializer {
                                 .then(ClientCommandManager.literal("all")
                                         .executes(context -> exportFromCommand(true))))));
         // The sandbox's server says at the end of its tick when it has the player settled, see SandboxSession.
+        ServerTickEvents.START_SERVER_TICK.register(SandboxSession::serverStartingTick);
         ServerTickEvents.END_SERVER_TICK.register(SandboxSession::serverTicked);
+        ServerChunkEvents.CHUNK_LOAD.register(SandboxSession::chunkLoaded);
     }
 
     /** 打开 Oleland 的设置界面；出了什么岔子只记日志。 */

@@ -7,6 +7,7 @@ import net.minecraft.world.level.block.state.BlockState;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 /**
@@ -27,5 +28,16 @@ public abstract class LevelMixin {
             CallbackInfoReturnable<Boolean> cir) {
         SandboxSession.blockAboutToChange((Level) (Object) this, pos, state);
         SandboxSession.sandboxBlockAboutToChange((Level) (Object) this, pos, state);
+    }
+
+    /**
+     * While the sandbox is taking over, its pending block-entity tickers stay where they were when
+     * the snapshot was taken. Chunk loading and player tracking still proceed normally.
+     */
+    @Inject(method = "tickBlockEntities", at = @At("HEAD"), cancellable = true)
+    private void oleland$freezeBlockEntitiesDuringTakeIn(CallbackInfo ci) {
+        if (SandboxSession.shouldFreezeForTakeIn((Level) (Object) this)) {
+            ci.cancel();
+        }
     }
 }

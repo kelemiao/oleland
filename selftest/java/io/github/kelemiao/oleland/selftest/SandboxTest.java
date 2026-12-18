@@ -802,6 +802,7 @@ final class SandboxTest implements Stage {
     private LivingEntity burning;
     private Creeper creeper;
     private int swellingAtKey;
+    private int swellingAtTakeOver;
     /** How the lighting of the creeper before the key has got: asked for, and when; and how many ticks the screen has counted since. */
     private boolean creeperLit;
     private int creeperLitAt;
@@ -1670,8 +1671,10 @@ final class SandboxTest implements Stage {
                         run.check("fire-carried-into-sandbox#" + iteration, told != null && told[0] > 0, "the golem was shown burning as the key was pressed, and "
                                 + partTicks + " ticks after taking over the sandbox's server has " + (told == null ? "neither of them yet" : "it with " + told[0] + " ticks of fire left")
                                 + "; of fire the screen is told only that it burns");
-                        run.check("creeper-keeps-its-swelling#" + iteration, told != null && told[1] >= swellingAtKey && told[1] <= swellingAtKey + partTicks + 2,
-                                "the creeper had swollen for " + swellingAtKey + " ticks as the screen counted when the key was pressed, and " + partTicks
+                        run.check("creeper-keeps-its-swelling#" + iteration,
+                                told != null && told[1] >= swellingAtTakeOver && told[1] <= swellingAtTakeOver + partTicks + 2,
+                                "the creeper had swollen for " + swellingAtKey + " ticks at the key and " + swellingAtTakeOver
+                                        + " when the sandbox took over, and " + partTicks
                                         + " ticks after taking over the sandbox's server has it at " + (told == null ? "nothing yet" : told[1]));
                     }
                 }
@@ -3210,6 +3213,9 @@ final class SandboxTest implements Stage {
 
     private void tookOver(Minecraft mc, SelfTestRun run) {
         SandboxSession session = SandboxSession.current();
+        if (crowdIteration()) {
+            swellingAtTakeOver = howFarTheCreeperHasSwollen(theCreeperOnTheScreen(mc));
+        }
         ClientPacketListener sandboxListener = session.sandboxListener();
         run.check("same-world" + tag(), mc.level == realLevel, "level=" + mc.level + ", real=" + realLevel);
         run.check("same-player" + tag(), mc.player == realPlayer, "player=" + mc.player + ", real=" + realPlayer);

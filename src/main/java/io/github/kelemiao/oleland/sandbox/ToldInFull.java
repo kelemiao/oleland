@@ -89,7 +89,8 @@ final class ToldInFull {
      * already, and of another's the answer is not its.
      */
     private static final Set<String> KEPT_APART = Set.of("id", "UUID", "Pos", "Motion", "Rotation", "OnGround", "fall_distance",
-            "Passengers", "leash", "Health", "HurtTime", "DeathTime", "HurtByTimestamp", "equipment", "fuse");
+            "Passengers", "leash", "Health", "HurtTime", "DeathTime", "HurtByTimestamp", "equipment", "fuse",
+            "block_state");
     /** The same of a block entity: where it is, and what kind, which is read first. */
     private static final List<String> OF_THE_BLOCK_APART = List.of("id", "x", "y", "z", "keepPacked");
 

@@ -169,17 +169,37 @@ final class EntityMirrors {
      * The ids of the ones done away with are returned, for their mirrors to be too. Without this an
      * entity the real server removed in the few ticks of the way in would be put back on leaving, and
      * the server would not have it (run 205).
+     *
+     * <p>Every entity that is still there is refreshed from the screen as it is now, not as it was at
+     * the key. The screen kept advancing during the entry, so a mirror still carrying the key-time
+     * fused TNT fuse, position, motion or synced data would start the sandbox several ticks behind.
      */
-    List<Integer> catchUp(ClientLevel level, Entity player) {
+    CatchUp catchUp(ClientLevel level, Entity player) {
         List<Integer> gone = new ArrayList<>();
-        mirrors.removeIf(mirror -> {
-            boolean removed = mirror.onScreen().isRemoved();
-            if (removed) {
+        Map<Integer, Entity> nowOnScreen = new HashMap<>();
+        for (Entity entity : level.entitiesForRendering()) {
+            if (!entity.isRemoved() && !(entity instanceof Player) && !(entity instanceof EnderDragonPart)
+                    && !(entity instanceof Marker)) {
+                nowOnScreen.put(entity.getId(), entity);
+            }
+        }
+        for (int at = 0; at < mirrors.size();) {
+            Mirror mirror = mirrors.get(at);
+            Entity now = nowOnScreen.get(mirror.id());
+            if (now == null) {
                 // The id stays among them: whatever the sandbox's server still says of it is of that entity, and counts for nothing.
                 gone.add(mirror.id());
+                mirrors.remove(at);
+                continue;
             }
-            return removed;
-        });
+            try {
+                mirrors.set(at, Mirror.of(now));
+            } catch (RuntimeException failure) {
+                OlelandClient.LOGGER.warn("Sandbox: could not refresh the {} with id {} from the screen",
+                        mirror.type(), mirror.id(), failure);
+            }
+            at++;
+        }
         for (Entity entity : level.entitiesForRendering()) {
             if (ids.contains(entity.getId()) || entity instanceof Player || entity instanceof EnderDragonPart
                     || entity instanceof Marker || entity.isRemoved()) {
@@ -194,7 +214,61 @@ final class EntityMirrors {
                         entity.getType(), entity.getId(), failure);
             }
         }
-        return gone;
+        return new CatchUp(List.copyOf(gone));
+    }
+
+    /** One takeover catch-up: the mirrors the real server removed. */
+    record CatchUp(List<Integer> gone) {
+    }
+
+    /**
+     * On the client's thread, after any bounded late-entity batching has finished: takes every mirror
+     * again from the screen object it still shares, so all of them are refreshed to the same instant.
+     */
+    void snapshotCurrentFromScreen() {
+        refreshSnapshots(mirrors);
+        refreshSnapshots(late);
+    }
+
+    private static void refreshSnapshots(List<Mirror> records) {
+        for (int at = 0; at < records.size(); at++) {
+            Mirror mirror = records.get(at);
+            Entity now = mirror.onScreen();
+            if (now.isRemoved()) {
+                continue;
+            }
+            try {
+                records.set(at, Mirror.of(now));
+            } catch (RuntimeException failure) {
+                OlelandClient.LOGGER.warn("Sandbox: could not refresh the {} with id {} from the screen",
+                        mirror.type(), mirror.id(), failure);
+            }
+        }
+    }
+
+    /**
+     * On the sandbox server's thread, before its first simulated tick after takeover: puts every
+     * mirror, including the late arrivals, at the exact state the screen shows at this instant.
+     */
+    void refreshAll(ServerLevel level) {
+        SandboxTerms terms = new SandboxTerms(clientRegistries, level.registryAccess());
+        refreshOnServer(mirrors, terms);
+        refreshOnServer(late, terms);
+    }
+
+    private void refreshOnServer(List<Mirror> records, SandboxTerms terms) {
+        for (Mirror mirror : records) {
+            Entity entity = made.get(mirror.id());
+            if (entity == null || entity.isRemoved()) {
+                continue;
+            }
+            try {
+                mirror.refresh(entity, terms);
+            } catch (RuntimeException failure) {
+                OlelandClient.LOGGER.warn("Sandbox: its server could not refresh the {} with id {}",
+                        mirror.type(), mirror.id(), failure);
+            }
+        }
     }
 
     boolean hasLateOnes() {
@@ -564,14 +638,16 @@ final class EntityMirrors {
 
         /** On the sandbox server's thread, to the entity just made, which has what was told of it already. */
         void giveTo(Entity entity) {
-            if (toldToSit && entity instanceof TamableAnimal tamed) {
+            if (entity instanceof TamableAnimal tamed) {
                 // That it was told to sit is said to no client, only that it sits; and only one that was told to stands again
                 // when its owner uses it. Of one that sits the game itself says so, loading it from "Sitting".
-                tamed.setOrderedToSit(true);
+                tamed.setOrderedToSit(toldToSit);
             }
             if (burning) {
                 // That it burns is told, as a flag; how much fire is left on it is not, and the flag would go out as it ticked.
                 entity.igniteForTicks(ON_FIRE_FOR);
+            } else {
+                entity.clearFire();
             }
             if (entity instanceof Creeper made) {
                 CreeperAccessor creeper = (CreeperAccessor) made;
@@ -653,6 +729,20 @@ final class EntityMirrors {
 
         /** On the sandbox server's thread: the entity as the server would have it, not yet in the level nor on anything. */
         Entity make(ServerLevel level, SandboxTerms terms) {
+            Mirror source = this;
+            if (!onScreen.isRemoved()) {
+                try {
+                    source = Mirror.of(onScreen);
+                } catch (RuntimeException failure) {
+                    OlelandClient.LOGGER.warn("Sandbox: could not read the current {} with id {} while making its mirror",
+                            type(), id(), failure);
+                }
+            }
+            return source.makeFromSnapshot(level, terms);
+        }
+
+        /** The same, from this snapshot without refreshing it from the screen again. */
+        private Entity makeFromSnapshot(ServerLevel level, SandboxTerms terms) {
             Entity entity = type.create(level, EntitySpawnReason.LOAD);
             if (entity == null) {
                 throw new IllegalStateException("it cannot be made");
@@ -692,6 +782,33 @@ final class EntityMirrors {
                 livingEntity.yBodyRotO = livingEntity.yBodyRot;
             }
             return entity;
+        }
+
+        /** On the sandbox server's thread: moves a surviving mirrored entity to the screen's current state. */
+        void refresh(Entity entity, SandboxTerms terms) {
+            entity.getEntityData().assignValues(saidIn(data, terms));
+            if (living != null && entity instanceof LivingEntity livingEntity) {
+                livingEntity.removeAllEffects();
+                living.giveTo(livingEntity, terms);
+                for (EquipmentSlot slot : EquipmentSlot.values()) {
+                    if (!living.equipment().containsKey(slot)) {
+                        livingEntity.setItemSlot(slot, ItemStack.EMPTY);
+                    }
+                }
+                boolean wasInvisible = entity.isInvisible();
+                livingEntity.updateDataBeforeSync();
+                if (wasInvisible) {
+                    entity.setInvisible(true);
+                }
+            }
+            untold.giveTo(entity);
+            stood.putBack(entity);
+            entity.setOnGround(stood.onGround());
+            entity.setOldPosAndRot();
+            if (entity instanceof LivingEntity livingEntity) {
+                livingEntity.yHeadRotO = livingEntity.yHeadRot;
+                livingEntity.yBodyRotO = livingEntity.yBodyRot;
+            }
         }
 
         /** Between the entities made: who threw what, what is leashed to what, and what rides what. */

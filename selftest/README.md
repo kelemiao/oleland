@@ -14,7 +14,7 @@ Oleland 用全自动自测代替手工试玩。每次运行一个“场景”，
 | `java/.../selftest/SmokeTest.java` | 场景 `smoke` |
 | `java/.../selftest/SandboxTest.java` | 场景 `sandbox` |
 | `java/.../selftest/SoakTest.java` | 场景 `soak` |
-| `java/.../selftest/SyncTest.java` | 场景 `sync`：四项真实服务器同步、命令映射与过滤、传送新地形、红石掉落与 Servux 回归 |
+| `java/.../selftest/SyncTest.java` | 场景 `sync`：四项真实服务器同步、接管窗口状态与 TNT 引信、命令映射与过滤、传送新地形、红石掉落与 Servux 回归 |
 | `java/.../selftest/HeavyTest.java` | 场景 `heavy`：先 `/summon` 3800 个盔甲架再进沙盒，检查沙盒服务端收齐全部实体，并量进入/退出掉帧 |
 | `java/.../selftest/CameraTest.java` | 场景 `camera`：验证客户端独占相机在沙盒内关闭后不会在退出时被错误恢复 |
 | `java/.../selftest/CarpetTest.java` | 场景 `carpet`：把 Carpet 当作玩家安装的普通模组，验证它在沙盒服务端原生生效，规则、命令、假人、脚本、tick rate 有效且退出后清理，第二个沙盒从默认状态开始 |
@@ -183,6 +183,7 @@ python -I selftest/audit-mixins.py <游戏 jar> <解包后的 Fabric API 类目�
 - **命令树**：进入后客户端看到真实服务器的 `/list`、`/time`、`/me` 与沙盒的 `/op`、`/setblock`，沙盒 listener 也保留自己的完整树；两次退出后都还原成原对象。
 - **真实世界改动**：启动器在真实服务器放一个金块，屏幕与沙盒服务端同时得到该方块。
 - **其他玩家只显示**：场景发送合成的 PlayerInfoUpdate、AddEntity、MoveEntity、RemoveEntities，屏幕出现、移动、移除该玩家，而沙盒服务端始终没有这个实体；包含自己条目的 PlayerInfoUpdate/Remove 会过滤掉自己再显示。
+- **接管窗口状态继承**：按键后到实际接管之间，真实服务器改动方块、TNT 方块状态和引信并生成新 TNT；接管后屏幕与沙盒服务端必须拿到这些变化，晚到 TNT 也要进入沙盒；持续运行的观察者时钟要延续，原本稳定的中继器不能被唤醒成一次假脉冲。
 - **指令映射与反馈**：输入 `/time set 18000`，要求真实服务器的回执显示在聊天栏、屏幕时间与沙盒服务端时间都改变，且计数确认命令确实经真实连接发送；随后 `/give @s minecraft:stone 2` 验证非方块类效果也镜像进沙盒玩家背包。
 - **聊天往返**：沙盒输入固定标记，启动器确认真实服务器收到并广播，客户端聊天栏收到真实服务器返回的同一句。
 - **跨缓存传送**：输入 `/tp @s` 到 125 个区块外，要求沙盒玩家跟随、快照新增真实地形区块、旧中心区块仍在；目标地形在屏幕与沙盒服务端一致。命令镜像不重复执行传送。

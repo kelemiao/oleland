@@ -1,5 +1,6 @@
 package io.github.kelemiao.oleland.snapshot;
 
+import io.github.kelemiao.oleland.sandbox.RecentBlockChanges;
 import io.github.kelemiao.oleland.mixin.session.DiodeBlockInvoker;
 import io.github.kelemiao.oleland.mixin.session.RedstoneTorchBlockInvoker;
 import net.minecraft.core.BlockPos;
@@ -18,6 +19,7 @@ import net.minecraft.world.level.block.BasePressurePlateBlock;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.ButtonBlock;
 import net.minecraft.world.level.block.ComparatorBlock;
+import net.minecraft.world.level.block.DispenserBlock;
 import net.minecraft.world.level.block.DiodeBlock;
 import net.minecraft.world.level.block.ObserverBlock;
 import net.minecraft.world.level.block.RedstoneTorchBlock;
@@ -245,6 +247,9 @@ public final class SnapshotChunkGenerator extends FlatLevelSource {
         if (block instanceof DiodeBlock || block instanceof RedstoneTorchBlock) {
             return true;
         }
+        if (block instanceof DispenserBlock) {
+            return state.hasProperty(DispenserBlock.TRIGGERED) && state.getValue(DispenserBlock.TRIGGERED);
+        }
         if (block instanceof ObserverBlock) {
             return state.hasProperty(ObserverBlock.POWERED) && state.getValue(ObserverBlock.POWERED);
         }
@@ -271,6 +276,9 @@ public final class SnapshotChunkGenerator extends FlatLevelSource {
         if (block instanceof DiodeBlock) {
             return 2;
         }
+        if (block instanceof DispenserBlock) {
+            return 4;
+        }
         if (block instanceof ButtonBlock) {
             return 30;
         }
@@ -284,18 +292,42 @@ public final class SnapshotChunkGenerator extends FlatLevelSource {
     }
 
     /**
+     * A block that was caught up while the player was on the way in may not have been present when
+     * its chunk was generated from the key-time snapshot. Register it so a pending redstone action
+     * still gets its scheduled tick.
+     */
+    public void noteBlockState(BlockPos pos, BlockState state) {
+        if (needsWake(state) || hasFlowingFluid(state)) {
+            BlockPos immutable = pos.immutable();
+            if (wakeQueued.add(immutable.asLong())) {
+                toWake.add(immutable);
+            }
+        }
+    }
+
+    /**
      * Schedules the collected blocks whose chunks the sandbox server has loaded. Called once per tick
      * on the sandbox server's thread. A block's state is read now: one the sandbox changed since is
      * left to the sandbox's own logic.
      */
     public void wakeOnServerTick(ServerLevel level, boolean holdComparators) {
+        wakeOnServerTick(level, holdComparators, 256, 1_000_000L);
+    }
+
+    /**
+     * The bounded form used by the final takeover step: it may schedule a larger batch of already
+     * loaded components before simulation resumes, but still gives up its turn after a short budget
+     * so entering a very large redstone world cannot stall a server tick.
+     */
+    public void wakeOnServerTick(ServerLevel level, boolean holdComparators, int maxWakeups, long budgetNanos) {
         if (toWake.isEmpty()) {
             return;
         }
         int checked = 0;
-        int budget = 256;
+        int wokeCount = 0;
         int waiting = toWake.size();
-        while (checked < waiting && budget > 0) {
+        long until = System.nanoTime() + budgetNanos;
+        while (checked < waiting && wokeCount < maxWakeups && System.nanoTime() < until) {
             BlockPos pos = toWake.poll();
             if (pos == null) {
                 break;
@@ -324,7 +356,8 @@ public final class SnapshotChunkGenerator extends FlatLevelSource {
             boolean woke = false;
             if (needsWakeNow(level, pos, state)) {
                 if (!level.getBlockTicks().hasScheduledTick(pos, block)) {
-                    level.scheduleTick(pos, block, wakeDelay(state));
+                    int delay = wakeDelay(state);
+                    level.scheduleTick(pos, block, remainingDelay(level, pos, state, delay));
                     woke = true;
                 }
             }
@@ -332,14 +365,51 @@ public final class SnapshotChunkGenerator extends FlatLevelSource {
             if (!fluid.isEmpty() && !fluid.isSource()) {
                 Fluid type = fluid.getType();
                 if (!level.getFluidTicks().hasScheduledTick(pos, type)) {
-                    level.scheduleTick(pos, type, 5);
+                    level.scheduleTick(pos, type, remainingFluidDelay(level, pos, 5));
                     woke = true;
                 }
             }
             if (woke) {
-                budget--;
+                wokeCount++;
             }
         }
+    }
+
+    /**
+     * How much of a component's scheduled delay is left, estimated from when the client last saw its
+     * state (or a neighbour that feeds it) change. Without history the whole delay is used, which is
+     * the previous behaviour; with history a repeater caught mid-delay resumes on the real tick
+     * instead of starting its delay again from the takeover moment.
+     */
+    private static int remainingDelay(ServerLevel level, BlockPos pos, BlockState state, int delay) {
+        Block block = state.getBlock();
+        long changedAt;
+        if (block instanceof DiodeBlock || block instanceof RedstoneTorchBlock) {
+            changedAt = RecentBlockChanges.latestAround(pos);
+        } else {
+            changedAt = RecentBlockChanges.at(pos);
+        }
+        if (changedAt == Long.MIN_VALUE) {
+            return delay;
+        }
+        long elapsed = level.getGameTime() - changedAt;
+        if (elapsed < 0 || elapsed > delay + 2L) {
+            return delay;
+        }
+        return (int) Math.max(1L, delay - elapsed);
+    }
+
+    /** The same estimate for a flowing fluid, whose next spread is normally five ticks after a change. */
+    private static int remainingFluidDelay(ServerLevel level, BlockPos pos, int delay) {
+        long changedAt = RecentBlockChanges.at(pos);
+        if (changedAt == Long.MIN_VALUE) {
+            return delay;
+        }
+        long elapsed = level.getGameTime() - changedAt;
+        if (elapsed < 0 || elapsed > delay + 2L) {
+            return delay;
+        }
+        return (int) Math.max(1L, delay - elapsed);
     }
 
     private static boolean neighboursLoaded(ServerLevel level, BlockPos pos) {
@@ -376,6 +446,9 @@ public final class SnapshotChunkGenerator extends FlatLevelSource {
         if (block instanceof ObserverBlock || block instanceof ButtonBlock
                 || block instanceof BasePressurePlateBlock || block instanceof TripWireBlock) {
             return state.hasProperty(BlockStateProperties.POWERED) && state.getValue(BlockStateProperties.POWERED);
+        }
+        if (block instanceof DispenserBlock) {
+            return state.hasProperty(DispenserBlock.TRIGGERED) && state.getValue(DispenserBlock.TRIGGERED);
         }
         return block instanceof TripWireHookBlock;
     }

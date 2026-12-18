@@ -207,6 +207,19 @@ public final class WorldSnapshot {
         return chunks.containsKey(ChunkPos.asLong(chunkX, chunkZ));
     }
 
+    /** Every block entity position in the snapshot whose saved id is {@code id}. */
+    public List<BlockPos> blockEntityPositions(String id) {
+        List<BlockPos> found = new ArrayList<>();
+        for (Chunk chunk : chunks.values()) {
+            for (BlockEntityData saved : chunk.blockEntities()) {
+                if (id.equals(saved.tag().getStringOr("id", ""))) {
+                    found.add(saved.pos());
+                }
+            }
+        }
+        return found;
+    }
+
     /** The client-known data of one block entity, or {@code null} if the snapshot does not have it. */
     public CompoundTag blockEntityTag(int chunkX, int chunkZ, BlockPos pos) {
         Chunk chunk = chunks.get(ChunkPos.asLong(chunkX, chunkZ));
@@ -347,6 +360,73 @@ public final class WorldSnapshot {
     /** How many chunks were copied in from real-server terrain after the snapshot was taken. */
     public synchronized int addedChunkCount() {
         return addedChunks;
+    }
+
+    /**
+     * Copies real-server block states received while the sandbox is being taken in. Existing chunk
+     * records are replaced, and only the touched sections are copied, so generation workers always
+     * observe either the complete old record or the complete new one.
+     */
+    public void setBlockStates(List<BlockPos> positions, List<BlockState> states) {
+        Map<Long, List<Integer>> byChunk = new HashMap<>();
+        for (int i = 0; i < positions.size(); i++) {
+            BlockPos pos = positions.get(i);
+            byChunk.computeIfAbsent(ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4),
+                    ignored -> new ArrayList<>()).add(i);
+        }
+        for (Map.Entry<Long, List<Integer>> entry : byChunk.entrySet()) {
+            long chunkKey = entry.getKey();
+            chunks.computeIfPresent(chunkKey, (ignored, chunk) -> mutatingChunk(chunk, positions, states, entry.getValue()));
+        }
+    }
+
+    private Chunk mutatingChunk(Chunk chunk, List<BlockPos> positions, List<BlockState> states, List<Integer> changedIndexes) {
+        LevelChunkSection[] original = chunk.sections();
+        Map<Integer, LevelChunkSection> copied = new HashMap<>();
+        Map<Long, BlockState> changedStates = new HashMap<>();
+        for (int index : changedIndexes) {
+            BlockPos pos = positions.get(index);
+            BlockState state = states.get(index);
+            int sectionIndex = (pos.getY() >> 4) - minSectionY;
+            if (sectionIndex < 0 || sectionIndex >= original.length) {
+                continue;
+            }
+            int localX = pos.getX() & 15;
+            int localY = pos.getY() & 15;
+            int localZ = pos.getZ() & 15;
+            LevelChunkSection section = copied.get(sectionIndex);
+            if (section == null) {
+                if (original[sectionIndex].getBlockState(localX, localY, localZ).equals(state)) {
+                    continue;
+                }
+                section = original[sectionIndex].copy();
+                copied.put(sectionIndex, section);
+            } else if (section.getBlockState(localX, localY, localZ).equals(state)) {
+                continue;
+            }
+            section.setBlockState(localX, localY, localZ, state, false);
+            changedStates.put(pos.asLong(), state);
+        }
+        if (changedStates.isEmpty()) {
+            return chunk;
+        }
+        LevelChunkSection[] sections = original.clone();
+        for (Map.Entry<Integer, LevelChunkSection> entry : copied.entrySet()) {
+            sections[entry.getKey()] = entry.getValue();
+        }
+        List<BlockEntityData> blockEntities = chunk.blockEntities();
+        if (!blockEntities.isEmpty()) {
+            List<BlockEntityData> kept = new ArrayList<>(blockEntities.size());
+            for (BlockEntityData saved : blockEntities) {
+                BlockState now = changedStates.get(saved.pos().asLong());
+                if (now != null && !now.hasBlockEntity()) {
+                    continue;
+                }
+                kept.add(saved);
+            }
+            blockEntities = List.copyOf(kept);
+        }
+        return new Chunk(sections, blockEntities);
     }
 
     /** The block at {@code pos} as the client had it, or void air where the client had no chunk. */

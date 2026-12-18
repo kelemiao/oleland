@@ -166,6 +166,35 @@ public final class BlockEntityDataCompatRegression {
         if (!mappedPiston.getCompound("blockState").map(canonical -> canonical.contains("Properties")).orElse(false)) {
             return "the piston's normalized state lost its properties: " + mappedPiston;
         }
+
+        CompoundTag stringTnt = new CompoundTag();
+        stringTnt.putString("id", "minecraft:tnt");
+        stringTnt.putString("block_state", "minecraft:tnt");
+        stringTnt.putShort("fuse", (short) 37);
+        BlockEntityDataCompat.normalize(stringTnt, registries);
+        DataResult<BlockState> tntState = BlockState.CODEC.parse(ops, stringTnt.get("block_state"));
+        if (tntState.result().isEmpty()
+                || !tntState.result().get().equals(Blocks.TNT.defaultBlockState())) {
+            return "a primed TNT's block_state given as a block id did not become the canonical state: "
+                    + stringTnt + " (" + tntState.error().map(DataResult.Error::message).orElse("no result") + ")";
+        }
+        if (stringTnt.getShortOr("fuse", (short) 0) != 37) {
+            return "normalizing a primed TNT lost its fuse: " + stringTnt;
+        }
+
+        CompoundTag mappedTnt = new CompoundTag();
+        mappedTnt.putString("id", "minecraft:tnt");
+        CompoundTag legacyTntState = new CompoundTag();
+        legacyTntState.putString("id", "minecraft:tnt");
+        legacyTntState.put("properties", new CompoundTag());
+        mappedTnt.put("block_state", legacyTntState);
+        BlockEntityDataCompat.normalize(mappedTnt, registries);
+        DataResult<BlockState> mappedTntState = BlockState.CODEC.parse(ops, mappedTnt.get("block_state"));
+        if (mappedTntState.result().isEmpty()
+                || !mappedTntState.result().get().equals(Blocks.TNT.defaultBlockState())) {
+            return "a primed TNT's block_state given as {id, properties} did not become the canonical state: "
+                    + mappedTnt + " (" + mappedTntState.error().map(DataResult.Error::message).orElse("no result") + ")";
+        }
         return null;
     }
 }

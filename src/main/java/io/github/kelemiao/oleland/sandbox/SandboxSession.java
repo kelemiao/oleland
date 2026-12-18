@@ -8,6 +8,7 @@ import io.github.kelemiao.oleland.mixin.session.LevelAccessor;
 import io.github.kelemiao.oleland.mixin.session.LocalPlayerInputAccessor;
 import io.github.kelemiao.oleland.mixin.session.MoveEntityPacketAccessor;
 import io.github.kelemiao.oleland.mixin.session.OptionsAccessor;
+import io.github.kelemiao.oleland.mixin.session.PistonMovingBlockEntityAccessor;
 import io.github.kelemiao.oleland.mixin.session.PlayerInfoUpdatePacketAccessor;
 import io.github.kelemiao.oleland.mixin.session.RotateHeadPacketAccessor;
 import io.github.kelemiao.oleland.mixin.session.ServerboundInteractPacketAccessor;
@@ -51,6 +52,8 @@ import net.minecraft.sounds.SoundSource;
 import net.minecraft.util.ProblemReporter;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.entity.BlockEntityType;
+import net.minecraft.world.level.block.piston.PistonMovingBlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.storage.TagValueInput;
@@ -471,6 +474,14 @@ public final class SandboxSession {
     private volatile boolean loggedIn;
     /** Set from the moment the player is taken in until the sandbox is in charge: what the client sends is kept until then. */
     private volatile boolean holding;
+    /**
+     * Set before the snapshot is retargeted and cleared on the sandbox server's thread only after
+     * every takeover-window block, block-entity and entity update has been applied. Simulation
+     * checks this flag rather than {@link #holding}: the client clears {@code holding} while it is
+     * still handing the final state to the server, and a tick in that gap would run the machine
+     * once from an older state.
+     */
+    private volatile boolean takingInFrozen;
     /** Kept while {@link #holding}, in their turn. Used on the client thread only. */
     private final Deque<Packet<?>> held = new ArrayDeque<>();
     /** What the player said while {@link #holding}. Used on the client thread only. */
@@ -538,6 +549,13 @@ public final class SandboxSession {
     private final Set<Long> sandboxChangedPositions = ConcurrentHashMap.newKeySet();
     private int ownedRealUpdatesIgnored;
     /**
+     * Real-server block and block-entity states received between the key and takeover. The sandbox
+     * world stays paused while holding, then these states are materialized in every loaded chunk
+     * before its first simulated tick, and in chunks that load later when they arrive.
+     */
+    private final Map<Long, BlockState> caughtUpBlocksOnTheWayIn = new ConcurrentHashMap<>();
+    private final Map<Long, HeldBlockEntity> caughtUpBlockEntitiesOnTheWayIn = new ConcurrentHashMap<>();
+    /**
      * Greater than zero while a block update of the real server is being copied into the sandbox.
      * Such a copy is not a change the sandbox made and must not mark the position as sandbox-owned.
      */
@@ -548,6 +566,13 @@ public final class SandboxSession {
     private int mappedRealTeleports;
     private int mappedRealCommands;
     private int filteredAdminCommands;
+
+    private record HeldBlockEntity(BlockPos pos, BlockEntityType<?> type, CompoundTag tag) {
+        HeldBlockEntity {
+            pos = pos.immutable();
+            tag = tag.copy();
+        }
+    }
 
     /** Where a command of the real server sent the body, and when it was heard. */
     private record RealTeleport(double x, double y, double z, float yRot, float xRot, long sinceNanos) {
@@ -593,8 +618,10 @@ public final class SandboxSession {
     private long makingMirrorsStartedNanos;
     private long lastMirrorMakingNanos;
     private long mirrorMakingNanos;
-    /** Late arrivals are made in bounded batches after takeover, never all in one frame. Client thread only. */
+    /** Late arrivals are made in bounded batches while the sandbox stays frozen, never all in one frame. Client thread only. */
     private boolean makingLateMirrors;
+    /** Whether the last takeover step is waiting for those bounded batches to finish before simulation resumes. */
+    private boolean waitingForLateMirrorsBeforeTakeIn;
     private long lastLateMirrorMakingNanos;
     private long lateMirrorMakingNanos;
     /** How long the sandbox's server took to put the mirrors in its level, and in how many batches; for the log. */
@@ -914,6 +941,7 @@ public final class SandboxSession {
             // The body died while the sandbox was made. There is nobody to take in.
             throw new IllegalStateException("The player died before the sandbox could take them in");
         }
+        takingInFrozen = true;
         levelAtSnapshot = mc.level;
 
         // The body stays where it is on the real server, so nothing that is in progress may continue.
@@ -951,6 +979,7 @@ public final class SandboxSession {
         makingMirrorsStartedNanos = tookInNanos;
         lastMirrorMakingNanos = tookInNanos;
         makingLateMirrors = false;
+        waitingForLateMirrorsBeforeTakeIn = false;
         settledTries = 0;
         mirrorMakingNanos = 0L;
         // Made here and not on the sandbox server's thread: the constructor of an entity may need what only a
@@ -1050,6 +1079,10 @@ public final class SandboxSession {
                 }
                 entities.linkTheLateOnes(theSandboxPlayer(started));
             });
+            if (waitingForLateMirrorsBeforeTakeIn) {
+                waitingForLateMirrorsBeforeTakeIn = false;
+                finishTakeIn(started, true);
+            }
             OlelandClient.LOGGER.info("Sandbox: {} late entities are made in batches ({} ms of work); they are linked on its server",
                     entities.lateMade(), lateMirrorMakingNanos / 1_000_000L);
         }
@@ -1166,6 +1199,108 @@ public final class SandboxSession {
     }
 
     /**
+     * On the client's thread, captures one consistent takeover state and queues it for the sandbox
+     * server's thread. While late entities are still being made, the existing mirrors and world state
+     * are refreshed immediately and simulation stays frozen. Once every late entity exists, the same
+     * step runs again and only then releases simulation.
+     */
+    private void finishTakeIn(SandboxServer started, boolean releaseSimulation) {
+        EntityMirrors entities = mirrors;
+        Minecraft mc = Minecraft.getInstance();
+        long screenGameTime = 0L;
+        long screenDayTime = 0L;
+        boolean hasScreenClock = false;
+        if (!returning && mc.level != null) {
+            if (entities != null) {
+                entities.snapshotCurrentFromScreen();
+            }
+            if (releaseSimulation) {
+                refreshMovingPistons(mc.level);
+                screenGameTime = mc.level.getGameTime();
+                screenDayTime = mc.level.getDayTime();
+                hasScreenClock = true;
+            }
+        }
+        long capturedGameTime = screenGameTime;
+        long capturedDayTime = screenDayTime;
+        boolean capturedClock = hasScreenClock;
+        started.execute(() -> {
+            if (returning || server != started) {
+                return;
+            }
+            ServerLevel level = started.sandboxLevel();
+            flushTakeInWorldState(started);
+            if (entities != null) {
+                entities.refreshAll(level);
+            }
+            if (capturedClock) {
+                ServerLevelData data = (ServerLevelData) level.getLevelData();
+                data.setGameTime(capturedGameTime);
+                data.setDayTime(capturedDayTime);
+            }
+            if (releaseSimulation) {
+                ToldInFull asking = told;
+                started.generator().wakeOnServerTick(level, asking != null && asking.holdsComparators(),
+                        2048, 4_000_000L);
+                takingInFrozen = false;
+            }
+        });
+    }
+
+    /**
+     * A moving piston's block entity keeps its own progress on the screen. The server does not send
+     * new data for each half-step, so copying the key-time or creation-time value would make the
+     * sandbox finish the stroke a tick late. Take the screen's current progress at takeover.
+     */
+    private void refreshMovingPistons(ClientLevel level) {
+        if (OlelandConfig.contentSource() == OlelandConfig.ContentSource.LITEMATICA) {
+            return;
+        }
+        WorldSnapshot taken = snapshot;
+        if (taken == null || level == null) {
+            return;
+        }
+        String pistonId = String.valueOf(BlockEntityType.getKey(BlockEntityType.PISTON));
+        Set<BlockPos> positions = new HashSet<>(taken.blockEntityPositions(pistonId));
+        // A piston that started during the takeover window may have arrived only as a block update,
+        // without a block-entity data packet. Its screen block entity still knows the progress.
+        for (int chunkX = taken.minChunkX(); chunkX <= taken.maxChunkX(); chunkX++) {
+            for (int chunkZ = taken.minChunkZ(); chunkZ <= taken.maxChunkZ(); chunkZ++) {
+                LevelChunk chunk = level.getChunkSource().getChunkNow(chunkX, chunkZ);
+                if (chunk == null) {
+                    continue;
+                }
+                for (BlockEntity blockEntity : chunk.getBlockEntities().values()) {
+                    if (blockEntity instanceof PistonMovingBlockEntity piston && !piston.isRemoved()) {
+                        positions.add(piston.getBlockPos().immutable());
+                    }
+                }
+            }
+        }
+        for (HeldBlockEntity held : caughtUpBlockEntitiesOnTheWayIn.values()) {
+            if (held.type() == BlockEntityType.PISTON) {
+                positions.add(held.pos());
+            }
+        }
+        for (BlockPos pos : positions) {
+            BlockEntity screen = level.getBlockEntity(pos);
+            if (!(screen instanceof PistonMovingBlockEntity piston)) {
+                continue;
+            }
+            try {
+                CompoundTag tag = piston.saveWithFullMetadata(level.registryAccess());
+                tag.putFloat("progress", ((PistonMovingBlockEntityAccessor) piston).oleland$progress());
+                BlockEntityDataCompat.normalize(tag, level.registryAccess());
+                taken.putBlockEntity(pos.getX() >> 4, pos.getZ() >> 4, pos, tag);
+                caughtUpBlockEntitiesOnTheWayIn.put(pos.asLong(),
+                        new HeldBlockEntity(pos, BlockEntityType.PISTON, tag));
+            } catch (RuntimeException failure) {
+                OlelandClient.LOGGER.warn("Sandbox: could not refresh the moving piston at {} for takeover", pos, failure);
+            }
+        }
+    }
+
+    /**
      * On the sandbox server's thread, at the end of each of its ticks while the way in lasts: says the
      * word once its player is settled, a ping of the id {@link #SETTLED}. A player who has just been
      * teleported is not known to the server as one who tracks the chunks around them for a tick or two,
@@ -1277,30 +1412,30 @@ public final class SandboxSession {
         EntityAccessor.oleland$entityCounter().updateAndGet(value -> Math.max(value, floor));
         long stepState = System.nanoTime();
         EntityMirrors entities = mirrors;
+        SandboxServer started = server;
         if (entities != null) {
             // The real server went on until this moment, and the screen shows what it did. An entity it did
-            // away with is not the sandbox's either, and one it made meanwhile is: their mirrors follow.
-            List<Integer> gone = entities.catchUp(mc.level, player);
+            // away with is not the sandbox's either, one it made meanwhile is, and every survivor is
+            // refreshed to the screen's current fuse, block state, position and synced data.
+            EntityMirrors.CatchUp caught = entities.catchUp(mc.level, player);
+            List<Integer> gone = caught.gone();
             boolean late = entities.hasLateOnes();
-            if (!gone.isEmpty() || late) {
-                SandboxServer started = server;
-                started.execute(() -> {
-                    ServerLevel its = started.sandboxLevel();
-                    for (int id : gone) {
-                        Entity stray = its.getEntity(id);
-                        if (stray != null) {
-                            stray.discard();
-                        }
+            started.execute(() -> {
+                ServerLevel its = started.sandboxLevel();
+                for (int id : gone) {
+                    Entity stray = its.getEntity(id);
+                    if (stray != null) {
+                        stray.discard();
                     }
-                });
-                if (late) {
-                    // Like the first mirrors, these are made on the client's thread in bounded batches.
-                    // A server that kept spawning while the entry was prepared must not turn the
-                    // takeover frame into a pause over every late arrival.
-                    makingLateMirrors = true;
-                    lastLateMirrorMakingNanos = System.nanoTime();
-                    makeTheLateMirrors(started, started.sandboxLevel(), MIRROR_MAKING_NANOS);
                 }
+            });
+            if (late) {
+                // Like the first mirrors, these are made on the client's thread in bounded batches.
+                // A server that kept spawning while the entry was prepared must not turn the
+                // takeover frame into a pause over every late arrival.
+                makingLateMirrors = true;
+                lastLateMirrorMakingNanos = System.nanoTime();
+                makeTheLateMirrors(started, started.sandboxLevel(), MIRROR_MAKING_NANOS);
             }
         }
         // The real server may have made more entities while the way in was prepared, and the first
@@ -1373,6 +1508,12 @@ public final class SandboxSession {
         localConnection.send(new ServerboundPlayerLoadedPacket());
         catchUpInventory(player);
         alignTheWorld();
+        if (makingLateMirrors) {
+            waitingForLateMirrorsBeforeTakeIn = true;
+            finishTakeIn(started, false);
+        } else {
+            finishTakeIn(started, true);
+        }
         activeNanos = System.nanoTime();
         OlelandClient.LOGGER.info("Sandbox: in charge {} ms after the key, the change itself {} ms; {} packets of the sandbox kept"
                         + " for it, {} of the client kept on the way in; made ready {} ms after it was begun; starting the server {} ms,"
@@ -1883,13 +2024,17 @@ public final class SandboxSession {
             timeKeptAtTick = ticks;
         }
         if (!inCharge()) {
-            if (holding && (packet instanceof ClientboundPlayerPositionPacket
-                    || packet instanceof ClientboundPlayerRotationPacket || packet instanceof ClientboundOpenScreenPacket)) {
-                // The real server moved or turned the body, or opened a container for them, just as the
-                // sandbox was to take the player in. The sandbox has its player where the body was and
-                // has no such container; the entry is given up rather than have two places to put the
-                // player back to, or a container that is one server's and used with the other, see advance.
-                wayInDisturbed = true;
+            if (holding || takingInFrozen) {
+                if (packet instanceof ClientboundPlayerPositionPacket
+                        || packet instanceof ClientboundPlayerRotationPacket
+                        || packet instanceof ClientboundOpenScreenPacket) {
+                    // The real server moved or turned the body, or opened a container for them, just as the
+                    // sandbox was to take the player in. The sandbox has its player where the body was and
+                    // has no such container; the entry is given up rather than have two places to put the
+                    // player back to, or a container that is one server's and used with the other, see advance.
+                    wayInDisturbed = true;
+                }
+                catchUpOnTheWayIn(packet);
             }
             noteId(packet);
             show.run();
@@ -1910,6 +2055,12 @@ public final class SandboxSession {
                 SandboxManager.requestReturn();
             }
             return;
+        }
+        if (takingInFrozen) {
+            // The player is formally in charge, but late mirrors may still be made before simulation
+            // resumes. Keep folding real block and block-entity packets into the takeover state until
+            // the final refresh releases the frozen world.
+            catchUpOnTheWayIn(packet);
         }
         if (OlelandConfig.syncOtherPlayers() && showARealPlayersAction(packet, show)) {
             return;
@@ -2235,6 +2386,125 @@ public final class SandboxSession {
         return false;
     }
 
+    /**
+     * Folds a real-server world packet into the state the sandbox takes over from. The real server
+     * keeps running while the sandbox's player is on the way in, and the screen shows every packet
+     * received in that window; without this the sandbox would start from the state at the key and be
+     * several ticks behind the screen on the first sandbox tick, changing redstone phases and TNT fuses.
+     * This catch-up is not controlled by the live real-world synchronization setting: it is part of
+     * taking a consistent snapshot at the moment the sandbox actually takes charge.
+     */
+    private void catchUpOnTheWayIn(Packet<?> packet) {
+        if (OlelandConfig.contentSource() == OlelandConfig.ContentSource.LITEMATICA) {
+            return;
+        }
+        if (packet instanceof ClientboundBlockUpdatePacket update) {
+            catchUpBlockStates(List.of(update.getPos().immutable()), List.of(update.getBlockState()));
+        } else if (packet instanceof ClientboundSectionBlocksUpdatePacket section) {
+            List<BlockPos> positions = new ArrayList<>();
+            List<BlockState> states = new ArrayList<>();
+            section.runUpdates((pos, state) -> {
+                positions.add(pos.immutable());
+                states.add(state);
+            });
+            catchUpBlockStates(positions, states);
+        } else if (packet instanceof ClientboundBlockEntityDataPacket data) {
+            catchUpBlockEntity(data.getPos(), data.getType(), data.getTag());
+        }
+    }
+
+    private void catchUpBlockStates(List<BlockPos> positions, List<BlockState> states) {
+        if (positions.isEmpty()) {
+            return;
+        }
+        List<BlockPos> acceptedPositions = new ArrayList<>(positions.size());
+        List<BlockState> acceptedStates = new ArrayList<>(states.size());
+        for (int i = 0; i < positions.size(); i++) {
+            BlockPos pos = positions.get(i);
+            if (inCharge() && sandboxOwns(pos)) {
+                continue;
+            }
+            acceptedPositions.add(pos);
+            acceptedStates.add(states.get(i));
+        }
+        if (acceptedPositions.isEmpty()) {
+            return;
+        }
+        positions = acceptedPositions;
+        states = acceptedStates;
+        WorldSnapshot taken = snapshot;
+        if (taken != null) {
+            taken.setBlockStates(positions, states);
+        }
+        for (int i = 0; i < positions.size(); i++) {
+            BlockPos pos = positions.get(i);
+            BlockState state = states.get(i);
+            caughtUpBlocksOnTheWayIn.put(pos.asLong(), state);
+            if (levelAtSnapshot != null
+                    && OlelandConfig.contentSource() != OlelandConfig.ContentSource.LITEMATICA) {
+                RecentBlockChanges.record(levelAtSnapshot, pos);
+            }
+            if (!state.hasBlockEntity()) {
+                caughtUpBlockEntitiesOnTheWayIn.remove(pos.asLong());
+            }
+        }
+        withSandboxServerReplayingReal(this::flushTakeInWorldState);
+    }
+
+    private void catchUpBlockEntity(BlockPos pos, BlockEntityType<?> type, CompoundTag tag) {
+        if (tag == null || (inCharge() && sandboxOwns(pos))) {
+            return;
+        }
+        CompoundTag copy = tag.copy();
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.level != null) {
+            BlockEntityDataCompat.normalize(copy, mc.level.registryAccess());
+        }
+        WorldSnapshot taken = snapshot;
+        if (taken != null) {
+            taken.putBlockEntity(pos.getX() >> 4, pos.getZ() >> 4, pos, copy);
+        }
+        caughtUpBlockEntitiesOnTheWayIn.put(pos.asLong(), new HeldBlockEntity(pos, type, copy));
+        withSandboxServerReplayingReal(this::flushTakeInWorldState);
+    }
+
+    /**
+     * On the sandbox server's thread: materializes pending takeover-window updates in chunks that
+     * are loaded now. Updates for chunks that load later stay pending until {@link #chunkLoaded}
+     * applies them before the chunk's first tick.
+     */
+    private void flushTakeInWorldState(SandboxServer started) {
+        if (returning || server != started) {
+            return;
+        }
+        ServerLevel level = started.sandboxLevel();
+        for (Map.Entry<Long, BlockState> entry : caughtUpBlocksOnTheWayIn.entrySet()) {
+            BlockPos pos = BlockPos.of(entry.getKey());
+            BlockState state = entry.getValue();
+            if (level.getChunkSource().getChunkNow(pos.getX() >> 4, pos.getZ() >> 4) == null) {
+                continue;
+            }
+            if (level.getBlockState(pos).equals(state) || level.setBlock(pos, state, 2)) {
+                started.generator().noteBlockState(pos, state);
+                caughtUpBlocksOnTheWayIn.remove(entry.getKey(), state);
+            }
+        }
+        for (Map.Entry<Long, HeldBlockEntity> entry : caughtUpBlockEntitiesOnTheWayIn.entrySet()) {
+            HeldBlockEntity held = entry.getValue();
+            if (level.getChunkSource().getChunkNow(held.pos().getX() >> 4, held.pos().getZ() >> 4) == null) {
+                continue;
+            }
+            BlockState state = level.getBlockState(held.pos());
+            if (!state.hasBlockEntity()) {
+                // A block update may still be on its way behind the block-entity packet.
+                continue;
+            }
+            if (applyBlockEntityData(level, held.pos(), held.type(), held.tag())) {
+                caughtUpBlockEntitiesOnTheWayIn.remove(entry.getKey(), held);
+            }
+        }
+    }
+
     /** Applies a real-server world change to the sandbox's world, and shows it on the screen as it comes. */
     private void applyRealWorldChange(Packet<?> packet, Runnable show) {
         if (packet instanceof ClientboundBlockUpdatePacket update) {
@@ -2247,7 +2517,9 @@ public final class SandboxSession {
             showReal(show);
             // A mirrored change is already the real server's result: update the sandbox's copy and its
             // screen, without letting sandbox-side neighbour updates run the machine a second time.
-            withSandboxServerReplayingReal(started -> started.sandboxLevel().setBlock(pos, state, 2));
+            if (!takingInFrozen) {
+                withSandboxServerReplayingReal(started -> started.sandboxLevel().setBlock(pos, state, 2));
+            }
         } else if (packet instanceof ClientboundSectionBlocksUpdatePacket section) {
             List<BlockPos> positions = new ArrayList<>();
             List<BlockState> states = new ArrayList<>();
@@ -2275,20 +2547,24 @@ public final class SandboxSession {
                 }
                 ownedRealUpdatesIgnored += owned.size();
             }
-            withSandboxServerReplayingReal(started -> {
-                ServerLevel level = started.sandboxLevel();
-                for (int i = 0; i < positions.size(); i++) {
-                    if (!sandboxOwns(positions.get(i))) {
-                        level.setBlock(positions.get(i), states.get(i), 2);
+            if (!takingInFrozen) {
+                withSandboxServerReplayingReal(started -> {
+                    ServerLevel level = started.sandboxLevel();
+                    for (int i = 0; i < positions.size(); i++) {
+                        if (!sandboxOwns(positions.get(i))) {
+                            level.setBlock(positions.get(i), states.get(i), 2);
+                        }
                     }
-                }
-            });
+                });
+            }
         } else if (packet instanceof ClientboundBlockEntityDataPacket data) {
             BlockPos pos = data.getPos();
             CompoundTag tag = data.getTag();
             var type = data.getType();
             showReal(show);
-            withSandboxServer(started -> applyBlockEntityData(started.sandboxLevel(), pos, type, tag));
+            if (!takingInFrozen) {
+                withSandboxServer(started -> applyBlockEntityData(started.sandboxLevel(), pos, type, tag));
+            }
         } else if (packet instanceof ClientboundBlockEventPacket event) {
             BlockPos pos = event.getPos();
             if (sandboxOwns(pos)) {
@@ -2298,8 +2574,11 @@ public final class SandboxSession {
             var block = event.getBlock();
             int b0 = event.getB0();
             int b1 = event.getB1();
-            // The sandbox's server runs the event and sends it to the screen itself, one event only.
-            withSandboxServer(started -> started.sandboxLevel().blockEvent(pos, block, b0, b1));
+            // A block event's resulting state updates are already part of the takeover catch-up. Running
+            // the event again on the sandbox would perform a piston action twice.
+            if (!takingInFrozen) {
+                withSandboxServer(started -> started.sandboxLevel().blockEvent(pos, block, b0, b1));
+            }
         }
     }
 
@@ -2316,14 +2595,14 @@ public final class SandboxSession {
         });
     }
 
-    private static void applyBlockEntityData(ServerLevel level, BlockPos pos,
-                                             net.minecraft.world.level.block.entity.BlockEntityType<?> type, CompoundTag tag) {
+    private static boolean applyBlockEntityData(ServerLevel level, BlockPos pos,
+                                                net.minecraft.world.level.block.entity.BlockEntityType<?> type, CompoundTag tag) {
         if (tag == null) {
-            return;
+            return false;
         }
         BlockEntity blockEntity = level.getBlockEntity(pos);
         if (blockEntity == null || blockEntity.getType() != type) {
-            return;
+            return false;
         }
         CompoundTag asItIs = blockEntity.saveWithFullMetadata(level.registryAccess());
         asItIs.merge(tag.copy());
@@ -2332,6 +2611,7 @@ public final class SandboxSession {
             blockEntity.loadWithComponents(TagValueInput.create(collector, level.registryAccess(), asItIs));
         }
         blockEntity.setChanged();
+        return true;
     }
 
     /**
@@ -2778,6 +3058,11 @@ public final class SandboxSession {
      */
     public static void blockAboutToChange(Level level, BlockPos pos, BlockState state) {
         SandboxSession session = current;
+        if (level.isClientSide() && Minecraft.getInstance().level == level
+                && (session == null || !session.inCharge() || session.takingInFrozen)
+                && OlelandConfig.contentSource() != OlelandConfig.ContentSource.LITEMATICA) {
+            RecentBlockChanges.record(level, pos);
+        }
         if (session == null || session.levelAtSnapshot != level) {
             // Not the world on the screen: none is open, or it is the sandbox's own world.
             return;
@@ -2803,7 +3088,12 @@ public final class SandboxSession {
                 || serverLevel.getBlockState(pos) == state) {
             return;
         }
-        session.sandboxChangedPositions.add(pos.asLong());
+        long key = pos.asLong();
+        // A sandbox edit made while the final takeover refresh is still in flight wins over any
+        // real-server state that was queued for the same position earlier in the frozen window.
+        session.caughtUpBlocksOnTheWayIn.remove(key);
+        session.caughtUpBlockEntitiesOnTheWayIn.remove(key);
+        session.sandboxChangedPositions.add(key);
     }
 
     /** Whether the sandbox has changed this position, so the real server's state must not overwrite it. */
@@ -3645,6 +3935,8 @@ public final class SandboxSession {
             realTraffic = 0;
             terrainPatches.clear();
             realTerrainChunkKeys.clear();
+            caughtUpBlocksOnTheWayIn.clear();
+            caughtUpBlockEntitiesOnTheWayIn.clear();
             afterTakeOver.clear();
             putTheRealCommandsBack();
         } finally {
@@ -3821,13 +4113,78 @@ public final class SandboxSession {
         }
         ToldInFull asking = session.told;
         SandboxServer started = session.server;
-        if (asking != null && started != null) {
+        // Servux answers carry what the screen does not know (effects, offers, attributes, block
+        // entity data). While the player is being taken in, the mirror refresh below would overwrite
+        // them from the screen snapshot, so keep the answers queued until refreshAll has run.
+        if (asking != null && started != null && !session.takingInFrozen) {
             asking.giveWhatWaits(started.sandboxLevel());
         }
-        if (started != null && !session.returning && session.inCharge()) {
+        if (started != null && !session.returning && session.inCharge() && !session.takingInFrozen) {
             session.patchTerrainOnServer(started);
-            started.generator().wakeOnServerTick(started.sandboxLevel(), asking != null && asking.holdsComparators());
         }
+    }
+
+    /**
+     * Runs at the start of each server tick, before any world is ticked: applies every pending
+     * takeover-window block and block-entity update to chunks that have become loaded.
+     */
+    public static void serverStartingTick(MinecraftServer server) {
+        SandboxSession session = ofServer(server);
+        if (session == null || session.returning) {
+            return;
+        }
+        SandboxServer started = session.server;
+        if (started == null || server != started) {
+            return;
+        }
+        int depth = REPLAYING_REAL_BLOCK.get();
+        REPLAYING_REAL_BLOCK.set(depth + 1);
+        try {
+            session.flushTakeInWorldState(started);
+            if (!session.takingInFrozen && session.inCharge()) {
+                ToldInFull asking = session.told;
+                started.generator().wakeOnServerTick(started.sandboxLevel(),
+                        asking != null && asking.holdsComparators());
+            }
+        } finally {
+            REPLAYING_REAL_BLOCK.set(depth);
+        }
+    }
+
+    /**
+     * Applies pending takeover-window state to a sandbox chunk as soon as it loads, before its first
+     * tick. This closes the race where a generation worker had already copied an older snapshot record
+     * when the real-server update arrived.
+     */
+    public static void chunkLoaded(ServerLevel level, LevelChunk chunk) {
+        SandboxServer started = level.getServer() instanceof SandboxServer server ? server : null;
+        if (started == null) {
+            return;
+        }
+        SandboxSession session = ofServer(started);
+        if (session == null || session.returning || session.server != started) {
+            return;
+        }
+        int depth = REPLAYING_REAL_BLOCK.get();
+        REPLAYING_REAL_BLOCK.set(depth + 1);
+        try {
+            session.flushTakeInWorldState(started);
+        } finally {
+            REPLAYING_REAL_BLOCK.set(depth);
+        }
+    }
+
+    /**
+     * Whether this level must not simulate scheduled block or fluid ticks, random ticks, block
+     * entities, block events or entities while the sandbox is taking over. Chunk tickets and player
+     * connections still tick, so the sandbox's server can load and track the chunks around the player
+     * and report itself settled.
+     */
+    public static boolean shouldFreezeForTakeIn(Level level) {
+        SandboxSession session = current;
+        SandboxServer started = session == null ? null : session.server;
+        return session != null && session.takingInFrozen && !session.returning
+                && started != null && started.sandboxLevel() == level;
     }
 
     /** The sandbox made ready for the next time the key is pressed, or {@code null}. */

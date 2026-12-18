@@ -33,7 +33,10 @@ public final class BlockEntityDataCompat {
             return;
         }
         if ("minecraft:piston".equals(tag.getStringOr("id", ""))) {
-            normalizeMovingPistonState(tag);
+            normalizeBlockState(tag, "blockState");
+        }
+        if ("minecraft:tnt".equals(tag.getStringOr("id", ""))) {
+            normalizeBlockState(tag, "block_state");
         }
         if (tag.get("sherds") instanceof CompoundTag map) {
             ListTag list = new ListTag();
@@ -47,14 +50,14 @@ public final class BlockEntityDataCompat {
     }
 
     /**
-     * A moving piston's {@code blockState} is a {@code BlockState.CODEC} value in vanilla NBT
-     * ({@code {Name, Properties}}), but some server implementations send it as a plain block id or in
-     * the {@code {id, properties}} form. Both variants failed to decode, which reset the moved block to
-     * air and left pistons in the middle of a stroke unusable. Convert them back to the canonical form;
-     * an unknown block id is dropped so the block entity falls back to its default state.
+     * Block-state fields are {@code BlockState.CODEC} values in vanilla NBT ({@code {Name, Properties}}),
+     * but Servux and some server implementations send them as a plain block id or in the
+     * {@code {id, properties}} form. Moving pistons use {@code blockState}; primed TNT uses
+     * {@code block_state}. Both variants fail to decode and reset the state to the default. Convert them
+     * back to the canonical form; an unknown block id is dropped so the holder falls back to its default.
      */
-    private static void normalizeMovingPistonState(CompoundTag tag) {
-        Tag raw = tag.get("blockState");
+    private static void normalizeBlockState(CompoundTag tag, String field) {
+        Tag raw = tag.get(field);
         if (raw == null) {
             return;
         }
@@ -71,12 +74,12 @@ public final class BlockEntityDataCompat {
                 properties = props;
             }
         } else {
-            tag.remove("blockState");
+            tag.remove(field);
             return;
         }
         Identifier blockId = Identifier.tryParse(id);
         if (blockId == null || BuiltInRegistries.BLOCK.getValue(blockId) == null) {
-            tag.remove("blockState");
+            tag.remove(field);
             return;
         }
         CompoundTag canonical = new CompoundTag();
@@ -99,7 +102,7 @@ public final class BlockEntityDataCompat {
                 canonical.put("Properties", out);
             }
         }
-        tag.put("blockState", canonical);
+        tag.put(field, canonical);
     }
 
     /**

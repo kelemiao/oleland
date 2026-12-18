@@ -21,6 +21,7 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.ComponentSerialization;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.game.ClientboundAddEntityPacket;
+import net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket;
 import net.minecraft.network.protocol.game.ClientboundMoveEntityPacket;
 import net.minecraft.network.protocol.game.ClientboundPlayerInfoRemovePacket;
 import net.minecraft.network.protocol.game.ClientboundPlayerInfoUpdatePacket;
@@ -28,6 +29,7 @@ import net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.item.ItemEntity;
+import net.minecraft.world.entity.item.PrimedTnt;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
@@ -72,7 +74,7 @@ final class SyncTest implements Stage {
     private static final int FAR_CHUNKS = 125;
 
     private enum Part {
-        READY, PLACE_REPEATER, PREPARE_FAR, ENTERING, STABLE_REPEATER, CLOCK_BREAK, WORLD_BLOCK, OTHER_PLAYER, REDSTONE_BUILD, REDSTONE_DROPPED, TIME_CMD, COMMAND_EFFECT, CHAT, TELEPORT,
+        READY, PLACE_REPEATER, PREPARE_FAR, ENTERING, HOLDING_CATCHUP, STABLE_REPEATER, CLOCK_BREAK, WORLD_BLOCK, OTHER_PLAYER, REDSTONE_BUILD, REDSTONE_DROPPED, TIME_CMD, COMMAND_EFFECT, CHAT, TELEPORT,
         SWITCH, LEAVING_FOR_DEOP, DEOPPING, FILTER_ENTERING, FILTER_CMD, FILTER_DONE, LEAVING_FINAL
     }
 
@@ -94,6 +96,7 @@ final class SyncTest implements Stage {
     private int clockAirTicks;
     private BlockPos filterPos;
     private BlockPos dropperPos;
+    private BlockPos holdingBlockPos;
     private BlockPos farChest;
     private BlockPos editedFarChest;
     private Vec3 farTarget;
@@ -120,10 +123,23 @@ final class SyncTest implements Stage {
     private volatile boolean farChestEditApplied;
     private volatile boolean farChestEditRequested;
     private boolean lateServuxHandshakeSent;
+    private int holdingTntId = -1;
+    private boolean holdingBlockSent;
+    private boolean holdingEntityTweaked;
+    private boolean holdingLateTntSent;
+    private boolean holdingReadRequested;
+    private int holdingTntFuseAtKey = -1;
+    private volatile BlockState sandboxHoldingBlock = Blocks.VOID_AIR.defaultBlockState();
+    private volatile BlockState sandboxHoldingTntState = Blocks.VOID_AIR.defaultBlockState();
+    private volatile int sandboxHoldingTntFuse = -1;
+    private volatile boolean sandboxHoldingLateTntFound;
+    private volatile int sandboxHoldingLateTntFuse = -1;
     private volatile long sandboxDayTime;
     private volatile BlockState sandboxBlock = Blocks.VOID_AIR.defaultBlockState();
     private final UUID phantomId = UUID.fromString("11111111-2222-3333-4444-555555555555");
     private final int phantomEntityId = 987654;
+    private final UUID lateTntId = UUID.fromString("22222222-3333-4444-5555-666666666666");
+    private final int lateTntEntityId = 1234567;
     private Vec3 phantomStart;
     private volatile boolean phantomOnSandboxServer;
 
@@ -188,6 +204,12 @@ final class SyncTest implements Stage {
                 }
             }
             case PREPARE_FAR -> {
+                if (partTicks == 5) {
+                    holdingBlockPos = mc.player.blockPosition().north(8).above(4);
+                    mc.player.connection.sendCommand("summon minecraft:tnt " + (mc.player.getX() + 4.0) + " "
+                            + (mc.player.getY() + 4.0) + " " + mc.player.getZ()
+                            + " {fuse:1200,NoGravity:1b,block_state:{Name:\"minecraft:stone\"}}");
+                }
                 if (partTicks == 5 || partTicks == 12 || partTicks == 19) {
                     mc.player.connection.sendCommand("setblock " + farChest.getX() + " " + farChest.getY() + " "
                             + farChest.getZ() + " minecraft:chest");
@@ -206,11 +228,27 @@ final class SyncTest implements Stage {
                         }
                     }
                 }
+                if (holdingTntId < 0) {
+                    for (Entity entity : mc.level.entitiesForRendering()) {
+                        if (entity instanceof PrimedTnt) {
+                            holdingTntId = entity.getId();
+                            break;
+                        }
+                    }
+                }
                 clockRunningSeen = clockToggleChanges >= 2;
-                if (partTicks >= 22 && clockRunningSeen) {
+                if (partTicks >= 22 && clockRunningSeen && holdingTntId >= 0) {
                     pretend = new PretendServux(2, mc.level.registryAccess(), realListener);
                     pretend.of(farChest, chestTold("remote-untouched", mc.level.registryAccess()));
                     pretend.of(editedFarChest, chestTold("remote-edited", mc.level.registryAccess()));
+                    CompoundTag tntTold = new CompoundTag();
+                    tntTold.putString("id", "minecraft:tnt");
+                    tntTold.putString("block_state", "minecraft:tnt");
+                    tntTold.putInt("fuse", 1);
+                    tntTold.putString("CustomName", "remote-tnt");
+                    pretend.of(holdingTntId, tntTold);
+                    Entity beforeEntry = mc.level.getEntity(holdingTntId);
+                    holdingTntFuseAtKey = beforeEntry instanceof PrimedTnt tnt ? tnt.getFuse() : -1;
                     boolean opened = SandboxManager.enter();
                     run.check("sandbox-asked-for", opened || SandboxSession.current() != null,
                             "opened=" + opened + ", current=" + SandboxSession.current() + ", failure=" + SandboxSession.lastFailure());
@@ -226,10 +264,86 @@ final class SyncTest implements Stage {
                 if (open != null && open.inCharge()) {
                     session = open;
                     checkTheCommandTree(mc, run, "merged-command-tree");
-                    go(Part.STABLE_REPEATER);
+                    go(Part.HOLDING_CATCHUP);
+                } else if (open != null && open.isHolding()) {
+                    if (!holdingBlockSent) {
+                        holdingBlockSent = true;
+                        sendPacket(new ClientboundBlockUpdatePacket(holdingBlockPos, Blocks.DIAMOND_BLOCK.defaultBlockState()));
+                    }
+                    if (!holdingEntityTweaked) {
+                        Entity entity = mc.level.getEntity(holdingTntId);
+                        if (entity instanceof PrimedTnt tnt) {
+                            holdingEntityTweaked = true;
+                            tnt.setBlockState(Blocks.STONE.defaultBlockState());
+                        }
+                    }
+                    if (!holdingLateTntSent) {
+                        holdingLateTntSent = true;
+                        Vec3 at = mc.player.position().add(-3.0, 1.0, 3.0);
+                        sendPacket(new ClientboundAddEntityPacket(lateTntEntityId, lateTntId, at.x, at.y, at.z,
+                                0.0F, 0.0F, EntityType.TNT, 0, Vec3.ZERO, 0.0));
+                        if (mc.level.getEntity(lateTntEntityId) instanceof PrimedTnt lateTnt) {
+                            lateTnt.setFuse(500);
+                        }
+                    }
                 } else if (partTicks > ENTER_WAIT_TICKS) {
                     run.check("in-the-sandbox", false, "the sandbox did not take over in " + partTicks + " ticks: current=" + open
                             + ", failure=" + SandboxSession.lastFailure());
+                }
+            }
+            case HOLDING_CATCHUP -> {
+                if (!holdingReadRequested) {
+                    holdingReadRequested = true;
+                    session.server().execute(() -> {
+                        try {
+                            var level = session.server().sandboxLevel();
+                            var chunk = level.getChunkSource().getChunkNow(holdingBlockPos.getX() >> 4, holdingBlockPos.getZ() >> 4);
+                            sandboxHoldingBlock = chunk == null ? Blocks.VOID_AIR.defaultBlockState()
+                                    : chunk.getBlockState(holdingBlockPos);
+                            Entity entity = level.getEntity(holdingTntId);
+                            if (entity instanceof PrimedTnt tnt) {
+                                sandboxHoldingTntFuse = tnt.getFuse();
+                                sandboxHoldingTntState = tnt.getBlockState();
+                            }
+                            Entity lateTnt = level.getEntity(lateTntEntityId);
+                            if (lateTnt instanceof PrimedTnt tnt) {
+                                sandboxHoldingLateTntFound = true;
+                                sandboxHoldingLateTntFuse = tnt.getFuse();
+                            }
+                        } catch (RuntimeException ignored) {
+                        }
+                    });
+                    return this;
+                }
+                if (partTicks >= 2) {
+                    BlockState screenBlock = mc.level.getBlockState(holdingBlockPos);
+                    Entity screenTnt = mc.level.getEntity(holdingTntId);
+                    BlockState screenTntState = screenTnt instanceof PrimedTnt tnt
+                            ? tnt.getBlockState() : Blocks.VOID_AIR.defaultBlockState();
+                    int screenTntFuse = screenTnt instanceof PrimedTnt tnt ? tnt.getFuse() : -1;
+                    Entity screenLateTnt = mc.level.getEntity(lateTntEntityId);
+                    int screenLateTntFuse = screenLateTnt instanceof PrimedTnt tnt ? tnt.getFuse() : -1;
+                    run.check("holding-block-syncs-before-takeover",
+                            sandboxHoldingBlock.is(Blocks.DIAMOND_BLOCK) && screenBlock.is(Blocks.DIAMOND_BLOCK),
+                            "a real-server block update during the takeover window is on screen as " + screenBlock
+                                    + " and in the sandbox as " + sandboxHoldingBlock);
+                    run.check("holding-tnt-state-syncs-before-takeover",
+                            sandboxHoldingTntState.is(Blocks.STONE) && screenTntState.is(Blocks.STONE),
+                            "the primed TNT's synced block state during the takeover window is on screen as "
+                                    + screenTntState + " and in the sandbox as " + sandboxHoldingTntState);
+                    run.check("holding-tnt-fuse-syncs-before-takeover",
+                            holdingTntFuseAtKey > 0 && screenTntFuse > 0 && screenTntFuse < holdingTntFuseAtKey
+                                    && Math.abs(sandboxHoldingTntFuse - screenTntFuse) <= 2,
+                            "the primed TNT's fuse advanced from " + holdingTntFuseAtKey + " at the key to "
+                                    + screenTntFuse + " on screen during the takeover window and is "
+                                    + sandboxHoldingTntFuse + " in the sandbox");
+                    run.check("late-tnt-spawned-during-takeover-enters-the-sandbox",
+                            screenLateTnt instanceof PrimedTnt && sandboxHoldingLateTntFound
+                                    && Math.abs(sandboxHoldingLateTntFuse - screenLateTntFuse) <= 2,
+                            "a TNT spawned during the takeover window is on screen with fuse " + screenLateTntFuse
+                                    + " and in the sandbox as "
+                                    + (sandboxHoldingLateTntFound ? "fuse " + sandboxHoldingLateTntFuse : "nothing"));
+                    go(Part.STABLE_REPEATER);
                 }
             }
             case STABLE_REPEATER -> {
