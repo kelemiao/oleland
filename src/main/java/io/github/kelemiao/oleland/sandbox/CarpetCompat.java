@@ -69,6 +69,25 @@ public final class CarpetCompat {
         return PREPARED_CARPET;
     }
 
+    /**
+     * Carpet's natural-spawn hook wraps every spawn round in {@code SpawnReporter.spawn_tries},
+     * a per-category table that Carpet only fills from {@code CarpetServer.onServerLoaded}. The
+     * real server skips that call here, so fill the table on its behalf; without it the first
+     * natural spawn attempt in the real world reads a missing table entry and fails.
+     */
+    public static void prepareSpawnTries(MinecraftServer server) {
+        if (!FabricLoader.getInstance().isModLoaded("carpet")) {
+            return;
+        }
+        try {
+            Class.forName("carpet.utils.SpawnReporter")
+                    .getMethod("resetSpawnStats", MinecraftServer.class, boolean.class)
+                    .invoke(null, server, true);
+        } catch (ReflectiveOperationException | RuntimeException failure) {
+            OlelandClient.LOGGER.warn("Sandbox: Carpet's spawn tries could not be filled on the real server", failure);
+        }
+    }
+
     /** Whether the current call is running on a sandbox server's own thread. */
     public static boolean isSandboxOperation() {
         return CarpetServer.minecraft_server instanceof SandboxServer server

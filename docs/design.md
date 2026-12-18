@@ -946,3 +946,9 @@ Oleland 借鉴（仿制）这套内核，把它移植到 1.21.11，并把内容�
 - **原因。** `fillInTagsTheServerNeverSent` 每轮用同一个 `RegistryOps`（基于客户端 source 的查找）重解码，客户端查找永远不会知道刚写出的空标签文件：写了文件后仍报同一个缺标签，下一轮 `Files.exists(tagFile)` 为真 → 直接 return。一个条目至多补一个标签，且首个缺标签若已被别的条目补过就一个也补不上。
 - **修法。** 签名加 `RegistryAccess source`；每轮用 `ProviderWithFilledTags`（实现 `HolderLookup.Provider`）创建新的 `RegistryOps`，它把 `lookup(key)` 包成 `LookupWithFilledTags`（实现 `HolderLookup.RegistryLookup`），`get(TagKey)` 对已补过的标签返回 `HolderSet.emptyNamed(registry, tagKey)`（`HolderSet.Named` 的 contents 在解码时不会被访问，与加载中未绑定标签同路）。写空标签文件照旧 `{"replace":true,"values":[]}`；已在 answered 里的标签不再重复记录（防死循环）。
 - **验证。** 本机 `javac` 通过、打包 0.3.22；尚未在真实环境进沙盒确认那 2 个附魔条目能通过。
+
+### 24.30 真实服务器上替 Carpet 填好刷怪尝试次数表（0.3.23，2026-12-18）
+- **现象。** 0.3.22 在单人存档 dust2 里进世界几秒后整合服务器崩（`crash-2026-12-18_20.45.58-server.txt`）：`Exception ticking world`，`NullPointerException: Cannot invoke "java.lang.Integer.intValue()" because the return value of "java.util.HashMap.get(Object)" is null` at `NaturalSpawner.redirect$bdm000$carpet$spawnMultipleTimes` ← `NaturalSpawner.tick` ← `ServerLevel.tick`。
+- **原因。** 0.3.18 上游内嵌 Carpet 后，Oleland 的 `CarpetServerMixin` 把非沙盒服务器上的 `CarpetServer.onServerLoaded` 整个取消（Carpet 的静态状态只留给沙盒服务器）。Carpet 的 `SpawnReporter.spawn_tries` 只在这条被取消的 `onServerLoaded` 里用 `resetSpawnStats(server, true)` 填（每 MobCategory → 1），所以真实服务器上它是空 HashMap；`carpet.mixins.json` 的 `NaturalSpawnerMixin` 把每次尝试都套一层 `for (i = 0; i < spawn_tries.get(category); i++)`，第一次自然刷怪就拆箱 null 崩。
+- **修法。** `CarpetServerMixin.oleland$loadOnlyForSandbox` 在取消前对非沙盒服务器调 `CarpetCompat.prepareSpawnTries(server)`：反射调 `carpet.utils.SpawnReporter.resetSpawnStats(server, true)`，只填 `spawn_tries` 并重置 Carpet 的刷怪统计 map（与 Carpet 自身的 onServerLoaded 做的是同一调用）；失败只 `LOGGER.warn`。
+- **验证。** 本机 `javac` 通过、打包 0.3.23；待进单人存档/沙盒实测。

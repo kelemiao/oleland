@@ -40,6 +40,7 @@ public abstract class CarpetServerMixin {
     @Inject(method = "onServerLoaded", at = @At("HEAD"), cancellable = true)
     private static void oleland$loadOnlyForSandbox(MinecraftServer server, CallbackInfo ci) {
         if (!CarpetCompat.isCarpetServer(server)) {
+            CarpetCompat.prepareSpawnTries(server);
             ci.cancel();
         }
     }
