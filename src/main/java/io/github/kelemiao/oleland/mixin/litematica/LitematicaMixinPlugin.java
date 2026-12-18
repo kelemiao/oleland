@@ -1,5 +1,6 @@
 package io.github.kelemiao.oleland.mixin.litematica;
 
+import io.github.kelemiao.oleland.OlelandClient;
 import net.fabricmc.loader.api.FabricLoader;
 import org.objectweb.asm.tree.ClassNode;
 import org.spongepowered.asm.mixin.extensibility.IMixinConfigPlugin;
@@ -18,6 +19,7 @@ public final class LitematicaMixinPlugin implements IMixinConfigPlugin {
         FabricLoader loader = FabricLoader.getInstance();
         litematica = loader.isModLoaded("litematica");
         malilib = loader.isModLoaded("malilib");
+        OlelandClient.LOGGER.info("Litematica mixins are loaded: litematica={} malilib={}", litematica, malilib);
     }
 
     @Override
@@ -27,13 +29,16 @@ public final class LitematicaMixinPlugin implements IMixinConfigPlugin {
 
     @Override
     public boolean shouldApplyMixin(String targetClassName, String mixinClassName) {
+        boolean apply;
         if (mixinClassName.contains("WorldUtils")) {
-            return malilib;
+            apply = malilib;
+        } else if (mixinClassName.contains("TaskScheduler")) {
+            apply = litematica;
+        } else {
+            apply = litematica || malilib;
         }
-        if (mixinClassName.contains("TaskScheduler")) {
-            return litematica;
-        }
-        return litematica || malilib;
+        OlelandClient.LOGGER.info("Litematica mixin {} for {}: {}", mixinClassName, targetClassName, apply ? "applied" : "left out");
+        return apply;
     }
 
     @Override

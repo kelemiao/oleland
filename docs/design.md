@@ -971,3 +971,9 @@ Oleland 借鉴（仿制）这套内核，把它移植到 1.21.11，并把内容�
 - **修法。** `LitematicaTaskSchedulerMixin` 改为同时看 `SandboxSession.parked()`；拿到会话与 `server.getRunningThread()` 后按状态分流：在管（`inCharge()`）时只允许沙盒服务器线程跑（别的线程取消），不在管时沙盒服务器线程取消（任务属于真实世界）。
 - **玩家要求。** 单人存档（`mc.hasSingleplayerServer()`）开沙盒不再做飞行检查（`isFallFlying`/`isAutoSpinAttack` 与创造悬空），`SandboxManager.enter()` 里这两道检查只在多人服务器生效。
 - **验证。** 本机 `javac` 通过、`java @oleland-remap-args.txt` 重映射（`SandboxSession.parked`、`SandboxServer.method_3777`）后打包 0.3.26；待实测。
+
+### 24.34 Litematica 的任务从按钥匙起就属于沙盒，并且只在跑它自己世界的线程上跑（0.3.27，2026-12-18）
+- **现象。** 0.3.26 下按钥匙进沙盒的瞬间（`in charge 545 ms after the key` 前后）沙盒 Server thread 报 `Async entity load`（`EntityUtils.spawnEntityAndPassengersInWorld` ← `SchematicPlacingUtils.placeEntitiesToWorldWithinChunk`）与 `Async chunk modification`，沙盒服务器崩，玩家被送回真实世界。
+- **原因。** 粘贴任务在客户端线程构造（`SchematicPlacementManager.pastePlacementToWorld` → `TaskPasteSchematicPerChunkDirect` → `TaskScheduler.getInstanceServer().scheduleTask`），构造时用 `WorldUtils.getBestWorld(mc)` 拿世界；0.3.25/0.3.26 的 mixin 只在 `inCharge()` 时返回沙盒世界，从按钥匙到 `active = true` 的等待窗口（holding）里拿到的还是真实世界的 `ServerLevel`。任务随后被沙盒服务器线程 tick 执行（Litematica 的 `MinecraftServer` mixin 在每个服务器的 `logTickMethodTime` 头部调 `TaskScheduler.runTasks`），C2ME 的 `ChunkMap.mainThreadExecutor.isSameThread()` 为假。另外旧的 `runTasks` 拦截没区分 `isServer`，在管期间连客户端自己的调度器（客户端线程跑）也一并取消。
+- **修法。** `LitematicaWorldUtilsMixin` 改为 `SandboxSession.current()` 非空且不在返回途中（`isReturning()`）即返回沙盒世界，覆盖 holding 窗口；`LitematicaTaskSchedulerMixin` 重写：反射读 `isServer`，客户端调度器不管；服务器调度器看会话（`current()` 或 `parked()`）与沙盒线程，并反射读每个 chunk 任务的 `world`——沙盒线程上只要任务属于别的世界（或沙盒不在管、正在返回）就取消这一拍，非沙盒线程上只要沙盒在管或有任务属于沙盒就取消；各打一条一次性日志（放行/拦下），`LitematicaMixinPlugin` 在 `onLoad` 与 `shouldApplyMixin` 打日志确认 mixin 是否生效。
+- **验证。** 本机 `javac` 通过、`java @oleland-remap-args.txt` 重映射并打包 0.3.27；待实测按钥匙进沙盒并粘贴投影。
