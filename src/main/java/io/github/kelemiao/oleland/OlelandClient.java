@@ -39,7 +39,7 @@ import java.util.Map;
 public final class OlelandClient implements ClientModInitializer {
 
     public static final String MOD_ID = "oleland";
-    public static final String VERSION = /*$ mod_version*/"0.3.19";
+    public static final String VERSION = /*$ mod_version*/"0.3.20";
     public static final String MINECRAFT_VERSION = /*$ minecraft*/"1.21.11";
     public static final Logger LOGGER = LoggerFactory.getLogger("Oleland");
 
@@ -78,10 +78,10 @@ public final class OlelandClient implements ClientModInitializer {
         }
         if (FabricLoader.getInstance().isModLoaded("carpet")) {
             // Carpet keeps rules, its script server and connected players in process-wide static state.
-            // Two sandbox servers with Carpet at once would overwrite each other even when no mod
-            // complains about two servers, so start the next sandbox's server only after the last
-            // one has ended.
-            SandboxSession.oneServerAtATime("Carpet is embedded and keeps server-wide state");
+            // As in a singleplayer game, it expects to be attached to one server at a time. Start the
+            // next sandbox's server only after the last one has ended, so the installed Carpet can
+            // manage each sandbox natively without two servers overwriting its static state.
+            SandboxSession.oneServerAtATime("Carpet is installed and keeps server-wide state");
         }
 
         // Unbound by default. Pressing it opens the sandbox, or leaves it again while it is open. Held down,

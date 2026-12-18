@@ -1,64 +1,3 @@
-import java.io.File
-import java.nio.file.Files
-import java.nio.file.StandardCopyOption
-import java.util.zip.ZipEntry
-import java.util.zip.ZipFile
-import java.util.zip.ZipOutputStream
-import org.gradle.api.DefaultTask
-import org.gradle.api.file.DirectoryProperty
-import org.gradle.api.provider.Property
-import org.gradle.api.tasks.Input
-import org.gradle.api.tasks.Internal
-import org.gradle.api.tasks.TaskAction
-import org.gradle.api.tasks.UntrackedTask
-
-@UntrackedTask(because = "Rewrites Loom's included Carpet jar in place before the release jar is remapped")
-abstract class PatchIncludedCarpet : DefaultTask() {
-    @get:Input
-    abstract val carpetVersion: Property<String>
-
-    @get:Internal
-    abstract val buildDirectory: DirectoryProperty
-
-    @TaskAction
-    fun patch() {
-        val jar = buildDirectory.file("processIncludeJars/carpet-${carpetVersion.get()}.jar").get().asFile
-        if (!jar.isFile) {
-            return
-        }
-        val temporary = File(jar.parentFile, "${jar.name}.tmp")
-        ZipFile(jar).use { input ->
-            ZipOutputStream(temporary.outputStream()).use { output ->
-                var markerFound = false
-                for (entry in input.entries()) {
-                    if (entry.name == "oleland/carpet-compat.marker") {
-                        markerFound = true
-                    }
-                    var bytes = input.getInputStream(entry).use { it.readAllBytes() }
-                    if (entry.name == "carpet.mixins.json") {
-                        val original = String(bytes, Charsets.UTF_8)
-                        bytes = original
-                                .replace(Regex("(?m)^\\s*\"StructureBlockEntity_limitsMixin\",?\\s*\\r?\\n"), "")
-                                .toByteArray(Charsets.UTF_8)
-                    }
-                    val copied = ZipEntry(entry.name)
-                    if (entry.time >= 0) {
-                        copied.time = entry.time
-                    }
-                    output.putNextEntry(copied)
-                    output.write(bytes)
-                    output.closeEntry()
-                }
-                if (!markerFound) {
-                    output.putNextEntry(ZipEntry("oleland/carpet-compat.marker"))
-                    output.write(byteArrayOf(49))
-                    output.closeEntry()
-                }
-            }
-        }
-        Files.move(temporary.toPath(), jar.toPath(), StandardCopyOption.REPLACE_EXISTING)
-    }
-}
 
 plugins {
     // Picks net.fabricmc.fabric-loom-remap for obfuscated Minecraft (< 26.1) and net.fabricmc.fabric-loom
@@ -112,17 +51,11 @@ dependencies {
     // the entrypoint that adds Oleland's settings screen to ModMenu's mod list.
     modCompileOnly("maven.modrinth:modmenu:${sc.properties["deps.modmenu"]}")
 
-    // Carpet is embedded so the sandbox server has the complete singleplayer Carpet command and rule
-    // set even when the player is connected to a server that does not have Carpet installed.
+    // Carpet is only a development and self-test dependency: it stands in for a player who has
+    // installed Carpet themselves. It is deliberately NOT included in Oleland's jar.
+    // The installed Carpet attaches itself to the sandbox's IntegratedServer exactly as it does to
+    // a singleplayer world.
     modImplementation("maven.modrinth:carpet:${sc.properties["deps.carpet"]}")
-    include("maven.modrinth:carpet:${sc.properties["deps.carpet"]}")
-}
-
-val includedCarpetVersion = sc.properties["deps.carpet"]
-val patchIncludedCarpet = tasks.register<PatchIncludedCarpet>("patchIncludedCarpet") {
-    dependsOn(tasks.matching { it.name == "processIncludeJars" })
-    carpetVersion.set(includedCarpetVersion)
-    buildDirectory.set(layout.buildDirectory)
 }
 
 loom {
@@ -218,7 +151,4 @@ tasks {
         into(rootProject.layout.buildDirectory.file("libs/${sc.properties["mod.version"]}"))
     }
 
-    matching { it.name == "remapJar" }.configureEach {
-        dependsOn(patchIncludedCarpet)
-    }
 }

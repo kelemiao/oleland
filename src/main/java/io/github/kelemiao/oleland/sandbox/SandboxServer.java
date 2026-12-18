@@ -210,7 +210,6 @@ public final class SandboxServer extends IntegratedServer {
             getPlayerList().setSimulationDistance(PARKED_DISTANCE);
             opThePlayer();
             allowTheCommandsOfARunningServer();
-            CarpetCompat.registerSandboxCommands(this);
             initialized = true;
         }
         return ready;
@@ -790,7 +789,7 @@ public final class SandboxServer extends IntegratedServer {
      */
     @Override
     public void stopServer() {
-        CarpetCompat.serverStopping(this);
+        CarpetServerHooks.serverStopping(this);
         saidToTheMods(() -> ServerLifecycleEvents.SERVER_STOPPING.invoker().onServerStopping(this), "stopping");
         packetProcessor().close();
         if (isRecordingMetrics()) {
@@ -820,7 +819,7 @@ public final class SandboxServer extends IntegratedServer {
             OlelandClient.LOGGER.error("Could not unlock the sandbox world at {}", directory, failure);
         }
         saidToTheMods(() -> ServerLifecycleEvents.SERVER_STOPPED.invoker().onServerStopped(this), "stopped");
-        CarpetCompat.serverStopped(this);
+        CarpetServerHooks.serverStopped(this);
     }
 
     /**
