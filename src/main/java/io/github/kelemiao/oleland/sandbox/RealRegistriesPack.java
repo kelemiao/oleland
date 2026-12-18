@@ -6,8 +6,10 @@ import com.google.gson.JsonObject;
 import com.mojang.serialization.Codec;
 import com.mojang.serialization.DataResult;
 import com.mojang.serialization.JsonOps;
+import com.mojang.serialization.Lifecycle;
 import io.github.kelemiao.oleland.OlelandClient;
 import net.minecraft.core.Holder;
+import net.minecraft.core.HolderLookup;
 import net.minecraft.core.HolderSet;
 import net.minecraft.core.Registry;
 import net.minecraft.core.RegistryAccess;
@@ -16,6 +18,7 @@ import net.minecraft.resources.Identifier;
 import net.minecraft.resources.RegistryDataLoader;
 import net.minecraft.resources.RegistryOps;
 import net.minecraft.resources.ResourceKey;
+import net.minecraft.tags.TagKey;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -23,6 +26,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -116,7 +120,7 @@ final class RealRegistriesPack {
                 continue;
             }
             try {
-                Recording recorded = writeRegistry(real, data, ops, pack);
+                Recording recorded = writeRegistry(source, real, data, ops, pack);
                 entries += recorded.entries();
                 tags += recorded.tags();
                 failedEntries += recorded.failedEntries();
@@ -151,7 +155,8 @@ final class RealRegistriesPack {
     }
 
     @SuppressWarnings({"rawtypes", "unchecked"})
-    private static Recording writeRegistry(RegistryAccess.RegistryEntry<?> real,
+    private static Recording writeRegistry(RegistryAccess source,
+                                           RegistryAccess.RegistryEntry<?> real,
                                            RegistryDataLoader.RegistryData<?> data,
                                            RegistryOps<JsonElement> ops,
                                            Path pack) {
@@ -174,7 +179,7 @@ final class RealRegistriesPack {
                 }
                 writeJson(pack, registryName, key.identifier(), json, false);
                 entries++;
-                filledTags += fillInTagsTheServerNeverSent(elementCodec, ops, json, pack);
+                filledTags += fillInTagsTheServerNeverSent(source, elementCodec, json, pack);
             } catch (RuntimeException failure) {
                 failedEntries++;
                 OlelandClient.LOGGER.debug("Sandbox: could not copy real-server registry entry {} / {}",
@@ -221,11 +226,18 @@ final class RealRegistriesPack {
      * the entry then crosses, with nothing selected for that tag.
      */
     @SuppressWarnings({"rawtypes", "unchecked"})
-    private static int fillInTagsTheServerNeverSent(Codec elementCodec, RegistryOps<JsonElement> ops,
+    private static int fillInTagsTheServerNeverSent(RegistryAccess source, Codec elementCodec,
                                                     JsonElement json, Path pack) {
+        // The client's own lookups never hear about the tag files written here. Every round reads
+        // through a provider that answers the tags filled so far, or it would keep reporting the
+        // same missing tag and stop after the first one.
+        Map<ResourceKey<? extends Registry<?>>, Map<Identifier, HolderSet.Named<?>>> answered = new HashMap<>();
         int filled = 0;
         for (int round = 0; round < TAGS_FILLED_AT_MOST; round++) {
-            DataResult<?> read = elementCodec.parse(ops, json);
+            RegistryOps<JsonElement> readOps = answered.isEmpty()
+                    ? RegistryOps.create(JsonOps.INSTANCE, source)
+                    : RegistryOps.create(JsonOps.INSTANCE, new ProviderWithFilledTags(source, answered));
+            DataResult<?> read = elementCodec.parse(readOps, json);
             if (read.error().isEmpty()) {
                 return filled;
             }
@@ -234,21 +246,107 @@ final class RealRegistriesPack {
                 return filled;
             }
             Identifier tag = Identifier.tryParse(missing.group(1));
-            Identifier registry = Identifier.tryParse(missing.group(2));
-            if (tag == null || registry == null || Files.exists(tagFile(pack, registry, tag))) {
+            Identifier registryName = Identifier.tryParse(missing.group(2));
+            if (tag == null || registryName == null) {
                 return filled;
             }
-            JsonObject empty = new JsonObject();
-            empty.addProperty("replace", true);
-            empty.add("values", new JsonArray());
-            try {
-                writeJson(pack, registry, tag, empty, true);
-            } catch (RuntimeException failure) {
+            if (!Files.exists(tagFile(pack, registryName, tag))) {
+                JsonObject empty = new JsonObject();
+                empty.addProperty("replace", true);
+                empty.add("values", new JsonArray());
+                try {
+                    writeJson(pack, registryName, tag, empty, true);
+                } catch (RuntimeException failure) {
+                    return filled;
+                }
+                filled++;
+            }
+            ResourceKey<? extends Registry<?>> registryKey = ResourceKey.createRegistryKey(registryName);
+            Registry registry = (Registry) source.lookup((ResourceKey) registryKey).orElse(null);
+            if (registry == null) {
                 return filled;
             }
-            filled++;
+            Map<Identifier, HolderSet.Named<?>> known =
+                    answered.computeIfAbsent(registryKey, ignored -> new HashMap<>());
+            if (known.containsKey(tag)) {
+                return filled;
+            }
+            TagKey tagKey = TagKey.create((ResourceKey) registryKey, tag);
+            known.put(tag, HolderSet.emptyNamed(registry, tagKey));
         }
         return filled;
+    }
+
+    /** The real lookups together with the empty tags filled in while an entry is read back. */
+    private static final class ProviderWithFilledTags implements HolderLookup.Provider {
+        private final HolderLookup.Provider real;
+        private final Map<ResourceKey<? extends Registry<?>>, Map<Identifier, HolderSet.Named<?>>> filled;
+
+        ProviderWithFilledTags(HolderLookup.Provider real,
+                               Map<ResourceKey<? extends Registry<?>>, Map<Identifier, HolderSet.Named<?>>> filled) {
+            this.real = real;
+            this.filled = filled;
+        }
+
+        @Override
+        public Stream<ResourceKey<? extends Registry<?>>> listRegistryKeys() {
+            return real.listRegistryKeys();
+        }
+
+        @Override
+        @SuppressWarnings({"rawtypes", "unchecked"})
+        public <T> Optional<? extends HolderLookup.RegistryLookup<T>> lookup(
+                ResourceKey<? extends Registry<? extends T>> key) {
+            return real.lookup(key).map(lookup ->
+                    (HolderLookup.RegistryLookup<T>) new LookupWithFilledTags(lookup, filled.get(key)));
+        }
+    }
+
+    private static final class LookupWithFilledTags<T> implements HolderLookup.RegistryLookup<T> {
+        private final HolderLookup.RegistryLookup<T> real;
+        private final Map<Identifier, HolderSet.Named<?>> filled;
+
+        LookupWithFilledTags(HolderLookup.RegistryLookup<T> real, Map<Identifier, HolderSet.Named<?>> filled) {
+            this.real = real;
+            this.filled = filled;
+        }
+
+        @Override
+        public ResourceKey<? extends Registry<? extends T>> key() {
+            return real.key();
+        }
+
+        @Override
+        public Lifecycle registryLifecycle() {
+            return real.registryLifecycle();
+        }
+
+        @Override
+        public Stream<Holder.Reference<T>> listElements() {
+            return real.listElements();
+        }
+
+        @Override
+        public Stream<HolderSet.Named<T>> listTags() {
+            return real.listTags();
+        }
+
+        @Override
+        public Optional<Holder.Reference<T>> get(ResourceKey<T> key) {
+            return real.get(key);
+        }
+
+        @Override
+        @SuppressWarnings("unchecked")
+        public Optional<HolderSet.Named<T>> get(TagKey<T> tag) {
+            if (filled != null) {
+                HolderSet.Named<?> answered = filled.get(tag.location());
+                if (answered != null) {
+                    return Optional.of((HolderSet.Named<T>) answered);
+                }
+            }
+            return real.get(tag);
+        }
     }
 
     private static Path tagFile(Path pack, Identifier registry, Identifier tag) {
