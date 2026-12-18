@@ -523,10 +523,9 @@ public final class SandboxServer extends IntegratedServer {
             // need know. Vanilla would take a start that is far from where it last saw them for moving
             // too quickly, and move them back.
             rules.set(GameRules.PLAYER_MOVEMENT_CHECK, false, null);
-            // The world on the screen is the real server's, and nothing in it is to appear that the real
-            // server never put there: animals would otherwise be spawned on the surface, by the biomes
-            // of the snapshot, as in any world.
-            rules.set(GameRules.SPAWN_MOBS, false, null);
+            // 0.3.34: the sandbox's world spawns on its own, as any world does: animals on the surface
+            // by the biomes of the snapshot, monsters by the difficulty the screen has (see WorldState).
+            // The rule is left at vanilla's default, spawn_mobs = true.
             // The weather of the sandbox's world does not change on its own: it is given the real world's
             // as the player is taken in, and changes only when asked for in the sandbox. Left to its own
             // cycle, rain would come to the screen from the sandbox and not from the real server.

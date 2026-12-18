@@ -1010,3 +1010,8 @@ Oleland 借鉴（仿制）这套内核，把它移植到 1.21.11，并把内容�
 - **现象。** 原版崩溃路径不经过 `Minecraft.destroy()`：`Minecraft.run` 捕获异常后走 `emergencySaveAndCrash` → `fillReport` → `emergencySave` → `Minecraft.crash(...)`（保存报告、`soundManager.emergencyShutdown()`、`System.exit`），延迟崩溃 `handleDelayedCrash` 也一样走这个静态方法。挂在 `destroy` 上的清理（`MinecraftMixin.oleland$closing` → `SandboxSession.shutdown()`）在游戏崩溃时不执行，沙盒的临时世界目录会留在 `oleland/sandboxes/` 里（下次启动的 `SandboxServer.removeLeftovers()` 会扫掉，但崩溃当下留了东西，也不停沙盒的服务端线程）。
 - **修法。** `MinecraftMixin` 新增 `@Inject(method = "crash", at = @At("HEAD")) private static void oleland$crashing(Minecraft minecraft, java.io.File gameDirectory, CrashReport report, CallbackInfo ci) { SandboxSession.shutdown(); }`：在写崩溃报告、关声音、`System.exit` 之前调用 `SandboxSession.shutdown()`（停掉 `stopping` 列表里的服务端并删目录、释放 `abandoning` 的待建服务端、对 `current`/`parked` 各调 `close(open)`：断开本地连接、`server.halt(true)` 等线程退出、`SandboxServer.deleteDirectory(server.directory())`）。
 - **验证。** javac、remap、打包 0.3.33，`javap` 见 `MinecraftMixin.oleland$crashing(class_310, File, class_128, CallbackInfo)`。崩溃后 `oleland/sandboxes/` 下没有 `sandbox-*` 残留；正常关窗口、离开沙盒不受影响。
+
+### 24.41 沙盒世界按原版规则自然刷怪（0.3.34，2026-12-19）
+- **现象。** README 一直把「沙盒里也不刷新生物」列为还没有的一条：`SandboxServer.loadWorld` 里 `rules.set(GameRules.SPAWN_MOBS, false, null)`，因为快照带着真实世界的群系，开着会让沙盒按原版规则在地表刷出动物（第 24.11 节第 3 条）。现在沙盒世界是一个独立的世界，按原版规则自己刷怪是应该的。
+- **修法。** 去掉 `rules.set(GameRules.SPAWN_MOBS, false, null)`（`sandbox/SandboxServer.java` 的 loadWorld），`spawn_mobs`、`spawn_monsters` 等规则保持原版默认开启。刷多少、刷什么由快照里的群系与原版 NaturalSpawner 决定；怪物是否刷出来看 `ServerLevel.isSpawningMonsters()`（难度不是和平且两条规则开着），而难度由 `WorldState.applyTo` 在接管时按屏幕上的难度设好。等待维度是一层基岩地板、没有群系生成设置，不会刷。
+- **验证。** javac、remap、打包 0.3.34；进沙盒后在地表等一会儿：白天有动物刷出来，难度不是和平时夜晚有怪物；`/gamerule spawn_mobs` 在沙盒里是 `true`。
