@@ -989,3 +989,9 @@ Oleland 借鉴（仿制）这套内核，把它移植到 1.21.11，并把内容�
 - **原因。** 0.3.27/28 的拦截看的是 `SandboxSession.current()/parked()`：退出沙盒后两者都是 null，mixin 直接 return 放行；残留的粘贴任务拿着的仍是刚停掉的沙盒 ServerLevel，被真实整合服务器线程 tick 执行，该世界的 ChunkMap 主线程不是当前线程，C2ME 就抛异常。
 - **修法。** `LitematicaTaskSchedulerMixin` 不再看会话，只看每个 chunk 任务的 `world`：它是 `ServerLevel` 时取该 level 的服务器，`server.isSameThread()`（= `Thread.currentThread() == getRunningThread()`，MinecraftServer 的 `serverThread` 字段）为假就把整列任务拦下；全部属于本线程才放行（首次各打一条日志）。属于已停服务器的任务永远不会再被跑。
 - **验证。** javac、remap、打包 0.3.29；启动后日志有 `Litematica mixins are loaded` 与两条 mixin applied；进/退沙盒粘贴投影不再崩。
+
+### 24.37 创造模式飞着进沙盒仍保持飞行（0.3.30，2026-12-19）
+- **现象。** 在创造模式里飞在半空按快捷键进沙盒，接管后客户端被退出飞行状态，落回地面。
+- **原因。** 沙盒的玩家是 `GameType.CREATIVE`（`GameType.updatePlayerAbilities` 只给 `mayfly/instabuild/invulnerable`，不动 `flying`），`flying` 默认 false；登录时 `PlayerList.placeNewPlayer` 发的 `ClientboundPlayerAbilitiesPacket` 就是这一份，而 `PacketRoutes` 的 `APPLIED` 列表里这份包原样应用到客户端，客户端的 `LocalPlayer` 便不再飞行。`PlayerLoadout` 只带背包、生命、食物、经验、药水效果，`Stance` 只带位置朝向，都没带飞行状态。
+- **修法。** `PlayerLoadout` 加 `boolean flying`（`of` 取 `LocalPlayer.getAbilities().flying`），`applyTo` 末尾 `player.getAbilities().flying = flying; player.onUpdateAbilities();` 把飞行状态交给沙盒的玩家并发包给客户端。
+- **验证。** javac、remap、打包 0.3.30；创造模式下飞在半空进沙盒，仍悬在空中。
