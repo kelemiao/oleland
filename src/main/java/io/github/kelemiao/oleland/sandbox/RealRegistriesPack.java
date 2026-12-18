@@ -4,6 +4,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.mojang.serialization.Codec;
+import com.mojang.serialization.DataResult;
 import com.mojang.serialization.JsonOps;
 import io.github.kelemiao.oleland.OlelandClient;
 import net.minecraft.core.Holder;
@@ -27,6 +28,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.WeakHashMap;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
 /**
@@ -50,6 +53,8 @@ final class RealRegistriesPack {
     private static final String PACK_META =
             "{\"pack\": {\"description\": \"The real server's data-driven registries, for the sandbox\", "
                     + "\"min_format\": 94, \"max_format\": 94}}";
+    private static final Pattern MISSING_TAG = Pattern.compile("Missing tag: '([^']+)' in '([^']+)'");
+    private static final int TAGS_FILLED_AT_MOST = 16;
 
     private RealRegistriesPack() {
     }
@@ -104,6 +109,7 @@ final class RealRegistriesPack {
         int tags = 0;
         int failedEntries = 0;
         int failedTags = 0;
+        int filledTags = 0;
         for (RegistryAccess.RegistryEntry<?> real : source.registries().toList()) {
             RegistryDataLoader.RegistryData<?> data = kinds.get(real.key());
             if (data == null) {
@@ -115,6 +121,7 @@ final class RealRegistriesPack {
                 tags += recorded.tags();
                 failedEntries += recorded.failedEntries();
                 failedTags += recorded.failedTags();
+                filledTags += recorded.filledTags();
             } catch (RuntimeException failure) {
                 // A registry whose shape changed should not prevent the other registries from crossing.
                 failedEntries++;
@@ -134,11 +141,12 @@ final class RealRegistriesPack {
         }
         if (failedEntries != 0 || failedTags != 0) {
             OlelandClient.LOGGER.warn("Sandbox: copied {} registries entries and {} tags from the real server; "
-                            + "{} entries and {} tags could not be written",
-                    entries, tags, failedEntries, failedTags);
+                            + "{} entries and {} tags could not be written; {} tags the server never sent were left empty",
+                    entries, tags, failedEntries, failedTags, filledTags);
         } else {
-            OlelandClient.LOGGER.info("Sandbox: copied {} registries entries and {} tags from the real server",
-                    entries, tags);
+            OlelandClient.LOGGER.info("Sandbox: copied {} registries entries and {} tags from the real server; "
+                            + "{} tags the server never sent were left empty",
+                    entries, tags, filledTags);
         }
     }
 
@@ -155,6 +163,7 @@ final class RealRegistriesPack {
         int tags = 0;
         int failedEntries = 0;
         int failedTags = 0;
+        int filledTags = 0;
         for (Object raw : registry.entrySet()) {
             Map.Entry<ResourceKey<?>, Object> entry = (Map.Entry<ResourceKey<?>, Object>) raw;
             ResourceKey<?> key = entry.getKey();
@@ -165,6 +174,7 @@ final class RealRegistriesPack {
                 }
                 writeJson(pack, registryName, key.identifier(), json, false);
                 entries++;
+                filledTags += fillInTagsTheServerNeverSent(elementCodec, ops, json, pack);
             } catch (RuntimeException failure) {
                 failedEntries++;
                 OlelandClient.LOGGER.debug("Sandbox: could not copy real-server registry entry {} / {}",
@@ -179,7 +189,7 @@ final class RealRegistriesPack {
                 failedTags++;
             }
         }
-        return new Recording(entries, tags, failedEntries, failedTags);
+        return new Recording(entries, tags, failedEntries, failedTags, filledTags);
     }
 
     @SuppressWarnings({"rawtypes", "unchecked"})
@@ -200,6 +210,50 @@ final class RealRegistriesPack {
             }
         }
         return written;
+    }
+
+    /**
+     * A server can send an entry that names a tag the client has never heard of: a tag that only
+     * exists in the server's own data packs, such as an item tag an enchantment lists as its
+     * supported items. The client holds the entry already decoded and never reads its JSON again,
+     * but a sandbox world decodes every entry from the pack, and one missing tag fails the whole
+     * registry. The tag's contents cannot be known here, so an empty tag is written in its place:
+     * the entry then crosses, with nothing selected for that tag.
+     */
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    private static int fillInTagsTheServerNeverSent(Codec elementCodec, RegistryOps<JsonElement> ops,
+                                                    JsonElement json, Path pack) {
+        int filled = 0;
+        for (int round = 0; round < TAGS_FILLED_AT_MOST; round++) {
+            DataResult<?> read = elementCodec.parse(ops, json);
+            if (read.error().isEmpty()) {
+                return filled;
+            }
+            Matcher missing = MISSING_TAG.matcher(read.error().get().message());
+            if (!missing.find()) {
+                return filled;
+            }
+            Identifier tag = Identifier.tryParse(missing.group(1));
+            Identifier registry = Identifier.tryParse(missing.group(2));
+            if (tag == null || registry == null || Files.exists(tagFile(pack, registry, tag))) {
+                return filled;
+            }
+            JsonObject empty = new JsonObject();
+            empty.addProperty("replace", true);
+            empty.add("values", new JsonArray());
+            try {
+                writeJson(pack, registry, tag, empty, true);
+            } catch (RuntimeException failure) {
+                return filled;
+            }
+            filled++;
+        }
+        return filled;
+    }
+
+    private static Path tagFile(Path pack, Identifier registry, Identifier tag) {
+        return pack.resolve("data").resolve(tag.getNamespace()).resolve("tags")
+                .resolve(registry.getPath()).resolve(tag.getPath() + ".json");
     }
 
     private static TagWritten writeTag(Path pack, Identifier registry, HolderSet.Named<?> set) {
@@ -263,7 +317,7 @@ final class RealRegistriesPack {
     }
 
     /** How many entries and tags were written, and how many could not be read from the real registry. */
-    private record Recording(int entries, int tags, int failedEntries, int failedTags) {
+    private record Recording(int entries, int tags, int failedEntries, int failedTags, int filledTags) {
     }
 
     private enum TagWritten {
