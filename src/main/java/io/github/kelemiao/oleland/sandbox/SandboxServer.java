@@ -42,6 +42,8 @@ import net.minecraft.server.permissions.LevelBasedPermissionSet;
 import net.minecraft.server.players.NameAndId;
 import net.minecraft.server.players.PlayerList;
 import net.minecraft.util.Util;
+import net.minecraft.util.debugchart.LocalSampleLogger;
+import net.minecraft.util.debugchart.TpsDebugDimensions;
 import net.minecraft.world.Difficulty;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
@@ -124,6 +126,26 @@ public final class SandboxServer extends IntegratedServer {
      * {@code SandboxSession.takeThePlayerIn}.
      */
     public static final int PARKED_DISTANCE = 2;
+
+    /**
+     * An integrated server writes its tick times into the client's one tick-time logger, which is
+     * also what the debug screen's chart reads. A sandbox server runs beside the real integrated
+     * server, so writing there too would put two server threads into the same logger — and
+     * anything that keeps state per sample fell over on the mixed stream (TweakMore's rich MSPT
+     * statistic, whose per-tick table holds one sample, crashed the sandbox on its first tick).
+     * The sandbox keeps a logger of its own and logs no tick times at all.
+     */
+    private final LocalSampleLogger tickTimeLogger = new LocalSampleLogger(TpsDebugDimensions.values().length);
+
+    @Override
+    protected LocalSampleLogger getTickTimeLogger() {
+        return tickTimeLogger;
+    }
+
+    @Override
+    public boolean isTickTimeLoggingEnabled() {
+        return false;
+    }
 
     /** Loads the data of sandbox worlds, one at a time, and never on the client's thread. */
     private static final ExecutorService LOADER = Executors.newSingleThreadExecutor(runnable -> {
