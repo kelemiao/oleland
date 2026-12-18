@@ -964,3 +964,10 @@ Oleland 借鉴（仿制）这套内核，把它移植到 1.21.11，并把内容�
 - **原因。** Litematica 的服务器任务调度器是每个服务器共用的一只全局单例，它的 `MinecraftServer` mixin 让每个非 dedicated 的 `MinecraftServer` 的 tick 都跑它；任务的世界是构造时用 `WorldUtils.getBestWorld(mc)` 拿的，而 malilib 那里看的是 `mc.getSingleplayerServer()`——进沙盒后它仍是真实整合服务器。于是任务拿着真实世界的 `ServerLevel`，却在沙盒服务器线程上被 tick，把方块写进真实世界的区块：ChunkMap 的 mainThreadExecutor 认的是它构造时的线程（真实服务器线程），现在换成了沙盒的线程 → C2ME 抛异常。反过来，真实服务器线程 tick 时也会跑到沙盒任务上。
 - **修法。** 新增 `oleland.litematica.mixins.json`（`LitematicaMixinPlugin` 按 `litematica`/`malilib` 是否加载决定启用）：`LitematicaWorldUtilsMixin` 在 `malilib.util.WorldUtils.getBestWorld` 头部：沙盒在管（`SandboxSession.current().inCharge()`）且 `server.sandboxLevel()` 维度与 `mc.level` 同 → 直接返回沙盒世界；`LitematicaTaskSchedulerMixin` 在 `fi.dy.masa.litematica.scheduler.TaskScheduler.runTasks` 头部：沙盒在管且当前线程不是沙盒服务器线程（`server.getRunningThread()`）→ 取消这一次 tick。
 - **验证。** 本机 `javac` 通过、`java @oleland-remap-args.txt` 把两个 mixin 的问题类名映射成 `class_310`/`class_3218`/`method_3777` 后打包 0.3.25；待实测进沙盒粘贴投影。
+
+### 24.33 备好的沙盒不跑 Litematica 任务、单人存档不检查飞行（0.3.26，2026-12-18）
+- **现象。** 0.3.25 下玩家退出沙盒后，后台备好的那只沙盒服务器（已登录、等钥匙，`parked`）在 tick 时仍把 Litematica 的全局任务调度器跑起来：任务拿着真实世界的 `ServerLevel`，却在沙盒服务器线程上写方块，C2ME 的 `ChunkMap.mainThreadExecutor.isSameThread()` 为假，抛 `Async chunk modification`，日志 `The server of a sandbox that nobody was in crashed`。
+- **原因。** `LitematicaTaskSchedulerMixin` 只在 `SandboxSession.current().inCharge()` 时介入；等钥匙的沙盒不是 `current` 而是 `parked`，`inCharge()` 为假，于是沙盒线程照跑任务，`WorldUtils.getBestWorld` 也回真实世界。
+- **修法。** `LitematicaTaskSchedulerMixin` 改为同时看 `SandboxSession.parked()`；拿到会话与 `server.getRunningThread()` 后按状态分流：在管（`inCharge()`）时只允许沙盒服务器线程跑（别的线程取消），不在管时沙盒服务器线程取消（任务属于真实世界）。
+- **玩家要求。** 单人存档（`mc.hasSingleplayerServer()`）开沙盒不再做飞行检查（`isFallFlying`/`isAutoSpinAttack` 与创造悬空），`SandboxManager.enter()` 里这两道检查只在多人服务器生效。
+- **验证。** 本机 `javac` 通过、`java @oleland-remap-args.txt` 重映射（`SandboxSession.parked`、`SandboxServer.method_3777`）后打包 0.3.26；待实测。

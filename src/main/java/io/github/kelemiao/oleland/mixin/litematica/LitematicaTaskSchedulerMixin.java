@@ -24,12 +24,19 @@ public abstract class LitematicaTaskSchedulerMixin {
     @Inject(method = "runTasks", at = @At("HEAD"), cancellable = true)
     private void oleland$onlyTheSandboxsOwnThread(CallbackInfo ci) {
         SandboxSession session = SandboxSession.current();
-        if (session == null || !session.inCharge()) {
+        if (session == null) {
+            // 备好等钥匙的沙盒服务器也在 tick：它的线程同样会跑这个全局单例的任务，
+            // 而那时玩家在真实世界，任务该由真实服务器的线程来跑。
+            session = SandboxSession.parked();
+        }
+        if (session == null) {
             return;
         }
         SandboxServer server = session.server();
         Thread running = server == null ? null : server.getRunningThread();
-        if (running == null || Thread.currentThread() != running) {
+        boolean sandboxThread = running != null && Thread.currentThread() == running;
+        // 沙盒在管：只让沙盒自己的服务器线程跑；不在管：沙盒线程别跑（任务属于真实世界）。
+        if (session.inCharge() ? !sandboxThread : sandboxThread) {
             ci.cancel();
         }
     }
