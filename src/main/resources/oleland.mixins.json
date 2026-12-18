@@ -46,6 +46,7 @@
     "session.MoveEntityPacketAccessor",
     "session.MultiPlayerGameModeMixin",
     "session.OptionsAccessor",
+    "session.PlayerListMixin",
     "session.PacketMixin",
     "session.PendingTagsAccessor",
     "session.PayloadTypeRegistryImplAccessor",

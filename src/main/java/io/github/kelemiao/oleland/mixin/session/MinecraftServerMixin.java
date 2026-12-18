@@ -8,8 +8,11 @@ import net.minecraft.ReportType;
 import net.minecraft.server.MinecraftServer;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Redirect;
 
 import java.nio.file.Path;
+import java.util.function.Predicate;
+import java.util.stream.Stream;
 
 /**
  * As the thread of a server ends on an exception, vanilla writes a crash report into the game's
@@ -28,5 +31,22 @@ public abstract class MinecraftServerMixin {
             return false;
         }
         return original.call(report, path, type);
+    }
+
+    /**
+     * Vanilla's shutdown first runs every chunk through the pipeline until nothing is pending, so that
+     * the save that follows has no work left. A sandbox world is thrown away and its save is skipped
+     * by {@code SandboxServer.saveAllChunks}, so that wait would only hold the exit up for a second or
+     * more. The rest of vanilla's {@code stopServer()} still runs: mods' stop hooks, Fabric's lifecycle
+     * events and the world-unload events all see the sandbox exactly as they see a singleplayer server.
+     */
+    @Redirect(method = "stopServer", at = @At(value = "INVOKE",
+            target = "Ljava/util/stream/Stream;anyMatch(Ljava/util/function/Predicate;)Z"))
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    private boolean oleland$skipWaitingForASandboxToSettle(Stream stream, Predicate predicate) {
+        if ((Object) this instanceof SandboxServer) {
+            return false;
+        }
+        return stream.anyMatch(predicate);
     }
 }

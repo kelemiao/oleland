@@ -8,7 +8,6 @@ import io.github.kelemiao.oleland.mixin.session.MinecraftServerAccessor;
 import io.github.kelemiao.oleland.mixin.session.OptionsAccessor;
 import io.github.kelemiao.oleland.sandbox.SandboxSession;
 import io.github.kelemiao.oleland.snapshot.SnapshotChunkGenerator;
-import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import net.minecraft.CrashReport;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.GlobalPos;
@@ -28,7 +27,6 @@ import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.WorldLoader;
 import net.minecraft.server.WorldStem;
 import net.minecraft.server.level.ServerLevel;
-import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.level.progress.LoggingLevelLoadListener;
 import net.minecraft.server.packs.PackType;
 import net.minecraft.server.packs.repository.FolderRepositorySource;
@@ -783,62 +781,15 @@ public final class SandboxServer extends IntegratedServer {
     }
 
     /**
-     * Vanilla saves every chunk of the world here, after running the chunk pipeline out tick by tick.
-     * Nothing of this world is kept: it is deleted as soon as this server has stopped. Both are left
-     * out, which was nearly all of the time leaving the sandbox took.
+     * Nothing of this world is kept: it is deleted as soon as this server has stopped. Vanilla would
+     * run every chunk through its save pipeline here, which was nearly all of the time leaving the
+     * sandbox took. Everything else in {@code MinecraftServer.stopServer()} runs as in singleplayer,
+     * including the mod mixins and Fabric's lifecycle/world-unload events, so installed server mods
+     * (Carpet among them) see the same teardown they get when a singleplayer world closes.
      */
     @Override
-    public void stopServer() {
-        CarpetServerHooks.serverStopping(this);
-        saidToTheMods(() -> ServerLifecycleEvents.SERVER_STOPPING.invoker().onServerStopping(this), "stopping");
-        packetProcessor().close();
-        if (isRecordingMetrics()) {
-            cancelRecordingMetrics();
-        }
-        OlelandClient.LOGGER.info("Stopping the sandbox's server");
-        getConnection().stop();
-        PlayerList players = getPlayerList();
-        if (players != null) {
-            players.removeAll();
-            for (ServerPlayer player : List.copyOf(players.getPlayers())) {
-                players.remove(player);
-            }
-        }
-        for (ServerLevel level : getAllLevels()) {
-            try {
-                level.close();
-            } catch (IOException failure) {
-                OlelandClient.LOGGER.error("Could not close the sandbox's level {}", level.dimension(), failure);
-            }
-        }
-        // What vanilla closes last is the resource manager the server's data packs were loaded through.
-        ((CloseableResourceManager) getResourceManager()).close();
-        try {
-            storageSource.close();
-        } catch (IOException failure) {
-            OlelandClient.LOGGER.error("Could not unlock the sandbox world at {}", directory, failure);
-        }
-        saidToTheMods(() -> ServerLifecycleEvents.SERVER_STOPPED.invoker().onServerStopped(this), "stopped");
-        CarpetServerHooks.serverStopped(this);
-    }
-
-    /**
-     * Fabric's {@code SERVER_STOPPING} and {@code SERVER_STOPPED} are injected into
-     * {@code MinecraftServer.stopServer}, at its head and its tail, and {@link #stopServer()} replaces that
-     * method without calling it. Said here instead, where vanilla's would have been: what a mod made for
-     * this server as it started, at {@code SERVER_STARTING}, is unmade as it ends. A handler that fails
-     * must not keep the server from being stopped: its world could not be done away with then.
-     *
-     * @param event the saying of it
-     * @param what "stopping" or "stopped", for the log
-     */
-    private static void saidToTheMods(Runnable event, String what) {
-        try {
-            event.run();
-        } catch (RuntimeException | Error failure) {
-            OlelandClient.LOGGER.warn("A mod failed as it was told that the sandbox's server is {}; the server is stopped all the same",
-                    what, failure);
-        }
+    public boolean saveAllChunks(boolean suppressLogs, boolean flush, boolean force) {
+        return true;
     }
 
     /** Everyone in the sandbox may use every command; nothing in it can reach the real server. */
