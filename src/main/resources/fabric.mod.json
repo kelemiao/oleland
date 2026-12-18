@@ -27,7 +27,8 @@
   },
   "mixins": [
     "oleland.mixins.json",
-    "oleland.xaero.mixins.json"
+    "oleland.xaero.mixins.json",
+    "oleland.litematica.mixins.json"
   ],
   "depends": {
     "fabricloader": ">=${loader}",
