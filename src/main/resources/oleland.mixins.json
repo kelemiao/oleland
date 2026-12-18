@@ -50,6 +50,7 @@
     "session.MultiPlayerGameModeMixin",
     "session.OptionsAccessor",
     "session.PacketMixin",
+    "session.PauseScreenMixin",
     "session.PendingTagsAccessor",
     "session.PayloadTypeRegistryImplAccessor",
     "session.PlayerInfoUpdatePacketAccessor",

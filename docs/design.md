@@ -995,3 +995,8 @@ Oleland 借鉴（仿制）这套内核，把它移植到 1.21.11，并把内容�
 - **原因。** 沙盒的玩家是 `GameType.CREATIVE`（`GameType.updatePlayerAbilities` 只给 `mayfly/instabuild/invulnerable`，不动 `flying`），`flying` 默认 false；登录时 `PlayerList.placeNewPlayer` 发的 `ClientboundPlayerAbilitiesPacket` 就是这一份，而 `PacketRoutes` 的 `APPLIED` 列表里这份包原样应用到客户端，客户端的 `LocalPlayer` 便不再飞行。`PlayerLoadout` 只带背包、生命、食物、经验、药水效果，`Stance` 只带位置朝向，都没带飞行状态。
 - **修法。** `PlayerLoadout` 加 `boolean flying`（`of` 取 `LocalPlayer.getAbilities().flying`），`applyTo` 末尾 `player.getAbilities().flying = flying; player.onUpdateAbilities();` 把飞行状态交给沙盒的玩家并发包给客户端。
 - **验证。** javac、remap、打包 0.3.30；创造模式下飞在半空进沙盒，仍悬在空中。
+
+### 24.38 暂停菜单里的「离开沙盒…」按钮（0.3.31，2026-12-19，M7）
+- **现象。** 设计第 15 节要求沙盒里有「退出沙盒的快捷键和按钮」：快捷键已有（Oleland 的按键打开 `OlelandExitScreen`），暂停菜单里一直没有按钮。
+- **修法。** 新增 `mixin/session/PauseScreenMixin.java`（`@Mixin(PauseScreen.class)`，`@Inject(method = "init", at = @At("TAIL"))`）：`showsPauseMenu()` 为真且 `SandboxManager.state() == State.ACTIVE` 时，在屏幕底部 `width/2 - 100, height - 30`（200×20）加一个 `oleland.pause.leave` 按钮（zh_cn「离开沙盒…」/ en_us「Leave the sandbox…」），按下即 `mc.setScreen(new OlelandExitScreen(mc.screen))`，与快捷键的离开窗口相同。`oleland.mixins.json` 的 client 列表加 `session.PauseScreenMixin`。
+- **验证。** javac、remap、打包 0.3.31；jar 内 `oleland.mixins.json` 含 `session.PauseScreenMixin`，`javap` 见 `PauseScreenMixin extends net.minecraft.class_437` 的 `oleland$leaveTheSandboxButton(CallbackInfo)`。进沙盒按 Esc：底部出现「离开沙盒…」，点它打开离开窗口；不在沙盒里没有这个按钮。

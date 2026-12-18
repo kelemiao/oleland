@@ -34,6 +34,7 @@
   "oleland.subtitle.dio_time_resumes": "DIO: Time flows again",
   "oleland.subtitle.heaven_crucified": "Crucified",
   "oleland.hud.in_sandbox": "In sandbox",
+  "oleland.pause.leave": "Leave the sandbox…",
   "oleland.exit.title": "Leave sandbox",
   "oleland.exit.export_changes": "Export changes",
   "oleland.exit.export_whole": "Export the whole snapshot area",
