@@ -92,17 +92,21 @@ public final class SandboxManager {
             feedback("oleland.message.not_in_world");
             return false;
         }
-        // A body left gliding is not one the real server can be told about rightly: what the client is
-        // told to put back on leaving does not fit what the server last heard of it. Landing comes first.
-        if (mc.player.isFallFlying() || mc.player.isAutoSpinAttack()) {
-            feedback("oleland.message.no_gliding");
-            return false;
-        }
-        // 真实玩家正在飞行（创造飞行悬空）时不能进入：留在真实服务器的肉体无法由 BodyMotion 模拟，
-        // 会一直悬停在半空，被服务器当成飞行中的玩家。普通跳跃与下落仍由 BodyMotion 接管。
-        if (!mc.player.isSpectator() && mc.player.getAbilities().flying && !mc.player.onGround()) {
-            feedback("oleland.message.flying");
-            return false;
+        // 单人存档（自带整合服务器）不需要飞行检查：个人存档里任何情况都能开沙盒。多人服务器才检查——
+        // 留在真实服务器的肉体由 BodyMotion 模拟，滑翔或半空悬停的玩家无法被模拟得对。
+        if (!mc.hasSingleplayerServer()) {
+            // A body left gliding is not one the real server can be told about rightly: what the client is
+            // told to put back on leaving does not fit what the server last heard of it. Landing comes first.
+            if (mc.player.isFallFlying() || mc.player.isAutoSpinAttack()) {
+                feedback("oleland.message.no_gliding");
+                return false;
+            }
+            // 真实玩家正在飞行（创造飞行悬空）时不能进入：留在真实服务器的肉体无法由 BodyMotion 模拟，
+            // 会一直悬停在半空，被服务器当成飞行中的玩家。普通跳跃与下落仍由 BodyMotion 接管。
+            if (!mc.player.isSpectator() && mc.player.getAbilities().flying && !mc.player.onGround()) {
+                feedback("oleland.message.flying");
+                return false;
+            }
         }
 
         SandboxSession.clearFailure();

@@ -1,10 +1,12 @@
 package io.github.kelemiao.oleland.sandbox;
 
 import io.github.kelemiao.oleland.OlelandClient;
+import io.github.kelemiao.oleland.OlelandConfig;
 import it.unimi.dsi.fastutil.ints.IntArrayList;
 import it.unimi.dsi.fastutil.ints.IntList;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.multiplayer.ClientPacketListener;
+import net.minecraft.network.protocol.game.ClientboundForgetLevelChunkPacket;
 import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
 import net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket;
 import net.minecraft.world.entity.EntityType;
@@ -127,9 +129,17 @@ final class WorldUndo {
 
     /** Puts the changed chunks back as they were and takes the sandbox's entities out. */
     void restore() {
-        for (ClientboundLevelChunkWithLightPacket chunk : chunks.values()) {
+        boolean projection = OlelandConfig.contentSource() == OlelandConfig.ContentSource.LITEMATICA;
+        for (Map.Entry<Long, ClientboundLevelChunkWithLightPacket> entry : chunks.entrySet()) {
+            ClientboundLevelChunkWithLightPacket chunk = entry.getValue();
             if (chunk != null) {
                 listener.handleLevelChunkWithLight(chunk);
+            } else if (projection) {
+                // The screen had no chunk there before the projection was shown in its place: the
+                // projection goes out of the client's cache again.
+                long key = entry.getKey();
+                listener.handleForgetLevelChunk(new ClientboundForgetLevelChunkPacket(
+                        new ChunkPos(ChunkPos.getX(key), ChunkPos.getZ(key))));
             }
         }
         if (!addedEntities.isEmpty()) {

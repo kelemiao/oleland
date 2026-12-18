@@ -112,6 +112,37 @@ public final class WorldSnapshot {
                 level.getMinSectionY(), chunks, missing);
     }
 
+    /**
+     * A snapshot made of chunks someone else built, such as the projection of a Litematica schematic.
+     *
+     * @param dimension   the dimension the chunks belong to
+     * @param minSectionY the section index {@code sections[0]} of every column sits at
+     * @param chunks      the chunks, keyed by {@link ChunkPos#asLong(int, int)}
+     * @return the snapshot, spanning the chunks it was given
+     */
+    public static WorldSnapshot of(ResourceKey<Level> dimension, int minSectionY, Map<Long, Chunk> chunks) {
+        int minChunkX = 0;
+        int minChunkZ = 0;
+        int maxChunkX = 0;
+        int maxChunkZ = 0;
+        boolean any = false;
+        for (long key : chunks.keySet()) {
+            int chunkX = ChunkPos.getX(key);
+            int chunkZ = ChunkPos.getZ(key);
+            if (!any) {
+                minChunkX = maxChunkX = chunkX;
+                minChunkZ = maxChunkZ = chunkZ;
+                any = true;
+                continue;
+            }
+            minChunkX = Math.min(minChunkX, chunkX);
+            maxChunkX = Math.max(maxChunkX, chunkX);
+            minChunkZ = Math.min(minChunkZ, chunkZ);
+            maxChunkZ = Math.max(maxChunkZ, chunkZ);
+        }
+        return new WorldSnapshot(dimension, 0, minChunkX, minChunkZ, maxChunkX, maxChunkZ, minSectionY, chunks, 0);
+    }
+
     private static Chunk copyChunk(LevelChunk chunk, HolderLookup.Provider registries) {
         LevelChunkSection[] source = chunk.getSections();
         LevelChunkSection[] sections = new LevelChunkSection[source.length];
