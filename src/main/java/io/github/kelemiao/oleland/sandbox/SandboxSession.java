@@ -11,6 +11,7 @@ import io.github.kelemiao.oleland.mixin.session.OptionsAccessor;
 import io.github.kelemiao.oleland.mixin.session.PlayerInfoUpdatePacketAccessor;
 import io.github.kelemiao.oleland.mixin.session.RotateHeadPacketAccessor;
 import io.github.kelemiao.oleland.mixin.session.ServerboundInteractPacketAccessor;
+import io.github.kelemiao.oleland.snapshot.LitematicaSource;
 import io.github.kelemiao.oleland.snapshot.WorldSnapshot;
 import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.ParseResults;
@@ -930,11 +931,20 @@ public final class SandboxSession {
         worldState = WorldState.of(mc.level, player, realDayTimeGoes,
                 screenRainMoved ? screenRainGoesUp : mc.level.getLevelData().isRaining(),
                 screenThunderMoved ? screenThunderGoesUp : ((LevelAccessor) mc.level).oleland$thunderLevel() >= 1.0F);
-        snapshot = WorldSnapshot.capture(mc.level, player.chunkPosition(), loadedRadius(mc));
-        server.generator().retarget(snapshot);
-        // Taken down before anything is kept, so that it is what the screen shows until the sandbox is in charge.
-        mirrors = EntityMirrors.capture(mc.level, player);
-        told = ToldInFull.ask(mirrors, mc.level, player, loadedRadius(mc), this);
+        if (OlelandConfig.contentSource() == OlelandConfig.ContentSource.LITEMATICA) {
+            // The content of the sandbox is the schematic placement Litematica shows, not the world
+            // around the player: nothing of the real world's entities goes in with it.
+            snapshot = LitematicaSource.capture(mc.level);
+            server.generator().retarget(snapshot);
+            mirrors = null;
+            told = null;
+        } else {
+            snapshot = WorldSnapshot.capture(mc.level, player.chunkPosition(), loadedRadius(mc));
+            server.generator().retarget(snapshot);
+            // Taken down before anything is kept, so that it is what the screen shows until the sandbox is in charge.
+            mirrors = EntityMirrors.capture(mc.level, player);
+            told = ToldInFull.ask(mirrors, mc.level, player, loadedRadius(mc), this);
+        }
         SandboxServer started = server;
         tookInNanos = System.nanoTime();
         // From this moment what the client sends is neither the real server's nor the sandbox's yet.
@@ -952,7 +962,8 @@ public final class SandboxSession {
         makeTheMirrors(started, started.sandboxLevel(), MIRROR_MAKING_NANOS);
         OlelandClient.LOGGER.info("Sandbox: the player is being taken in {} ms after the key; the body is left {}; "
                         + "the snapshot {} ms with {} chunks, and {} entities of the real world are to be in the sandbox{}",
-                millisSince(openedNanos), body, snapshotNanos / 1_000_000L, snapshot.chunkCount(), mirrors.size(),
+                millisSince(openedNanos), body, snapshotNanos / 1_000_000L, snapshot.chunkCount(),
+                mirrors == null ? 0 : mirrors.size(),
                 told == null ? "" : ", each asked of in full");
     }
 
@@ -1297,7 +1308,7 @@ public final class SandboxSession {
         // The real server may have made more entities while the way in was prepared, and the first
         // Servux handshake may have arrived after the key. Ask for what is now here too.
         ToldInFull asking = told;
-        if (asking == null) {
+        if (asking == null && mirrors != null) {
             asking = ToldInFull.startNow(mirrors, mc.level, player, loadedRadius(mc), this);
             told = asking;
         }
@@ -1766,9 +1777,15 @@ public final class SandboxSession {
         }
         if (packet instanceof ClientboundLevelChunkWithLightPacket chunk) {
             Minecraft mc = Minecraft.getInstance();
-            boolean replacement = realTerrainChunkKeys.contains(ChunkPos.asLong(chunk.getX(), chunk.getZ()));
+            boolean projection = OlelandConfig.contentSource() == OlelandConfig.ContentSource.LITEMATICA;
+            boolean replacement = projection || realTerrainChunkKeys.contains(ChunkPos.asLong(chunk.getX(), chunk.getZ()));
             if (replacement || mc.level == null || mc.level.getChunkSource().getChunk(chunk.getX(), chunk.getZ(),
                     net.minecraft.world.level.chunk.status.ChunkStatus.FULL, false) == null) {
+                if (projection) {
+                    // The screen is about to show the projection instead of the real world's chunk; the real
+                    // one is taken down first, so that leaving can put it back.
+                    undo.chunkAboutToChange(chunk.getX(), chunk.getZ());
+                }
                 // The client has no chunk there: one around a place a command teleported the player to,
                 // where the real server's copy was ignored by the client's cache while the player was
                 // still back at the old centre. The sandbox's chunk is the snapshot's real terrain and is
@@ -2508,6 +2525,11 @@ public final class SandboxSession {
         SandboxSession session = ofServer(level.getServer());
         if (session == null) {
             return false;
+        }
+        if (OlelandConfig.contentSource() == OlelandConfig.ContentSource.LITEMATICA) {
+            // The screen shows the projection, which only the sandbox's server has: every chunk it loads
+            // is sent to the client in its place.
+            return true;
         }
         if (session.realTerrainChunkKeys.contains(pos.toLong())) {
             return true;

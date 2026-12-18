@@ -44,8 +44,29 @@ public final class OlelandConfig {
         }
     }
 
+    /** 沙盒的内容从哪里来：真实世界此刻的快照，还是 Litematica 的投影。 */
+    public enum ContentSource {
+        WORLD,
+        LITEMATICA;
+
+        static ContentSource parse(String text) {
+            String value = text == null ? "" : text.trim().toLowerCase(Locale.ROOT);
+            for (ContentSource source : values()) {
+                if (source.id().equals(value)) {
+                    return source;
+                }
+            }
+            return WORLD;
+        }
+
+        String id() {
+            return name().toLowerCase(Locale.ROOT);
+        }
+    }
+
     private static final String FILE_NAME = "oleland.properties";
     private static final String ANIMATION = "animation";
+    private static final String CONTENT_SOURCE = "content-source";
     private static final String CHAT_SYNC = "chat-sync";
     private static final String SANDBOX_HUD = "sandbox-hud";
     /** 0.2.12 及以前的键：只有开 / 关，读到 true 即当作时停动画。 */
@@ -81,9 +102,13 @@ public final class OlelandConfig {
             attack-players=%s
             # Show the "in sandbox" badge and the mod version at the top of the screen.
             sandbox-hud=%s
+            # Where the sandbox's content comes from: world (the real world around you, frozen when
+            # you enter) or litematica (the Litematica schematic placement selected in the game).
+            content-source=%s
             """;
 
     private static volatile Animation animation = Animation.OFF;
+    private static volatile ContentSource contentSource = ContentSource.WORLD;
     private static volatile boolean chatSync = true;
     private static volatile boolean syncOtherPlayers;
     private static volatile boolean syncRealWorldChanges;
@@ -108,6 +133,7 @@ public final class OlelandConfig {
         boolean serverCommands = false;
         boolean hud = true;
         boolean attack = true;
+        ContentSource content = ContentSource.WORLD;
         if (Files.isRegularFile(path)) {
             Properties properties = new Properties();
             try (Reader reader = Files.newBufferedReader(path, StandardCharsets.UTF_8)) {
@@ -140,9 +166,14 @@ public final class OlelandConfig {
             if (attackValue != null) {
                 attack = !"false".equalsIgnoreCase(attackValue.trim());
             }
+            String contentValue = properties.getProperty(CONTENT_SOURCE);
+            if (contentValue != null) {
+                content = ContentSource.parse(contentValue);
+            }
         } else {
-            write(Animation.OFF, true, false, false, false, true, true);
+            write(Animation.OFF, true, false, false, false, true, true, ContentSource.WORLD);
         }
+        contentSource = content;
         animation = found;
         chatSync = chat;
         syncOtherPlayers = otherPlayers;
@@ -154,6 +185,17 @@ public final class OlelandConfig {
 
     private static boolean readBoolean(Properties properties, String key) {
         return Boolean.parseBoolean(properties.getProperty(key, "false").trim());
+    }
+
+    /** 沙盒的内容来源：真实世界的快照（默认）或 Litematica 投影。 */
+    public static ContentSource contentSource() {
+        return contentSource;
+    }
+
+    /** 切换沙盒的内容来源并立刻写回配置文件。 */
+    public static void setContentSource(ContentSource value) {
+        contentSource = value;
+        save();
     }
 
     public static Animation animation() {
@@ -237,11 +279,12 @@ public final class OlelandConfig {
 
     /** Writes every current setting back to the settings file. */
     private static void save() {
-        write(animation, chatSync, syncOtherPlayers, syncRealWorldChanges, syncServerCommands, attackPlayers, sandboxHud);
+        write(animation, chatSync, syncOtherPlayers, syncRealWorldChanges, syncServerCommands, attackPlayers, sandboxHud, contentSource);
     }
 
     private static void write(Animation animation, boolean chat, boolean otherPlayers,
-                              boolean realWorldChanges, boolean serverCommands, boolean attack, boolean hud) {
+                              boolean realWorldChanges, boolean serverCommands, boolean attack, boolean hud,
+                              ContentSource contentSource) {
         Path path = path();
         try {
             Path parent = path.getParent();
@@ -249,7 +292,7 @@ public final class OlelandConfig {
                 Files.createDirectories(parent);
             }
             Files.writeString(path, FILE_TEXT.formatted(animation.id(), chat, otherPlayers,
-                    realWorldChanges, serverCommands, attack, hud), StandardCharsets.UTF_8);
+                    realWorldChanges, serverCommands, attack, hud, contentSource.id()), StandardCharsets.UTF_8);
         } catch (IOException failure) {
             OlelandClient.LOGGER.warn("Oleland: could not write its settings file {}", path, failure);
         }
