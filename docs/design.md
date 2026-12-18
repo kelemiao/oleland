@@ -940,3 +940,9 @@ Oleland 借鉴（仿制）这套内核，把它移植到 1.21.11，并把内容�
 - **原因。** 0.3.14 起沙盒世界从 `RealRegistriesPack` 写出的数据包重建注册表（客户端 `level.registryAccess()` 里的条目和标签）。客户端在多人服务器上只从 `ClientboundUpdateTagsPacket` 拿到动态注册表（附魔、伤害类型等）的标签，静态的物品/方块标签来自客户端自己的数据包；纯服务端模组（nova_structures 等）的物品标签客户端根本没有，可服务器同步来的附魔条目 JSON 的 `supported_items` 引用了它们。客户端手里是网络解码好的对象不重读 JSON，沙盒世界要重新解码：缺标签的附魔条目解析失败，失败途中引用到的附魔标签（`exclusive_set/...`）被 `MappedRegistry.getOrCreateTagForRegistration` 建进 `frozenTags` 却没人绑定，`MappedRegistry.freeze()` 于是抛出 `Unbound tags in registry`。
 - **修法。** `RealRegistriesPack.writeRegistry` 在写出每个条目 JSON 后调 `fillInTagsTheServerNeverSent`：拿注册表自己的 `elementCodec` 用 `RegistryOps` 试解码这份 JSON，错误信息匹配 `Missing tag: '([^']+)' in '([^']+)'` 时，若那个标签文件还不存在就写一份 `{"replace":true,"values":[]}` 的空标签，再重试解码，最多 16 轮；标签的真实内容客户端无从得知，只能留空。日志加一句“多少条服务器从没发过的标签被留空”；其余条目、标签与缓存逻辑不变。
 - **验证。** 本机 `javac` 通过、打包 0.3.21；还没在装了 Litematica 的真实环境里进沙盒验证是否不再出现 `Unbound tags`。
+
+### 24.29 缺标签填充要能看见自己写的空标签（0.3.22，2026-12-18）
+- **现象。** 0.3.21 进沙盒仍失败：`tags the server never sent were left empty` 报了 13 个，`Registry loading errors:` 里还剩 2 个条目解析失败——`nova_structures:enchantment/aerials_bane`（`Missing tag: 'nova_structures:enchantable/combat_tools' in 'minecraft:item'`）与 `nova_structures:enchantment/wither_coated`（`…enchantable/wither_coated`）；随后仍 `Failed to load registries due to errors`。
+- **原因。** `fillInTagsTheServerNeverSent` 每轮用同一个 `RegistryOps`（基于客户端 source 的查找）重解码，客户端查找永远不会知道刚写出的空标签文件：写了文件后仍报同一个缺标签，下一轮 `Files.exists(tagFile)` 为真 → 直接 return。一个条目至多补一个标签，且首个缺标签若已被别的条目补过就一个也补不上。
+- **修法。** 签名加 `RegistryAccess source`；每轮用 `ProviderWithFilledTags`（实现 `HolderLookup.Provider`）创建新的 `RegistryOps`，它把 `lookup(key)` 包成 `LookupWithFilledTags`（实现 `HolderLookup.RegistryLookup`），`get(TagKey)` 对已补过的标签返回 `HolderSet.emptyNamed(registry, tagKey)`（`HolderSet.Named` 的 contents 在解码时不会被访问，与加载中未绑定标签同路）。写空标签文件照旧 `{"replace":true,"values":[]}`；已在 answered 里的标签不再重复记录（防死循环）。
+- **验证。** 本机 `javac` 通过、打包 0.3.22；尚未在真实环境进沙盒确认那 2 个附魔条目能通过。
