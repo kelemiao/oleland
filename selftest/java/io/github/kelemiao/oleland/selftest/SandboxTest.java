@@ -3245,9 +3245,9 @@ final class SandboxTest implements Stage {
                 // who leaves and comes straight back is not to wait for it.
                 long madeReady = session.madeReadyNanos();
                 boolean before = madeReady != 0 && madeReady < lastLeftNanos;
-                // With one server at a time (an embedded Carpet keeps server-wide state) the next
-                // sandbox's server is rightly started only once the last one has ended; its world
-                // data is still prepared ahead and it is ready within the usual second.
+                // With the default one-server-at-a-time rule the next sandbox's server is rightly
+                // started only once the last one has ended; its world data is still prepared ahead
+                // and it is ready within the usual second.
                 long afterLeaving = madeReady == 0 ? Long.MAX_VALUE : (madeReady - lastLeftNanos) / 1_000_000L;
                 boolean oneAtATime = SandboxSession.oneServerAtATime();
                 boolean allowedAfterLeaving = oneAtATime && madeReady != 0 && afterLeaving <= 3_000L;
@@ -4938,7 +4938,7 @@ final class SandboxTest implements Stage {
     private boolean thirdInChargeSaid;
     /** Whether, as the first sandbox of the part ONE_AT_A_TIME was left, the server of the next one was started already. */
     private boolean startedBeside;
-    /** Whether one server at a time was already in force before this part began (an embedded Carpet asks for it). */
+    /** Whether one server at a time was already in force before this part began (it is the default). */
     private boolean turnsAlreadyEnforced;
 
     /** How many files are in the game's crash-reports folder. */
@@ -5209,8 +5209,8 @@ final class SandboxTest implements Stage {
                     failureBeforeTurns = SandboxSession.lastFailure();
                     turnsAlreadyEnforced = SandboxSession.oneServerAtATime();
                     run.check("two-servers-taken-so-far", true, "the servers of sandboxes are "
-                            + (turnsAlreadyEnforced ? "already started only one beside the other (an embedded mod asks for it)"
-                                    : "not yet started only one beside the other; the next server is made not to start") );
+                            + (turnsAlreadyEnforced ? "already started only one beside the other (one server at a time is the default)"
+                                    : "not yet started only one beside the other; the next server is made not to start"));
                 }
                 SandboxSession ready = SandboxSession.parked();
                 if (ready == null || !ready.isReady()) {

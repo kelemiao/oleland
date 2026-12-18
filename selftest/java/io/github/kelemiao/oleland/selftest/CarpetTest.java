@@ -14,9 +14,10 @@ import net.minecraft.client.Minecraft;
 import java.util.List;
 
 /**
- * Checks that the embedded Carpet is available inside the sandbox with the same commands and
- * abilities as in a singleplayer world, while the real connection never sees Carpet's commands or
- * state and a later sandbox starts fresh.
+ * Checks that a Carpet installed like any other mod (the development environment adds it as a
+ * normal runtime dependency, not inside Oleland's jar) is available inside the sandbox with the
+ * same commands and abilities as in a singleplayer world, while the real connection never sees
+ * Carpet's commands or state and a later sandbox starts fresh.
  */
 final class CarpetTest implements Stage {
     private static final String[] COMMAND_ROOTS = {

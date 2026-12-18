@@ -11,7 +11,6 @@ import io.github.kelemiao.oleland.sandbox.SandboxServer;
 import io.github.kelemiao.oleland.sandbox.SandboxSession;
 import io.github.kelemiao.oleland.timestop.TimeStopEffect;
 import net.fabricmc.api.ClientModInitializer;
-import net.fabricmc.loader.api.FabricLoader;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandManager;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
@@ -46,15 +45,6 @@ public final class OlelandClient implements ClientModInitializer {
     private static KeyMapping toggleSandbox;
     /** Whether the key was down at the end of the tick before: a key held down goes on being struck, and is one press. */
     private static boolean keyWasDown;
-    /**
-     * Mods known not to take two servers at once: a handler of theirs throws as a second one starts.
-     * Xaero's minimap and world map have it from their library, {@code xaerolib} (run 327: "Multiple
-     * servers running at once is not supported!"). For these no second sandbox server is started beside
-     * another from the first, see {@link SandboxSession#oneServerAtATime(String)}; any other mod is found
-     * out by the first sandbox whose server does not start beside one in charge.
-     */
-    private static final List<String> MODS_WITHOUT_TWO_SERVERS = List.of("xaerolib", "xaerominimap", "xaeroworldmap");
-
     @Override
     public void onInitializeClient() {
         LOGGER.info("Oleland {} for Minecraft {} initialising", VERSION, MINECRAFT_VERSION);
@@ -70,20 +60,6 @@ public final class OlelandClient implements ClientModInitializer {
         if (removed > 0) {
             LOGGER.info("Removed {} world(s) of sandboxes that an earlier run of the game left behind", removed);
         }
-        for (String mod : MODS_WITHOUT_TWO_SERVERS) {
-            if (FabricLoader.getInstance().isModLoaded(mod)) {
-                SandboxSession.oneServerAtATime(mod + " is installed, which does not take two servers at once");
-                break;
-            }
-        }
-        if (FabricLoader.getInstance().isModLoaded("carpet")) {
-            // Carpet keeps rules, its script server and connected players in process-wide static state.
-            // As in a singleplayer game, it expects to be attached to one server at a time. Start the
-            // next sandbox's server only after the last one has ended, so the installed Carpet can
-            // manage each sandbox natively without two servers overwriting its static state.
-            SandboxSession.oneServerAtATime("Carpet is installed and keeps server-wide state");
-        }
-
         // Unbound by default. Pressing it opens the sandbox, or leaves it again while it is open. Held down,
         // it is one press; while the sandbox is on its way in or out it is not answered.
         KeyMapping.Category category = KeyMapping.Category.register(Identifier.fromNamespaceAndPath(MOD_ID, "main"));

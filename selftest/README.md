@@ -17,7 +17,7 @@ Oleland 用全自动自测代替手工试玩。每次运行一个“场景”，
 | `java/.../selftest/SyncTest.java` | 场景 `sync`：四项真实服务器同步、命令映射与过滤、传送新地形、红石掉落与 Servux 回归 |
 | `java/.../selftest/HeavyTest.java` | 场景 `heavy`：先 `/summon` 3800 个盔甲架再进沙盒，检查沙盒服务端收齐全部实体，并量进入/退出掉帧 |
 | `java/.../selftest/CameraTest.java` | 场景 `camera`：验证客户端独占相机在沙盒内关闭后不会在退出时被错误恢复 |
-| `java/.../selftest/CarpetTest.java` | 场景 `carpet`：验证内嵌 Carpet 只在沙盒服务端启用，规则、命令、假人、脚本、tick rate 有效且退出后清理，第二个沙盒从默认状态开始 |
+| `java/.../selftest/CarpetTest.java` | 场景 `carpet`：把 Carpet 当作玩家安装的普通模组，验证它在沙盒服务端原生生效，规则、命令、假人、脚本、tick rate 有效且退出后清理，第二个沙盒从默认状态开始 |
 | `java/.../selftest/ModdedTest.java` | 场景 `modded`：自己进 NEB + 完整模组测试服，检查进沙盒、带组件装备（含服务器专有附魔与潜影盒内容）跨到沙盒服务端、破坏方块只到沙盒、40 秒真实服务器保活、真实更新保留、退出撤销 |
 | `java/.../selftest/ReleaseTest.java` | 场景 `release`：不用启动器，由 `release/launch.ps1` 在游戏目录副本里启动 |
 | `java/.../selftest/ServerWithoutTags.java` | 把测试服扮成缺标签的服务器（`sandbox`、`soak`、`release` 共用） |
@@ -227,7 +227,7 @@ jar 用下面的命令打，自测的类和入口都在里面（平时打出来�
 
 - 进去之前：沙盒备好了（`sandbox-made-ready`），它是在开发环境之外备好的；游戏的注册表里缺的标签仍然缺，沙盒的世界里四个原版 carver 都在、工作台的配方问到了全部木板（`tags-stay-apart-when-ready`、`sandbox-has-what-vanilla-needs-when-ready`）。
 - 在里面：请求得到回应、沙盒接管了（`sandbox-asked-for`、`sandbox-opens`），还是同一个世界对象（`same-world`），注册表没被改（`tags-stay-apart-in-charge`），沙盒里的配方读得出来（`sandbox-has-what-vanilla-needs-in-charge`）。
-- 待着的时候：下一个沙盒是怎么备的，看这套安装里的模组（`SandboxSession.oneServerAtATime`）。并着备的（只有 Fabric API 时），待的这段时间里下一个已经备好（`next-made-ready-beside`）；一个时刻只跑一个服务端的（装了 Xaero 的模组时，或者第一次并着备失败了），旁边在备下一个，但它的服务端没有启动，游戏的线程里只有一个 “Server thread”（`no-server-beside`）。
+- 待着的时候：下一个沙盒是怎么备的，看 `SandboxSession.oneServerAtATime`。0.3.20 起默认一个时刻只跑一个服务端：旁边在备下一个，但它的服务端没有启动，游戏的线程里只有一个 “Server thread”（`no-server-beside`）。
 游戏里装了 mcedia 时，进世界后还往画面上放一个它的播放器实体（`mcedia:player_agent`）：那个实体的构造函数要造 OpenGL 纹理，旧代码在沙盒服务端的线程上造它会让 JVM 整个中止（第 362 轮，“No context is current”），现在在客户端的线程上造（`an-entity-that-needs-the-render-thread`，第 363 轮）。没装 mcedia 的副本里这一项什么都不做，只在结果里说一句。
 - 出来之后：退出成功（`sandbox-leaves`），下一个在至多 60 秒内备好（`next-ready-after-leaving`），再进一次（`sandbox-asked-for-again`、`sandbox-opens-again`）、再退出；回到真实世界（`back-in-the-real-world`），注册表还是服务器说的那一份（`tags-stay-apart-after`），真实服务器的话还在到：40 拍里屏幕上的钟走了（`real-world-goes-on`）。
 

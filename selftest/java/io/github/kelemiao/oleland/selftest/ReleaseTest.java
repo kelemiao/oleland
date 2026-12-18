@@ -409,10 +409,11 @@ final class ReleaseTest implements Stage {
     }
 
     /**
-     * ConditionalMixin disables Tweakeroo's two structure-block mixins when it sees embedded
-     * Carpet. This proves that the replacement still applies Tweakeroo's configured limit to
-     * block-entity storage and packet decoding, and leaves the vanilla limit when the feature is
-     * off. The configuration is restored before leaving this method.
+     * Without Carpet, Tweakeroo's own two structure-block mixins are active and apply its configured
+     * limit to block-entity storage and packet decoding, leaving the vanilla limit when the feature
+     * is off. With Carpet installed, Tweakeroo's ConditionalMixin disables them exactly as it does
+     * in singleplayer and Carpet's own rules take over, which is checked by the carpet scenario.
+     * The configuration is restored before leaving this method.
      */
     private void checkTweakerooStructureBlocks(Minecraft mc, SelfTestRun run) {
         if (tweakerooChecked) {
@@ -421,6 +422,10 @@ final class ReleaseTest implements Stage {
         tweakerooChecked = true;
         if (!FabricLoader.getInstance().isModLoaded("tweakeroo")) {
             run.note("Tweakeroo is not installed: structure-block compatibility is inactive");
+            return;
+        }
+        if (FabricLoader.getInstance().isModLoaded("carpet")) {
+            run.note("Carpet is installed: Tweakeroo yields its structure-block mixins to Carpet as in singleplayer");
             return;
         }
         try {
@@ -492,7 +497,9 @@ final class ReleaseTest implements Stage {
      * outside vanilla's two-block scan but inside the configured maximum.
      */
     private void checkTweakerooRelatedCorners(Minecraft mc, SelfTestRun run) {
-        if (!FabricLoader.getInstance().isModLoaded("tweakeroo") || SandboxSession.current().server() == null) {
+        if (!FabricLoader.getInstance().isModLoaded("tweakeroo")
+                || FabricLoader.getInstance().isModLoaded("carpet")
+                || SandboxSession.current().server() == null) {
             return;
         }
         SandboxServer server = SandboxSession.current().server();

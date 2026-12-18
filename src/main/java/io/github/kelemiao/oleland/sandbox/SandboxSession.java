@@ -338,15 +338,14 @@ public final class SandboxSession {
     private static final int PARK_FAILURES_PER_SERVER = 3;
     /**
      * Whether the server of a sandbox is started only once those of the other sandboxes have ended, see
-     * {@link #beginLoading}. Not so by default: while one sandbox is in charge the next is made ready, and
-     * for a moment two servers run at once (runs 267 to 323, with Fabric API alone). The mods of an
-     * installation may not take that: with ninety-three mods, Xaero's minimap and world map have a library
-     * that throws "Multiple servers running at once is not supported!" as the second server starts, and no
-     * sandbox made ready beside one in charge ever came to anything (run 327). So it is told at the start
-     * for mods known not to take it, see {@code OlelandClient}, and found out by the first one whose server
-     * does not start beside one in charge, see {@link #parkingFailed}.
+     * {@link #beginLoading}. True by default: a singleplayer game never runs two integrated servers at
+     * once either, and mods that keep server-wide static state (Xaero's library, Carpet, and others
+     * that never throw but would silently overwrite each other's state) must see the same thing here.
+     * The next sandbox's world data is still loaded in the background; only its server waits for the
+     * one in charge to stop. This also keeps the idle footprint to one server and its threads instead
+     * of two.
      */
-    private static volatile boolean oneServerAtATime;
+    private static volatile boolean oneServerAtATime = true;
     /**
      * The servers of sandboxes that were left and have not ended, as {@link #stopping} has them. Kept apart
      * from the deque, which only the client's thread touches: read from the loading thread by
@@ -762,11 +761,10 @@ public final class SandboxSession {
     }
 
     /**
-     * From now on the server of a sandbox is started only once those of the other sandboxes have ended.
-     * The next one is made ready while one is in charge as ever; only its server waits for the one in
-     * charge to end, so that leaving and coming straight back is still quick. Said once for a game; said
-     * again, nothing happens. For mods known not to take two servers at once, see {@code OlelandClient},
-     * for {@link #parkingFailed}, and for the self-test.
+     * Keeps the server of a sandbox from starting until those of the other sandboxes have ended. The next
+     * world is made ready while one is in charge as ever; only its server waits, so leaving and coming
+     * straight back is still quick. This is already true by default; the method remains for test hooks and
+     * for a caller that explicitly wants to pin the same rule after an older side-by-side path.
      *
      * @param why what told, for the log
      */

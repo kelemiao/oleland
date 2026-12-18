@@ -415,6 +415,15 @@ function Start-TestServer {
             $server.Send("gamerule $rule false")
             [void]$server.WaitForOutput("$rule is now set to", 30)
         }
+
+        # The sandbox scenario makes the test world's border small in one iteration. The world is
+        # kept between runs, so an interrupted run can leave that border behind and a later sync
+        # teleport far from spawn then kills the player. Put the vanilla border back before any
+        # scenario starts; the trailing query orders the reset before setup continues.
+        $server.Send('worldborder center 0 0')
+        $server.Send('worldborder set 59999968')
+        $server.Send('worldborder get')
+        [void]$server.WaitForOutput('is currently', 30)
     }
     catch {
         # Never leave a server running behind a failed start.
