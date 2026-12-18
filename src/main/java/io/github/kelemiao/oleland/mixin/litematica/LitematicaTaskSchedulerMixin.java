@@ -1,9 +1,10 @@
 package io.github.kelemiao.oleland.mixin.litematica;
 
-import io.github.kelemiao.oleland.OlelandClient;
 import io.github.kelemiao.oleland.sandbox.SandboxServer;
 import io.github.kelemiao.oleland.sandbox.SandboxSession;
 import net.minecraft.server.level.ServerLevel;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Pseudo;
 import org.spongepowered.asm.mixin.injection.At;
@@ -30,6 +31,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 @Pseudo
 @Mixin(targets = "fi.dy.masa.litematica.scheduler.TaskScheduler")
 public abstract class LitematicaTaskSchedulerMixin {
+    private static final Logger LOGGER = LoggerFactory.getLogger("Oleland");
     private static final AtomicBoolean SAID_HELD = new AtomicBoolean();
     private static final AtomicBoolean SAID_RAN = new AtomicBoolean();
 
@@ -59,7 +61,7 @@ public abstract class LitematicaTaskSchedulerMixin {
             } else if (oleland$aTaskOfAnotherWorld(sandbox)) {
                 hold(ci, "the sandbox's thread, but a task is of another world");
             } else if (SAID_RAN.compareAndSet(false, true)) {
-                OlelandClient.LOGGER.info("Litematica's server tasks are being run by the sandbox's own thread");
+                LOGGER.info("Litematica's server tasks are being run by the sandbox's own thread");
             }
         } else if (SandboxSession.current() != null || oleland$aTaskOfTheSandbox(sandbox)) {
             hold(ci, "not the sandbox's thread (" + Thread.currentThread().getName()
@@ -70,7 +72,7 @@ public abstract class LitematicaTaskSchedulerMixin {
     private static void hold(CallbackInfo ci, String why) {
         ci.cancel();
         if (SAID_HELD.compareAndSet(false, true)) {
-            OlelandClient.LOGGER.info("Litematica's server tasks are held back: {}", why);
+            LOGGER.info("Litematica's server tasks are held back: {}", why);
         }
     }
 
