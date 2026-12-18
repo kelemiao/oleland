@@ -52,5 +52,16 @@
   "oleland.config.attack_players": "沙盒中可攻击其他玩家",
   "oleland.config.sandbox_hud": "顶部沙盒标识",
   "oleland.config.on": "开启",
-  "oleland.config.off": "关闭"
+  "oleland.config.off": "关闭",
+  "oleland.config.leave_when_hurt": "受伤时自动离开沙盒",
+  "oleland.hurt.title": "本体受伤了",
+  "oleland.hurt.reason": "沙盒期间，真实世界里的你：%s",
+  "oleland.hurt.hurt": "挨打了",
+  "oleland.hurt.knocked": "被击退了",
+  "oleland.hurt.killed": "被打死了",
+  "oleland.hurt.leave": "离开沙盒…",
+  "oleland.hurt.stay": "留在沙盒",
+  "oleland.hurt.auto": "以后受伤时自动离开沙盒",
+  "oleland.message.hurt": "沙盒期间真实世界的本体：%s",
+  "oleland.message.hurt_auto_left": "真实世界的本体%s，已自动离开沙盒"
 }

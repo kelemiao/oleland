@@ -1000,3 +1000,8 @@ Oleland 借鉴（仿制）这套内核，把它移植到 1.21.11，并把内容�
 - **现象。** 设计第 15 节要求沙盒里有「退出沙盒的快捷键和按钮」：快捷键已有（Oleland 的按键打开 `OlelandExitScreen`），暂停菜单里一直没有按钮。
 - **修法。** 新增 `mixin/session/PauseScreenMixin.java`（`@Mixin(PauseScreen.class)`，`@Inject(method = "init", at = @At("TAIL"))`）：`showsPauseMenu()` 为真且 `SandboxManager.state() == State.ACTIVE` 时，在屏幕底部 `width/2 - 100, height - 30`（200×20）加一个 `oleland.pause.leave` 按钮（zh_cn「离开沙盒…」/ en_us「Leave the sandbox…」），按下即 `mc.setScreen(new OlelandExitScreen(mc.screen))`，与快捷键的离开窗口相同。`oleland.mixins.json` 的 client 列表加 `session.PauseScreenMixin`。
 - **验证。** javac、remap、打包 0.3.31；jar 内 `oleland.mixins.json` 含 `session.PauseScreenMixin`，`javap` 见 `PauseScreenMixin extends net.minecraft.class_437` 的 `oleland$leaveTheSandboxButton(CallbackInfo)`。进沙盒按 Esc：底部出现「离开沙盒…」，点它打开离开窗口；不在沙盒里没有这个按钮。
+
+### 24.39 沙盒期间本体受伤时的警告与自动退出（0.3.32，2026-12-19，M7）
+- **现象。** 设计第 13 节把本体受伤、被击退、被击杀列为威胁类，第 17 节要求闸门里监测到伤害类数据包时弹出显著警告，并提供「自动退出」选项；一直没做。
+- **修法。** `SandboxSession.fromReal` 在 in charge 时看到 `ClientboundHurtAnimationPacket`（id == `body.entityId()`）、`ClientboundDamageEventPacket`（entityId == 本体）、`ClientboundSetEntityMotionPacket`（id == 本体，击退）、`ClientboundPlayerCombatKillPacket`（playerId == 本会话的 `playerId`，死亡），就调 `theBodyIsThreatenedOnTheRealServer`：`OlelandConfig.leaveWhenHurt()` 开着（新配置键 `leave-when-hurt`，默认关，设置界面新增一栏，行距从 24 改成 20、起始 y `height/2 - 96` 以容纳新增一行）就直接 `notifyLocal` + `SandboxManager.requestReturn()`；否则 10 秒冷却后发一条聊天提示，并在没有别的窗口时弹出 `OlelandHurtScreen`（红色标题「本体受伤了」、一行原因、按钮「离开沙盒…」→ `OlelandExitScreen`、「留在沙盒」→ 关上、开关「以后受伤时自动离开沙盒」→ 写配置）。该窗口 `isPauseScreen()` 为 false。
+- **验证。** javac、remap、打包 0.3.32；在沙盒里让真实世界的本体受伤（例如真实服务器上的怪打本体，单人可用命令）→ 弹出「本体受伤了」窗口；打开「以后受伤时自动离开沙盒」后再受伤直接离开沙盒。

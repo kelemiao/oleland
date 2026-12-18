@@ -52,5 +52,16 @@
   "oleland.config.attack_players": "Attack other players in the sandbox",
   "oleland.config.sandbox_hud": "Sandbox HUD",
   "oleland.config.on": "On",
-  "oleland.config.off": "Off"
+  "oleland.config.off": "Off",
+  "oleland.config.leave_when_hurt": "Leave the sandbox when hurt",
+  "oleland.hurt.title": "Your body got hurt",
+  "oleland.hurt.reason": "While you are in the sandbox, your body in the real world: %s",
+  "oleland.hurt.hurt": "was hurt",
+  "oleland.hurt.knocked": "was knocked back",
+  "oleland.hurt.killed": "died",
+  "oleland.hurt.leave": "Leave the sandbox…",
+  "oleland.hurt.stay": "Stay in the sandbox",
+  "oleland.hurt.auto": "Leave the sandbox automatically when hurt",
+  "oleland.message.hurt": "Your body in the real world: %s",
+  "oleland.message.hurt_auto_left": "Your body in the real world %s; the sandbox was left for you"
 }

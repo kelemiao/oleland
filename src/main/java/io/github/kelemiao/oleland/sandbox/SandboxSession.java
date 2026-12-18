@@ -2,6 +2,7 @@ package io.github.kelemiao.oleland.sandbox;
 
 import io.github.kelemiao.oleland.OlelandClient;
 import io.github.kelemiao.oleland.OlelandConfig;
+import io.github.kelemiao.oleland.compat.OlelandHurtScreen;
 import io.github.kelemiao.oleland.mixin.session.ClientPacketListenerAccessor;
 import io.github.kelemiao.oleland.mixin.session.EntityAccessor;
 import io.github.kelemiao.oleland.mixin.session.LevelAccessor;
@@ -621,6 +622,9 @@ public final class SandboxSession {
     private volatile Stance body;
     /** The body's motion on the real server while the sandbox is in charge; {@code null} once it is at rest, see {@link #letTheBodyGoOn}. */
     private volatile BodyMotion bodyMotion;
+    /** When the player was last told the body in the real world was hurt, knocked back or killed. */
+    private volatile long toldOfHurtNanos;
+    private static final long TELL_OF_HURT_AGAIN_AFTER_NANOS = 10_000_000_000L;
     /** Entities that were there when the sandbox took over, and are not the player. */
     private volatile IntSet entitiesBefore;
     private volatile int foreignTouches;
@@ -1897,6 +1901,10 @@ public final class SandboxSession {
             show.run();
             return;
         }
+        if (packet instanceof ClientboundHurtAnimationPacket || packet instanceof ClientboundDamageEventPacket
+                || packet instanceof ClientboundSetEntityMotionPacket || packet instanceof ClientboundPlayerCombatKillPacket) {
+            theBodyIsThreatenedOnTheRealServer(packet);
+        }
         if (packet instanceof ClientboundKeepAlivePacket || packet instanceof ClientboundPingPacket) {
             // The real server would kick the player without an answer, and asks every few seconds.
             show.run();
@@ -2001,6 +2009,48 @@ public final class SandboxSession {
             DeferredPackets.forgetChunk(deferred, forgotten);
         }
         deferred.keep(packet);
+    }
+
+    /**
+     * The real server's word that the body standing in the real world was hurt, knocked back or
+     * killed. The screen shows the sandbox, so this is not seen there; a noticeable warning is shown
+     * instead, or the sandbox is left at once if the player asked for that.
+     */
+    private void theBodyIsThreatenedOnTheRealServer(Packet<?> packet) {
+        Stance stance = body;
+        String reason;
+        if (packet instanceof ClientboundPlayerCombatKillPacket killed && killed.playerId() == playerId) {
+            reason = "oleland.hurt.killed";
+        } else if (packet instanceof ClientboundHurtAnimationPacket hurt
+                && stance != null && hurt.id() == stance.entityId()) {
+            reason = "oleland.hurt.hurt";
+        } else if (packet instanceof ClientboundDamageEventPacket damage
+                && stance != null && damage.entityId() == stance.entityId()) {
+            reason = "oleland.hurt.hurt";
+        } else if (packet instanceof ClientboundSetEntityMotionPacket motion
+                && stance != null && motion.getId() == stance.entityId()) {
+            reason = "oleland.hurt.knocked";
+        } else {
+            return;
+        }
+        if (OlelandConfig.leaveWhenHurt()) {
+            notifyLocal(Component.translatable("oleland.message.hurt_auto_left", Component.translatable(reason)));
+            SandboxManager.requestReturn();
+            return;
+        }
+        long now = System.nanoTime();
+        if (now - toldOfHurtNanos < TELL_OF_HURT_AGAIN_AFTER_NANOS) {
+            return;
+        }
+        toldOfHurtNanos = now;
+        notifyLocal(Component.translatable("oleland.message.hurt", Component.translatable(reason)));
+        Minecraft mc = Minecraft.getInstance();
+        mc.execute(() -> {
+            if (inCharge() && mc.screen == null) {
+                mc.setScreen(new OlelandHurtScreen(null,
+                        Component.translatable("oleland.hurt.reason", Component.translatable(reason))));
+            }
+        });
     }
 
     // ---------------------------------------------------------------- syncing real-server state into the sandbox
