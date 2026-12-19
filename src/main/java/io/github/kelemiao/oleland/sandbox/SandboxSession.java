@@ -184,6 +184,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -564,10 +565,18 @@ public final class SandboxSession {
     private final Object realTerrainPublishLock = new Object();
     /**
      * Snapshot chunks whose copied blocks still need their points of interest registered. Filled
-     * while simulation is frozen, then drained in bounded batches after takeover so loading beds,
-     * job sites and portals cannot delay the player getting into the sandbox.
+     * as chunks load, also while simulation is frozen, then drained in bounded batches after
+     * takeover so loading beds, job sites and portals cannot delay the player getting into the sandbox.
      */
     private final Set<Long> pendingPointsOfInterest = ConcurrentHashMap.newKeySet();
+    /**
+     * How many of them a tick may look at at most, and for how long. A chunk without a single block
+     * that is a point of interest costs a palette lookup; one with some walks its sections. The
+     * budget keeps a village from holding a server tick; the number keeps a plain landscape from
+     * taking the whole budget every tick.
+     */
+    private static final int POINTS_OF_INTEREST_CHUNKS_A_TICK = 32;
+    private static final long POINTS_OF_INTEREST_BUDGET_NANOS = 1_000_000L;
     /**
      * Positions the sandbox's own world changed (player, command, redstone, block entities). Once the
      * sandbox has changed a position, the real server's continuing state at that position must not
@@ -4617,7 +4626,8 @@ public final class SandboxSession {
         try {
             session.flushTakeInWorldState(started);
             if (!session.takingInFrozen && session.inCharge()) {
-                session.flushPendingPointsOfInterest(started, 4, 1_000_000L);
+                session.flushPendingPointsOfInterest(started, POINTS_OF_INTEREST_CHUNKS_A_TICK,
+                        POINTS_OF_INTEREST_BUDGET_NANOS);
                 ToldInFull asking = session.told;
                 started.generator().wakeOnServerTick(started.sandboxLevel(),
                         asking != null && asking.holdsComparators());
@@ -4651,15 +4661,43 @@ public final class SandboxSession {
         }
     }
 
-    /** On the sandbox server's thread after takeover: catches up deferred POIs in small batches. */
+    /**
+     * On the sandbox server's thread, at the start of a tick once the sandbox is in charge and its
+     * simulation runs again: brings the points of interest of the chunks loaded so far in line with
+     * their blocks, the ones around the player first, since the villagers there are the ones about to
+     * look for a bed or a job site. A chunk not loaded at its turn is left to the event of its
+     * loading again.
+     */
     private void flushPendingPointsOfInterest(SandboxServer started, int maxChunks, long budgetNanos) {
         if (pendingPointsOfInterest.isEmpty()) {
             return;
         }
         ServerLevel level = started.sandboxLevel();
+        int centreX = 0;
+        int centreZ = 0;
+        boolean aroundThePlayer = false;
+        for (ServerPlayer player : started.getPlayerList().getPlayers()) {
+            if (player.level() == level) {
+                centreX = player.getBlockX() >> 4;
+                centreZ = player.getBlockZ() >> 4;
+                aroundThePlayer = true;
+                break;
+            }
+        }
+        // The set hashes its keys, so as it is the order has nothing to do with where the player is.
+        List<Long> order = new ArrayList<>(pendingPointsOfInterest);
+        if (aroundThePlayer) {
+            int fromX = centreX;
+            int fromZ = centreZ;
+            order.sort(Comparator.comparingLong(key -> {
+                long dx = ChunkPos.getX(key) - fromX;
+                long dz = ChunkPos.getZ(key) - fromZ;
+                return dx * dx + dz * dz;
+            }));
+        }
         long until = System.nanoTime() + budgetNanos;
         int handled = 0;
-        for (Long key : pendingPointsOfInterest) {
+        for (Long key : order) {
             if (handled >= maxChunks || System.nanoTime() >= until) {
                 return;
             }

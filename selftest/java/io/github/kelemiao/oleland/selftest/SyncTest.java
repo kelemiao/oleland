@@ -69,16 +69,21 @@ final class SyncTest implements Stage {
     private static final int ENTER_WAIT_TICKS = 200;
     private static final int LEAVE_WAIT_TICKS = 200;
     private static final int ACTION_WAIT_TICKS = 200;
+    /**
+     * Points of interest are registered a few chunks a tick once the sandbox's simulation runs, the
+     * chunks around the player first; this is generous for that.
+     */
+    private static final int POI_WAIT_TICKS = 100;
     private static final int DEOP_WAIT_TICKS = 200;
     private static final int TARGET_DAY_TIME = 18000;
     private static final String CHAT_WORD = "OLELAND-SYNC-CHAT-1";
     private static final int FAR_CHUNKS = 125;
 
     private enum Part {
-        READY, PLACE_REPEATER, PREPARE_FAR, ENTERING, HOLDING_CATCHUP, HOPPER_UNBLOCK, HOPPER_DELIVERED,
+        READY, PLACE_REPEATER, PREPARE_FAR, ENTERING, HOLDING_CATCHUP, HOPPER_UNBLOCK, HOPPER_DELIVERED, ENTRY_POI,
         STABLE_REPEATER, CLOCK_BREAK, WORLD_BLOCK, OTHER_PLAYER, REDSTONE_BUILD, REDSTONE_DROPPED, TIME_CMD,
         COMMAND_EFFECT, CHAT, PRELOAD_VOID, TELEPORT, PATCHED_HOPPER,
-        SWITCH, LEAVING_FOR_DEOP, DEOPPING, FILTER_ENTERING, FILTER_CMD, FILTER_DONE, LEAVING_FINAL
+        SWITCH, LEAVING_FOR_DEOP, DEOPPING, FILTER_ENTERING, FILTER_CMD, FILTER_DONE, LEAVING_FINAL, CLEANUP
     }
 
     private final SelfTestProperties properties;
@@ -107,6 +112,8 @@ final class SyncTest implements Stage {
     private BlockPos farHopper;
     private BlockPos farHopperChest;
     private BlockPos farComposter;
+    private BlockPos entryComposter;
+    private BlockPos entryBell;
     private Vec3 farTarget;
     private long oldChunkKey;
     private long patchedChunkKey = Long.MIN_VALUE;
@@ -123,6 +130,8 @@ final class SyncTest implements Stage {
     private boolean farItemDropped;
     private volatile boolean farHopperReceived;
     private volatile boolean farPoiRegistered;
+    private volatile boolean entryComposterRegistered;
+    private volatile boolean entryBellRegistered;
     private boolean sentDeopState;
     private boolean sentFilterCommand;
     private boolean sentFilterDoneState;
@@ -210,6 +219,10 @@ final class SyncTest implements Stage {
                     farHopper = new BlockPos(targetX + 9, -60, targetZ);
                     farHopperChest = farHopper.below();
                     farComposter = new BlockPos(targetX + 12, -60, targetZ);
+                    // Points of interest of chunks that are in the snapshot from the key on, unlike the
+                    // composter of the far area, which comes in as new terrain.
+                    entryComposter = mc.player.blockPosition().south(6);
+                    entryBell = entryComposter.south();
                     realListener = mc.getConnection();
                     commandsBefore = realListener.getCommands();
                     mc.player.connection.sendCommand("forceload add " + targetX + " " + targetZ);
@@ -219,6 +232,10 @@ final class SyncTest implements Stage {
                             + " minecraft:observer[facing=east]");
                     mc.player.connection.sendCommand("setblock " + clockB.getX() + " " + clockB.getY() + " " + clockB.getZ()
                             + " minecraft:observer[facing=west]");
+                    mc.player.connection.sendCommand("setblock " + entryComposter.getX() + " " + entryComposter.getY() + " "
+                            + entryComposter.getZ() + " minecraft:composter");
+                    mc.player.connection.sendCommand("setblock " + entryBell.getX() + " " + entryBell.getY() + " "
+                            + entryBell.getZ() + " minecraft:bell");
                     go(Part.PREPARE_FAR);
                 } else if (partTicks > ACTION_WAIT_TICKS) {
                     run.check("stable-repeater-placed", false, "the test repeater was not at " + stableRepeaterPos
@@ -437,13 +454,41 @@ final class SyncTest implements Stage {
                             "a hopper placed and blocked before entry ran after the sandbox unblocked it and " +
                                     "moved its item into the chest below; simulation frozen="
                                     + session.isSimulationFrozenForTakeIn());
-                    go(Part.STABLE_REPEATER);
+                    go(Part.ENTRY_POI);
                 } else if (partTicks > ACTION_WAIT_TICKS) {
                     run.check("preexisting-hopper-continues-running-in-sandbox", false,
                             "after " + partTicks + " ticks the pre-entry hopper did not move its diamond into "
                                     + hopperChestPos + ": unblocked=" + hopperUnblocked + ", hadItem=" + hopperHadItem
                                     + ", received=" + hopperChestReceived + ", frozen="
                                     + session.isSimulationFrozenForTakeIn());
+                }
+            }
+            case ENTRY_POI -> {
+                // A snapshot chunk's blocks are copied straight into the world, past the game's own
+                // scan for points of interest; the sandbox brings its records in line a few chunks a
+                // tick once its simulation runs.
+                SandboxServer server = session.server();
+                if (server != null && !server.isShutdown()) {
+                    server.execute(() -> {
+                        try {
+                            var points = server.sandboxLevel().getPoiManager();
+                            entryComposterRegistered = points.getType(entryComposter).isPresent();
+                            entryBellRegistered = points.getType(entryBell).isPresent();
+                        } catch (RuntimeException ignored) {
+                        }
+                    });
+                }
+                if (entryComposterRegistered && entryBellRegistered) {
+                    run.check("snapshot-chunk-points-of-interest-registered", true,
+                            "the composter and the bell that stood in the snapshot at the key are points of interest of the "
+                                    + "sandbox " + partTicks + " ticks after its simulation was released");
+                    go(Part.STABLE_REPEATER);
+                } else if (partTicks > POI_WAIT_TICKS) {
+                    run.check("snapshot-chunk-points-of-interest-registered", false,
+                            "after " + partTicks + " ticks the composter at " + entryComposter + " is registered="
+                                    + entryComposterRegistered + " and the bell at " + entryBell + " is registered="
+                                    + entryBellRegistered);
+                    go(Part.STABLE_REPEATER);
                 }
             }
             case STABLE_REPEATER -> {
@@ -824,15 +869,23 @@ final class SyncTest implements Stage {
                     } catch (RuntimeException ignored) {
                     }
                 });
-                if (farHopperReceived) {
+                if (farHopperReceived && farPoiRegistered) {
                     run.check("patched-chunk-hopper-picks-up-dropped-item", session.patchedTerrainChunks() >= 1,
                             "after replacing a preloaded void chunk, its hopper picked up an iron ingot dropped inside "
                                     + "the sandbox and moved it into the chest below");
-                    run.check("patched-chunk-points-of-interest-registered", farPoiRegistered,
+                    run.check("patched-chunk-points-of-interest-registered", true,
                             "the composter copied from real terrain is registered as a point of interest in the sandbox "
-                                    + "(registered=" + farPoiRegistered + ")");
+                                    + partTicks + " ticks after the landing");
                     go(Part.SWITCH);
-                } else if (partTicks > ACTION_WAIT_TICKS) {
+                } else if (farHopperReceived && partTicks > POI_WAIT_TICKS) {
+                    run.check("patched-chunk-hopper-picks-up-dropped-item", session.patchedTerrainChunks() >= 1,
+                            "after replacing a preloaded void chunk, its hopper picked up an iron ingot dropped inside "
+                                    + "the sandbox and moved it into the chest below");
+                    run.check("patched-chunk-points-of-interest-registered", false,
+                            "after " + partTicks + " ticks the composter at " + farComposter
+                                    + ", copied from real terrain, is not a point of interest of the sandbox");
+                    go(Part.SWITCH);
+                } else if (!farHopperReceived && partTicks > ACTION_WAIT_TICKS) {
                     run.check("patched-chunk-hopper-picks-up-dropped-item", false,
                             "the hopper in the patched chunk did not move a sandbox-dropped iron ingot into "
                                     + farHopperChest + " after " + partTicks + " ticks; patched chunks="
@@ -942,9 +995,29 @@ final class SyncTest implements Stage {
                     run.check("commands-restored-after-second-leaving", restored, restored
                             ? "the screen's command tree is the real server's own dispatcher again"
                             : "the screen's command tree was not put back to the real server's dispatcher after the second sandbox");
-                    return null;
+                    // What this scenario built near the test spot goes: the world is reused by every other
+                    // scenario, and a clock left running there would go on changing blocks under them.
+                    if (mc.player != null && entryComposter != null) {
+                        for (BlockPos built : new BlockPos[]{entryComposter, entryBell, clockA, clockB, stableRepeaterPos,
+                                hopperPos, hopperPos == null ? null : hopperPos.above(), hopperChestPos}) {
+                            if (built != null) {
+                                mc.player.connection.sendCommand("setblock " + built.getX() + " " + built.getY() + " "
+                                        + built.getZ() + " minecraft:air");
+                            }
+                        }
+                        // The TNT summoned before the key has a long fuse: gone before it can go off under the next
+                        // scenario, and the far chunk is not kept loaded any longer.
+                        mc.player.connection.sendCommand("kill @e[type=minecraft:tnt]");
+                        mc.player.connection.sendCommand("forceload remove all");
+                    }
+                    go(Part.CLEANUP);
                 } else if (partTicks > LEAVE_WAIT_TICKS) {
                     run.check("left-the-second-sandbox", false, "still in the second sandbox " + partTicks + " ticks after leaving was asked for");
+                }
+            }
+            case CLEANUP -> {
+                if (partTicks >= 10) {
+                    return null;
                 }
             }
         }

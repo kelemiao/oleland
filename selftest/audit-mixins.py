@@ -86,9 +86,29 @@ def erased(type_name):
     return words[-2 if len(words) > 1 else -1].split(".")[-1].split("$")[-1]
 
 
-def parameters(text):
-    """The types a parameter list names, as `erased` gives them."""
-    return [erased(part) for part in re.sub(r"<.*>", "", text, flags=re.S).split(",") if part.strip()]
+def parameters(text, bound=None):
+    """The types a parameter list names, as `erased` gives them. A type variable of the method's own
+    (`T` as javap prints it) is taken as the type it is declared to extend, which is what the
+    bytecode's descriptor says; see `bounds`."""
+    bound = bound or {}
+    result = []
+    for part in re.sub(r"<.*>", "", text, flags=re.S).split(","):
+        part = part.strip()
+        if part:
+            result.append(bound.get(part) or erased(part))
+    return result
+
+
+def bounds(head):
+    """What the type parameters in a method's head are declared to extend, erased: {T: BlockEntity}.
+    A method without any gives {}."""
+    result = {}
+    for declared in re.findall(r"<(.*?)>", head, re.S):
+        for part in re.sub(r"<.*>", "", declared, flags=re.S).split(","):
+            words = re.findall(r"[\w.$]+", part)
+            if len(words) >= 3 and words[1] == "extends":
+                result[words[0]] = erased(words[2])
+    return result
 
 
 def field_type(signature):
@@ -146,7 +166,8 @@ for file_name in files:
         methods[name] = body
         bodies.setdefault(name, []).append(body)
         signatures[name] = signature
-        overloads.setdefault(name, []).append(parameters(signature.split("(", 1)[1].rsplit(")", 1)[0]))
+        head, _, tail = signature.partition("(")
+        overloads.setdefault(name, []).append(parameters(tail.rsplit(")", 1)[0], bounds(head)))
 
     for kind in INJECTING:
         for handler_at, block in blocks(source, kind):
