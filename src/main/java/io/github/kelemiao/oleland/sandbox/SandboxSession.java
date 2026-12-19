@@ -2,6 +2,7 @@ package io.github.kelemiao.oleland.sandbox;
 
 import io.github.kelemiao.oleland.OlelandClient;
 import io.github.kelemiao.oleland.OlelandConfig;
+import io.github.kelemiao.oleland.compat.OlelandHurtScreen;
 import io.github.kelemiao.oleland.mixin.session.ClientPacketListenerAccessor;
 import io.github.kelemiao.oleland.mixin.session.EntityAccessor;
 import io.github.kelemiao.oleland.mixin.session.LevelAccessor;
@@ -495,6 +496,12 @@ public final class SandboxSession {
     /** What the player said while {@link #holding}. Used on the client thread only. */
     private final List<Said> said = new ArrayList<>();
     private volatile long holdingSinceNanos;
+    /**
+     * Set once the sandbox's server has moved its player out of the small waiting dimension and into the
+     * snapshot's (the respawn packet of the way in, see {@link #fromSandbox}). Until then what it sends
+     * of chunks is of the waiting dimension, which the screen is not in. Used on the client thread only.
+     */
+    private boolean crossedIntoTheSnapshot;
     /** Set on the sandbox server's thread once it said the word, that its player is settled; said once only, see {@link #sayWhenSettled}. */
     private volatile boolean wordSaid;
     /** How many of the sandbox server's ticks it has taken to see its player settled; for the log. */
@@ -730,6 +737,8 @@ public final class SandboxSession {
     /** How many whole chunks and light updates the sandbox's server sent while it was in charge; for the self-test. */
     private int chunksFromSandbox;
     private int chunksDroppedFromSandbox;
+    /** How many chunks of the sandbox's waiting dimension were left out on the way in; for the log. */
+    private int waitingChunksLeftOut;
     private int chunkCentersFromSandbox;
     private int chunkBatchesFromSandbox;
     private int lightsShown;
@@ -739,6 +748,9 @@ public final class SandboxSession {
     private volatile Stance body;
     /** The body's motion on the real server while the sandbox is in charge; {@code null} once it is at rest, see {@link #letTheBodyGoOn}. */
     private volatile BodyMotion bodyMotion;
+    /** When the player was last told the body in the real world was hurt, knocked back or killed. */
+    private volatile long toldOfHurtNanos;
+    private static final long TELL_OF_HURT_AGAIN_AFTER_NANOS = 10_000_000_000L;
     /** Entities that were there when the sandbox took over, and are not the player. */
     private volatile IntSet entitiesBefore;
     private volatile int foreignTouches;
@@ -1779,6 +1791,21 @@ public final class SandboxSession {
             if (packet instanceof ClientboundRespawnPacket) {
                 // The way in: the sandbox's server moved its player from where they waited into the
                 // snapshot's dimension. The client has been in that world all along.
+                crossedIntoTheSnapshot = true;
+                return;
+            }
+            if (packet instanceof ClientboundLevelChunkWithLightPacket chunk && !crossedIntoTheSnapshot) {
+                // The sandbox's server has not moved its player in yet: the player still waits in the
+                // world's small waiting dimension, and this is a chunk around there. The screen is in
+                // the snapshot's dimension all along and its chunk sections have that dimension's height;
+                // read into them, a chunk of the waiting dimension runs past the end of its buffer and
+                // takes the connection down (the litematica self-test's first run, where with the
+                // projection every chunk the sandbox sends is shown).
+                waitingChunksLeftOut++;
+                if (waitingChunksLeftOut <= 3) {
+                    OlelandClient.LOGGER.info("Sandbox: chunk {} {} of the waiting dimension left out (#{})",
+                            chunk.getX(), chunk.getZ(), waitingChunksLeftOut);
+                }
                 return;
             }
             if (!holding) {
@@ -1976,7 +2003,17 @@ public final class SandboxSession {
             }
             return;
         }
-        if (packet instanceof ClientboundRespawnPacket || packet instanceof ClientboundStartConfigurationPacket) {
+        if (packet instanceof ClientboundRespawnPacket respawn) {
+            // The sandbox's player has gone to another dimension: a portal in the sandbox world, or a command
+            // such as {@code /execute in minecraft:the_nether run tp @s}. The snapshot holds only the dimension
+            // the sandbox began in; the others are a bare floor or void. The session ends here.
+            ResourceKey<Level> dimension = respawn.commonPlayerSpawnInfo().dimension();
+            OlelandClient.LOGGER.info("Sandbox: its player has gone to another dimension ({}), leaving the sandbox", dimension.identifier());
+            localFailure = new DisconnectionDetails(Component.translatable("oleland.message.sandbox_left_dimension"));
+            SandboxManager.requestReturn();
+            return;
+        }
+        if (packet instanceof ClientboundStartConfigurationPacket) {
             // The sandbox's server replaces its world or its data, as {@code /reload} does. It is left.
             OlelandClient.LOGGER.info("Sandbox: its server starts over ({}) and is left", packet.getClass().getSimpleName());
             localFailure = new DisconnectionDetails(Component.literal("The sandbox started over"));
@@ -2146,6 +2183,10 @@ public final class SandboxSession {
             show.run();
             return;
         }
+        if (packet instanceof ClientboundHurtAnimationPacket || packet instanceof ClientboundDamageEventPacket
+                || packet instanceof ClientboundSetEntityMotionPacket || packet instanceof ClientboundPlayerCombatKillPacket) {
+            theBodyIsThreatenedOnTheRealServer(packet);
+        }
         if (packet instanceof ClientboundKeepAlivePacket || packet instanceof ClientboundPingPacket) {
             // The real server would kick the player without an answer, and asks every few seconds.
             show.run();
@@ -2256,6 +2297,48 @@ public final class SandboxSession {
             DeferredPackets.forgetChunk(deferred, forgotten);
         }
         deferred.keep(packet);
+    }
+
+    /**
+     * The real server's word that the body standing in the real world was hurt, knocked back or
+     * killed. The screen shows the sandbox, so this is not seen there; a noticeable warning is shown
+     * instead, or the sandbox is left at once if the player asked for that.
+     */
+    private void theBodyIsThreatenedOnTheRealServer(Packet<?> packet) {
+        Stance stance = body;
+        String reason;
+        if (packet instanceof ClientboundPlayerCombatKillPacket killed && killed.playerId() == playerId) {
+            reason = "oleland.hurt.killed";
+        } else if (packet instanceof ClientboundHurtAnimationPacket hurt
+                && stance != null && hurt.id() == stance.entityId()) {
+            reason = "oleland.hurt.hurt";
+        } else if (packet instanceof ClientboundDamageEventPacket damage
+                && stance != null && damage.entityId() == stance.entityId()) {
+            reason = "oleland.hurt.hurt";
+        } else if (packet instanceof ClientboundSetEntityMotionPacket motion
+                && stance != null && motion.getId() == stance.entityId()) {
+            reason = "oleland.hurt.knocked";
+        } else {
+            return;
+        }
+        if (OlelandConfig.leaveWhenHurt()) {
+            notifyLocal(Component.translatable("oleland.message.hurt_auto_left", Component.translatable(reason)));
+            SandboxManager.requestReturn();
+            return;
+        }
+        long now = System.nanoTime();
+        if (now - toldOfHurtNanos < TELL_OF_HURT_AGAIN_AFTER_NANOS) {
+            return;
+        }
+        toldOfHurtNanos = now;
+        notifyLocal(Component.translatable("oleland.message.hurt", Component.translatable(reason)));
+        Minecraft mc = Minecraft.getInstance();
+        mc.execute(() -> {
+            if (inCharge() && mc.screen == null) {
+                mc.setScreen(new OlelandHurtScreen(null,
+                        Component.translatable("oleland.hurt.reason", Component.translatable(reason))));
+            }
+        });
     }
 
     // ---------------------------------------------------------------- syncing real-server state into the sandbox
@@ -3855,6 +3938,14 @@ public final class SandboxSession {
      * would have sent them.
      */
     private void say(boolean command, String words) {
+        if (command && isTheStopCommand(words)) {
+            // design.md: /stop typed in the sandbox is taken as leaving the sandbox. Neither the real
+            // server nor the sandbox's own server is stopped by it, and the client stays connected.
+            OlelandClient.LOGGER.info("Sandbox: command /{} is taken as leaving the sandbox; no server is stopped", words);
+            notifyLocal(Component.translatable("oleland.message.stop_leaves"));
+            SandboxManager.requestReturn();
+            return;
+        }
         if (holding) {
             said.add(new Said(command, words));
             return;
@@ -3941,6 +4032,14 @@ public final class SandboxSession {
         } catch (RuntimeException failure) {
             return false;
         }
+    }
+
+    /** Whether the words are the command /stop (in any of its names), which in the sandbox means leaving it. */
+    private static boolean isTheStopCommand(String words) {
+        String text = words.startsWith("/") ? words.substring(1) : words;
+        int end = text.indexOf(' ');
+        String root = (end < 0 ? text : text.substring(0, end)).toLowerCase(java.util.Locale.ROOT);
+        return root.equals("stop") || root.equals("minecraft:stop");
     }
 
     /** A chat message as vanilla sends one without a signature. */

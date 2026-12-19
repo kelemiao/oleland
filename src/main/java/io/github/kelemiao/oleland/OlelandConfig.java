@@ -77,6 +77,7 @@ public final class OlelandConfig {
     private static final String SYNC_REAL_WORLD_CHANGES = "sync-real-world-changes";
     private static final String SYNC_SERVER_COMMANDS = "sync-server-commands";
     private static final String ATTACK_PLAYERS = "attack-players";
+    private static final String LEAVE_WHEN_HURT = "leave-when-hurt";
 
     private static final String FILE_TEXT = """
             # Oleland settings.
@@ -105,6 +106,10 @@ public final class OlelandConfig {
             # Where the sandbox's content comes from: world (the real world around you, frozen when
             # you enter) or litematica (the Litematica schematic placement selected in the game).
             content-source=%s
+            # Leave the sandbox at once when the real server says your body is hurt, knocked back or
+            # killed. Off by default: a noticeable warning is shown instead, with a way to leave and
+            # a button to turn this on.
+            leave-when-hurt=%s
             """;
 
     private static volatile Animation animation = Animation.OFF;
@@ -115,6 +120,7 @@ public final class OlelandConfig {
     private static volatile boolean syncServerCommands;
     private static volatile boolean sandboxHud = true;
     private static volatile boolean attackPlayers = true;
+    private static volatile boolean leaveWhenHurt;
 
     private OlelandConfig() {
     }
@@ -133,6 +139,7 @@ public final class OlelandConfig {
         boolean serverCommands = false;
         boolean hud = true;
         boolean attack = true;
+        boolean leaveHurt = false;
         ContentSource content = ContentSource.WORLD;
         if (Files.isRegularFile(path)) {
             Properties properties = new Properties();
@@ -170,8 +177,9 @@ public final class OlelandConfig {
             if (contentValue != null) {
                 content = ContentSource.parse(contentValue);
             }
+            leaveHurt = readBoolean(properties, LEAVE_WHEN_HURT);
         } else {
-            write(Animation.OFF, true, false, false, false, true, true, ContentSource.WORLD);
+            write(Animation.OFF, true, false, false, false, true, true, ContentSource.WORLD, false);
         }
         contentSource = content;
         animation = found;
@@ -181,6 +189,7 @@ public final class OlelandConfig {
         syncServerCommands = serverCommands;
         sandboxHud = hud;
         attackPlayers = attack;
+        leaveWhenHurt = leaveHurt;
     }
 
     private static boolean readBoolean(Properties properties, String key) {
@@ -277,14 +286,25 @@ public final class OlelandConfig {
         save();
     }
 
+    /** 沙盒期间真实世界的本体挨打、被击退或被打死时，是否直接离开沙盒（开着）还是只弹出警告（关着，默认）。 */
+    public static boolean leaveWhenHurt() {
+        return leaveWhenHurt;
+    }
+
+    /** 切换「本体受伤时自动离开沙盒」并立刻写回配置文件。 */
+    public static void setLeaveWhenHurt(boolean enabled) {
+        leaveWhenHurt = enabled;
+        save();
+    }
+
     /** Writes every current setting back to the settings file. */
     private static void save() {
-        write(animation, chatSync, syncOtherPlayers, syncRealWorldChanges, syncServerCommands, attackPlayers, sandboxHud, contentSource);
+        write(animation, chatSync, syncOtherPlayers, syncRealWorldChanges, syncServerCommands, attackPlayers, sandboxHud, contentSource, leaveWhenHurt);
     }
 
     private static void write(Animation animation, boolean chat, boolean otherPlayers,
                               boolean realWorldChanges, boolean serverCommands, boolean attack, boolean hud,
-                              ContentSource contentSource) {
+                              ContentSource contentSource, boolean leaveHurt) {
         Path path = path();
         try {
             Path parent = path.getParent();
@@ -292,7 +312,7 @@ public final class OlelandConfig {
                 Files.createDirectories(parent);
             }
             Files.writeString(path, FILE_TEXT.formatted(animation.id(), chat, otherPlayers,
-                    realWorldChanges, serverCommands, attack, hud, contentSource.id()), StandardCharsets.UTF_8);
+                    realWorldChanges, serverCommands, attack, hud, contentSource.id(), leaveHurt), StandardCharsets.UTF_8);
         } catch (IOException failure) {
             OlelandClient.LOGGER.warn("Oleland: could not write its settings file {}", path, failure);
         }

@@ -6,6 +6,7 @@ import com.llamalad7.mixinextras.injector.WrapWithCondition;
 import io.github.kelemiao.oleland.sandbox.FrameClock;
 import io.github.kelemiao.oleland.sandbox.SandboxManager;
 import io.github.kelemiao.oleland.sandbox.SandboxSession;
+import net.minecraft.CrashReport;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.Screen;
 import org.spongepowered.asm.mixin.Mixin;
@@ -22,6 +23,15 @@ public abstract class MinecraftMixin {
     /** Closing the window must not wait for anything, so the sandbox is stopped without showing anything. */
     @Inject(method = "destroy", at = @At("HEAD"))
     private void oleland$closing(CallbackInfo ci) {
+        SandboxSession.shutdown();
+    }
+
+    /**
+     * A crash ends the game without going through {@link Minecraft#destroy()}. The sandboxes are stopped
+     * and their worlds removed here, before the crash report is written and the game exits.
+     */
+    @Inject(method = "crash", at = @At("HEAD"))
+    private static void oleland$crashing(Minecraft minecraft, java.io.File gameDirectory, CrashReport report, CallbackInfo ci) {
         SandboxSession.shutdown();
     }
 

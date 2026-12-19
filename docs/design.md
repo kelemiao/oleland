@@ -942,7 +942,7 @@ Oleland 借鉴（仿制）这套内核，把它移植到 1.21.11，并把内容�
 - **快照与区块。** `WorldSnapshot` 加 `public static WorldSnapshot of(ResourceKey<Level> dimension, int minSectionY, Map<Long, Chunk> chunks)`（min/max chunk 由 key 求）；`LitematicaSource.capture(ClientLevel)` 用 `PalettedContainerFactory.create(level.registryAccess())` + `new LevelChunkSection(containers)` 建每列 `level.getSectionsCount()` 个 section，`setBlockState(local)` 写块，最后 `WorldSnapshot.of(level.dimension(), level.getMinSectionY(), chunks)`。投影没碰到的区块在快照里不存在 → 沙盒里是 `fillFromNoise` 的虚空。
 - **沙盒这一侧（`SandboxSession`）。** `beginTakeIn` 在 `contentSource()==LITEMATICA` 时用 `LitematicaSource.capture(mc.level)` 替代 `WorldSnapshot.capture(...)`，`mirrors = null`、`told = null`（真实世界的实体不进投影沙盒），日志里 `mirrors.size()` 判空；`takeOverNow` 的 `ToldInFull.startNow` 入口加 `mirrors != null` 守卫。`sandboxChunkMayBeSent` 在投影模式返回 true：沙盒服务端把投影区块发给客户端。`show()` 的 chunk 分支在投影模式一律当 replacement（不看 `realTerrainChunkKeys`），`show.run()` 前先 `undo.chunkAboutToChange(x, z)` 记下屏幕原来的区块。
 - **退出还原（`WorldUndo`）。** `restore()` 对记录过的区块照旧 `handleLevelChunkWithLight` 放回原样；投影模式下记录为 null 的条目（客户端原本没有、是沙盒发来的投影区块）改发 `handleForgetLevelChunk(new ClientboundForgetLevelChunkPacket(new ChunkPos(...)))`，让客户端丢掉它们。
-- **合并。** 与 0.3.19 的 Carpet/Tweakeroo 改动 rebase 后重新构建为 0.3.20；本机 `javac` 通过、打包 0.3.20；没有在装了 Litematica 的真实投影上逐方块比对，也没有自测场景（`selftest` 的 `litematica` 场景仍未实现）。
+- **合并。** 与 0.3.19 的 Carpet/Tweakeroo 改动 rebase 后重新构建为 0.3.20；本机 `javac` 通过、打包 0.3.20；没有在装了 Litematica 的真实投影上逐方块比对；自测场景 `litematica` 在 2026-12-19 补上（见第 24.43 节）。
 
 ### 24.29 同步注册表里缺的标签补成空标签（0.3.21，2026-12-18）
 - **现象。** 0.3.20 进入沙盒时沙盒世界加载失败：`SandboxServer.loadWorld` 抛 `IllegalStateException: Unbound tags in registry ResourceKey[minecraft:root / minecraft:enchantment]: [nova_structures:exclusive_set/boots, …]`，后台三次重试都是 `Could not make a sandbox ready in the background`；同一日志里还有 6 条 `Failed to parse <ns>:enchantment/<name>.json from pack file/oleland-real-registries`，`Caused by: IllegalStateException: Missing tag: 'nova_structures:enchantable/combat_tools' in 'minecraft:item'`。
@@ -992,7 +992,54 @@ Oleland 借鉴（仿制）这套内核，把它移植到 1.21.11，并把内容�
 - **原因。** 0.3.27/28 的拦截看的是 `SandboxSession.current()/parked()`：退出沙盒后两者都是 null，mixin 直接 return 放行；残留的粘贴任务拿着的仍是刚停掉的沙盒 ServerLevel，被真实整合服务器线程 tick 执行，该世界的 ChunkMap 主线程不是当前线程，C2ME 就抛异常。
 - **修法。** `LitematicaTaskSchedulerMixin` 不再看会话，只看每个 chunk 任务的 `world`：它是 `ServerLevel` 时取该 level 的服务器，`server.isSameThread()`（= `Thread.currentThread() == getRunningThread()`，MinecraftServer 的 `serverThread` 字段）为假就把整列任务拦下；全部属于本线程才放行（首次各打一条日志）。属于已停服务器的任务永远不会再被跑。
 - **验证。** javac、remap、打包 0.3.29；启动后日志有 `Litematica mixins are loaded` 与两条 mixin applied；进/退沙盒粘贴投影不再崩。
-### 24.37 接管瞬间继承红石机器与 TNT 状态（0.3.30，2026-12-19）
+
+### 24.37 创造模式飞着进沙盒仍保持飞行（0.3.30，2026-12-19）
+- **现象。** 在创造模式里飞在半空按快捷键进沙盒，接管后客户端被退出飞行状态，落回地面。
+- **原因。** 沙盒的玩家是 `GameType.CREATIVE`（`GameType.updatePlayerAbilities` 只给 `mayfly/instabuild/invulnerable`，不动 `flying`），`flying` 默认 false；登录时 `PlayerList.placeNewPlayer` 发的 `ClientboundPlayerAbilitiesPacket` 就是这一份，而 `PacketRoutes` 的 `APPLIED` 列表里这份包原样应用到客户端，客户端的 `LocalPlayer` 便不再飞行。`PlayerLoadout` 只带背包、生命、食物、经验、药水效果，`Stance` 只带位置朝向，都没带飞行状态。
+- **修法。** `PlayerLoadout` 加 `boolean flying`（`of` 取 `LocalPlayer.getAbilities().flying`），`applyTo` 末尾 `player.getAbilities().flying = flying; player.onUpdateAbilities();` 把飞行状态交给沙盒的玩家并发包给客户端。
+- **验证。** javac、remap、打包 0.3.30；创造模式下飞在半空进沙盒，仍悬在空中。
+
+### 24.38 暂停菜单里的「离开沙盒…」按钮（0.3.31，2026-12-19，M7）
+- **现象。** 设计第 15 节要求沙盒里有「退出沙盒的快捷键和按钮」：快捷键已有（Oleland 的按键打开 `OlelandExitScreen`），暂停菜单里一直没有按钮。
+- **修法。** 新增 `mixin/session/PauseScreenMixin.java`（`@Mixin(PauseScreen.class)`，`@Inject(method = "init", at = @At("TAIL"))`）：`showsPauseMenu()` 为真且 `SandboxManager.state() == State.ACTIVE` 时，在屏幕底部 `width/2 - 100, height - 30`（200×20）加一个 `oleland.pause.leave` 按钮（zh_cn「离开沙盒…」/ en_us「Leave the sandbox…」），按下即 `mc.setScreen(new OlelandExitScreen(mc.screen))`，与快捷键的离开窗口相同。`oleland.mixins.json` 的 client 列表加 `session.PauseScreenMixin`。
+- **验证。** javac、remap、打包 0.3.31；jar 内 `oleland.mixins.json` 含 `session.PauseScreenMixin`，`javap` 见 `PauseScreenMixin extends net.minecraft.class_437` 的 `oleland$leaveTheSandboxButton(CallbackInfo)`。进沙盒按 Esc：底部出现「离开沙盒…」，点它打开离开窗口；不在沙盒里没有这个按钮。
+
+### 24.39 沙盒期间本体受伤时的警告与自动退出（0.3.32，2026-12-19，M7）
+- **现象。** 设计第 13 节把本体受伤、被击退、被击杀列为威胁类，第 17 节要求闸门里监测到伤害类数据包时弹出显著警告，并提供「自动退出」选项；一直没做。
+- **修法。** `SandboxSession.fromReal` 在 in charge 时看到 `ClientboundHurtAnimationPacket`（id == `body.entityId()`）、`ClientboundDamageEventPacket`（entityId == 本体）、`ClientboundSetEntityMotionPacket`（id == 本体，击退）、`ClientboundPlayerCombatKillPacket`（playerId == 本会话的 `playerId`，死亡），就调 `theBodyIsThreatenedOnTheRealServer`：`OlelandConfig.leaveWhenHurt()` 开着（新配置键 `leave-when-hurt`，默认关，设置界面新增一栏，行距从 24 改成 20、起始 y `height/2 - 96` 以容纳新增一行）就直接 `notifyLocal` + `SandboxManager.requestReturn()`；否则 10 秒冷却后发一条聊天提示，并在没有别的窗口时弹出 `OlelandHurtScreen`（红色标题「本体受伤了」、一行原因、按钮「离开沙盒…」→ `OlelandExitScreen`、「留在沙盒」→ 关上、开关「以后受伤时自动离开沙盒」→ 写配置）。该窗口 `isPauseScreen()` 为 false。
+- **验证。** javac、remap、打包 0.3.32；在沙盒里让真实世界的本体受伤（例如真实服务器上的怪打本体，单人可用命令）→ 弹出「本体受伤了」窗口；打开「以后受伤时自动离开沙盒」后再受伤直接离开沙盒。
+
+### 24.40 游戏崩溃时也停掉沙盒并删掉它的临时世界（0.3.33，2026-12-19，M7）
+- **现象。** 原版崩溃路径不经过 `Minecraft.destroy()`：`Minecraft.run` 捕获异常后走 `emergencySaveAndCrash` → `fillReport` → `emergencySave` → `Minecraft.crash(...)`（保存报告、`soundManager.emergencyShutdown()`、`System.exit`），延迟崩溃 `handleDelayedCrash` 也一样走这个静态方法。挂在 `destroy` 上的清理（`MinecraftMixin.oleland$closing` → `SandboxSession.shutdown()`）在游戏崩溃时不执行，沙盒的临时世界目录会留在 `oleland/sandboxes/` 里（下次启动的 `SandboxServer.removeLeftovers()` 会扫掉，但崩溃当下留了东西，也不停沙盒的服务端线程）。
+- **修法。** `MinecraftMixin` 新增 `@Inject(method = "crash", at = @At("HEAD")) private static void oleland$crashing(Minecraft minecraft, java.io.File gameDirectory, CrashReport report, CallbackInfo ci) { SandboxSession.shutdown(); }`：在写崩溃报告、关声音、`System.exit` 之前调用 `SandboxSession.shutdown()`（停掉 `stopping` 列表里的服务端并删目录、释放 `abandoning` 的待建服务端、对 `current`/`parked` 各调 `close(open)`：断开本地连接、`server.halt(true)` 等线程退出、`SandboxServer.deleteDirectory(server.directory())`）。
+- **验证。** javac、remap、打包 0.3.33，`javap` 见 `MinecraftMixin.oleland$crashing(class_310, File, class_128, CallbackInfo)`。崩溃后 `oleland/sandboxes/` 下没有 `sandbox-*` 残留；正常关窗口、离开沙盒不受影响。
+
+### 24.41 沙盒世界按原版规则自然刷怪（0.3.34，2026-12-19）
+- **现象。** README 一直把「沙盒里也不刷新生物」列为还没有的一条：`SandboxServer.loadWorld` 里 `rules.set(GameRules.SPAWN_MOBS, false, null)`，因为快照带着真实世界的群系，开着会让沙盒按原版规则在地表刷出动物（第 24.11 节第 3 条）。现在沙盒世界是一个独立的世界，按原版规则自己刷怪是应该的。
+- **修法。** 去掉 `rules.set(GameRules.SPAWN_MOBS, false, null)`（`sandbox/SandboxServer.java` 的 loadWorld），`spawn_mobs`、`spawn_monsters` 等规则保持原版默认开启。刷多少、刷什么由快照里的群系与原版 NaturalSpawner 决定；怪物是否刷出来看 `ServerLevel.isSpawningMonsters()`（难度不是和平且两条规则开着），而难度由 `WorldState.applyTo` 在接管时按屏幕上的难度设好。等待维度是一层基岩地板、没有群系生成设置，不会刷。
+- **验证。** javac、remap、打包 0.3.34；进沙盒后在地表等一会儿：白天有动物刷出来，难度不是和平时夜晚有怪物；`/gamerule spawn_mobs` 在沙盒里是 `true`。
+
+### 24.42 沙盒里的 /stop 当作离开沙盒（0.3.35，2026-12-19，M7）
+- **现象。** 设计第 8 节「必须处理的异常事件」要求：用户在沙盒里使用 `/stop` 要拦截，改为退出沙盒，避免原版流程把整个客户端断开。此前在沙盒里打 `/stop` 会被当作管理员指令留在本地，但沙盒的 op 玩家从 `IntegratedServer.operatorUserPermissions()` 拿到的只是 `GAMEMASTER`，而 `StopCommand` 要 `Commands.LEVEL_OWNERS`，于是被静默拒绝，什么也不发生（0.3.34 实测发现）。
+- **修法。** `SandboxSession.say` 开头加一段：`command` 且 `isTheStopCommand(words)`（根词是 `stop` 或 `minecraft:stop`，不计大小写与后面的参数）时，不发给真实服务器也不发给沙盒服务器，`notifyLocal(Component.translatable("oleland.message.stop_leaves"))` 后调 `SandboxManager.requestReturn()`——与点「放弃」相同的回真实世界流程，在 on the way in 的窗口里打它也会按正常退出收尾。lang 新增 `oleland.message.stop_leaves`（zh「沙盒里 /stop 只会离开沙盒，不会关掉游戏」/ en「/stop in the sandbox only leaves the sandbox; the game goes on」）。
+- **验证。** javac、remap、打包 0.3.35；在沙盒里打 `/stop`：聊天栏出现提示、回到真实世界，沙盒服务端正常停掉，真实服务器没有被停，客户端仍在连接。
+
+### 24.43 自测场景 `litematica`：等待维度的区块不再当作快照的区块显示（2026-12-19）
+- **场景。** 新增 `selftest/java/io/github/kelemiao/oleland/selftest/LitematicaTest.java`（`SelfTestRun` 的 `case "litematica"`、`run-selftest.ps1` 的 `$implementedScenarios`、`selftest/README.md`）：在 `schematics/` 写一个 3×1×3 石头平台的 `oleland-projection-selftest.litematic`，用 Litematica 的 `LitematicaSchematic.createFromFile` 读进来，`SchematicPlacement.createFor` 摆到玩家脚下并选中，把 `content-source` 设成 `litematica`，进沙盒核对那一格和九格平台都是石头，退出后核对真实世界没被改、摆放已移除、文件已删、内容来源改回 `world`。跑之前把 litematica 与 malilib 的 jar 放进 `run-selftest/client/mods/`。
+- **现象。** 首跑在 `sandbox-entered` 失败：客户端 `Failed to handle packet ... disconnecting`，`java.lang.IndexOutOfBoundsException: readerIndex(2306) + length(2) exceeds writerIndex(2306)` 在 `LevelChunkSection.read` ← `LevelChunk.replaceWithPacketData` ← `ClientPacketListener.updateLevelChunk` ← `SandboxSession.show` ← `takeOverNow` ← `fromSandbox`；日志在 `Sandbox: chunk 0 0 shown (#1…)` 之后掉线。
+- **原因。** 沙盒玩家登录在沙盒的等待维度（源是主世界时是下界，256 高、16 个 section），服务端先发的是等待维度 (0,0) 的区块（一层基岩）；`holding` 期间进了 `early`，跨维度的 `ClientboundRespawnPacket` 被丢弃，`takeOverNow` 重放 early。`show` 的区块分支在投影模式下 `replacement` 一律为真，就把这份 16-section 的包喂给了客户端 24 个 section 的主世界 `LevelChunk`——读到第 17 个 section 的 `readShort` 时缓冲区已到尽头。世界快照模式下这些包走 else 分支（屏幕已有该区块）被丢掉，所以从没出过事。
+- **修法。** `SandboxSession` 新增 `crossedIntoTheSnapshot`（`fromSandbox` 的 `ClientboundRespawnPacket` 分支置 true，表示沙盒服务端已把玩家从等待维度挪进快照维度）；在那之前（`!active` 路径里）收到的 `ClientboundLevelChunkWithLightPacket` 直接丢弃，计数 `waitingChunksLeftOut`，前三条打 `Sandbox: chunk {} {} of the waiting dimension left out (#{})`。
+- **验证。** `gradlew :1.21.11:compileJava -Poleland.selftest=litematica`；`run-selftest.ps1 -Scenario litematica -JavaExe …LibericaJDK-21…` → SELF-TEST PASSED（331 拍 / 16.7 s，日志三条 `waiting dimension left out` 后 `chunk -1 -1 shown`，全部 CHECK PASS）；`smoke`、`export`、`singleplayer` 回归也都 PASS。
+
+### 24.44 沙盒里换了维度不再被当作「沙盒的服务器重启了」（0.3.36，2026-12-19，M7）
+- **现象。** 生产日志（azusa 实例，2026-12-19 22:10:03）：沙盒里走进下界传送门后，同秒 `Sandbox: its server starts over (class_2724) and is left`，聊天「沙盒已关闭：The sandbox started over」，被强制退回真实世界。`class_2724` 是 `ClientboundRespawnPacket`；进度「勇往直下」（`enter_the_nether`）与相对标志 `Relative.union(DELTA, ROTATION)` 的传送包都证实那是一次跨维度 `ServerPlayer.teleport(TeleportTransition)`。`SandboxSession.show` 把沙盒服务端发来的 `ClientboundRespawnPacket` 一律当作「服务器换了世界或数据（如 `/reload`）」而结束会话。
+- **修法。** `show` 把两种包拆开：`ClientboundRespawnPacket`（激活中）= 沙盒玩家在沙盒世界里换了维度（传送门，或 `execute in …` 一类的命令）→ 日志 `Sandbox: its player has gone to another dimension ({}), leaving the sandbox`（取 `respawn.commonPlayerSpawnInfo().dimension().identifier()`）、`localFailure = new DisconnectionDetails(Component.translatable("oleland.message.sandbox_left_dimension"))`、`SandboxManager.requestReturn()`；`ClientboundStartConfigurationPacket` 保持原「starts over」分支。lang 新键 `oleland.message.sandbox_left_dimension`（zh「你进了另一个维度」/ en「You went to another dimension」）。沙盒的另外两个维度是等待维度（一层基岩）或虚空，快照只有一个维度，会话没法跟过去，只能结束。
+- **验证。** 新增自测场景 `dimension`（`DimensionTest.java`、`SelfTestRun` 的 `case "dimension"`、`run-selftest.ps1` 的 `$implementedScenarios`、`selftest/README.md`）：进沙盒后向沙盒发 `/execute in minecraft:the_nether run tp @s 0 64 0`，3 拍后沙盒自行结束；回到真实世界（overworld）、身体原位（0.0 格）、日志有 `has gone to another dimension (minecraft:the_nether)`、40 拍后仍在原位 → SELF-TEST PASSED。
+- **附。** 事故里「真实世界上下抖动」是退出后真实服务器（NIO 连接）在 22:10:04–22:10:16 以每秒 9–10 条连发 `ClientboundPlayerPositionPacket`，把本体拉回同一点（cachedt 解码为 `/tp @s -20845.989 68 11724.585`），不是客户端自己的动作。
+
+> 第 24.45–24.47 节来自分支 `wip/sync-features`，在那里曾按 0.3.30–0.3.32 编号；合入 main 时上游已经用到 0.3.36，所以这三节的工作统一归入合并后的 0.3.37。
+
+### 24.45 接管瞬间继承红石机器与 TNT 状态（0.3.37，2026-12-19）
 
 - **问题与原因。** 进入沙盒不是在按下的那一拍完成：沙盒要等玩家在快照维度安定、区块开始 tick，约需数拍到十几拍。此前快照和实体镜像停在按键瞬间，沙盒服务端在等待中也没有完整冻结，因此运行中的红石元件会从旧相位重新起步，TNT 引信停在旧值，移动活塞进度、接管窗口内新生成的实体和真实服务器刚改过的容器也容易丢失。TNT 复制机对活塞、计划刻和引信都很敏感，进入后很快偏离原时序。
 - **接管窗口冻结与逐包追赶。** `SandboxSession.takingInFrozen` 从按键置位到最终镜像刷新结束；`ServerLevelMixin`/`LevelMixin` 冻结已加载世界中的方块计划刻、流体刻、随机刻、方块事件、方块实体与实体 tick，但保留区块加载和玩家追踪，让玩家能够安定。真实服务器在窗口内继续发来的方块更新、区段批量更新和方块实体数据会同时写入快照与待应用队列，加载中的区块在生成或加载后立即补齐。方块事件不重放，避免活塞动作执行两次。
@@ -1000,7 +1047,7 @@ Oleland 借鉴（仿制）这套内核，把它移植到 1.21.11，并把内容�
 - **计划刻与移动活塞。** 客户端记录近期方块及其邻居的变化 tick；解冻前把沙盒的 `gameTime`/`dayTime` 与屏幕对齐，再按已流逝时间计算中继器、比较器、观察者、按钮、压力板、流体等待执行延迟并唤醒，避免恢复后重头计时。移动活塞的 `progress` 在正式接管和最终解冻两次从屏幕捕获；`piston.blockState` 与 TNT 的 `block_state` 兼容字符串和 `{id, properties}` 两种 Servux NBT。`ToldInFull` 把 `block_state` 作为服务器与屏幕之外的字段保留，不让过时的 Servux 快照盖住实时状态。冻结窗口里若玩家已在沙盒改动某位置，该位置的待应用真实服务器状态会被撤销，不会被最终刷新覆盖。
 - **回归。** `sync` 验证接管窗口内的方块更新、TNT 方块状态、TNT 引信（按键 1183、屏幕 1181、沙盒 1182）、晚到 TNT、持续观察者时钟、沙盒制停真实机器后的隔离、稳定中继器、掉落物、晚到 Servux 与传送新地形；`sandbox` 20 轮验证实体/效果/膨胀/燃烧/退出恢复及既有功能（进入最长断帧 30 ms、退出 24 ms）；`heavy` 在 3800 实体下验证接管与退出（全部实体收齐，接管 468 ms，进入最长断帧 69 ms，退出 29 ms）；`carpet` 验证玩家安装的 Carpet 在沙盒中按单人模式原生运行。四者均 PASS。
 
-### 24.38 传送位置、新地形 Servux 顺序与高实体负载接管（0.3.31，2026-12-19）
+### 24.46 传送位置、新地形 Servux 顺序与高实体负载接管（0.3.37，2026-12-19）
 
 - **Lithium 与快照改块。** 客户端日志里的 `WorldSnapshot.mutatingChunk` 先在 `LevelChunkSection.copy()` 上调用 `setBlockState()`；Lithium 把复制出的 section 当作只读数据，没有初始化随机刻计数，修改它时触发空指针。现在直接复制 `PalettedContainer`，修改后再由普通 `LevelChunkSection` 构造器生成完整新 section，模组附加数据按正常生命周期初始化。
 - **传送位置与落点地形。** 真实服务器的绝对位置包不再经过相对计算，避免浮点累计偏移；服务端跟随使用同一个精确目标。传送前先在沙盒预载并补丁落点 3×3 区块、发送区块缓存中心和这 9 个区块，再发送玩家位置。`sync` 中客户端与服务端的落点误差平方均为 `0.0`，正常流程的新地形区块在落位前已经完整；已经提前生成的空区块仍由补丁路径替换。
@@ -1008,9 +1055,9 @@ Oleland 借鉴（仿制）这套内核，把它移植到 1.21.11，并把内容�
 - **巨量实体与进入停顿。** 3800 实体日志显示接管本身只需要几十毫秒，但接管瞬间立刻把视距从 2 调到 6～16 会生成并追踪数百个非模拟区块。现在玩家进入快照后先保持小视距，3×3 落点区块都已 tracking 才由 `SandboxServer.settle()` 打开真实视距。接管冻结增加异常安全、10 秒 watchdog 和逐项容错。`EntityMirrors` 在没有迟到实体时不再于 `catchUp` 后立即重复抓取全部 3800 个镜像，仅在存在迟到批次时做最终全量刷新；`heavy` 通过，全部实体进入、最长进入断帧 64 ms、退出断帧 34 ms。
 - **清理与回归。** 放弃、退出、崩溃会清空 staged 新地形、冻结状态、Servux 排队问题与逐方块等待记录。`sync`、`sandbox` 10 轮与 `heavy` 均 PASS。
 
-### 24.39 补丁区块和 Servux 重建方块实体时恢复 ticker（0.3.32，2026-12-19）
+### 24.47 补丁区块和 Servux 重建方块实体时恢复 ticker（0.3.37，2026-12-19）
 
-- **现象。** 0.3.31 下传送新地区后，部分区块里的漏斗、比较器等机器保留了全部方块和 NBT，却不再 tick：红石信号变化无效，往漏斗里丢物品也永远停在原处。
+- **现象。** 传送新地区修复的早期构建里，传送后，部分区块里的漏斗、比较器等机器保留了全部方块和 NBT，却不再 tick：红石信号变化无效，往漏斗里丢物品也永远停在原处。
 - **根因。** `SnapshotChunkGenerator.patchLoadedChunk` 对已经加载的区块调用 `copySections` 后，用 `LevelChunk.clearAllBlockEntities()` 清掉旧方块实体；这一步同时把旧 ticker rebind 为 `NULL_TICKER` 并清空 `tickersInLevel`。随后 `setBlockEntity()` 只把新方块实体放进 map，不会注册 ticker。Vanilla 只在区块首次加载后的 `registerAllBlockEntitiesAfterLevelLoad()` 注册一次，补丁区块不会再走那条路径。`ToldInFull` 在已加载区块里从 Servux 数据补建缺失方块实体时也有同样问题。
 - **修法。** 新增 `LevelChunkAccessor.oleland$updateBlockEntityTicker`，只调用原版私有 `LevelChunk.updateBlockEntityTicker`。补丁区块在全部方块实体放回后逐个重绑 ticker；Servux 在已加载区块里新建方块实体后立即重绑。没有调用 `registerAllBlockEntitiesAfterLevelLoad()`，避免给幽匿感测体等方块重复注册 game-event listener。
 - **POI 补注册。** 真机日志的 `POI data mismatch: never registered` 来自快照生成器把区块段和方块直接复制进世界，绕过了原版放置结构时对床位、堆肥桶、蜂巢、传送门等 POI 的登记。现在每个快照区块和补丁区块都进入待处理集合；接管冻结期间只登记、不扫描，解冻后每条服务端 tick 按最多 4 个区块、1 ms 时间预算调用 `PoiManager.checkConsistencyWithBlocks`，既补齐村民 AI 所需的 POI，又不会拖住进入过程或制造一次性的帧停顿。

@@ -27,10 +27,12 @@ import java.util.List;
  *              from the boots up, 40 in the off hand
  * @param effects the potion effects the player is under, as the client has them
  * @param registries the real server's registries, as the client has them
+ * @param flying whether the player was flying in creative mode, so the sandbox's player hovers where they are
+ *               instead of being told they are not flying and coming down to the ground
  */
 record PlayerLoadout(List<ItemStack> items, int selectedSlot, float health, float absorption, int food, float saturation,
                      int air, int experienceLevel, float experienceProgress, int totalExperience, List<MobEffectInstance> effects,
-                     HolderLookup.Provider registries) {
+                     boolean flying, HolderLookup.Provider registries) {
     /** How many slots an inventory has: what is carried, what is worn, and the off hand. */
     private static final int CARRIED = 36;
     private static final int WORN = 4;
@@ -49,7 +51,7 @@ record PlayerLoadout(List<ItemStack> items, int selectedSlot, float health, floa
         return new PlayerLoadout(List.copyOf(items), inventory.getSelectedSlot(), player.getHealth(), player.getAbsorptionAmount(),
                 player.getFoodData().getFoodLevel(), player.getFoodData().getSaturationLevel(), player.getAirSupply(),
                 player.experienceLevel, player.experienceProgress, player.totalExperience, List.copyOf(effects),
-                player.level().registryAccess());
+                player.getAbilities().flying, player.level().registryAccess());
     }
 
     /** On the sandbox server's thread, before the server tells the client anything about the player. */
@@ -75,6 +77,11 @@ record PlayerLoadout(List<ItemStack> items, int selectedSlot, float health, floa
         for (MobEffectInstance effect : effects) {
             player.addEffect(new MobEffectInstance(effect), player);
         }
+        // Creative lets the player fly but does not set them flying; the server says abilities as they are to
+        // the client when it logs in, so the client would be told it is not flying and drop to the ground.
+        // It flies as it did before the sandbox took over.
+        player.getAbilities().flying = flying;
+        player.onUpdateAbilities();
     }
 
     /** Whether the player's slot {@code inventorySlot} still holds what it held when this was taken. */

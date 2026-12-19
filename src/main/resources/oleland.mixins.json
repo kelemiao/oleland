@@ -49,6 +49,7 @@
     "session.OptionsAccessor",
     "session.PlayerListMixin",
     "session.PacketMixin",
+    "session.PauseScreenMixin",
     "session.PendingTagsAccessor",
     "session.PistonMovingBlockEntityAccessor",
     "session.PayloadTypeRegistryImplAccessor",

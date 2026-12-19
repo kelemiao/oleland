@@ -97,6 +97,10 @@ final class SelfTestRun {
             case "chat" -> new ChatTest();
             case "heavy" -> new HeavyTest();
             case "modded" -> new ModdedTest();
+            case "export" -> JoinWorld.forGold(properties, new ExportTest());
+            case "singleplayer" -> new SingleplayerTest();
+            case "litematica" -> JoinWorld.forGold(properties, new LitematicaTest());
+            case "dimension" -> JoinWorld.forGold(properties, new DimensionTest());
             default -> throw new IllegalArgumentException("unknown scenario: " + properties.scenario());
         };
 

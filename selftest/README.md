@@ -17,6 +17,10 @@ Oleland 用全自动自测代替手工试玩。每次运行一个“场景”，
 | `java/.../selftest/SyncTest.java` | 场景 `sync`：四项真实服务器同步、接管窗口状态与 TNT 引信、命令映射与过滤、传送新地形、红石掉落与 Servux 回归 |
 | `java/.../selftest/HeavyTest.java` | 场景 `heavy`：先 `/summon` 3800 个盔甲架再进沙盒，检查沙盒服务端收齐全部实体，并量进入/退出掉帧 |
 | `java/.../selftest/CameraTest.java` | 场景 `camera`：验证客户端独占相机在沙盒内关闭后不会在退出时被错误恢复 |
+| `java/.../selftest/ExportTest.java` | 场景 `export`：进沙盒改一块石头，用 `/oleland export changes`、`/oleland export all` 导出并读回 .litematic 核对 |
+| `java/.../selftest/SingleplayerTest.java` | 场景 `singleplayer`：从标题界面新建一个单人世界，进沙盒改一块石头再退出，核对单人服务端还在、世界没被改 |
+| `java/.../selftest/LitematicaTest.java` | 场景 `litematica`：写一个 3x3 石台的小 `.litematic` 并让 Litematica 读进来、摆到脚下，把内容来源设成 Litematica 投影，核对沙盒里就是投影里的石头 |
+| `java/.../selftest/DimensionTest.java` | 场景 `dimension`：进沙盒后在沙盒里发换维度的命令，核对沙盒自行结束、回到真实世界的维度与身体原位，并留下原因日志 |
 | `java/.../selftest/CarpetTest.java` | 场景 `carpet`：把 Carpet 当作玩家安装的普通模组，验证它在沙盒服务端原生生效，规则、命令、假人、脚本、tick rate 有效且退出后清理，第二个沙盒从默认状态开始 |
 | `java/.../selftest/ModdedTest.java` | 场景 `modded`：自己进 NEB + 完整模组测试服，检查进沙盒、带组件装备（含服务器专有附魔与潜影盒内容）跨到沙盒服务端、破坏方块只到沙盒、40 秒真实服务器保活、真实更新保留、退出撤销 |
 | `java/.../selftest/ReleaseTest.java` | 场景 `release`：不用启动器，由 `release/launch.ps1` 在游戏目录副本里启动 |
@@ -37,7 +41,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File selftest\run-selftest.ps1
 
 | 参数 | 含义 |
 |---|---|
-| `-Scenario <名称>` | 要跑的场景：`smoke`（默认）、`sandbox`、`soak`、`sync`、`camera`、`carpet` 或 `heavy` |
+| `-Scenario <名称>` | 要跑的场景：`smoke`（默认）、`sandbox`、`soak`、`sync`、`camera`、`carpet`、`heavy`、`export`、`singleplayer`、`litematica` 或 `dimension` |
 | `-StaySeconds <秒>` | `smoke`：客户端进入世界后停留多久，默认 10 秒 |
 | `-Iterations <次数>` | `sandbox`：打开并关闭沙盒多少轮，默认 20 |
 | `-SoakSeconds <秒>` | `soak`：沙盒开多久，期间测试服照常运转，默认 600 |
@@ -195,6 +199,52 @@ python -I selftest/audit-mixins.py <游戏 jar> <解包后的 Fabric API 类目�
 ## `camera` 场景
 
 这个场景把不会出现在真实服务器实体表里的客户端实体设为当前相机，进入沙盒后再把相机切回本地玩家，验证退出不会恢复进入前的客户端相机。它用于覆盖 Tweakeroo 灵魂出窍等自由视角模组。
+
+## `singleplayer` 场景
+
+这个场景不连测试服：它在标题界面自己新建一个单人世界（`saves/oleland-selftest`，普通地形、创造模式、允许命令），进入后打开沙盒，像玩家一样向沙盒发 `setblock` 在头顶放一块石头，然后退出沙盒，核对：
+
+- `singleplayer-world-is-loaded`：世界建好，游戏的单人服务端（整合服务器）在跑。
+- `the-spot-is-free-beforehand`：放石头的那个位置，屏幕和单人服务端里原本都是空气。
+- `sandbox-asked-for`：`SandboxManager.enter()` 答应开沙盒。
+- `singleplayer-world-still-behind-the-sandbox`：沙盒接管期间，单人服务端仍是同一个、没停。
+- `sandbox-change-is-made` / `singleplayer-world-untouched`：石头出现在屏幕（沙盒）里，单人服务端的主世界那个位置仍是空气。
+- `back-in-the-real-world` / `singleplayer-server-still-runs`：退出沙盒后屏幕回到真实世界（那里不是石头），单人服务端还是同一个、没停。
+- `singleplayer-world-goes-on`：退出后 40 拍里单人服务端的 tick 计数在涨。
+
+## `export` 场景
+
+这个场景自己打开沙盒，在玩家头顶上方放一块石头（向沙盒发的 `setblock` 命令），然后像玩家一样输入 `/oleland export changes` 和 `/oleland export all`，等 `schematics/` 里出现新文件并读回 .litematic 核对：
+
+- `export-changes-file` / `export-whole-file`：`schematics/oleland-changes-*.litematic`、`oleland-whole-*.litematic` 各有一份新文件，非空，是 NBT，`Version` 为 7，带 `Metadata`、`Regions` 和 `MinecraftDataVersion`。
+- `export-changes-names-the-stone`：改动导出的调色板里有 `minecraft:stone`，就是刚放的那块石头。
+- `whole-covers-more-than-changes`：整个导出的区域（`Regions.Oleland.Size` 的体积）比改动导出的大。
+- `export-survives-the-sandbox`：离开沙盒后两个文件仍在 `schematics/` 里。
+
+## `litematica` 场景
+
+这个场景把内容来源换成 Litematica 投影，核对沙盒取的是投影里的方块而不是玩家身边的世界。开发客户端平时不带 Litematica：跑之前把 `litematica-fabric-1.21.11-*.jar` 和 `malilib-fabric-1.21.11-*.jar` 放进 `run-selftest/client/mods/`（缺了会在 `litematica-installed` 上报出来）。
+
+场景自己在 `schematics/` 里写一个 `oleland-projection-selftest.litematic`（一个 3×1×3 的石头平台，区域名 `oleland`），让 Litematica 的 `LitematicaSchematic.createFromFile` 读进来，用 `SchematicPlacement.createFor` 摆到玩家脚下（脚下一格、往西/北各一格），并设为选中；然后把 `content-source` 设成 `litematica` 进沙盒：
+
+- `litematica-installed` / `schematic-is-read-by-litematica` / `placement-is-created` / `placement-is-enabled`：Litematica 和 MaLiLib 在位，它读得懂这个文件，摆放实例已加进管理器并启用。
+- `the-spot-is-free-beforehand`：放石头的位置进沙盒前不是石头。
+- `sandbox-asked-for`：`SandboxManager.enter()` 答应开沙盒。
+- `the-projection-is-the-sandbox` / `the-projection-is-all-there`：沙盒里脚下那一格是石头，3×3 平台九格全是石头。
+- `the-real-world-is-left-alone`：退出后那个位置回到进沙盒前的方块。
+- `the-projection-is-cleared-away`：退出后摆放实例已从 Litematica 的管理器移除、`.litematic` 文件已删除，内容来源改回 `world`。
+
+## `dimension` 场景
+
+沙盒只能装下它开始时的那个维度，另外两个是等待维度（一层基岩）或虚空。玩家在沙盒里走进传送门、或用 `execute in …` 一类命令换维度时，沙盒服务端会发 `ClientboundRespawnPacket`；这个场景核对它被当作沙盒正常结束，而不是「服务器重启」或错误。
+
+进沙盒后向沙盒发一条命令 `execute in minecraft:the_nether run tp @s 0 64 0`：
+
+- `sandbox-asked-for` / `sandbox-entered`：沙盒打开并接管。
+- `sandbox-left-on-dimension-change`：命令发出后 `SandboxManager.state()` 回到 `IDLE`、`SandboxSession.current()` 为 `null`（实测 3 拍）。
+- `back-in-the-real-world` / `back-at-the-body`：屏幕回到真实维度（overworld），玩家离进沙盒前的位置不到 2 格。
+- `the-sandbox-says-why`：客户端日志里有 `Sandbox: its player has gone to another dimension (minecraft:the_nether), leaving the sandbox`。
+- `the-real-world-is-at-rest`：再过 40 拍，维度与位置都没变。
 
 ## `heavy` 场景
 
