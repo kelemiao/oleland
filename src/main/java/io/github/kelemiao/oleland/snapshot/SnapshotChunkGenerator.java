@@ -2,6 +2,7 @@ package io.github.kelemiao.oleland.snapshot;
 
 import io.github.kelemiao.oleland.sandbox.RecentBlockChanges;
 import io.github.kelemiao.oleland.mixin.session.DiodeBlockInvoker;
+import io.github.kelemiao.oleland.mixin.session.LevelChunkAccessor;
 import io.github.kelemiao.oleland.mixin.session.RedstoneTorchBlockInvoker;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
@@ -169,6 +170,15 @@ public final class SnapshotChunkGenerator extends FlatLevelSource {
         copySections(chunk, data);
         chunk.clearAllBlockEntities();
         putBlockEntities(chunk, data, taken, registries);
+        // clearAllBlockEntities removes every ticker from this already-loaded chunk. setBlockEntity
+        // only stores the new object; without registering it again hoppers, comparators and every
+        // other ticking block entity would keep their saved data but never tick in the sandbox.
+        // Rebind only the ticker: registerAllBlockEntitiesAfterLevelLoad would also add game-event
+        // listeners a second time for sculk sensors and similar block entities.
+        LevelChunkAccessor patched = (LevelChunkAccessor) (Object) chunk;
+        for (BlockEntity blockEntity : chunk.getBlockEntities().values()) {
+            patched.oleland$updateBlockEntityTicker(blockEntity);
+        }
         updateHeightmaps(chunk);
         relightPatchedChunk(level, chunk);
         chunk.markUnsaved();

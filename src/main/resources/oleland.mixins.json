@@ -36,6 +36,7 @@
     "session.IntegratedServerMixin",
     "session.ItemCooldownsAccessor",
     "session.LevelAccessor",
+    "session.LevelChunkAccessor",
     "session.LevelMixin",
     "session.LevelRendererAccessor",
     "session.LocalPlayerInputAccessor",

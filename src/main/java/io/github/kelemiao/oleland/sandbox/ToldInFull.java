@@ -1,6 +1,7 @@
 package io.github.kelemiao.oleland.sandbox;
 
 import io.github.kelemiao.oleland.OlelandClient;
+import io.github.kelemiao.oleland.mixin.session.LevelChunkAccessor;
 import io.github.kelemiao.oleland.snapshot.WorldSnapshot;
 import net.minecraft.advancements.criterion.NbtPredicate;
 import net.minecraft.client.multiplayer.ClientLevel;
@@ -672,6 +673,7 @@ final class ToldInFull {
                 return true;
             }
             chunk.setBlockEntity(blockEntity);
+            ((LevelChunkAccessor) (Object) chunk).oleland$updateBlockEntityTicker(blockEntity);
         }
         if (!String.valueOf(BlockEntityType.getKey(blockEntity.getType())).equals(full.getStringOr("id", ""))) {
             notRead.incrementAndGet();

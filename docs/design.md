@@ -1003,7 +1003,14 @@ Oleland 借鉴（仿制）这套内核，把它移植到 1.21.11，并把内容�
 ### 24.38 传送位置、新地形 Servux 顺序与高实体负载接管（0.3.31，2026-12-19）
 
 - **Lithium 与快照改块。** 客户端日志里的 `WorldSnapshot.mutatingChunk` 先在 `LevelChunkSection.copy()` 上调用 `setBlockState()`；Lithium 把复制出的 section 当作只读数据，没有初始化随机刻计数，修改它时触发空指针。现在直接复制 `PalettedContainer`，修改后再由普通 `LevelChunkSection` 构造器生成完整新 section，模组附加数据按正常生命周期初始化。
-- **传送位置与落点地形。** 真实服务器的绝对位置包不再经过相对计算，避免浮点累计偏移；服务端跟随使用同一个精确目标。传送前先在沙盒预载并补丁落点 3×3 区块、发送区块缓存中心和这 9 个区块，再发送玩家位置。`sync` 中客户端与服务端的落点误差平方均为 `0.0`，新地形区块在落位前已经完整，不再发生先以空区块生成然后补丁的问题。
+- **传送位置与落点地形。** 真实服务器的绝对位置包不再经过相对计算，避免浮点累计偏移；服务端跟随使用同一个精确目标。传送前先在沙盒预载并补丁落点 3×3 区块、发送区块缓存中心和这 9 个区块，再发送玩家位置。`sync` 中客户端与服务端的落点误差平方均为 `0.0`，正常流程的新地形区块在落位前已经完整；已经提前生成的空区块仍由补丁路径替换。
 - **Servux 先于方块。** 真实服务器传送产生的新地形先作为 staged chunk 保存，不进入快照。`ToldInFull` 逐块扫描方块实体并向 Servux 询问；只有扫描结束且该区块所有方块实体都收到回答，才把完整记录一次性发布到快照。每个未答问题每 2 秒重发一次；没有 Servux 的服务器仍按原规则有限等待。自测故意丢掉一次远端箱子查询，验证重发后容器在发布时已有原始物品与自定义名称，213 个新区块中 0 个未完整同步就发布。
 - **巨量实体与进入停顿。** 3800 实体日志显示接管本身只需要几十毫秒，但接管瞬间立刻把视距从 2 调到 6～16 会生成并追踪数百个非模拟区块。现在玩家进入快照后先保持小视距，3×3 落点区块都已 tracking 才由 `SandboxServer.settle()` 打开真实视距。接管冻结增加异常安全、10 秒 watchdog 和逐项容错。`EntityMirrors` 在没有迟到实体时不再于 `catchUp` 后立即重复抓取全部 3800 个镜像，仅在存在迟到批次时做最终全量刷新；`heavy` 通过，全部实体进入、最长进入断帧 64 ms、退出断帧 34 ms。
 - **清理与回归。** 放弃、退出、崩溃会清空 staged 新地形、冻结状态、Servux 排队问题与逐方块等待记录。`sync`、`sandbox` 10 轮与 `heavy` 均 PASS。
+
+### 24.39 补丁区块和 Servux 重建方块实体时恢复 ticker（0.3.32，2026-12-19）
+
+- **现象。** 0.3.31 下传送新地区后，部分区块里的漏斗、比较器等机器保留了全部方块和 NBT，却不再 tick：红石信号变化无效，往漏斗里丢物品也永远停在原处。
+- **根因。** `SnapshotChunkGenerator.patchLoadedChunk` 对已经加载的区块调用 `copySections` 后，用 `LevelChunk.clearAllBlockEntities()` 清掉旧方块实体；这一步同时把旧 ticker rebind 为 `NULL_TICKER` 并清空 `tickersInLevel`。随后 `setBlockEntity()` 只把新方块实体放进 map，不会注册 ticker。Vanilla 只在区块首次加载后的 `registerAllBlockEntitiesAfterLevelLoad()` 注册一次，补丁区块不会再走那条路径。`ToldInFull` 在已加载区块里从 Servux 数据补建缺失方块实体时也有同样问题。
+- **修法。** 新增 `LevelChunkAccessor.oleland$updateBlockEntityTicker`，只调用原版私有 `LevelChunk.updateBlockEntityTicker`。补丁区块在全部方块实体放回后逐个重绑 ticker；Servux 在已加载区块里新建方块实体后立即重绑。没有调用 `registerAllBlockEntitiesAfterLevelLoad()`，避免给幽匿感测体等方块重复注册 game-event listener。
+- **回归。** `sync` 现在故意在传送前让沙盒预生成目标空区块，使传送后必须经过已加载区块补丁路径（实测 16 个补丁区块）。补丁完成后在沙盒里用真实 `ItemEntity` 向漏斗丢铁锭，验证漏斗吸入并送入下方箱子；入口处原本被红石锁住的漏斗也改为通过丢入物品启动，二者均 PASS。`sandbox` 5 轮与 `heavy` 3800 实体场景继续 PASS。
