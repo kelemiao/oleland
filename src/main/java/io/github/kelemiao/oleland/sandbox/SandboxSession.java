@@ -478,6 +478,12 @@ public final class SandboxSession {
     /** What the player said while {@link #holding}. Used on the client thread only. */
     private final List<Said> said = new ArrayList<>();
     private volatile long holdingSinceNanos;
+    /**
+     * Set once the sandbox's server has moved its player out of the small waiting dimension and into the
+     * snapshot's (the respawn packet of the way in, see {@link #fromSandbox}). Until then what it sends
+     * of chunks is of the waiting dimension, which the screen is not in. Used on the client thread only.
+     */
+    private boolean crossedIntoTheSnapshot;
     /** Set on the sandbox server's thread once it said the word, that its player is settled; said once only, see {@link #sayWhenSettled}. */
     private volatile boolean wordSaid;
     /** How many of the sandbox server's ticks it has taken to see its player settled; for the log. */
@@ -613,6 +619,8 @@ public final class SandboxSession {
     /** How many whole chunks and light updates the sandbox's server sent while it was in charge; for the self-test. */
     private int chunksFromSandbox;
     private int chunksDroppedFromSandbox;
+    /** How many chunks of the sandbox's waiting dimension were left out on the way in; for the log. */
+    private int waitingChunksLeftOut;
     private int chunkCentersFromSandbox;
     private int chunkBatchesFromSandbox;
     private int lightsShown;
@@ -1538,6 +1546,21 @@ public final class SandboxSession {
             if (packet instanceof ClientboundRespawnPacket) {
                 // The way in: the sandbox's server moved its player from where they waited into the
                 // snapshot's dimension. The client has been in that world all along.
+                crossedIntoTheSnapshot = true;
+                return;
+            }
+            if (packet instanceof ClientboundLevelChunkWithLightPacket chunk && !crossedIntoTheSnapshot) {
+                // The sandbox's server has not moved its player in yet: the player still waits in the
+                // world's small waiting dimension, and this is a chunk around there. The screen is in
+                // the snapshot's dimension all along and its chunk sections have that dimension's height;
+                // read into them, a chunk of the waiting dimension runs past the end of its buffer and
+                // takes the connection down (the litematica self-test's first run, where with the
+                // projection every chunk the sandbox sends is shown).
+                waitingChunksLeftOut++;
+                if (waitingChunksLeftOut <= 3) {
+                    OlelandClient.LOGGER.info("Sandbox: chunk {} {} of the waiting dimension left out (#{})",
+                            chunk.getX(), chunk.getZ(), waitingChunksLeftOut);
+                }
                 return;
             }
             if (!holding) {
