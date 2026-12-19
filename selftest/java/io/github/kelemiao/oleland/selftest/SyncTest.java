@@ -106,6 +106,7 @@ final class SyncTest implements Stage {
     private BlockPos editedFarChest;
     private BlockPos farHopper;
     private BlockPos farHopperChest;
+    private BlockPos farComposter;
     private Vec3 farTarget;
     private long oldChunkKey;
     private long patchedChunkKey = Long.MIN_VALUE;
@@ -121,6 +122,7 @@ final class SyncTest implements Stage {
     private volatile boolean farVoidPreloaded;
     private boolean farItemDropped;
     private volatile boolean farHopperReceived;
+    private volatile boolean farPoiRegistered;
     private boolean sentDeopState;
     private boolean sentFilterCommand;
     private boolean sentFilterDoneState;
@@ -139,6 +141,7 @@ final class SyncTest implements Stage {
     private boolean holdingEntityTweaked;
     private boolean holdingLateTntSent;
     private boolean holdingReadRequested;
+    private volatile boolean holdingReadComplete;
     private int holdingTntFuseAtKey = -1;
     private volatile BlockState sandboxHoldingBlock = Blocks.VOID_AIR.defaultBlockState();
     private volatile BlockState sandboxHoldingTntState = Blocks.VOID_AIR.defaultBlockState();
@@ -206,6 +209,7 @@ final class SyncTest implements Stage {
                     editedFarChest = new BlockPos(targetX + 5, -60, targetZ);
                     farHopper = new BlockPos(targetX + 9, -60, targetZ);
                     farHopperChest = farHopper.below();
+                    farComposter = new BlockPos(targetX + 12, -60, targetZ);
                     realListener = mc.getConnection();
                     commandsBefore = realListener.getCommands();
                     mc.player.connection.sendCommand("forceload add " + targetX + " " + targetZ);
@@ -239,6 +243,8 @@ final class SyncTest implements Stage {
                             + farHopper.getZ() + " minecraft:hopper[facing=down]");
                     mc.player.connection.sendCommand("setblock " + farHopperChest.getX() + " " + farHopperChest.getY() + " "
                             + farHopperChest.getZ() + " minecraft:chest");
+                    mc.player.connection.sendCommand("setblock " + farComposter.getX() + " " + farComposter.getY() + " "
+                            + farComposter.getZ() + " minecraft:composter");
                     mc.player.connection.sendCommand("setblock " + hopperPos.getX() + " " + hopperPos.getY() + " "
                             + hopperPos.getZ() + " minecraft:hopper[facing=down]");
                     mc.player.connection.sendCommand("setblock " + hopperChestPos.getX() + " " + hopperChestPos.getY() + " "
@@ -279,6 +285,7 @@ final class SyncTest implements Stage {
                     pretend.of(editedFarChest, chestTold("remote-edited", mc.level.registryAccess()));
                     pretend.of(farHopper, blockTold("minecraft:hopper"));
                     pretend.of(farHopperChest, blockTold("minecraft:chest"));
+                    pretend.of(farComposter, blockTold("minecraft:composter"));
                     CompoundTag tntTold = new CompoundTag();
                     tntTold.putString("id", "minecraft:tnt");
                     tntTold.putString("block_state", "minecraft:tnt");
@@ -331,6 +338,13 @@ final class SyncTest implements Stage {
                 }
             }
             case HOLDING_CATCHUP -> {
+                if (session.isSimulationFrozenForTakeIn()) {
+                    if (partTicks > ACTION_WAIT_TICKS) {
+                        run.check("takeover-refresh-releases-simulation", false,
+                                "the sandbox simulation was still frozen " + partTicks + " ticks after takeover");
+                    }
+                    return this;
+                }
                 if (!holdingReadRequested) {
                     holdingReadRequested = true;
                     session.server().execute(() -> {
@@ -350,11 +364,13 @@ final class SyncTest implements Stage {
                                 sandboxHoldingLateTntFuse = tnt.getFuse();
                             }
                         } catch (RuntimeException ignored) {
+                        } finally {
+                            holdingReadComplete = true;
                         }
                     });
                     return this;
                 }
-                if (partTicks >= 2) {
+                if (holdingReadComplete) {
                     BlockState screenBlock = mc.level.getBlockState(holdingBlockPos);
                     Entity screenTnt = mc.level.getEntity(holdingTntId);
                     BlockState screenTntState = screenTnt instanceof PrimedTnt tnt
@@ -651,7 +667,9 @@ final class SyncTest implements Stage {
                     farVoidPreloadRequested = true;
                     session.server().execute(() -> {
                         try {
-                            session.server().sandboxLevel().getChunk(targetChunkX, targetChunkZ,
+                            var level = session.server().sandboxLevel();
+                            level.setChunkForced(targetChunkX * 16, targetChunkZ * 16, true);
+                            level.getChunk(targetChunkX, targetChunkZ,
                                     net.minecraft.world.level.chunk.status.ChunkStatus.FULL, true);
                             farVoidPreloaded = true;
                         } catch (RuntimeException ignored) {
@@ -688,34 +706,6 @@ final class SyncTest implements Stage {
                 if (patchedChunkKey == Long.MIN_VALUE && session.patchedTerrainChunks() >= 1) {
                     patchedChunkKey = session.lastPatchedTerrainChunkKey();
                 }
-                boolean patchedDrawn = session.patchedTerrainChunks() == 0;
-                if (patchedChunkKey != Long.MIN_VALUE && snapshot != null && session.patchedTerrainChunks() > 0) {
-                    int patchChunkX = ChunkPos.getX(patchedChunkKey);
-                    int patchChunkZ = ChunkPos.getZ(patchedChunkKey);
-                    var patchChunk = mc.level.getChunkSource().getChunk(patchChunkX, patchChunkZ,
-                            net.minecraft.world.level.chunk.status.ChunkStatus.FULL, false);
-                    if (patchChunk != null && patchedSample == null) {
-                        search:
-                        for (int z = 0; z < 16; z++) {
-                            for (int x = 0; x < 16; x++) {
-                                int worldX = patchChunkX * 16 + x;
-                                int worldZ = patchChunkZ * 16 + z;
-                                int height = mc.level.getHeight(Heightmap.Types.MOTION_BLOCKING, worldX, worldZ);
-                                BlockPos candidate = new BlockPos(worldX, height - 1, worldZ);
-                                if (height > mc.level.getMinY() && !mc.level.getBlockState(candidate).isAir()) {
-                                    patchedSample = candidate;
-                                    break search;
-                                }
-                            }
-                        }
-                    }
-                    if (patchedSample != null) {
-                        BlockState expected = snapshot.getBlockState(patchedSample);
-                        BlockState actual = mc.level.getBlockState(patchedSample);
-                        patchedDrawn = !expected.isAir() && actual.equals(expected)
-                                && sectionHasTerrainMesh(mc, patchedSample);
-                    }
-                }
                 double screenTeleportErrorSqr = mc.player.position().distanceToSqr(farTarget);
                 double serverTeleportErrorSqr = session.lastServerTeleportErrorSqr();
                 boolean arrivedExactly = screenTeleportErrorSqr < 1.0E-8
@@ -728,6 +718,10 @@ final class SyncTest implements Stage {
                 BlockState sandboxUnder = sandboxBlock;
                 boolean terrainThere = !shownUnder.isAir() && shownUnder.equals(sandboxUnder);
                 boolean terrainDrawn = sectionHasTerrainMesh(mc, underTarget);
+                if (session.patchedTerrainChunks() > 0 && patchedSample == null) {
+                    patchedSample = underTarget;
+                }
+                boolean patchedDrawn = session.patchedTerrainChunks() == 0 || terrainThere && terrainDrawn;
                 boolean movedIntoCrowd = arrivedExactly && teleportMapped && newTerrain && oldKept && terrainThere;
                 if (movedIntoCrowd && !farChestEditApplied) {
                     if (!farChestEditRequested && !farChestEditApplied) {
@@ -763,8 +757,7 @@ final class SyncTest implements Stage {
                                     ? "no chunk had to be patched: complete new terrain was published before the "
                                             + "sandbox generated the landing chunks"
                                     : session.patchedTerrainChunks() + " already-loaded void chunk(s) were patched with real terrain "
-                                            + "and resent; the sampled patched chunk " + ChunkPos.getX(patchedChunkKey) + ", "
-                                            + ChunkPos.getZ(patchedChunkKey) + " has " + mc.level.getBlockState(patchedSample)
+                                            + "and resent; the landing chunk has " + mc.level.getBlockState(patchedSample)
                                             + " on screen and a compiled mesh");
                     run.check("servux-syncs-new-terrain-before-publish", true,
                             session.terrainChunksStaged() + " new terrain chunk(s) were staged; "
@@ -827,6 +820,7 @@ final class SyncTest implements Stage {
                         farHopperReceived = chunk != null
                                 && chunk.getBlockEntity(farHopperChest) instanceof ChestBlockEntity chest
                                 && chest.getItem(0).is(Items.IRON_INGOT);
+                        farPoiRegistered = level.getPoiManager().getType(farComposter).isPresent();
                     } catch (RuntimeException ignored) {
                     }
                 });
@@ -834,6 +828,9 @@ final class SyncTest implements Stage {
                     run.check("patched-chunk-hopper-picks-up-dropped-item", session.patchedTerrainChunks() >= 1,
                             "after replacing a preloaded void chunk, its hopper picked up an iron ingot dropped inside "
                                     + "the sandbox and moved it into the chest below");
+                    run.check("patched-chunk-points-of-interest-registered", farPoiRegistered,
+                            "the composter copied from real terrain is registered as a point of interest in the sandbox "
+                                    + "(registered=" + farPoiRegistered + ")");
                     go(Part.SWITCH);
                 } else if (partTicks > ACTION_WAIT_TICKS) {
                     run.check("patched-chunk-hopper-picks-up-dropped-item", false,

@@ -13,6 +13,7 @@ import io.github.kelemiao.oleland.mixin.session.PlayerInfoUpdatePacketAccessor;
 import io.github.kelemiao.oleland.mixin.session.RotateHeadPacketAccessor;
 import io.github.kelemiao.oleland.mixin.session.ServerboundInteractPacketAccessor;
 import io.github.kelemiao.oleland.snapshot.LitematicaSource;
+import io.github.kelemiao.oleland.snapshot.SnapshotChunkGenerator;
 import io.github.kelemiao.oleland.snapshot.WorldSnapshot;
 import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.ParseResults;
@@ -554,6 +555,12 @@ public final class SandboxSession {
      */
     private final Map<Long, StagedRealTerrain> stagedRealTerrain = new ConcurrentHashMap<>();
     private final Object realTerrainPublishLock = new Object();
+    /**
+     * Snapshot chunks whose copied blocks still need their points of interest registered. Filled
+     * while simulation is frozen, then drained in bounded batches after takeover so loading beds,
+     * job sites and portals cannot delay the player getting into the sandbox.
+     */
+    private final Set<Long> pendingPointsOfInterest = ConcurrentHashMap.newKeySet();
     /**
      * Positions the sandbox's own world changed (player, command, redstone, block entities). Once the
      * sandbox has changed a position, the real server's continuing state at that position must not
@@ -2844,6 +2851,7 @@ public final class SandboxSession {
         synchronized (realTerrainPublishLock) {
             stagedRealTerrain.clear();
         }
+        pendingPointsOfInterest.clear();
     }
 
     /** Publishes terrain that has no Servux block entities to wait for, or was already published. */
@@ -3179,6 +3187,7 @@ public final class SandboxSession {
             }
             try {
                 started.generator().patchLoadedChunk(level, loaded, current, snapshot);
+                pendingPointsOfInterest.add(key);
                 ServerPlayer player = theSandboxPlayer(started);
                 if (player != null && player.level() == level
                         && level.getChunkSource().chunkMap.isChunkTracked(player, chunkX, chunkZ)) {
@@ -4509,6 +4518,7 @@ public final class SandboxSession {
         try {
             session.flushTakeInWorldState(started);
             if (!session.takingInFrozen && session.inCharge()) {
+                session.flushPendingPointsOfInterest(started, 4, 1_000_000L);
                 ToldInFull asking = session.told;
                 started.generator().wakeOnServerTick(started.sandboxLevel(),
                         asking != null && asking.holdsComparators());
@@ -4536,8 +4546,32 @@ public final class SandboxSession {
         REPLAYING_REAL_BLOCK.set(depth + 1);
         try {
             session.flushTakeInWorldState(started);
+            session.pendingPointsOfInterest.add(chunk.getPos().toLong());
         } finally {
             REPLAYING_REAL_BLOCK.set(depth);
+        }
+    }
+
+    /** On the sandbox server's thread after takeover: catches up deferred POIs in small batches. */
+    private void flushPendingPointsOfInterest(SandboxServer started, int maxChunks, long budgetNanos) {
+        if (pendingPointsOfInterest.isEmpty()) {
+            return;
+        }
+        ServerLevel level = started.sandboxLevel();
+        long until = System.nanoTime() + budgetNanos;
+        int handled = 0;
+        for (Long key : pendingPointsOfInterest) {
+            if (handled >= maxChunks || System.nanoTime() >= until) {
+                return;
+            }
+            if (!pendingPointsOfInterest.remove(key)) {
+                continue;
+            }
+            handled++;
+            LevelChunk chunk = level.getChunkSource().getChunkNow(ChunkPos.getX(key), ChunkPos.getZ(key));
+            if (chunk != null) {
+                SnapshotChunkGenerator.registerPointsOfInterest(level, chunk);
+            }
         }
     }
 

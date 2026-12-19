@@ -13,6 +13,8 @@ import net.minecraft.core.SectionPos;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.WorldGenRegion;
+import net.minecraft.world.entity.ai.village.poi.PoiManager;
+import net.minecraft.world.entity.ai.village.poi.PoiTypes;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.StructureManager;
@@ -52,6 +54,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.function.Predicate;
 
 /**
  * A flat generator that yields the snapshot's chunks instead of flat layers.
@@ -69,6 +72,7 @@ import java.util.concurrent.ConcurrentLinkedQueue;
  * player logs in, see {@link #retarget}.
  */
 public final class SnapshotChunkGenerator extends FlatLevelSource {
+    private static final Predicate<BlockState> HAS_POINT_OF_INTEREST = PoiTypes::hasPoi;
     private static final int BIOME_CELLS = 4;
 
     private volatile WorldSnapshot snapshot;
@@ -184,6 +188,24 @@ public final class SnapshotChunkGenerator extends FlatLevelSource {
         chunk.markUnsaved();
         collectWakeups(chunk, data);
         generatedWhileVoid.remove(chunk.getPos().toLong());
+    }
+
+    /**
+     * Snapshot terrain is copied straight into a section and does not pass through vanilla's normal
+     * structure placement and world-generation POI scan. Bring the sandbox's POI storage in line with
+     * the copied blocks so villagers can still find beds and job sites, and removing one of those
+     * blocks does not report "POI data mismatch: never registered".
+     */
+    public static void registerPointsOfInterest(ServerLevel level, LevelChunk chunk) {
+        PoiManager points = level.getPoiManager();
+        LevelChunkSection[] sections = chunk.getSections();
+        for (int i = 0; i < sections.length; i++) {
+            if (!sections[i].maybeHas(HAS_POINT_OF_INTEREST)) {
+                continue;
+            }
+            SectionPos sectionPos = SectionPos.of(chunk.getPos(), chunk.getSectionYFromSectionIndex(i));
+            points.checkConsistencyWithBlocks(sectionPos, sections[i]);
+        }
     }
 
     /** Whether this chunk was first generated from void and now has to be patched with real terrain. */
