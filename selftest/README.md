@@ -18,6 +18,7 @@ Oleland 用全自动自测代替手工试玩。每次运行一个“场景”，
 | `java/.../selftest/HeavyTest.java` | 场景 `heavy`：先 `/summon` 3800 个盔甲架再进沙盒，检查沙盒服务端收齐全部实体，并量进入/退出掉帧 |
 | `java/.../selftest/CameraTest.java` | 场景 `camera`：验证客户端独占相机在沙盒内关闭后不会在退出时被错误恢复 |
 | `java/.../selftest/ExportTest.java` | 场景 `export`：进沙盒改一块石头，用 `/oleland export changes`、`/oleland export all` 导出并读回 .litematic 核对 |
+| `java/.../selftest/SingleplayerTest.java` | 场景 `singleplayer`：从标题界面新建一个单人世界，进沙盒改一块石头再退出，核对单人服务端还在、世界没被改 |
 | `java/.../selftest/CarpetTest.java` | 场景 `carpet`：验证内嵌 Carpet 只在沙盒服务端启用，规则、命令、假人、脚本、tick rate 有效且退出后清理，第二个沙盒从默认状态开始 |
 | `java/.../selftest/ModdedTest.java` | 场景 `modded`：自己进 NEB + 完整模组测试服，检查进沙盒、带组件装备（含服务器专有附魔与潜影盒内容）跨到沙盒服务端、破坏方块只到沙盒、40 秒真实服务器保活、真实更新保留、退出撤销 |
 | `java/.../selftest/ReleaseTest.java` | 场景 `release`：不用启动器，由 `release/launch.ps1` 在游戏目录副本里启动 |
@@ -38,7 +39,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File selftest\run-selftest.ps1
 
 | 参数 | 含义 |
 |---|---|
-| `-Scenario <名称>` | 要跑的场景：`smoke`（默认）、`sandbox`、`soak`、`sync`、`camera`、`carpet`、`heavy` 或 `export` |
+| `-Scenario <名称>` | 要跑的场景：`smoke`（默认）、`sandbox`、`soak`、`sync`、`camera`、`carpet`、`heavy`、`export` 或 `singleplayer` |
 | `-StaySeconds <秒>` | `smoke`：客户端进入世界后停留多久，默认 10 秒 |
 | `-Iterations <次数>` | `sandbox`：打开并关闭沙盒多少轮，默认 20 |
 | `-SoakSeconds <秒>` | `soak`：沙盒开多久，期间测试服照常运转，默认 600 |
@@ -195,6 +196,18 @@ python -I selftest/audit-mixins.py <游戏 jar> <解包后的 Fabric API 类目�
 ## `camera` 场景
 
 这个场景把不会出现在真实服务器实体表里的客户端实体设为当前相机，进入沙盒后再把相机切回本地玩家，验证退出不会恢复进入前的客户端相机。它用于覆盖 Tweakeroo 灵魂出窍等自由视角模组。
+
+## `singleplayer` 场景
+
+这个场景不连测试服：它在标题界面自己新建一个单人世界（`saves/oleland-selftest`，普通地形、创造模式、允许命令），进入后打开沙盒，像玩家一样向沙盒发 `setblock` 在头顶放一块石头，然后退出沙盒，核对：
+
+- `singleplayer-world-is-loaded`：世界建好，游戏的单人服务端（整合服务器）在跑。
+- `the-spot-is-free-beforehand`：放石头的那个位置，屏幕和单人服务端里原本都是空气。
+- `sandbox-asked-for`：`SandboxManager.enter()` 答应开沙盒。
+- `singleplayer-world-still-behind-the-sandbox`：沙盒接管期间，单人服务端仍是同一个、没停。
+- `sandbox-change-is-made` / `singleplayer-world-untouched`：石头出现在屏幕（沙盒）里，单人服务端的主世界那个位置仍是空气。
+- `back-in-the-real-world` / `singleplayer-server-still-runs`：退出沙盒后屏幕回到真实世界（那里不是石头），单人服务端还是同一个、没停。
+- `singleplayer-world-goes-on`：退出后 40 拍里单人服务端的 tick 计数在涨。
 
 ## `export` 场景
 

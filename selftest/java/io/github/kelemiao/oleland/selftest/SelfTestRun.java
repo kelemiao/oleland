@@ -98,6 +98,7 @@ final class SelfTestRun {
             case "heavy" -> new HeavyTest();
             case "modded" -> new ModdedTest();
             case "export" -> JoinWorld.forGold(properties, new ExportTest());
+            case "singleplayer" -> new SingleplayerTest();
             default -> throw new IllegalArgumentException("unknown scenario: " + properties.scenario());
         };
 
