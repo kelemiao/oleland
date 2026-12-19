@@ -163,6 +163,7 @@ import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.level.dimension.BuiltinDimensionTypes;
 import net.minecraft.world.level.dimension.DimensionType;
 import net.minecraft.world.level.storage.ServerLevelData;
@@ -182,6 +183,7 @@ import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.Collections;
 import java.util.Deque;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
@@ -364,8 +366,12 @@ public final class SandboxSession {
     private static int parkFailures;
     /** Why the last sandbox made ready in the background was given up; see {@link #lastParkingFailure}. */
     private static volatile Throwable lastParkingFailure;
-    /** How long the way in may take once the player is held between the two servers. */
-    private static final long HOLD_TIMEOUT_NANOS = 5_000_000_000L;
+    /**
+     * How long a large view may take to load and track the chunks around the player after teleporting
+     * into the snapshot. The usual case settles in a few ticks; a server with hundreds of chunks and
+     * many mods can spend several seconds in its first load.
+     */
+    private static final long HOLD_TIMEOUT_NANOS = 20_000_000_000L;
     /** How long the entities of the real world may be made for one frame before a frame is let be drawn. */
     private static final long MIRROR_MAKING_NANOS = 8_000_000L;
     /** How long without a frame before making the entities goes on in a tick instead, the window not being drawn. */
@@ -482,6 +488,7 @@ public final class SandboxSession {
      * once from an older state.
      */
     private volatile boolean takingInFrozen;
+    private volatile long takingInFreezeDeadlineNanos;
     /** Kept while {@link #holding}, in their turn. Used on the client thread only. */
     private final Deque<Packet<?>> held = new ArrayDeque<>();
     /** What the player said while {@link #holding}. Used on the client thread only. */
@@ -541,6 +548,13 @@ public final class SandboxSession {
     private int realTerrainCentreChunkZ;
     private final Map<Long, WorldSnapshot.Chunk> terrainPatches = new ConcurrentHashMap<>();
     /**
+     * Real-server terrain held before it may enter the snapshot and be loaded. Every block entity of
+     * such a chunk is asked in full through Servux first, so the sandbox never sees a machine or
+     * container with the client's partial update tag.
+     */
+    private final Map<Long, StagedRealTerrain> stagedRealTerrain = new ConcurrentHashMap<>();
+    private final Object realTerrainPublishLock = new Object();
+    /**
      * Positions the sandbox's own world changed (player, command, redstone, block entities). Once the
      * sandbox has changed a position, the real server's continuing state at that position must not
      * overwrite it; otherwise a machine still running on the real server would resurrect every block
@@ -561,6 +575,12 @@ public final class SandboxSession {
      */
     private static final ThreadLocal<Integer> REPLAYING_REAL_BLOCK = ThreadLocal.withInitial(() -> 0);
     private int realTerrainChunks;
+    private int realTerrainChunksAtTeleport;
+    private long teleportSerial;
+    private int terrainChunksStaged;
+    private int terrainChunksSyncedBeforePublish;
+    private int terrainChunksPublishedWithoutFullSync;
+    private volatile double lastServerTeleportErrorSqr = Double.NaN;
     private int patchedTerrainChunks;
     private volatile long lastPatchedTerrainChunkKey = Long.MIN_VALUE;
     private int mappedRealTeleports;
@@ -575,7 +595,68 @@ public final class SandboxSession {
     }
 
     /** Where a command of the real server sent the body, and when it was heard. */
-    private record RealTeleport(double x, double y, double z, float yRot, float xRot, long sinceNanos) {
+    private record RealTeleport(double x, double y, double z, float yRot, float xRot, long sinceNanos, long serial) {
+    }
+
+    /**
+     * New real terrain whose blocks must not be shown before all of its Servux block-entity answers
+     * have been collected. Servux answers arrive asynchronously; keeping them in this small mutable
+     * map avoids copying the whole chunk once per answer.
+     */
+    private static final class StagedRealTerrain {
+        private final int chunkX;
+        private final int chunkZ;
+        private final WorldSnapshot.Chunk chunk;
+        private final Map<Long, WorldSnapshot.BlockEntityData> blockEntities = new HashMap<>();
+        private long lastAttemptNanos;
+
+        StagedRealTerrain(int chunkX, int chunkZ, WorldSnapshot.Chunk chunk, long sinceNanos) {
+            this.chunkX = chunkX;
+            this.chunkZ = chunkZ;
+            this.chunk = chunk;
+            this.lastAttemptNanos = sinceNanos;
+        }
+
+        int chunkX() {
+            return chunkX;
+        }
+
+        int chunkZ() {
+            return chunkZ;
+        }
+
+        long lastAttemptNanos() {
+            return lastAttemptNanos;
+        }
+
+        void attempted(long now) {
+            lastAttemptNanos = now;
+        }
+
+        void putBlockEntity(BlockPos pos, CompoundTag tag) {
+            blockEntities.put(pos.asLong(),
+                    new WorldSnapshot.BlockEntityData(pos.immutable(), tag.copy()));
+        }
+
+        CompoundTag blockEntityTag(int chunkX, int chunkZ, BlockPos pos) {
+            if (this.chunkX != chunkX || this.chunkZ != chunkZ) {
+                return null;
+            }
+            WorldSnapshot.BlockEntityData answered = blockEntities.get(pos.asLong());
+            if (answered != null) {
+                return answered.tag().copy();
+            }
+            for (WorldSnapshot.BlockEntityData saved : chunk.blockEntities()) {
+                if (saved.pos().equals(pos)) {
+                    return saved.tag().copy();
+                }
+            }
+            return null;
+        }
+
+        WorldSnapshot.Chunk completeChunk() {
+            return WorldSnapshot.withBlockEntities(chunk, blockEntities.values());
+        }
     }
 
     /** How long after a mapped command feedback of the real server is still shown. */
@@ -594,8 +675,12 @@ public final class SandboxSession {
             // These only say something through the real server, whose answer is shown already.
             "say", "me", "tell", "msg", "w", "message", "tellraw", "teammsg", "tm",
             "title", "list", "help", "?", "seed");
-    /** How long a real teleport waits for the target chunk from the real server before the sandbox follows anyway. */
-    private static final long TELEPORT_TERRAIN_WAIT_NANOS = 10_000_000_000L;
+    /** How long a real teleport waits for the target terrain and its Servux block-entity data. */
+    private static final long TELEPORT_TERRAIN_WAIT_NANOS = 15_000_000_000L;
+    /** How long an unanswered Servux block-entity question waits before it is asked again. */
+    private static final long SERVUX_RETRY_NANOS = 2_000_000_000L;
+    /** A takeover refresh task that does not finish cannot be allowed to leave the world frozen forever. */
+    private static final long TAKE_IN_FREEZE_WATCHDOG_NANOS = 10_000_000_000L;
     private volatile DisconnectionDetails localFailure;
     /** Set on its server's thread as that server crashes, see {@code SandboxServer.onServerCrash}: told to the player in its own words then, and not as a connection that closed. */
     private volatile boolean serverCrashed;
@@ -1081,7 +1166,7 @@ public final class SandboxSession {
             });
             if (waitingForLateMirrorsBeforeTakeIn) {
                 waitingForLateMirrorsBeforeTakeIn = false;
-                finishTakeIn(started, true);
+                finishTakeIn(started, true, true);
             }
             OlelandClient.LOGGER.info("Sandbox: {} late entities are made in batches ({} ms of work); they are linked on its server",
                     entities.lateMade(), lateMirrorMakingNanos / 1_000_000L);
@@ -1204,14 +1289,14 @@ public final class SandboxSession {
      * are refreshed immediately and simulation stays frozen. Once every late entity exists, the same
      * step runs again and only then releases simulation.
      */
-    private void finishTakeIn(SandboxServer started, boolean releaseSimulation) {
+    private void finishTakeIn(SandboxServer started, boolean releaseSimulation, boolean refreshEntitiesFromScreen) {
         EntityMirrors entities = mirrors;
         Minecraft mc = Minecraft.getInstance();
         long screenGameTime = 0L;
         long screenDayTime = 0L;
         boolean hasScreenClock = false;
         if (!returning && mc.level != null) {
-            if (entities != null) {
+            if (entities != null && refreshEntitiesFromScreen) {
                 entities.snapshotCurrentFromScreen();
             }
             if (releaseSimulation) {
@@ -1224,25 +1309,37 @@ public final class SandboxSession {
         long capturedGameTime = screenGameTime;
         long capturedDayTime = screenDayTime;
         boolean capturedClock = hasScreenClock;
+        takingInFreezeDeadlineNanos = System.nanoTime() + TAKE_IN_FREEZE_WATCHDOG_NANOS;
         started.execute(() -> {
             if (returning || server != started) {
                 return;
             }
-            ServerLevel level = started.sandboxLevel();
-            flushTakeInWorldState(started);
-            if (entities != null) {
-                entities.refreshAll(level);
-            }
-            if (capturedClock) {
-                ServerLevelData data = (ServerLevelData) level.getLevelData();
-                data.setGameTime(capturedGameTime);
-                data.setDayTime(capturedDayTime);
-            }
-            if (releaseSimulation) {
-                ToldInFull asking = told;
-                started.generator().wakeOnServerTick(level, asking != null && asking.holdsComparators(),
-                        2048, 4_000_000L);
-                takingInFrozen = false;
+            try {
+                ServerLevel level = started.sandboxLevel();
+                flushTakeInWorldState(started);
+                if (entities != null) {
+                    entities.refreshAll(level);
+                }
+                if (capturedClock) {
+                    ServerLevelData data = (ServerLevelData) level.getLevelData();
+                    data.setGameTime(capturedGameTime);
+                    data.setDayTime(capturedDayTime);
+                }
+                if (releaseSimulation) {
+                    ToldInFull asking = told;
+                    started.generator().wakeOnServerTick(level, asking != null && asking.holdsComparators(),
+                            2048, 4_000_000L);
+                }
+            } catch (RuntimeException | Error failure) {
+                // A failed refresh must never leave the frozen machine behind for the rest of the
+                // session. The world is released in the finally block; individual malformed updates
+                // are already skipped in flushTakeInWorldState.
+                OlelandClient.LOGGER.error("Sandbox: its server could not finish applying the takeover state", failure);
+            } finally {
+                if (releaseSimulation) {
+                    takingInFrozen = false;
+                    takingInFreezeDeadlineNanos = 0L;
+                }
             }
         });
     }
@@ -1329,6 +1426,7 @@ public final class SandboxSession {
                 if (player.level() == snapshot && settled(player)) {
                     wordSaid = true;
                     player.connection.send(new ClientboundPingPacket(SETTLED));
+                    started.settle();
                     OlelandClient.LOGGER.info("Sandbox: its server settled its player after {} tick(s), {} ms after the key",
                             settledTries, millisSince(tookInNanos));
                 }
@@ -1413,13 +1511,14 @@ public final class SandboxSession {
         long stepState = System.nanoTime();
         EntityMirrors entities = mirrors;
         SandboxServer started = server;
+        boolean late = false;
         if (entities != null) {
             // The real server went on until this moment, and the screen shows what it did. An entity it did
             // away with is not the sandbox's either, one it made meanwhile is, and every survivor is
             // refreshed to the screen's current fuse, block state, position and synced data.
             EntityMirrors.CatchUp caught = entities.catchUp(mc.level, player);
             List<Integer> gone = caught.gone();
-            boolean late = entities.hasLateOnes();
+            late = entities.hasLateOnes();
             started.execute(() -> {
                 ServerLevel its = started.sandboxLevel();
                 for (int id : gone) {
@@ -1510,9 +1609,9 @@ public final class SandboxSession {
         alignTheWorld();
         if (makingLateMirrors) {
             waitingForLateMirrorsBeforeTakeIn = true;
-            finishTakeIn(started, false);
+            finishTakeIn(started, false, false);
         } else {
-            finishTakeIn(started, true);
+            finishTakeIn(started, true, late);
         }
         activeNanos = System.nanoTime();
         OlelandClient.LOGGER.info("Sandbox: in charge {} ms after the key, the change itself {} ms; {} packets of the sandbox kept"
@@ -2484,9 +2583,16 @@ public final class SandboxSession {
             if (level.getChunkSource().getChunkNow(pos.getX() >> 4, pos.getZ() >> 4) == null) {
                 continue;
             }
-            if (level.getBlockState(pos).equals(state) || level.setBlock(pos, state, 2)) {
-                started.generator().noteBlockState(pos, state);
+            try {
+                if (level.getBlockState(pos).equals(state) || level.setBlock(pos, state, 2)) {
+                    started.generator().noteBlockState(pos, state);
+                }
                 caughtUpBlocksOnTheWayIn.remove(entry.getKey(), state);
+            } catch (RuntimeException failure) {
+                // One bad position must not abort the rest of the takeover catch-up or keep the
+                // whole sandbox frozen.
+                caughtUpBlocksOnTheWayIn.remove(entry.getKey(), state);
+                OlelandClient.LOGGER.warn("Sandbox: could not apply the takeover block state at {}", pos, failure);
             }
         }
         for (Map.Entry<Long, HeldBlockEntity> entry : caughtUpBlockEntitiesOnTheWayIn.entrySet()) {
@@ -2494,13 +2600,19 @@ public final class SandboxSession {
             if (level.getChunkSource().getChunkNow(held.pos().getX() >> 4, held.pos().getZ() >> 4) == null) {
                 continue;
             }
-            BlockState state = level.getBlockState(held.pos());
-            if (!state.hasBlockEntity()) {
-                // A block update may still be on its way behind the block-entity packet.
-                continue;
-            }
-            if (applyBlockEntityData(level, held.pos(), held.type(), held.tag())) {
+            try {
+                BlockState state = level.getBlockState(held.pos());
+                if (!state.hasBlockEntity()) {
+                    // A block update may still be on its way behind the block-entity packet.
+                    continue;
+                }
+                if (applyBlockEntityData(level, held.pos(), held.type(), held.tag())) {
+                    caughtUpBlockEntitiesOnTheWayIn.remove(entry.getKey(), held);
+                }
+            } catch (RuntimeException failure) {
                 caughtUpBlockEntitiesOnTheWayIn.remove(entry.getKey(), held);
+                OlelandClient.LOGGER.warn("Sandbox: could not apply the takeover block-entity data at {}",
+                        held.pos(), failure);
             }
         }
     }
@@ -2630,45 +2742,180 @@ public final class SandboxSession {
             return;
         }
         WorldSnapshot taken = snapshot;
-        if (taken == null || taken.hasChunk(packet.getX(), packet.getZ())) {
+        if (taken == null) {
+            return;
+        }
+        int chunkX = packet.getX();
+        int chunkZ = packet.getZ();
+        long key = ChunkPos.asLong(chunkX, chunkZ);
+        if (taken.hasChunk(chunkX, chunkZ) || stagedRealTerrain.containsKey(key)) {
             return;
         }
         Minecraft mc = Minecraft.getInstance();
         if (mc.level == null) {
             return;
         }
-        WorldSnapshot.Chunk added = taken.addFromPacket(packet, mc.level);
+        WorldSnapshot.Chunk added = taken.readFromPacket(packet, mc.level);
         if (added == null) {
             return;
         }
-        boolean wasNew = !realTerrainChunkKeys.contains(ChunkPos.asLong(packet.getX(), packet.getZ()));
+        long now = System.nanoTime();
+        realTerrainWindowUntilNanos = Math.max(realTerrainWindowUntilNanos,
+                now + REAL_TERRAIN_WINDOW_NANOS);
+        ToldInFull asking = told;
+        if (asking == null && Servux.tells() && mirrors != null && mc.player != null) {
+            asking = ToldInFull.startNow(mirrors, mc.level, mc.player, loadedRadius(mc), this);
+            told = asking;
+            if (asking != null) {
+                asking.includeNewEntities(mc.player);
+            }
+        }
+        if (asking != null) {
+            // Do not publish this chunk to the snapshot yet. ToldInFull scans its block states and asks
+            // Servux for every block entity first; only then may the sandbox load the blocks.
+            stagedRealTerrain.put(key, new StagedRealTerrain(chunkX, chunkZ, added, now));
+            terrainChunksStaged++;
+            asking.coverNewTerrain(added, chunkX, chunkZ, () -> terrainServuxReady(key));
+            return;
+        }
+        publishNewRealTerrain(key, chunkX, chunkZ, added, false);
+    }
+
+    /**
+     * On the client thread, once every block-entity question of a staged chunk has been answered:
+     * publish the complete chunks record and let the teleport target test run again.
+     */
+    private void terrainServuxReady(long key) {
+        Minecraft client = Minecraft.getInstance();
+        if (client.isSameThread()) {
+            publishStagedTerrain(key);
+        } else {
+            client.execute(() -> publishStagedTerrain(key));
+        }
+    }
+
+    /** Stores a complete Servux answer either in its still-staged chunk or in the published snapshot. */
+    boolean putBlockEntityInSnapshotOrStage(WorldSnapshot taken, int chunkX, int chunkZ,
+                                            BlockPos pos, CompoundTag tag) {
+        long key = ChunkPos.asLong(chunkX, chunkZ);
+        synchronized (realTerrainPublishLock) {
+            StagedRealTerrain stage = stagedRealTerrain.get(key);
+            if (stage != null) {
+                stage.putBlockEntity(pos, tag);
+                return true;
+            }
+            return taken != null && taken.putBlockEntity(chunkX, chunkZ, pos, tag);
+        }
+    }
+
+    /** The client-known or already answered data of a block entity, whether its chunk is staged or published. */
+    CompoundTag blockEntityTagInSnapshotOrStage(WorldSnapshot taken, int chunkX, int chunkZ, BlockPos pos) {
+        long key = ChunkPos.asLong(chunkX, chunkZ);
+        synchronized (realTerrainPublishLock) {
+            StagedRealTerrain stage = stagedRealTerrain.get(key);
+            if (stage != null) {
+                return stage.blockEntityTag(chunkX, chunkZ, pos);
+            }
+            return taken == null ? null : taken.blockEntityTag(chunkX, chunkZ, pos);
+        }
+    }
+
+    private void publishStagedTerrain(long key) {
+        StagedRealTerrain stage;
+        WorldSnapshot.Chunk complete;
+        synchronized (realTerrainPublishLock) {
+            stage = stagedRealTerrain.remove(key);
+            if (stage == null || returning || snapshot == null) {
+                return;
+            }
+            complete = stage.completeChunk();
+            if (!snapshot.putNewChunk(stage.chunkX(), stage.chunkZ(), complete)) {
+                return;
+            }
+        }
+        terrainChunksSyncedBeforePublish++;
+        publishNewRealTerrain(key, stage.chunkX(), stage.chunkZ(), complete, true);
+    }
+
+    /** Drops staged terrain and takeover freeze flags when a session is abandoned or returned from. */
+    private void discardTakeInRuntimeState() {
+        takingInFrozen = false;
+        takingInFreezeDeadlineNanos = 0L;
+        synchronized (realTerrainPublishLock) {
+            stagedRealTerrain.clear();
+        }
+    }
+
+    /** Publishes terrain that has no Servux block entities to wait for, or was already published. */
+    private void publishNewRealTerrain(long key, int chunkX, int chunkZ, WorldSnapshot.Chunk added,
+                                       boolean alreadyInSnapshot) {
+        WorldSnapshot taken = snapshot;
+        if (taken == null) {
+            return;
+        }
+        if (!alreadyInSnapshot && !taken.putNewChunk(chunkX, chunkZ, added)) {
+            return;
+        }
+        boolean wasNew = realTerrainChunkKeys.add(key);
         if (wasNew) {
-            long key = ChunkPos.asLong(packet.getX(), packet.getZ());
-            realTerrainChunkKeys.add(key);
             realTerrainChunks++;
             terrainPatches.put(key, added);
             realTerrainWindowUntilNanos = Math.max(realTerrainWindowUntilNanos,
                     System.nanoTime() + REAL_TERRAIN_WINDOW_NANOS);
-            ToldInFull asking = told;
-            if (asking == null && Servux.tells() && mirrors != null) {
-                Minecraft client = Minecraft.getInstance();
-                if (client.level != null && client.player != null) {
-                    asking = ToldInFull.startNow(mirrors, client.level, client.player, loadedRadius(client), this);
-                    told = asking;
-                    if (asking != null) {
-                        asking.includeNewEntities(client.player);
-                    }
-                }
-            }
-            if (asking != null) {
-                asking.coverNewTerrain(added, packet.getX(), packet.getZ());
-            }
             if (realTerrainChunks <= 3 || realTerrainChunks % 50 == 0) {
-                OlelandClient.LOGGER.info("Sandbox: real-server terrain chunk {}, {} loaded into the snapshot ({} added since the key, {} chunks in it)",
-                        packet.getX(), packet.getZ(), realTerrainChunks, taken.chunkCount());
+                OlelandClient.LOGGER.info("Sandbox: real-server terrain chunk {}, {} loaded into the snapshot "
+                                + "({} added since the key, {} chunks in it)",
+                        chunkX, chunkZ, realTerrainChunks, taken.chunkCount());
             }
         }
         maybeFinishRealTeleport();
+    }
+
+    /** Retries unanswered Servux questions instead of releasing a partially synchronized chunk. */
+    private void expireStagedTerrain() {
+        if (stagedRealTerrain.isEmpty()) {
+            return;
+        }
+        long now = System.nanoTime();
+        for (Long key : List.copyOf(stagedRealTerrain.keySet())) {
+            StagedRealTerrain stage = stagedRealTerrain.get(key);
+            if (stage != null && now - stage.lastAttemptNanos() >= SERVUX_RETRY_NANOS) {
+                ToldInFull asking = told;
+                boolean retried = asking != null && asking.retryPendingTerrain(stage.chunkX(), stage.chunkZ());
+                stage.attempted(now);
+                OlelandClient.LOGGER.warn(
+                        "Sandbox: Servux has not answered every block entity of the new terrain chunk {}, {}; "
+                                + "keeping it withheld and retrying unanswered questions ({} queued)",
+                        stage.chunkX(), stage.chunkZ(), retried);
+            }
+        }
+    }
+
+    /** For the self-test: new terrain published after Servux answered, and after the fallback wait. */
+    public int terrainChunksStaged() {
+        return terrainChunksStaged;
+    }
+
+    public int terrainChunksSyncedBeforePublish() {
+        return terrainChunksSyncedBeforePublish;
+    }
+
+    public int terrainChunksPublishedWithoutFullSync() {
+        return terrainChunksPublishedWithoutFullSync;
+    }
+
+    public boolean hasStagedRealTerrain() {
+        return !stagedRealTerrain.isEmpty();
+    }
+
+    /** Whether takeover refresh still holds simulation; for the self-test and diagnostics. */
+    public boolean isSimulationFrozenForTakeIn() {
+        return takingInFrozen;
+    }
+
+    /** Squared error of the sandbox server's most recent mapped teleport, or NaN before one. */
+    public double lastServerTeleportErrorSqr() {
+        return lastServerTeleportErrorSqr;
     }
 
     /** A command of the real server teleported the real body: accept it for the real player and follow in the sandbox. */
@@ -2677,11 +2924,25 @@ public final class SandboxSession {
         if (old == null) {
             return;
         }
-        PositionMoveRotation before = new PositionMoveRotation(new Vec3(old.x(), old.y(), old.z()), Vec3.ZERO, old.yRot(), old.xRot());
-        PositionMoveRotation after = PositionMoveRotation.calculateAbsolute(before, packet.change(), packet.relatives());
-        Vec3 pos = after.position();
-        float yRot = after.yRot();
-        float xRot = after.xRot();
+        Vec3 pos;
+        float yRot;
+        float xRot;
+        if (packet.relatives().isEmpty()) {
+            // Keep absolute server teleports bit-for-bit exact. Running them through a relative
+            // calculation is unnecessary and can accumulate tiny differences when several packets
+            // arrive while the sandbox is following a command teleport.
+            pos = packet.change().position();
+            yRot = packet.change().yRot();
+            xRot = packet.change().xRot();
+        } else {
+            PositionMoveRotation before = new PositionMoveRotation(new Vec3(old.x(), old.y(), old.z()),
+                    Vec3.ZERO, old.yRot(), old.xRot());
+            PositionMoveRotation after = PositionMoveRotation.calculateAbsolute(before, packet.change(),
+                    packet.relatives());
+            pos = after.position();
+            yRot = after.yRot();
+            xRot = after.xRot();
+        }
         body = new Stance(old.entityId(), pos.x, pos.y, pos.z, yRot, xRot, yRot, yRot, false, false);
         realTraffic++;
         try {
@@ -2698,9 +2959,11 @@ public final class SandboxSession {
         realTerrainWindowUntilNanos = System.nanoTime() + REAL_TERRAIN_WINDOW_NANOS;
         realTerrainCentreChunkX = ((int) Math.floor(pos.x)) >> 4;
         realTerrainCentreChunkZ = ((int) Math.floor(pos.z)) >> 4;
+        teleportSerial++;
+        realTerrainChunksAtTeleport = realTerrainChunks;
         OlelandClient.LOGGER.info("Sandbox: the real server teleported the body to {} {} {} (looking {} / {}); the sandbox follows when the target chunk is at hand",
                 pos.x, pos.y, pos.z, yRot, xRot);
-        pendingRealTeleport = new RealTeleport(pos.x, pos.y, pos.z, yRot, xRot, System.nanoTime());
+        pendingRealTeleport = new RealTeleport(pos.x, pos.y, pos.z, yRot, xRot, System.nanoTime(), teleportSerial);
         maybeFinishRealTeleport();
     }
 
@@ -2712,31 +2975,102 @@ public final class SandboxSession {
         WorldSnapshot taken = snapshot;
         int chunkX = ((int) Math.floor(pending.x())) >> 4;
         int chunkZ = ((int) Math.floor(pending.z())) >> 4;
-        boolean ready = taken != null && taken.hasChunk(chunkX, chunkZ);
-        if (!ready && System.nanoTime() - pending.sinceNanos() < TELEPORT_TERRAIN_WAIT_NANOS) {
-            return;
+        boolean targetReady = taken != null && taken.hasChunk(chunkX, chunkZ);
+        boolean openedNewTerrain = realTerrainChunks > realTerrainChunksAtTeleport;
+        boolean neighboursReady = true;
+        if (targetReady && openedNewTerrain) {
+            // Once real terrain was loaded for this teleport, wait for the immediate neighbourhood as
+            // well. The sandbox's server then has the same solid ground around the player as an entry
+            // made in place, instead of a centre chunk surrounded by still-void neighbours.
+            for (int dx = -1; dx <= 1 && neighboursReady; dx++) {
+                for (int dz = -1; dz <= 1; dz++) {
+                    if (!taken.hasChunk(chunkX + dx, chunkZ + dz)) {
+                        neighboursReady = false;
+                        break;
+                    }
+                }
+            }
+        }
+        boolean ready = targetReady && neighboursReady;
+        if (!ready) {
+            long waited = System.nanoTime() - pending.sinceNanos();
+            ToldInFull asking = told;
+            if (asking != null) {
+                if (waited < SERVUX_RETRY_NANOS) {
+                    return;
+                }
+                boolean retried = asking.retryPendingTerrain(chunkX, chunkZ);
+                pendingRealTeleport = new RealTeleport(pending.x(), pending.y(), pending.z(), pending.yRot(),
+                        pending.xRot(), System.nanoTime(), pending.serial());
+                OlelandClient.LOGGER.info("Sandbox: the teleport target {}, {} is still waiting for complete Servux "
+                                + "terrain; retried unanswered block-entity questions={}",
+                        chunkX, chunkZ, retried);
+                return;
+            }
+            if (waited < TELEPORT_TERRAIN_WAIT_NANOS) {
+                return;
+            }
         }
         if (!ready) {
-            OlelandClient.LOGGER.warn("Sandbox: the real server did not send the chunk {}, {} of the teleport in {} ms; the sandbox follows without it",
-                    chunkX, chunkZ, TELEPORT_TERRAIN_WAIT_NANOS / 1_000_000L);
+            OlelandClient.LOGGER.warn("Sandbox: the real server did not send the terrain around the teleport target {}, {} in {} ms; "
+                            + "the sandbox follows with targetReady={} neighboursReady={}",
+                    chunkX, chunkZ, TELEPORT_TERRAIN_WAIT_NANOS / 1_000_000L, targetReady, neighboursReady);
         }
         pendingRealTeleport = null;
         SandboxServer started = server;
         if (started == null) {
             return;
         }
+        long serial = pending.serial();
         started.execute(() -> {
-            if (returning || server != started) {
+            if (returning || server != started || teleportSerial != serial) {
                 return;
             }
             try {
                 ServerLevel level = started.sandboxLevel();
+                WorldSnapshot current = snapshot;
                 ServerPlayer player = theSandboxPlayer(started);
+                if (current != null) {
+                    // Preload and patch all prepared chunks around the landing point before the player
+                    // is placed, so the first teleport tick already has complete block entities and
+                    // redstone state in the ticking chunks.
+                    for (int dx = -1; dx <= 1; dx++) {
+                        for (int dz = -1; dz <= 1; dz++) {
+                            int cx = chunkX + dx;
+                            int cz = chunkZ + dz;
+                            if (current.hasChunk(cx, cz)) {
+                                level.getChunk(cx, cz, ChunkStatus.FULL, true);
+                            }
+                        }
+                    }
+                    patchTerrainOnServer(started);
+                    // Position must not reach the client before its destination chunks. Otherwise
+                    // the client predicts movement through unloaded terrain (falling below the
+                    // landing block) and the real body and sandbox player part ways vertically.
+                    player.connection.send(new ClientboundSetChunkCacheCenterPacket(chunkX, chunkZ));
+                    for (int dx = -1; dx <= 1; dx++) {
+                        for (int dz = -1; dz <= 1; dz++) {
+                            LevelChunk landing = level.getChunkSource().getChunkNow(chunkX + dx, chunkZ + dz);
+                            if (landing != null) {
+                                player.connection.send(new ClientboundLevelChunkWithLightPacket(
+                                        landing, level.getLightEngine(), null, null));
+                            }
+                        }
+                    }
+                }
                 player.teleportTo(level, pending.x(), pending.y(), pending.z(), Set.of(), pending.yRot(), pending.xRot(), false);
                 player.setYHeadRot(pending.yRot());
                 player.setYBodyRot(pending.yRot());
                 player.connection.resetPosition();
-                OlelandClient.LOGGER.info("Sandbox: its player followed the real server's teleport to {} {} {}", pending.x(), pending.y(), pending.z());
+                Vec3 placed = player.position();
+                double error = placed.distanceToSqr(pending.x(), pending.y(), pending.z());
+                lastServerTeleportErrorSqr = error;
+                if (error > 1.0E-10) {
+                    OlelandClient.LOGGER.warn("Sandbox: its player landed at {} instead of the real teleport target {} (error {})",
+                            placed, new Vec3(pending.x(), pending.y(), pending.z()), error);
+                }
+                OlelandClient.LOGGER.info("Sandbox: its player followed the real server's teleport to {} {} {} (server position {})",
+                        pending.x(), pending.y(), pending.z(), placed);
             } catch (RuntimeException failure) {
                 OlelandClient.LOGGER.warn("Sandbox: its server could not follow the real server's teleport", failure);
             }
@@ -2829,6 +3163,13 @@ public final class SandboxSession {
             int chunkZ = ChunkPos.getZ(key);
             LevelChunk loaded = level.getChunkSource().getChunkNow(chunkX, chunkZ);
             if (loaded == null) {
+                continue;
+            }
+            if (!started.generator().wasGeneratedWhileVoid(key)) {
+                // The chunk did not exist before this terrain became available. Its generator used
+                // the complete staged snapshot, so patching and resending it would only duplicate
+                // work and network traffic.
+                it.remove();
                 continue;
             }
             WorldSnapshot.Chunk current = snapshot.chunk(chunkX, chunkZ);
@@ -3808,6 +4149,7 @@ public final class SandboxSession {
         returning = true;
         makingMirrors = false;
         makingLateMirrors = false;
+        discardTakeInRuntimeState();
         endAsking();
         // A real server that is gone cannot be handed what the player said while the sandbox was prepared.
         releaseTheHold(realConnection.isConnected());
@@ -3869,6 +4211,7 @@ public final class SandboxSession {
         }
         long exitStarted = System.nanoTime();
         returning = true;
+        discardTakeInRuntimeState();
         endAsking();
         boolean clean = true;
         long restored = exitStarted;
@@ -4077,6 +4420,7 @@ public final class SandboxSession {
             session.keepTheRealServerHearingOfTheBody();
             session.payWhatTheModsWaitFor();
             session.seeWhetherTheSandboxHasThemRiding();
+            session.expireStagedTerrain();
             session.maybeFinishRealTeleport();
             ToldInFull asking = session.told;
             if (asking != null) {
@@ -4108,11 +4452,18 @@ public final class SandboxSession {
         if (session == null) {
             return;
         }
+        SandboxServer started = session.server;
+        if (started == server && session.inCharge() && session.takingInFrozen
+                && session.takingInFreezeDeadlineNanos != 0L
+                && System.nanoTime() > session.takingInFreezeDeadlineNanos) {
+            OlelandClient.LOGGER.error(
+                    "Sandbox: the takeover refresh did not finish in time; its frozen simulation is being released");
+            session.releaseFrozenSimulation(started);
+        }
         if (session.holding && !session.wordSaid && !session.returning) {
             session.sayWhenSettled();
         }
         ToldInFull asking = session.told;
-        SandboxServer started = session.server;
         // Servux answers carry what the screen does not know (effects, offers, attributes, block
         // entity data). While the player is being taken in, the mirror refresh below would overwrite
         // them from the screen snapshot, so keep the answers queued until refreshAll has run.
@@ -4121,6 +4472,22 @@ public final class SandboxSession {
         }
         if (started != null && !session.returning && session.inCharge() && !session.takingInFrozen) {
             session.patchTerrainOnServer(started);
+        }
+    }
+
+    /** On the sandbox server's thread: releases takeover freezing even on a failed/lost refresh task. */
+    private void releaseFrozenSimulation(SandboxServer started) {
+        try {
+            if (started == server && !returning) {
+                ToldInFull asking = told;
+                started.generator().wakeOnServerTick(started.sandboxLevel(),
+                        asking != null && asking.holdsComparators(), 2048, 4_000_000L);
+            }
+        } catch (RuntimeException failure) {
+            OlelandClient.LOGGER.warn("Sandbox: could not wake the world while releasing takeover freezing", failure);
+        } finally {
+            takingInFrozen = false;
+            takingInFreezeDeadlineNanos = 0L;
         }
     }
 
@@ -4544,6 +4911,7 @@ public final class SandboxSession {
     /** Stops one sandbox, open or made ready, as fast as can be; whether nothing is left behind. */
     private static boolean close(SandboxSession session) {
         session.returning = true;
+        session.discardTakeInRuntimeState();
         session.endAsking();
         session.releaseTheHold(true);
         SandboxServer server = session.server;

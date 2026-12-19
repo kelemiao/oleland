@@ -84,6 +84,12 @@ public final class SnapshotChunkGenerator extends FlatLevelSource {
      */
     private final ConcurrentLinkedQueue<BlockPos> toWake = new ConcurrentLinkedQueue<>();
     private final Set<Long> wakeQueued = ConcurrentHashMap.newKeySet();
+    /**
+     * Chunks generated before their new real terrain reached the snapshot. Only these need to be
+     * patched after the player is moved; chunks generated after publication already contain the
+     * complete terrain and must not be copied and resent a second time.
+     */
+    private final Set<Long> generatedWhileVoid = ConcurrentHashMap.newKeySet();
 
     public SnapshotChunkGenerator(FlatLevelGeneratorSettings settings) {
         super(settings);
@@ -111,6 +117,7 @@ public final class SnapshotChunkGenerator extends FlatLevelSource {
         WorldSnapshot taken = snapshot;
         WorldSnapshot.Chunk data = taken == null ? null : taken.chunk(pos.x, pos.z);
         if (data == null) {
+            generatedWhileVoid.add(pos.toLong());
             return super.fillFromNoise(blender, randomState, structureManager, chunk);
         }
 
@@ -166,6 +173,12 @@ public final class SnapshotChunkGenerator extends FlatLevelSource {
         relightPatchedChunk(level, chunk);
         chunk.markUnsaved();
         collectWakeups(chunk, data);
+        generatedWhileVoid.remove(chunk.getPos().toLong());
+    }
+
+    /** Whether this chunk was first generated from void and now has to be patched with real terrain. */
+    public boolean wasGeneratedWhileVoid(long chunkKey) {
+        return generatedWhileVoid.contains(chunkKey);
     }
 
     /** Recomputes the chunk's heightmaps after its sections were replaced in place. */

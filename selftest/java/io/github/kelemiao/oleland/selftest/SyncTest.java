@@ -37,6 +37,7 @@ import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.entity.ChestBlockEntity;
+import net.minecraft.world.level.block.entity.HopperBlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.world.level.levelgen.Heightmap;
@@ -74,7 +75,9 @@ final class SyncTest implements Stage {
     private static final int FAR_CHUNKS = 125;
 
     private enum Part {
-        READY, PLACE_REPEATER, PREPARE_FAR, ENTERING, HOLDING_CATCHUP, STABLE_REPEATER, CLOCK_BREAK, WORLD_BLOCK, OTHER_PLAYER, REDSTONE_BUILD, REDSTONE_DROPPED, TIME_CMD, COMMAND_EFFECT, CHAT, TELEPORT,
+        READY, PLACE_REPEATER, PREPARE_FAR, ENTERING, HOLDING_CATCHUP, HOPPER_UNBLOCK, HOPPER_DELIVERED,
+        STABLE_REPEATER, CLOCK_BREAK, WORLD_BLOCK, OTHER_PLAYER, REDSTONE_BUILD, REDSTONE_DROPPED, TIME_CMD,
+        COMMAND_EFFECT, CHAT, TELEPORT,
         SWITCH, LEAVING_FOR_DEOP, DEOPPING, FILTER_ENTERING, FILTER_CMD, FILTER_DONE, LEAVING_FINAL
     }
 
@@ -97,6 +100,8 @@ final class SyncTest implements Stage {
     private BlockPos filterPos;
     private BlockPos dropperPos;
     private BlockPos holdingBlockPos;
+    private BlockPos hopperPos;
+    private BlockPos hopperChestPos;
     private BlockPos farChest;
     private BlockPos editedFarChest;
     private Vec3 farTarget;
@@ -122,7 +127,7 @@ final class SyncTest implements Stage {
     private volatile String editedChestName = "";
     private volatile boolean farChestEditApplied;
     private volatile boolean farChestEditRequested;
-    private boolean lateServuxHandshakeSent;
+    private boolean stagedNewTerrainSeen;
     private int holdingTntId = -1;
     private boolean holdingBlockSent;
     private boolean holdingEntityTweaked;
@@ -134,6 +139,9 @@ final class SyncTest implements Stage {
     private volatile int sandboxHoldingTntFuse = -1;
     private volatile boolean sandboxHoldingLateTntFound;
     private volatile int sandboxHoldingLateTntFuse = -1;
+    private volatile boolean hopperUnblocked;
+    private volatile boolean hopperHadItem;
+    private volatile boolean hopperChestReceived;
     private volatile long sandboxDayTime;
     private volatile BlockState sandboxBlock = Blocks.VOID_AIR.defaultBlockState();
     private final UUID phantomId = UUID.fromString("11111111-2222-3333-4444-555555555555");
@@ -185,6 +193,8 @@ final class SyncTest implements Stage {
                 if (placed.is(Blocks.REPEATER) && !placed.getValue(BlockStateProperties.POWERED)) {
                     int targetX = (int) Math.floor(mc.player.getX()) + FAR_CHUNKS * 16 + 8;
                     int targetZ = (int) Math.floor(mc.player.getZ());
+                    // Vanilla's coordinate-argument teleport centres integer horizontal coordinates
+                    // on a block; the real server therefore reports x+0.5 / z+0.5 as the landing point.
                     farTarget = new Vec3(targetX + 0.5, -60.0, targetZ + 0.5);
                     farChest = new BlockPos(targetX + 2, -60, targetZ);
                     editedFarChest = new BlockPos(targetX + 5, -60, targetZ);
@@ -206,6 +216,8 @@ final class SyncTest implements Stage {
             case PREPARE_FAR -> {
                 if (partTicks == 5) {
                     holdingBlockPos = mc.player.blockPosition().north(8).above(4);
+                    hopperPos = mc.player.blockPosition().north(6).above(4);
+                    hopperChestPos = hopperPos.below();
                     mc.player.connection.sendCommand("summon minecraft:tnt " + (mc.player.getX() + 4.0) + " "
                             + (mc.player.getY() + 4.0) + " " + mc.player.getZ()
                             + " {fuse:1200,NoGravity:1b,block_state:{Name:\"minecraft:stone\"}}");
@@ -215,6 +227,14 @@ final class SyncTest implements Stage {
                             + farChest.getZ() + " minecraft:chest");
                     mc.player.connection.sendCommand("setblock " + editedFarChest.getX() + " " + editedFarChest.getY() + " "
                             + editedFarChest.getZ() + " minecraft:chest");
+                    mc.player.connection.sendCommand("setblock " + hopperPos.getX() + " " + hopperPos.getY() + " "
+                            + hopperPos.getZ() + " minecraft:hopper[facing=down]");
+                    mc.player.connection.sendCommand("setblock " + hopperChestPos.getX() + " " + hopperChestPos.getY() + " "
+                            + hopperChestPos.getZ() + " minecraft:chest");
+                    mc.player.connection.sendCommand("item replace block " + hopperPos.getX() + " " + hopperPos.getY() + " "
+                            + hopperPos.getZ() + " container.0 with minecraft:diamond");
+                    mc.player.connection.sendCommand("setblock " + hopperPos.getX() + " " + (hopperPos.getY() + 1) + " "
+                            + hopperPos.getZ() + " minecraft:redstone_block");
                 }
                 if (clockA != null) {
                     BlockState observer = mc.level.getBlockState(clockA);
@@ -237,7 +257,11 @@ final class SyncTest implements Stage {
                     }
                 }
                 clockRunningSeen = clockToggleChanges >= 2;
-                if (partTicks >= 22 && clockRunningSeen && holdingTntId >= 0) {
+                boolean hopperReady = hopperPos != null && hopperChestPos != null
+                        && mc.level.getBlockState(hopperPos).is(Blocks.HOPPER)
+                        && mc.level.getBlockState(hopperChestPos).is(Blocks.CHEST)
+                        && mc.level.getBlockState(hopperPos.above()).is(Blocks.REDSTONE_BLOCK);
+                if (partTicks >= 22 && clockRunningSeen && holdingTntId >= 0 && hopperReady) {
                     pretend = new PretendServux(2, mc.level.registryAccess(), realListener);
                     pretend.of(farChest, chestTold("remote-untouched", mc.level.registryAccess()));
                     pretend.of(editedFarChest, chestTold("remote-edited", mc.level.registryAccess()));
@@ -247,6 +271,7 @@ final class SyncTest implements Stage {
                     tntTold.putInt("fuse", 1);
                     tntTold.putString("CustomName", "remote-tnt");
                     pretend.of(holdingTntId, tntTold);
+                    pretend.saysWhatItIs();
                     Entity beforeEntry = mc.level.getEntity(holdingTntId);
                     holdingTntFuseAtKey = beforeEntry instanceof PrimedTnt tnt ? tnt.getFuse() : -1;
                     boolean opened = SandboxManager.enter();
@@ -343,7 +368,55 @@ final class SyncTest implements Stage {
                             "a TNT spawned during the takeover window is on screen with fuse " + screenLateTntFuse
                                     + " and in the sandbox as "
                                     + (sandboxHoldingLateTntFound ? "fuse " + sandboxHoldingLateTntFuse : "nothing"));
+                    go(Part.HOPPER_UNBLOCK);
+                }
+            }
+            case HOPPER_UNBLOCK -> {
+                if (partTicks == 1) {
+                    session.server().execute(() -> {
+                        try {
+                            var level = session.server().sandboxLevel();
+                            var chunk = level.getChunkSource().getChunkNow(hopperPos.getX() >> 4, hopperPos.getZ() >> 4);
+                            if (chunk != null && chunk.getBlockEntity(hopperPos) instanceof HopperBlockEntity hopper) {
+                                hopper.setItem(0, new ItemStack(Items.DIAMOND));
+                                hopper.setChanged();
+                                hopperHadItem = true;
+                            }
+                            level.setBlock(hopperPos.above(), Blocks.AIR.defaultBlockState(), 3);
+                            hopperUnblocked = true;
+                        } catch (RuntimeException ignored) {
+                        }
+                    });
+                }
+                if (partTicks >= 2) {
+                    go(Part.HOPPER_DELIVERED);
+                }
+            }
+            case HOPPER_DELIVERED -> {
+                session.server().execute(() -> {
+                    try {
+                        var level = session.server().sandboxLevel();
+                        var chunk = level.getChunkSource().getChunkNow(hopperChestPos.getX() >> 4,
+                                hopperChestPos.getZ() >> 4);
+                        hopperChestReceived = chunk != null
+                                && chunk.getBlockEntity(hopperChestPos) instanceof ChestBlockEntity chest
+                                && chest.getItem(0).is(Items.DIAMOND);
+                    } catch (RuntimeException ignored) {
+                    }
+                });
+                if (hopperChestReceived) {
+                    boolean running = !session.isSimulationFrozenForTakeIn();
+                    run.check("preexisting-hopper-continues-running-in-sandbox", running,
+                            "a hopper placed and blocked before entry ran after the sandbox unblocked it and " +
+                                    "moved its item into the chest below; simulation frozen="
+                                    + session.isSimulationFrozenForTakeIn());
                     go(Part.STABLE_REPEATER);
+                } else if (partTicks > ACTION_WAIT_TICKS) {
+                    run.check("preexisting-hopper-continues-running-in-sandbox", false,
+                            "after " + partTicks + " ticks the pre-entry hopper did not move its diamond into "
+                                    + hopperChestPos + ": unblocked=" + hopperUnblocked + ", hadItem=" + hopperHadItem
+                                    + ", received=" + hopperChestReceived + ", frozen="
+                                    + session.isSimulationFrozenForTakeIn());
                 }
             }
             case STABLE_REPEATER -> {
@@ -564,6 +637,7 @@ final class SyncTest implements Stage {
                 refreshTheSandboxServer(session.server(), null);
                 if (!sentTeleport) {
                     sentTeleport = true;
+                    pretend.dropNextQuestion(farChest);
                     int x = (int) Math.floor(farTarget.x);
                     int y = (int) Math.floor(farTarget.y);
                     int z = (int) Math.floor(farTarget.z);
@@ -576,11 +650,14 @@ final class SyncTest implements Stage {
                 refreshTheSandboxServer(session.server(), underTarget);
                 refreshFarChests(session.server());
                 var snapshot = session.snapshot();
+                if (session.hasStagedRealTerrain() || session.terrainChunksStaged() > 0) {
+                    stagedNewTerrainSeen = true;
+                }
                 if (patchedChunkKey == Long.MIN_VALUE && session.patchedTerrainChunks() >= 1) {
                     patchedChunkKey = session.lastPatchedTerrainChunkKey();
                 }
-                boolean patchedDrawn = false;
-                if (patchedChunkKey != Long.MIN_VALUE && snapshot != null) {
+                boolean patchedDrawn = session.patchedTerrainChunks() == 0;
+                if (patchedChunkKey != Long.MIN_VALUE && snapshot != null && session.patchedTerrainChunks() > 0) {
                     int patchChunkX = ChunkPos.getX(patchedChunkKey);
                     int patchChunkZ = ChunkPos.getZ(patchedChunkKey);
                     var patchChunk = mc.level.getChunkSource().getChunk(patchChunkX, patchChunkZ,
@@ -607,7 +684,10 @@ final class SyncTest implements Stage {
                                 && sectionHasTerrainMesh(mc, patchedSample);
                     }
                 }
-                boolean arrived = mc.player.position().distanceTo(farTarget) < 6.0;
+                double screenTeleportErrorSqr = mc.player.position().distanceToSqr(farTarget);
+                double serverTeleportErrorSqr = session.lastServerTeleportErrorSqr();
+                boolean arrivedExactly = screenTeleportErrorSqr < 1.0E-8
+                        && Double.isFinite(serverTeleportErrorSqr) && serverTeleportErrorSqr < 1.0E-10;
                 boolean teleportMapped = session.mappedRealTeleports() >= 1;
                 boolean newTerrain = snapshot != null && snapshot.hasChunk(targetChunkX, targetChunkZ)
                         && snapshot.addedChunkCount() >= 1 && session.realTerrainChunks() >= 1;
@@ -616,45 +696,60 @@ final class SyncTest implements Stage {
                 BlockState sandboxUnder = sandboxBlock;
                 boolean terrainThere = !shownUnder.isAir() && shownUnder.equals(sandboxUnder);
                 boolean terrainDrawn = sectionHasTerrainMesh(mc, underTarget);
-                boolean movedIntoCrowd = arrived && teleportMapped && newTerrain && oldKept && terrainThere;
-                if (movedIntoCrowd && !lateServuxHandshakeSent) {
+                boolean movedIntoCrowd = arrivedExactly && teleportMapped && newTerrain && oldKept && terrainThere;
+                if (movedIntoCrowd && !farChestEditApplied) {
                     if (!farChestEditRequested && !farChestEditApplied) {
                         farChestEditRequested = true;
                         requestSandboxChestEdit(session.server(), editedFarChest);
                     }
-                    if (farChestEditApplied) {
-                        pretend.saysWhatItIs();
-                        lateServuxHandshakeSent = true;
-                    }
                 }
+                boolean servuxSyncedFirst = stagedNewTerrainSeen
+                        && session.terrainChunksSyncedBeforePublish() >= 1
+                        && session.terrainChunksSyncedBeforePublish() == session.terrainChunksStaged()
+                        && session.terrainChunksPublishedWithoutFullSync() == 0
+                        && pretend.droppedQuestion();
                 boolean untouchedSynced = untouchedChestItem.contains("diamond")
                         && "remote-untouched".equals(untouchedChestName);
                 boolean editedPreserved = editedChestItem.contains("gold_ingot")
                         && "remote-edited".equals(editedChestName);
-                if (movedIntoCrowd && terrainDrawn && patchedDrawn && lateServuxHandshakeSent && untouchedSynced && editedPreserved) {
+                if (movedIntoCrowd && terrainDrawn && patchedDrawn && servuxSyncedFirst && farChestEditApplied
+                        && untouchedSynced && editedPreserved) {
                     run.check("command-teleport-followed-with-new-terrain", true,
-                            "a mapped /tp moved the sandbox player to " + mc.player.position() + " near " + farTarget
+                            "a mapped /tp moved the screen player to " + mc.player.position() + " and the sandbox player exactly to "
+                                    + farTarget
                                     + "; " + snapshot.addedChunkCount() + " new real terrain chunk(s) were added to the snapshot, the old centre chunk is kept, and both the screen and the sandbox have "
                                     + shownUnder + " under the target (sandbox: " + sandboxUnder
                                     + ")");
+                    run.check("teleported-position-matches-target-exactly", arrivedExactly,
+                            "screen error squared=" + screenTeleportErrorSqr + ", sandbox server error squared="
+                                    + serverTeleportErrorSqr + " for target " + farTarget);
                     run.check("teleported-terrain-is-drawn", true,
                             "the chunk section under the teleport target has a compiled mesh with renderable layers at "
                                     + underTarget);
                     run.check("teleported-patched-chunks-are-drawn", true,
-                            session.patchedTerrainChunks() + " already-loaded void chunk(s) were patched with real terrain "
-                                    + "and resent; the sampled patched chunk " + ChunkPos.getX(patchedChunkKey) + ", "
-                                    + ChunkPos.getZ(patchedChunkKey) + " has " + mc.level.getBlockState(patchedSample)
-                                    + " on screen and a compiled mesh");
-                    run.check("late-servux-syncs-new-terrain-containers", true,
-                            "a Servux handshake first sent after the teleport filled the untouched new-terrain chest with "
-                                    + untouchedChestItem + " and CustomName=" + untouchedChestName);
-                    run.check("late-servux-keeps-sandbox-edits", true,
-                            "the sandbox player's gold ingot and the remote CustomName both survived the late answer ("
+                            session.patchedTerrainChunks() == 0
+                                    ? "no chunk had to be patched: complete new terrain was published before the "
+                                            + "sandbox generated the landing chunks"
+                                    : session.patchedTerrainChunks() + " already-loaded void chunk(s) were patched with real terrain "
+                                            + "and resent; the sampled patched chunk " + ChunkPos.getX(patchedChunkKey) + ", "
+                                            + ChunkPos.getZ(patchedChunkKey) + " has " + mc.level.getBlockState(patchedSample)
+                                            + " on screen and a compiled mesh");
+                    run.check("servux-syncs-new-terrain-before-publish", true,
+                            session.terrainChunksStaged() + " new terrain chunk(s) were staged; "
+                                    + session.terrainChunksSyncedBeforePublish()
+                                    + " were published only after every block entity answer, with "
+                                    + session.terrainChunksPublishedWithoutFullSync() + " unsynced release(s); "
+                                    + "the untouched chest already had " + untouchedChestItem + " and CustomName="
+                                    + untouchedChestName + " when its chunk was published");
+                    run.check("sandbox-edits-survive-complete-new-terrain-sync", true,
+                            "the sandbox player's gold ingot and the remote CustomName both survived the completed sync ("
                                     + editedChestItem + ", CustomName=" + editedChestName + ")");
                     go(Part.SWITCH);
                 } else if (partTicks > ACTION_WAIT_TICKS * 2) {
                     run.check("command-teleport-followed-with-new-terrain", false, "after " + partTicks + " ticks: player at "
-                            + mc.player.position() + " target " + farTarget + ", mapped teleports=" + session.mappedRealTeleports()
+                            + mc.player.position() + " target " + farTarget + ", screen error squared="
+                            + screenTeleportErrorSqr + ", sandbox error squared=" + serverTeleportErrorSqr
+                            + ", mapped teleports=" + session.mappedRealTeleports()
                             + ", new terrain=" + newTerrain + " (added=" + (snapshot == null ? -1 : snapshot.addedChunkCount())
                             + ", copied=" + session.realTerrainChunks() + "), old kept=" + oldKept + ", under target screen="
                             + shownUnder + " sandbox=" + sandboxUnder + ", drawn=" + terrainDrawn
@@ -665,7 +760,9 @@ final class SyncTest implements Stage {
                             + ", untouched chest=" + untouchedChestItem
                             + " CustomName=" + untouchedChestName + ", edited chest=" + editedChestItem
                             + " CustomName=" + editedChestName + ", edit applied=" + farChestEditApplied
-                            + ", late handshake=" + lateServuxHandshakeSent
+                            + ", staged=" + session.terrainChunksStaged() + ", staged seen=" + stagedNewTerrainSeen
+                            + ", synced before publish=" + session.terrainChunksSyncedBeforePublish()
+                            + ", unsynced publishes=" + session.terrainChunksPublishedWithoutFullSync()
                             + " (Servux told " + session.inFull().toldOfBlocks() + " block(s)), waiting=" + session.waitingForRealTeleportTerrain()
                             + ", sandbox packets: centers=" + session.chunkCentersFromSandbox() + " chunks="
                             + session.chunksFromSandbox() + " dropped=" + session.chunksDroppedFromSandbox()

@@ -18,6 +18,7 @@ import net.minecraft.world.level.block.entity.BlockEntityType;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
+import net.minecraft.world.level.chunk.PalettedContainer;
 import net.minecraft.world.level.chunk.PalettedContainerFactory;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
 
@@ -244,23 +245,51 @@ public final class WorldSnapshot {
      */
     public boolean putBlockEntity(int chunkX, int chunkZ, BlockPos pos, CompoundTag tag) {
         long key = ChunkPos.asLong(chunkX, chunkZ);
-        BlockEntityData replacement = new BlockEntityData(pos.immutable(), tag.copy());
         return chunks.computeIfPresent(key, (ignored, chunk) -> {
-            List<BlockEntityData> blockEntities = new ArrayList<>(chunk.blockEntities().size() + 1);
-            boolean replaced = false;
-            for (BlockEntityData saved : chunk.blockEntities()) {
-                if (saved.pos().equals(pos)) {
-                    blockEntities.add(replacement);
-                    replaced = true;
-                } else {
-                    blockEntities.add(saved);
-                }
-            }
-            if (!replaced) {
-                blockEntities.add(replacement);
-            }
-            return new Chunk(chunk.sections(), List.copyOf(blockEntities));
+            return withBlockEntity(chunk, pos, tag);
         }) != null;
+    }
+
+    /** An immutable copy of {@code chunk} with the complete server data of one block entity. */
+    public static Chunk withBlockEntity(Chunk chunk, BlockPos pos, CompoundTag tag) {
+        BlockEntityData replacement = new BlockEntityData(pos.immutable(), tag.copy());
+        List<BlockEntityData> blockEntities = new ArrayList<>(chunk.blockEntities().size() + 1);
+        boolean replaced = false;
+        for (BlockEntityData saved : chunk.blockEntities()) {
+            if (saved.pos().equals(pos)) {
+                blockEntities.add(replacement);
+                replaced = true;
+            } else {
+                blockEntities.add(saved);
+            }
+        }
+        if (!replaced) {
+            blockEntities.add(replacement);
+        }
+        return new Chunk(chunk.sections(), List.copyOf(blockEntities));
+    }
+
+    /**
+     * An immutable copy of {@code chunk} with several complete server block-entity records merged in,
+     * in one pass. Used when every answer of a newly arrived chunk has been collected before that
+     * chunk may be published.
+     */
+    public static Chunk withBlockEntities(Chunk chunk, Iterable<BlockEntityData> replacements) {
+        Map<Long, BlockEntityData> byPosition = new HashMap<>();
+        for (BlockEntityData replacement : replacements) {
+            byPosition.put(replacement.pos().asLong(),
+                    new BlockEntityData(replacement.pos().immutable(), replacement.tag().copy()));
+        }
+        if (byPosition.isEmpty()) {
+            return chunk;
+        }
+        List<BlockEntityData> blockEntities = new ArrayList<>(chunk.blockEntities().size() + byPosition.size());
+        for (BlockEntityData saved : chunk.blockEntities()) {
+            BlockEntityData replacement = byPosition.remove(saved.pos().asLong());
+            blockEntities.add(replacement != null ? replacement : saved);
+        }
+        blockEntities.addAll(byPosition.values());
+        return new Chunk(chunk.sections(), List.copyOf(blockEntities));
     }
 
     /**
@@ -283,6 +312,31 @@ public final class WorldSnapshot {
         if (existing != null) {
             return existing;
         }
+        Chunk copy = readFromPacket(packet, level);
+        if (copy == null) {
+            return null;
+        }
+        Chunk raced = chunks.putIfAbsent(key, copy);
+        if (raced != null) {
+            return raced;
+        }
+        synchronized (this) {
+            addedChunks++;
+        }
+        return copy;
+    }
+
+    /**
+     * Reads a chunk packet into an immutable snapshot record without publishing it. The caller can
+     * keep it staged until the block-entity data of the new terrain has arrived from Servux, then
+     * publish the complete record through {@link #putNewChunk}. Call on the client thread.
+     */
+    public Chunk readFromPacket(ClientboundLevelChunkWithLightPacket packet, ClientLevel level) {
+        if (level.dimension() != dimension) {
+            return null;
+        }
+        int chunkX = packet.getX();
+        int chunkZ = packet.getZ();
         PalettedContainerFactory containers = PalettedContainerFactory.create(level.registryAccess());
         int count = level.getSectionsCount();
         LevelChunkSection[] sections = new LevelChunkSection[count];
@@ -315,15 +369,22 @@ public final class WorldSnapshot {
                 blockEntities.add(new BlockEntityData(pos.immutable(), copy));
             }
         });
-        Chunk copy = new Chunk(sections, List.copyOf(blockEntities));
-        Chunk raced = chunks.putIfAbsent(key, copy);
-        if (raced != null) {
-            return raced;
+        return new Chunk(sections, List.copyOf(blockEntities));
+    }
+
+    /**
+     * Publishes a completely prepared chunk. Existing snapshot chunks are never replaced. Call on
+     * the client thread.
+     */
+    public boolean putNewChunk(int chunkX, int chunkZ, Chunk chunk) {
+        long key = ChunkPos.asLong(chunkX, chunkZ);
+        if (chunks.putIfAbsent(key, chunk) != null) {
+            return false;
         }
         synchronized (this) {
             addedChunks++;
         }
-        return copy;
+        return true;
     }
 
     /**
@@ -382,7 +443,7 @@ public final class WorldSnapshot {
 
     private Chunk mutatingChunk(Chunk chunk, List<BlockPos> positions, List<BlockState> states, List<Integer> changedIndexes) {
         LevelChunkSection[] original = chunk.sections();
-        Map<Integer, LevelChunkSection> copied = new HashMap<>();
+        Map<Integer, PalettedContainer<BlockState>> copied = new HashMap<>();
         Map<Long, BlockState> changedStates = new HashMap<>();
         for (int index : changedIndexes) {
             BlockPos pos = positions.get(index);
@@ -394,25 +455,33 @@ public final class WorldSnapshot {
             int localX = pos.getX() & 15;
             int localY = pos.getY() & 15;
             int localZ = pos.getZ() & 15;
-            LevelChunkSection section = copied.get(sectionIndex);
+            PalettedContainer<BlockState> section = copied.get(sectionIndex);
             if (section == null) {
                 if (original[sectionIndex].getBlockState(localX, localY, localZ).equals(state)) {
                     continue;
                 }
-                section = original[sectionIndex].copy();
+                // LevelChunkSection.copy() is used by mods (notably Lithium) as an immutable copy.
+                // Mutating such a copy through LevelChunkSection.setBlockState() runs live-world
+                // hooks whose extra data the copy constructor did not initialize (Lithium's random
+                // ticking counters threw a NullPointerException here). Change the copied palette
+                // directly and build a completely new section below, which initializes every mod's
+                // section state through the ordinary public constructor.
+                section = original[sectionIndex].getStates().copy();
                 copied.put(sectionIndex, section);
-            } else if (section.getBlockState(localX, localY, localZ).equals(state)) {
+            } else if (section.get(localX, localY, localZ).equals(state)) {
                 continue;
             }
-            section.setBlockState(localX, localY, localZ, state, false);
+            section.set(localX, localY, localZ, state);
             changedStates.put(pos.asLong(), state);
         }
         if (changedStates.isEmpty()) {
             return chunk;
         }
         LevelChunkSection[] sections = original.clone();
-        for (Map.Entry<Integer, LevelChunkSection> entry : copied.entrySet()) {
-            sections[entry.getKey()] = entry.getValue();
+        for (Map.Entry<Integer, PalettedContainer<BlockState>> entry : copied.entrySet()) {
+            LevelChunkSection before = original[entry.getKey()];
+            sections[entry.getKey()] = new LevelChunkSection(entry.getValue(),
+                    before.getBiomes().copy());
         }
         List<BlockEntityData> blockEntities = chunk.blockEntities();
         if (!blockEntities.isEmpty()) {

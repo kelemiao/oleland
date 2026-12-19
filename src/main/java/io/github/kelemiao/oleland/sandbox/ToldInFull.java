@@ -44,16 +44,20 @@ import java.util.concurrent.atomic.AtomicInteger;
  * server from then on, as it comes: the nearest entities first, then the block entities round the
  * player, ring by ring.
  *
- * <p>Entering is not waited for. The mirror of an entity is made from what the client was told, as
- * before, and is set right when the answer comes: the game's own way of giving an entity what is
- * saved of it is used, the way of {@code /data merge entity}, with what was said laid over what the
- * entity is now. What the sandbox has truer than the answer is left as it is, see {@link #KEPT_APART};
- * the answer is as of the key, and the sandbox has gone on since.
+ * <p>Entering is not waited for, and already loaded terrain is shown while its answers are on their
+ * way. A mirror of an entity is made from what the client was told, as before, and is set right when
+ * the answer comes: the game's own way of giving an entity what is saved of it is used, the way of
+ * {@code /data merge entity}, with what was said laid over what the entity is now. What the sandbox
+ * has truer than the answer is left as it is, see {@link #KEPT_APART}; the answer is as of the key,
+ * and the sandbox has gone on since.
  *
- * <p>Of a block entity the client is told nearly nothing, and the answer is all there is: a chest's
- * contents, a furnace's fire, a spawner's. An answer for a block whose chunk the sandbox's server
- * has not loaded yet waits for the chunk, for the sandbox loads its chunks from the snapshot in its
- * own time, and the far ones only when the player goes there.
+ * <p>Terrain the real server sends after a command teleport is different: its blocks are held back
+ * until the block states of the new chunk have been scanned and every block entity in it has been
+ * answered in full. A chest, furnace or machine in the new area is therefore complete before the
+ * sandbox loads and ticks it for the first time, exactly as an entry made in that place. An answer
+ * for a block whose chunk the sandbox's server has not loaded yet waits for the chunk, for the
+ * sandbox loads its chunks from the snapshot in its own time, and the far ones only when the player
+ * goes there.
  *
  * <p>An answer may come before the sandbox's server has made the entity it is said of, or while it has
  * made it and the level does not find it by its id yet, which it does only once the chunk it is in is
@@ -66,6 +70,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 final class ToldInFull {
     /** How many questions go to the real server in a tick: as many as a player with a key macro would send. */
     private static final int QUESTIONS_A_TICK = 40;
+    /** New terrain is being waited for before its blocks are shown, so its questions go first and faster. */
+    private static final int URGENT_QUESTIONS_A_TICK = 160;
     /** How long the screen's chunks may be looked through for block entities in a tick. */
     private static final long LOOKING_NANOS_A_TICK = 1_000_000L;
     /** New terrain of a teleport is looked through before the ordinary chunks, for a little longer. */
@@ -103,6 +109,14 @@ final class ToldInFull {
     private final Deque<ChunkPos> toLookThrough = new ArrayDeque<>();
     /** Terrain received after a teleport whose block entities are to be asked of as well. */
     private final Deque<NewTerrain> newTerrainToLookThrough = new ArrayDeque<>();
+    /** How many of the questions waiting in {@link #toAsk} are urgent new-terrain questions at its head. */
+    private final AtomicInteger urgentQuestions = new AtomicInteger();
+    /** New-terrain chunks waiting for all of their block-entity answers. */
+    private final Map<Long, TerrainWait> terrainWaits = new ConcurrentHashMap<>();
+    /** Which wait each urgent block question belongs to, so an unrelated answer is never counted. */
+    private final Map<Long, TerrainWait> terrainWaitByBlock = new ConcurrentHashMap<>();
+    /** Block positions that were asked as part of a staged new-terrain chunk. */
+    private final Set<Long> terrainBlocks = ConcurrentHashMap.newKeySet();
     /** Block positions already asked of. Client thread only. */
     private final Set<Long> blocksAsked = new HashSet<>();
     /** What is to go to the real server yet. The client's thread only. */
@@ -131,7 +145,72 @@ final class ToldInFull {
     /** Answers for an entity the sandbox's server has not made yet, or could not, by id. The sandbox server's thread only. */
     private final Map<Integer, List<Servux.Answer>> waitingForAnEntity = new HashMap<>();
 
-    private record NewTerrain(WorldSnapshot.Chunk chunk, int chunkX, int chunkZ) {
+    private record NewTerrain(WorldSnapshot.Chunk chunk, int chunkX, int chunkZ, Runnable ready) {
+    }
+
+    /** The questions of one newly arrived chunk, all of which must be answered before the chunk is shown. */
+    private final class TerrainWait {
+        private final long chunkKey;
+        private final Runnable ready;
+        private final Set<Long> pending = new HashSet<>();
+        private int remaining;
+        private boolean scanning = true;
+        private boolean finished;
+
+        TerrainWait(long chunkKey, Runnable ready) {
+            this.chunkKey = chunkKey;
+            this.ready = ready;
+        }
+
+        synchronized void asked(long blockKey) {
+            remaining++;
+            pending.add(blockKey);
+            terrainWaitByBlock.put(blockKey, this);
+        }
+
+        boolean answered(long blockKey) {
+            Runnable complete = null;
+            synchronized (this) {
+                if (finished) {
+                    return false;
+                }
+                if (!pending.remove(blockKey)) {
+                    return false;
+                }
+                remaining--;
+                if (!scanning && remaining <= 0) {
+                    finished = true;
+                    complete = ready;
+                }
+            }
+            if (complete != null) {
+                terrainWaits.remove(chunkKey, this);
+                complete.run();
+            }
+            return true;
+        }
+
+        synchronized List<Long> pendingBlocksFor(int chunkX, int chunkZ) {
+            if (finished || chunkX != ChunkPos.getX(chunkKey) || chunkZ != ChunkPos.getZ(chunkKey)) {
+                return List.of();
+            }
+            return new ArrayList<>(pending);
+        }
+
+        void scanFinished() {
+            Runnable complete = null;
+            synchronized (this) {
+                scanning = false;
+                if (!finished && remaining <= 0) {
+                    finished = true;
+                    complete = ready;
+                }
+            }
+            if (complete != null) {
+                terrainWaits.remove(chunkKey, this);
+                complete.run();
+            }
+        }
     }
 
     private ToldInFull(ClientLevel screen, EntityMirrors mirrors, BlockPos centre, int radius, SandboxSession session, int version) {
@@ -232,7 +311,10 @@ final class ToldInFull {
             // Let the sandbox server's thread catch up instead of piling answers into memory.
             return;
         }
-        for (int sent = 0; sent < QUESTIONS_A_TICK; sent++) {
+        for (int sent = 0; sent < URGENT_QUESTIONS_A_TICK; sent++) {
+            if (sent >= QUESTIONS_A_TICK && urgentQuestions.get() == 0) {
+                return;
+            }
             if (queuedAnswers.get() >= MOST_ANSWERS_WAITING) {
                 return;
             }
@@ -255,6 +337,9 @@ final class ToldInFull {
                     return;
                 }
             }
+            if (urgentQuestions.get() > 0) {
+                urgentQuestions.updateAndGet(left -> Math.max(0, left - 1));
+            }
             session.askTheRealServer(new ServerboundCustomPayloadPacket(new Servux.Question(question, false)));
         }
     }
@@ -265,26 +350,39 @@ final class ToldInFull {
         if (chunk == null || chunk.isEmpty()) {
             return;
         }
-        askAboutBlockEntities(where.x, where.z, chunk.getSections(), screen.getMinY(), false);
+        askAboutBlockEntities(where.x, where.z, chunk.getSections(), screen.getMinY(), false, null);
     }
 
-    void coverNewTerrain(WorldSnapshot.Chunk chunk, int chunkX, int chunkZ) {
+    void coverNewTerrain(WorldSnapshot.Chunk chunk, int chunkX, int chunkZ, Runnable ready) {
         if (over || chunk == null) {
             return;
         }
         lookingForBlocks = true;
         blocksDeadlineNanos = Math.max(blocksDeadlineNanos, System.nanoTime() + BLOCKS_WAIT_NANOS);
-        newTerrainToLookThrough.add(new NewTerrain(chunk, chunkX, chunkZ));
+        long key = ChunkPos.asLong(chunkX, chunkZ);
+        terrainWaits.computeIfAbsent(key, ignored -> new TerrainWait(key, ready));
+        newTerrainToLookThrough.add(new NewTerrain(chunk, chunkX, chunkZ, ready));
     }
 
     private void lookThroughNewTerrain() {
         NewTerrain next = newTerrainToLookThrough.poll();
         if (next != null) {
-            askAboutBlockEntities(next.chunkX, next.chunkZ, next.chunk.sections(), screen.getMinY(), true);
+            long key = ChunkPos.asLong(next.chunkX, next.chunkZ);
+            TerrainWait wait = terrainWaits.get(key);
+            if (wait == null) {
+                wait = new TerrainWait(key, next.ready);
+                TerrainWait raced = terrainWaits.putIfAbsent(key, wait);
+                if (raced != null) {
+                    wait = raced;
+                }
+            }
+            askAboutBlockEntities(next.chunkX, next.chunkZ, next.chunk.sections(), screen.getMinY(), true, wait);
+            wait.scanFinished();
         }
     }
 
-    private void askAboutBlockEntities(int chunkX, int chunkZ, LevelChunkSection[] sections, int least, boolean urgent) {
+    private void askAboutBlockEntities(int chunkX, int chunkZ, LevelChunkSection[] sections, int least,
+                                       boolean urgent, TerrainWait wait) {
         boolean askedAny = false;
         for (int i = 0; i < sections.length; i++) {
             LevelChunkSection section = sections[i];
@@ -298,12 +396,18 @@ final class ToldInFull {
                     for (int x = 0; x < 16; x++) {
                         if (section.getBlockState(x, y, z).hasBlockEntity()) {
                             BlockPos pos = new BlockPos((chunkX << 4) + x, baseY + y, (chunkZ << 4) + z);
-                            if (!blocksAsked.add(pos.asLong())) {
+                            boolean firstAsk = blocksAsked.add(pos.asLong());
+                            if (!firstAsk && !urgent) {
                                 continue;
                             }
                             byte[] question = Servux.ofABlock(pos, version);
                             if (urgent) {
                                 toAsk.addFirst(question);
+                                urgentQuestions.incrementAndGet();
+                                if (wait != null) {
+                                    terrainBlocks.add(pos.asLong());
+                                    wait.asked(pos.asLong());
+                                }
                             } else {
                                 toAsk.addLast(question);
                             }
@@ -410,22 +514,49 @@ final class ToldInFull {
                 tellOfEntity(level, answer.entityId(), answer.tag());
             } else if (answer.isOfABlock()) {
                 if (tellOfBlock(level, answer.block(), answer.tag())) {
-                    blockQuestionDone();
+                    blockQuestionDone(answer.block());
                 }
             }
         } catch (RuntimeException | Error failure) {
             // The sandbox's server is to go on whatever one answer does.
             notRead.incrementAndGet();
             if (answer.isOfABlock()) {
-                blockQuestionDone();
+                blockQuestionDone(answer.block());
             }
             OlelandClient.LOGGER.warn("Sandbox: what the real server said in full of {} could not be given to the sandbox",
                     answer.isOfAnEntity() ? "entity " + answer.entityId() : "the block entity at " + answer.block(), failure);
         }
     }
 
-    private void blockQuestionDone() {
+    private void blockQuestionDone(BlockPos pos) {
+        TerrainWait waiter = terrainWaitByBlock.remove(pos.asLong());
+        if (terrainBlocks.contains(pos.asLong())) {
+            if (waiter != null && waiter.answered(pos.asLong())) {
+                blocksPending.updateAndGet(pending -> Math.max(0, pending - 1));
+            }
+            return;
+        }
         blocksPending.updateAndGet(pending -> Math.max(0, pending - 1));
+    }
+
+    /**
+     * On the client's thread: puts the still-unanswered questions of a staged chunk back at the
+     * front of the Servux queue. An unanswered packet is retried rather than releasing a chunk
+     * whose block entities the sandbox has not received in full.
+     */
+    boolean retryPendingTerrain(int chunkX, int chunkZ) {
+        if (over) {
+            return false;
+        }
+        boolean queued = false;
+        for (TerrainWait wait : terrainWaits.values()) {
+            for (long block : wait.pendingBlocksFor(chunkX, chunkZ)) {
+                toAsk.addFirst(Servux.ofABlock(BlockPos.of(block), version));
+                urgentQuestions.incrementAndGet();
+                queued = true;
+            }
+        }
+        return queued;
     }
 
     private void tellOfEntity(ServerLevel level, int id, CompoundTag told) {
@@ -487,7 +618,7 @@ final class ToldInFull {
         BlockEntityDataCompat.normalize(full, level.registryAccess());
         WorldSnapshot taken = session.snapshot();
         LevelChunk chunk = level.getChunkSource().getChunkNow(chunkX, chunkZ);
-        CompoundTag baseline = chunk == null || taken == null ? null : taken.blockEntityTag(chunkX, chunkZ, pos);
+        CompoundTag baseline = session.blockEntityTagInSnapshotOrStage(taken, chunkX, chunkZ, pos);
         if (baseline != null) {
             BlockEntityDataCompat.normalize(baseline, level.registryAccess());
         }
@@ -514,11 +645,13 @@ final class ToldInFull {
                 return true;
             }
         }
-        boolean stored = taken != null && taken.putBlockEntity(chunkX, chunkZ, pos, full);
+        boolean stored = session.putBlockEntityInSnapshotOrStage(taken, chunkX, chunkZ, pos, full);
         if (chunk == null) {
             // The generator will use the complete data when this far chunk is finally loaded.
             if (!stored) {
                 notRead.incrementAndGet();
+            } else {
+                toldOfBlocks.incrementAndGet();
             }
             return true;
         }
@@ -622,6 +755,12 @@ final class ToldInFull {
         answers.clear();
         queuedAnswers.set(0);
         blocksPending.set(0);
+        urgentQuestions.set(0);
+        toAsk.clear();
+        newTerrainToLookThrough.clear();
+        terrainWaitByBlock.clear();
+        terrainBlocks.clear();
+        terrainWaits.clear();
     }
 
     /** How much was asked and how much was heard; for the log and the self-test. */

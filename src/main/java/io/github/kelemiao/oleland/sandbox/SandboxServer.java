@@ -171,11 +171,14 @@ public final class SandboxServer extends IntegratedServer {
     private final int viewDistance;
     private final int simulationDistance;
     /**
-     * Set on this server's thread once its player is taken from where they waited into the snapshot, see
-     * {@link #takeIn()}. Until then there is nothing around them but the floor they stand on, and the server
-     * sees and simulates {@link #PARKED_DISTANCE}, however far the real server let the player see.
+     * Set on this server's thread once its player is taken from where they waited into the snapshot.
+     * The full view is not opened until the 3×3 around the landing point is tracked, see
+     * {@link #settle()}: with a view distance of sixteen, opening it first makes a normal brief
+     * takeover generate and track hundreds of non-simulated chunks before the player can move.
      */
     private volatile boolean takenIn;
+    /** Set once the player is settled and the full remote view and simulation distance may be opened. */
+    private volatile boolean settled;
     /** Set once the server's world is loaded, see {@link #initServer()}. */
     private volatile boolean initialized;
 
@@ -191,24 +194,37 @@ public final class SandboxServer extends IntegratedServer {
         this.simulationDistance = simulationDistance;
     }
 
-    /** How far around the player this server sends chunks: {@link #PARKED_DISTANCE} while they wait, and what the real server sent once they are taken in. */
+    /** How far around the player this server sends chunks: {@link #PARKED_DISTANCE} until settled, then the real server's distance. */
     public int viewDistance() {
-        return takenIn ? viewDistance : PARKED_DISTANCE;
+        return settled ? viewDistance : PARKED_DISTANCE;
     }
 
-    /** How far around the player this server simulates: {@link #PARKED_DISTANCE} while they wait, and what the real server simulated once they are taken in. */
+    /** How far around the player this server simulates: {@link #PARKED_DISTANCE} until settled, then the real server's distance. */
     public int simulationDistance() {
-        return takenIn ? simulationDistance : PARKED_DISTANCE;
+        return settled ? simulationDistance : PARKED_DISTANCE;
     }
 
     /**
-     * On this server's thread: its player is taken from where they waited into the snapshot. From now the
-     * sandbox reaches as far as the real server let the player see and be simulated. Vanilla makes an
-     * integrated server take the client's own settings every tick; this server is asked for these two
-     * instead, see {@code IntegratedServerMixin}, and says the distances of here.
+     * On this server's thread: its player is taken from where they waited into the snapshot. The
+     * small landing view remains until {@link #settle()}, so hundreds of remote-view chunks do not
+     * delay the player's own take-in. Vanilla makes an integrated server take the client's own
+     * settings every tick; this server is asked for these two instead, see
+     * {@code IntegratedServerMixin}.
      */
     public void takeIn() {
         takenIn = true;
+    }
+
+    /**
+     * On this server's thread, after the player is settled around the landing point: opens the full
+     * view and simulation distance reported by the real server. Chunk loading then proceeds in the
+     * background without holding the player in the takeover wait.
+     */
+    public void settle() {
+        if (!takenIn || settled) {
+            return;
+        }
+        settled = true;
         getPlayerList().setViewDistance(viewDistance);
         getPlayerList().setSimulationDistance(simulationDistance);
     }

@@ -299,10 +299,13 @@ final class EntityMirrors {
         }
         long until = System.nanoTime() + budgetNanos;
         while (makingAt < mirrors.size()) {
-            Mirror mirror = mirrors.get(makingAt++);
+            int at = makingAt++;
+            Mirror mirror = mirrors.get(at);
             if (!prepared.containsKey(mirror.id())) {
                 try {
-                    Entity entity = mirror.make(level, makingTerms);
+                    Mirror current = mirror.refreshedFromScreen();
+                    mirrors.set(at, current);
+                    Entity entity = current.makeFromSnapshot(level, makingTerms);
                     prepared.put(mirror.id(), entity);
                     made.accept(entity);
                 } catch (RuntimeException failure) {
@@ -341,10 +344,13 @@ final class EntityMirrors {
         }
         long until = System.nanoTime() + budgetNanos;
         while (lateMakingAt < late.size()) {
-            Mirror mirror = late.get(lateMakingAt++);
+            int at = lateMakingAt++;
+            Mirror mirror = late.get(at);
             if (!preparedLate.containsKey(mirror.id())) {
                 try {
-                    Entity entity = mirror.make(level, makingTerms);
+                    Mirror current = mirror.refreshedFromScreen();
+                    late.set(at, current);
+                    Entity entity = current.makeFromSnapshot(level, makingTerms);
                     preparedLate.put(mirror.id(), entity);
                     made.accept(entity);
                 } catch (RuntimeException failure) {
@@ -727,18 +733,18 @@ final class EntityMirrors {
             return entity instanceof Projectile projectile ? projectile.getOwner() : null;
         }
 
-        /** On the sandbox server's thread: the entity as the server would have it, not yet in the level nor on anything. */
-        Entity make(ServerLevel level, SandboxTerms terms) {
-            Mirror source = this;
-            if (!onScreen.isRemoved()) {
-                try {
-                    source = Mirror.of(onScreen);
-                } catch (RuntimeException failure) {
-                    OlelandClient.LOGGER.warn("Sandbox: could not read the current {} with id {} while making its mirror",
-                            type(), id(), failure);
-                }
+        /** On the client's thread: this mirror as the screen has it now, still at the key if the screen object is gone. */
+        Mirror refreshedFromScreen() {
+            if (onScreen.isRemoved()) {
+                return this;
             }
-            return source.makeFromSnapshot(level, terms);
+            try {
+                return Mirror.of(onScreen);
+            } catch (RuntimeException failure) {
+                OlelandClient.LOGGER.warn("Sandbox: could not read the current {} with id {} while making its mirror",
+                        type(), id(), failure);
+                return this;
+            }
         }
 
         /** The same, from this snapshot without refreshing it from the screen again. */

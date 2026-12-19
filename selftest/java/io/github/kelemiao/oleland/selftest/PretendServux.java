@@ -54,6 +54,7 @@ final class PretendServux {
     private final Map<BlockPos, List<CompoundTag>> ofBlocks = new HashMap<>();
     private final Set<Integer> askedOf = new HashSet<>();
     private final Set<BlockPos> askedAt = new HashSet<>();
+    private final Set<BlockPos> dropOnce = new HashSet<>();
     /** How many of the questions the client's connection has written are dealt with. */
     private int dealtWith;
     private int entitiesAsked;
@@ -83,6 +84,11 @@ final class PretendServux {
 
     void of(BlockPos block, CompoundTag... said) {
         ofBlocks.put(block, List.of(said));
+    }
+
+    /** Drops the next question of this block entity, as a packet lost on the way would be. */
+    void dropNextQuestion(BlockPos block) {
+        dropOnce.add(block);
     }
 
     /** The server's answer to the question the client asks every server: that it tells in full, in its generation. */
@@ -161,6 +167,9 @@ final class PretendServux {
                     BlockPos block = buf.readBlockPos();
                     blocksAsked++;
                     askedAt.add(block);
+                    if (dropOnce.remove(block)) {
+                        return;
+                    }
                     List<CompoundTag> said = ofBlocks.get(block);
                     if (said != null) {
                         for (CompoundTag of : said) {
@@ -261,6 +270,10 @@ final class PretendServux {
 
     int blocksAsked() {
         return blocksAsked;
+    }
+
+    boolean droppedQuestion() {
+        return blocksAsked > askedAt.size();
     }
 
     int malformed() {
