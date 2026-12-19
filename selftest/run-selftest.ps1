@@ -98,7 +98,7 @@ Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
 # The scenarios that exist so far. Later milestones extend this table.
-$implementedScenarios = @('smoke', 'sandbox', 'soak', 'sync', 'camera', 'carpet', 'heavy')
+$implementedScenarios = @('smoke', 'sandbox', 'soak', 'sync', 'camera', 'carpet', 'heavy', 'export')
 if ($implementedScenarios -notcontains $Scenario) {
     throw "Scenario '$Scenario' does not exist yet. Available: $($implementedScenarios -join ', ')."
 }

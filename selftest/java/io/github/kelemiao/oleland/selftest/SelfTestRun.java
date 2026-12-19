@@ -97,6 +97,7 @@ final class SelfTestRun {
             case "chat" -> new ChatTest();
             case "heavy" -> new HeavyTest();
             case "modded" -> new ModdedTest();
+            case "export" -> JoinWorld.forGold(properties, new ExportTest());
             default -> throw new IllegalArgumentException("unknown scenario: " + properties.scenario());
         };
 
