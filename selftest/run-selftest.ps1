@@ -66,7 +66,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File selftest\run-selftest.ps1 -S
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('smoke', 'sandbox', 'soak', 'sync', 'camera', 'carpet', 'heavy', 'singleplayer', 'export', 'litematica')]
+    [ValidateSet('smoke', 'sandbox', 'soak', 'sync', 'camera', 'carpet', 'heavy', 'singleplayer', 'export', 'litematica', 'dimension')]
     [string]$Scenario = 'smoke',
 
     [ValidateRange(60, 7200)]
@@ -98,7 +98,7 @@ Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
 # The scenarios that exist so far. Later milestones extend this table.
-$implementedScenarios = @('smoke', 'sandbox', 'soak', 'sync', 'camera', 'carpet', 'heavy', 'export', 'singleplayer', 'litematica')
+$implementedScenarios = @('smoke', 'sandbox', 'soak', 'sync', 'camera', 'carpet', 'heavy', 'export', 'singleplayer', 'litematica', 'dimension')
 if ($implementedScenarios -notcontains $Scenario) {
     throw "Scenario '$Scenario' does not exist yet. Available: $($implementedScenarios -join ', ')."
 }

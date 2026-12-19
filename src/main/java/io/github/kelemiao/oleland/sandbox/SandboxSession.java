@@ -1758,7 +1758,17 @@ public final class SandboxSession {
             }
             return;
         }
-        if (packet instanceof ClientboundRespawnPacket || packet instanceof ClientboundStartConfigurationPacket) {
+        if (packet instanceof ClientboundRespawnPacket respawn) {
+            // The sandbox's player has gone to another dimension: a portal in the sandbox world, or a command
+            // such as {@code /execute in minecraft:the_nether run tp @s}. The snapshot holds only the dimension
+            // the sandbox began in; the others are a bare floor or void. The session ends here.
+            ResourceKey<Level> dimension = respawn.commonPlayerSpawnInfo().dimension();
+            OlelandClient.LOGGER.info("Sandbox: its player has gone to another dimension ({}), leaving the sandbox", dimension.identifier());
+            localFailure = new DisconnectionDetails(Component.translatable("oleland.message.sandbox_left_dimension"));
+            SandboxManager.requestReturn();
+            return;
+        }
+        if (packet instanceof ClientboundStartConfigurationPacket) {
             // The sandbox's server replaces its world or its data, as {@code /reload} does. It is left.
             OlelandClient.LOGGER.info("Sandbox: its server starts over ({}) and is left", packet.getClass().getSimpleName());
             localFailure = new DisconnectionDetails(Component.literal("The sandbox started over"));

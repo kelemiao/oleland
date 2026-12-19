@@ -45,6 +45,7 @@
   "oleland.message.export_nothing": "没有改动，未导出",
   "oleland.message.not_in_sandbox": "沙盒没有打开",
   "oleland.message.sandbox_player_died": "你在沙盒里死亡了",
+  "oleland.message.sandbox_left_dimension": "你进了另一个维度",
   "oleland.message.stop_leaves": "沙盒里 /stop 只会离开沙盒，不会关掉游戏",
   "oleland.message.flying": "请先落地或关闭飞行再进入沙盒：留在真实世界半空中的本体会一直定格在那里",
   "oleland.config.sync_other_players": "同步其他玩家",

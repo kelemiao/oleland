@@ -100,6 +100,7 @@ final class SelfTestRun {
             case "export" -> JoinWorld.forGold(properties, new ExportTest());
             case "singleplayer" -> new SingleplayerTest();
             case "litematica" -> JoinWorld.forGold(properties, new LitematicaTest());
+            case "dimension" -> JoinWorld.forGold(properties, new DimensionTest());
             default -> throw new IllegalArgumentException("unknown scenario: " + properties.scenario());
         };
 
