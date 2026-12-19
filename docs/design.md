@@ -1015,3 +1015,8 @@ Oleland 借鉴（仿制）这套内核，把它移植到 1.21.11，并把内容�
 - **现象。** README 一直把「沙盒里也不刷新生物」列为还没有的一条：`SandboxServer.loadWorld` 里 `rules.set(GameRules.SPAWN_MOBS, false, null)`，因为快照带着真实世界的群系，开着会让沙盒按原版规则在地表刷出动物（第 24.11 节第 3 条）。现在沙盒世界是一个独立的世界，按原版规则自己刷怪是应该的。
 - **修法。** 去掉 `rules.set(GameRules.SPAWN_MOBS, false, null)`（`sandbox/SandboxServer.java` 的 loadWorld），`spawn_mobs`、`spawn_monsters` 等规则保持原版默认开启。刷多少、刷什么由快照里的群系与原版 NaturalSpawner 决定；怪物是否刷出来看 `ServerLevel.isSpawningMonsters()`（难度不是和平且两条规则开着），而难度由 `WorldState.applyTo` 在接管时按屏幕上的难度设好。等待维度是一层基岩地板、没有群系生成设置，不会刷。
 - **验证。** javac、remap、打包 0.3.34；进沙盒后在地表等一会儿：白天有动物刷出来，难度不是和平时夜晚有怪物；`/gamerule spawn_mobs` 在沙盒里是 `true`。
+
+### 24.42 沙盒里的 /stop 当作离开沙盒（0.3.35，2026-12-19，M7）
+- **现象。** 设计第 8 节「必须处理的异常事件」要求：用户在沙盒里使用 `/stop` 要拦截，改为退出沙盒，避免原版流程把整个客户端断开。此前在沙盒里打 `/stop` 会被当作管理员指令留在本地，但沙盒的 op 玩家从 `IntegratedServer.operatorUserPermissions()` 拿到的只是 `GAMEMASTER`，而 `StopCommand` 要 `Commands.LEVEL_OWNERS`，于是被静默拒绝，什么也不发生（0.3.34 实测发现）。
+- **修法。** `SandboxSession.say` 开头加一段：`command` 且 `isTheStopCommand(words)`（根词是 `stop` 或 `minecraft:stop`，不计大小写与后面的参数）时，不发给真实服务器也不发给沙盒服务器，`notifyLocal(Component.translatable("oleland.message.stop_leaves"))` 后调 `SandboxManager.requestReturn()`——与点「放弃」相同的回真实世界流程，在 on the way in 的窗口里打它也会按正常退出收尾。lang 新增 `oleland.message.stop_leaves`（zh「沙盒里 /stop 只会离开沙盒，不会关掉游戏」/ en「/stop in the sandbox only leaves the sandbox; the game goes on」）。
+- **验证。** javac、remap、打包 0.3.35；在沙盒里打 `/stop`：聊天栏出现提示、回到真实世界，沙盒服务端正常停掉，真实服务器没有被停，客户端仍在连接。

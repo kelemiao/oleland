@@ -45,6 +45,7 @@
   "oleland.message.export_nothing": "Nothing changed: nothing exported",
   "oleland.message.not_in_sandbox": "The sandbox is not open",
   "oleland.message.sandbox_player_died": "You died in the sandbox",
+  "oleland.message.stop_leaves": "/stop in the sandbox only leaves the sandbox; the game goes on",
   "oleland.message.flying": "Please land or stop flying before entering the sandbox. A body left hovering in the real world would stay frozen there.",
   "oleland.config.sync_other_players": "Sync other players",
   "oleland.config.sync_real_world_changes": "Sync real world changes",

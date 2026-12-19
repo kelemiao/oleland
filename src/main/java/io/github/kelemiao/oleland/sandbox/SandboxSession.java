@@ -3267,6 +3267,14 @@ public final class SandboxSession {
      * would have sent them.
      */
     private void say(boolean command, String words) {
+        if (command && isTheStopCommand(words)) {
+            // design.md: /stop typed in the sandbox is taken as leaving the sandbox. Neither the real
+            // server nor the sandbox's own server is stopped by it, and the client stays connected.
+            OlelandClient.LOGGER.info("Sandbox: command /{} is taken as leaving the sandbox; no server is stopped", words);
+            notifyLocal(Component.translatable("oleland.message.stop_leaves"));
+            SandboxManager.requestReturn();
+            return;
+        }
         if (holding) {
             said.add(new Said(command, words));
             return;
@@ -3353,6 +3361,14 @@ public final class SandboxSession {
         } catch (RuntimeException failure) {
             return false;
         }
+    }
+
+    /** Whether the words are the command /stop (in any of its names), which in the sandbox means leaving it. */
+    private static boolean isTheStopCommand(String words) {
+        String text = words.startsWith("/") ? words.substring(1) : words;
+        int end = text.indexOf(' ');
+        String root = (end < 0 ? text : text.substring(0, end)).toLowerCase(java.util.Locale.ROOT);
+        return root.equals("stop") || root.equals("minecraft:stop");
     }
 
     /** A chat message as vanilla sends one without a signature. */
