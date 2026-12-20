@@ -101,6 +101,8 @@ final class SelfTestRun {
             case "singleplayer" -> new SingleplayerTest();
             case "litematica" -> JoinWorld.forGold(properties, new LitematicaTest());
             case "dimension" -> JoinWorld.forGold(properties, new DimensionTest());
+            case "tntdupe" -> JoinWorld.forGold(properties, new TntDupeTest(properties));
+            case "pistonclock" -> JoinWorld.forGold(properties, new PistonClockTest(properties));
             default -> throw new IllegalArgumentException("unknown scenario: " + properties.scenario());
         };
 

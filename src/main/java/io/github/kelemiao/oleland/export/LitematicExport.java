@@ -21,6 +21,7 @@ import net.minecraft.world.level.chunk.LevelChunk;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
@@ -71,7 +72,21 @@ public final class LitematicExport {
         Files.createDirectories(dir);
         Path file = dir.resolve("oleland-" + (whole ? "whole" : "changes") + "-"
                 + STAMP.format(LocalDateTime.now()) + ".litematic");
-        NbtIo.writeCompressed(root, file);
+        // Written beside its name and moved into place whole: whoever finds the file by its name
+        // (Litematica, another tool, the self-test) never reads half of it, and a write that fails
+        // leaves nothing under that name.
+        Path part = file.resolveSibling(file.getFileName() + ".part");
+        try {
+            NbtIo.writeCompressed(root, part);
+            Files.move(part, file, StandardCopyOption.ATOMIC_MOVE);
+        } catch (IOException e) {
+            try {
+                Files.deleteIfExists(part);
+            } catch (IOException ignored) {
+                // The write's own failure is the one to report.
+            }
+            throw e;
+        }
         return file;
     }
 

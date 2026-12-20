@@ -784,10 +784,19 @@ public final class SandboxServer extends IntegratedServer {
         }
     }
 
+    /** How long the one who asked this server to stop waits for its thread; nothing of the world is kept, see {@link #halt}. */
+    private static final long STOPPING_WAIT_MILLIS = 10_000L;
+
     /**
      * Vanilla queues a task on the server thread first, and waits for it to run. Once that thread has
      * left its loop, for example while it is stopping in the background, the wait would never end. The
      * task only removes players who are not the host, which the sandbox never has, so it is left out.
+     *
+     * <p>The wait for the thread is bounded. Nothing of this world is kept, so the game that is closing
+     * need not wait for its last writes: with C2ME the entity storage's last flush ran on its own storage
+     * thread and sat in a file's {@code force} for minutes, and the game could not be closed (run 7).
+     * What is left of a world that had not stopped is removed when the game next starts. Callers that
+     * remove the world go by {@link #isShutdown()}, which stays false until the thread has ended.
      */
     @Override
     public void halt(boolean wait) {
@@ -796,11 +805,18 @@ public final class SandboxServer extends IntegratedServer {
         }
         stopTicking();
         if (wait) {
+            Thread thread = getRunningThread();
             try {
-                getRunningThread().join();
+                thread.join(STOPPING_WAIT_MILLIS);
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
                 OlelandClient.LOGGER.error("Interrupted while waiting for the sandbox's server to stop", interrupted);
+            }
+            if (thread.isAlive()) {
+                // Said as a warning and not as an error: the game closes all the same, and what is left of the
+                // world is removed when it next starts, see SandboxSession.shutdown.
+                OlelandClient.LOGGER.warn("Sandbox: its server has not stopped {} s after it was asked to; the game does not wait for it any longer",
+                        STOPPING_WAIT_MILLIS / 1000L);
             }
         }
     }

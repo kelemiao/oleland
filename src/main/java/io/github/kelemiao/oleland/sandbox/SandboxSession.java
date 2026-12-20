@@ -12,6 +12,7 @@ import io.github.kelemiao.oleland.mixin.session.OptionsAccessor;
 import io.github.kelemiao.oleland.mixin.session.PistonMovingBlockEntityAccessor;
 import io.github.kelemiao.oleland.mixin.session.PlayerInfoUpdatePacketAccessor;
 import io.github.kelemiao.oleland.mixin.session.RotateHeadPacketAccessor;
+import io.github.kelemiao.oleland.mixin.session.ServerLevelAccessor;
 import io.github.kelemiao.oleland.mixin.session.ServerboundInteractPacketAccessor;
 import io.github.kelemiao.oleland.snapshot.LitematicaSource;
 import io.github.kelemiao.oleland.snapshot.SnapshotChunkGenerator;
@@ -53,11 +54,15 @@ import net.minecraft.sounds.SoundEvents;
 import net.minecraft.sounds.SoundSource;
 import net.minecraft.util.ProblemReporter;
 import net.minecraft.world.InteractionHand;
+import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.entity.BlockEntityType;
+import net.minecraft.world.level.block.piston.PistonBaseBlock;
+import net.minecraft.world.level.block.piston.PistonHeadBlock;
 import net.minecraft.world.level.block.piston.PistonMovingBlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.block.state.properties.PistonType;
 import net.minecraft.world.level.storage.TagValueInput;
 import com.mojang.serialization.JsonOps;
 import net.minecraft.core.Holder;
@@ -152,6 +157,7 @@ import net.minecraft.network.protocol.login.ServerboundHelloPacket;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ChunkMap;
+import net.minecraft.server.level.FullChunkStatus;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.effect.MobEffects;
@@ -164,10 +170,13 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.BlockEventData;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.level.dimension.BuiltinDimensionTypes;
 import net.minecraft.world.level.dimension.DimensionType;
+import net.minecraft.world.level.redstone.ExperimentalRedstoneUtils;
+import net.minecraft.world.level.material.PushReaction;
 import net.minecraft.world.level.storage.ServerLevelData;
 import net.minecraft.world.phys.Vec3;
 import net.minecraft.core.Direction;
@@ -492,6 +501,21 @@ public final class SandboxSession {
      */
     private volatile boolean takingInFrozen;
     private volatile long takingInFreezeDeadlineNanos;
+    /**
+     * Set on the client's thread at the moment the final takeover step reads the screen. From that
+     * moment no real-server packet is folded into the takeover state any more, though the server's
+     * thread may still be applying what was folded: the state read and the state folded are of one
+     * instant. A piston's stroke is told in packets over three ticks, see {@link #STROKE_ON_THE_WIRE_TICKS};
+     * packets folded after the reading could cut one in half again. Used on the client thread only.
+     */
+    private boolean takeInStateClosed;
+    /**
+     * The late entities are all made, see {@link #makeTheLateMirrors(SandboxServer, ServerLevel, long)};
+     * the last takeover step waits from then on only for no piston stroke to be half told on the wire,
+     * see {@link #releaseWhenNoStrokeIsOnTheWire}. Used on the client thread only.
+     */
+    private boolean releaseAsked;
+    private long releaseAskedAtTick;
     /** Kept while {@link #holding}, in their turn. Used on the client thread only. */
     private final Deque<Packet<?>> held = new ArrayDeque<>();
     /** What the player said while {@link #holding}. Used on the client thread only. */
@@ -507,6 +531,52 @@ public final class SandboxSession {
     private volatile boolean wordSaid;
     /** How many of the sandbox server's ticks it has taken to see its player settled; for the log. */
     private int settledTries;
+    /** The word has come, see {@link #sayWhenSettled}; the change is made from here on as soon as no piston stroke is half told. Used on the client thread only. */
+    private boolean wordHeard;
+    private long wordHeardAtTick;
+    /**
+     * How many client ticks a piston stroke takes to be told whole once the real server has begun: the
+     * first packet has the places the moved blocks leave, the block that moves is on the wire in no
+     * packet at all (the server sends a piston's block event to players within 64 blocks only), and the
+     * packet that puts it where it goes comes two ticks later.
+     */
+    private static final long STROKE_ON_THE_WIRE_TICKS = 4L;
+    /** How long the change waits at most for a stroke to be told whole: a machine whose pistons never stand still must not keep the player out. */
+    private static final long STROKE_WAIT_TICKS = 12L;
+    /**
+     * Until which client tick a piston stroke may still be completing on the wire. A change made in
+     * between would find the place a block left empty and the block itself nowhere, and the sandbox
+     * would go on without it (a TNT duper's redstone block was lost that way). Used on the client thread.
+     */
+    private long strokeOnTheWireUntilTick;
+    /**
+     * How long before the change no block packet of the real server may have been folded. The packets
+     * of one server tick come in a burst, and the client takes what has arrived once a frame, one
+     * packet after another, on this very thread ({@code Minecraft.runTick} draining the processor's
+     * queue): each is folded here and then handled by vanilla. The sandbox's word is a packet of that
+     * queue too, and the change it asks for is made right there, in the middle of a burst: it could
+     * have the packet that empties the place a piston's block leaves and not the one that says the
+     * piston is out. A change made from a tick is never inside a burst, for no tick runs while the
+     * queue is drained. See {@link #theWireIsQuietForTheChange}.
+     */
+    private static final long QUIET_NANOS = 20_000_000L;
+    /** How many ticks longer than {@link #STROKE_WAIT_TICKS} the change may wait for a quiet moment: a place with block packets every tick must not keep the player out. */
+    private static final long QUIET_WAIT_TICKS = 4L;
+    /** When the last block packet of the real server was folded on the way in. Used on the client thread only. */
+    private long lastBlockPacketNanos;
+    /**
+     * One piston stroke the real server has begun, as far as its first packets tell it: what blocks
+     * leave which places, each for the place next to it. {@code drawing} is a piston drawing back
+     * with what it pulls, else a push. The packets that land the blocks come two ticks after these;
+     * a change made in between leaves the stroke to be finished from this, see
+     * {@link #finishTheStrokesOnTheWire}. Written on the client's thread as packets are folded; read
+     * on the sandbox server's thread by the last takeover step, which the client's thread hands to it.
+     */
+    private record Stroke(BlockPos piston, Direction facing, boolean drawing, long began,
+                          List<Map.Entry<BlockPos, BlockState>> moves) {
+    }
+    /** The last stroke each piston began since the way in started, by the piston's position. */
+    private final Map<Long, Stroke> strokesOnTheWire = new ConcurrentHashMap<>();
     /**
      * The id of the ping that is the word, see {@link #sayWhenSettled}. A ping with an id like this is
      * nobody's but Oleland's: vanilla sends a ping in the configuration only, and then ids of its own.
@@ -1014,6 +1084,10 @@ public final class SandboxSession {
                 throw new IllegalStateException("The sandbox's server did not take the player in within "
                         + HOLD_TIMEOUT_NANOS / 1_000_000_000L + " s");
             }
+            if (wordHeard) {
+                // The word has come while a piston stroke was half told on the wire, see fromSandbox.
+                takeOverWhenNoStrokeIsOnTheWire(mc);
+            }
             // The sandbox's server says the word at the end of its own tick, see serverTicked.
             return;
         }
@@ -1094,6 +1168,11 @@ public final class SandboxSession {
         makingLateMirrors = false;
         waitingForLateMirrorsBeforeTakeIn = false;
         settledTries = 0;
+        wordHeard = false;
+        strokeOnTheWireUntilTick = 0L;
+        strokesOnTheWire.clear();
+        releaseAsked = false;
+        takeInStateClosed = false;
         mirrorMakingNanos = 0L;
         // Made here and not on the sandbox server's thread: the constructor of an entity may need what only a
         // client's thread has. mcedia's media player makes an OpenGL texture of its own in it, and made on the
@@ -1194,7 +1273,11 @@ public final class SandboxSession {
             });
             if (waitingForLateMirrorsBeforeTakeIn) {
                 waitingForLateMirrorsBeforeTakeIn = false;
-                finishTakeIn(started, true, true);
+                // The real server went on being folded in while these were made, so a piston stroke may
+                // be half told on the wire now, as it may be at the word, see takeOverWhenNoStrokeIsOnTheWire.
+                releaseAsked = true;
+                releaseAskedAtTick = ticks;
+                releaseWhenNoStrokeIsOnTheWire(started);
             }
             OlelandClient.LOGGER.info("Sandbox: {} late entities are made in batches ({} ms of work); they are linked on its server",
                     entities.lateMade(), lateMirrorMakingNanos / 1_000_000L);
@@ -1312,27 +1395,35 @@ public final class SandboxSession {
     }
 
     /**
-     * On the client's thread, captures one consistent takeover state and queues it for the sandbox
-     * server's thread. While late entities are still being made, the existing mirrors and world state
-     * are refreshed immediately and simulation stays frozen. Once every late entity exists, the same
-     * step runs again and only then releases simulation.
+     * On the client's thread, queues the takeover state for the sandbox server's thread: the world as
+     * the screen was shown it on the way in, see {@link #flushTakeInWorldState}, and the mirrors as
+     * {@link EntityMirrors#catchUp} took them from the screen as it took over. They are not taken from
+     * the screen again here, though this runs after that: the change has shown the sandbox what it said
+     * on the way in, which is the key-time state of its own mirrors, and what was read back from the
+     * screen was that, several ticks behind where the real server had got to (run: a fuse of 1183 at
+     * the key, 1177 on the screen as it took over, and 1183 in the sandbox). While late entities are
+     * still being made, the existing mirrors and world state are refreshed immediately and simulation
+     * stays frozen. Once every late entity exists, the same step runs again and only then releases
+     * simulation.
      */
-    private void finishTakeIn(SandboxServer started, boolean releaseSimulation, boolean refreshEntitiesFromScreen) {
+    private void finishTakeIn(SandboxServer started, boolean releaseSimulation) {
         EntityMirrors entities = mirrors;
         Minecraft mc = Minecraft.getInstance();
         long screenGameTime = 0L;
         long screenDayTime = 0L;
         boolean hasScreenClock = false;
         if (!returning && mc.level != null) {
-            if (entities != null && refreshEntitiesFromScreen) {
-                entities.snapshotCurrentFromScreen();
-            }
             if (releaseSimulation) {
                 refreshMovingPistons(mc.level);
                 screenGameTime = mc.level.getGameTime();
                 screenDayTime = mc.level.getDayTime();
                 hasScreenClock = true;
             }
+        }
+        if (releaseSimulation) {
+            // The screen has been read for the last time: what the real server says after this moment is
+            // not the sandbox's, whether or not the server's thread has applied the rest yet.
+            takeInStateClosed = true;
         }
         long capturedGameTime = screenGameTime;
         long capturedDayTime = screenDayTime;
@@ -1344,7 +1435,17 @@ public final class SandboxSession {
             }
             try {
                 ServerLevel level = started.sandboxLevel();
-                flushTakeInWorldState(started);
+                // As every catch-up is: a write of this flush must not pass for an edit of the sandbox's
+                // own and cancel what is still queued for the same place, see sandboxBlockAboutToChange.
+                replayingReal(() -> {
+                    flushTakeInWorldState(started);
+                    if (releaseSimulation) {
+                        finishTheStrokesOnTheWire(started, level);
+                    }
+                });
+                if (releaseSimulation) {
+                    forgetTheBlockEventsQueuedOnTheWayIn(level);
+                }
                 if (entities != null) {
                     entities.refreshAll(level);
                 }
@@ -1539,14 +1640,13 @@ public final class SandboxSession {
         long stepState = System.nanoTime();
         EntityMirrors entities = mirrors;
         SandboxServer started = server;
-        boolean late = false;
         if (entities != null) {
             // The real server went on until this moment, and the screen shows what it did. An entity it did
             // away with is not the sandbox's either, one it made meanwhile is, and every survivor is
-            // refreshed to the screen's current fuse, block state, position and synced data.
+            // refreshed to the screen's current fuse, block state, position and synced data. This is
+            // the one moment that state is read: from here the screen shows what the sandbox says.
             EntityMirrors.CatchUp caught = entities.catchUp(mc.level, player);
             List<Integer> gone = caught.gone();
-            late = entities.hasLateOnes();
             started.execute(() -> {
                 ServerLevel its = started.sandboxLevel();
                 for (int id : gone) {
@@ -1556,7 +1656,7 @@ public final class SandboxSession {
                     }
                 }
             });
-            if (late) {
+            if (entities.hasLateOnes()) {
                 // Like the first mirrors, these are made on the client's thread in bounded batches.
                 // A server that kept spawning while the entry was prepared must not turn the
                 // takeover frame into a pause over every late arrival.
@@ -1637,9 +1737,9 @@ public final class SandboxSession {
         alignTheWorld();
         if (makingLateMirrors) {
             waitingForLateMirrorsBeforeTakeIn = true;
-            finishTakeIn(started, false, false);
+            finishTakeIn(started, false);
         } else {
-            finishTakeIn(started, true, late);
+            finishTakeIn(started, true);
         }
         activeNanos = System.nanoTime();
         OlelandClient.LOGGER.info("Sandbox: in charge {} ms after the key, the change itself {} ms; {} packets of the sandbox kept"
@@ -1776,7 +1876,11 @@ public final class SandboxSession {
                     local.send(new ServerboundPongPacket(ping.getId()));
                 }
                 if (holding) {
-                    takeOverNow(Minecraft.getInstance());
+                    // From here on the change is made as soon as no piston stroke is half told, see
+                    // takeOverWhenNoStrokeIsOnTheWire: at once, as a rule.
+                    wordHeard = true;
+                    wordHeardAtTick = ticks;
+                    takeOverWhenNoStrokeIsOnTheWire(Minecraft.getInstance());
                 }
                 return;
             }
@@ -2212,10 +2316,11 @@ public final class SandboxSession {
             }
             return;
         }
-        if (takingInFrozen) {
+        if (takingInFrozen && !takeInStateClosed) {
             // The player is formally in charge, but late mirrors may still be made before simulation
             // resumes. Keep folding real block and block-entity packets into the takeover state until
-            // the final refresh releases the frozen world.
+            // the final refresh reads the screen; from that moment on the screen is no longer the real
+            // server's word of the world.
             catchUpOnTheWayIn(packet);
         }
         if (OlelandConfig.syncOtherPlayers() && showARealPlayersAction(packet, show)) {
@@ -2630,8 +2735,10 @@ public final class SandboxSession {
         }
         positions = acceptedPositions;
         states = acceptedStates;
+        lastBlockPacketNanos = System.nanoTime();
         WorldSnapshot taken = snapshot;
         if (taken != null) {
+            noteTheStrokesThatBegin(taken, positions, states);
             taken.setBlockStates(positions, states);
         }
         for (int i = 0; i < positions.size(); i++) {
@@ -2647,6 +2754,154 @@ public final class SandboxSession {
             }
         }
         withSandboxServerReplayingReal(this::flushTakeInWorldState);
+    }
+
+    /**
+     * Notes the piston strokes the real server begins with the packets of one burst, read before the
+     * snapshot takes them: a piston that pushes is told by its own block turning extended; one that
+     * draws back by its head's place emptying, or by the first block it pulls leaving. The blocks that
+     * leave with a stroke are kept with it, see {@link Stroke}. A stroke is told over three ticks,
+     * see {@link #STROKE_ON_THE_WIRE_TICKS}; the change waits for it, see
+     * {@link #takeOverWhenNoStrokeIsOnTheWire}, and what is still half told when the waiting is up is
+     * finished from this, see {@link #finishTheStrokesOnTheWire}. On the client's thread, as its
+     * packet queue is drained.
+     */
+    private void noteTheStrokesThatBegin(WorldSnapshot taken, List<BlockPos> positions, List<BlockState> states) {
+        Map<Long, Stroke> begun = new HashMap<>();
+        List<Map.Entry<BlockPos, BlockState>> left = new ArrayList<>();
+        for (int i = 0; i < positions.size(); i++) {
+            BlockPos pos = positions.get(i);
+            BlockState before = taken.getBlockState(pos);
+            Stroke stroke = theStrokeThatBeginsAt(taken, pos, before, states.get(i));
+            if (stroke != null) {
+                begun.put(stroke.piston().asLong(), stroke);
+            } else if (states.get(i).isAir() && !before.isAir()
+                    && before.getPistonPushReaction() == PushReaction.NORMAL) {
+                left.add(Map.entry(pos.immutable(), before));
+            }
+        }
+        for (Stroke stroke : begun.values()) {
+            strokesOnTheWire.put(stroke.piston().asLong(), stroke);
+            strokeOnTheWireUntilTick = ticks + STROKE_ON_THE_WIRE_TICKS;
+        }
+        // The places the moved blocks leave are told with the stroke or in the burst after it.
+        for (Map.Entry<BlockPos, BlockState> gone : left) {
+            for (Stroke stroke : strokesOnTheWire.values()) {
+                if (stroke.began() + 2 >= ticks && onTheLineOf(stroke, gone.getKey())) {
+                    stroke.moves().add(gone);
+                }
+            }
+        }
+    }
+
+    /**
+     * The stroke that begins with what this packet says of {@code pos}, or {@code null}: a piston's own
+     * block turning extended; the head's place of a drawn-out piston emptying, which is it drawing
+     * back; or the block a sticky piston draws back with its head leaving its place.
+     */
+    private Stroke theStrokeThatBeginsAt(WorldSnapshot taken, BlockPos pos, BlockState before, BlockState after) {
+        if (after.getBlock() instanceof PistonBaseBlock && before.getBlock() instanceof PistonBaseBlock
+                && after.hasProperty(PistonBaseBlock.EXTENDED) && after.getValue(PistonBaseBlock.EXTENDED)
+                && before.hasProperty(PistonBaseBlock.EXTENDED) && !before.getValue(PistonBaseBlock.EXTENDED)) {
+            Direction facing = after.getValue(PistonBaseBlock.FACING);
+            List<Map.Entry<BlockPos, BlockState>> moves = new ArrayList<>();
+            // The place the head takes is not emptied on the wire: the head is written there two ticks
+            // later. What stood there is pushed, unless there was nothing or something that breaks.
+            BlockState first = taken.getBlockState(pos.relative(facing));
+            if (isPulledOrPushed(first)) {
+                moves.add(Map.entry(pos.relative(facing).immutable(), first));
+            }
+            return new Stroke(pos.immutable(), facing, true, ticks, moves);
+        }
+        if (after.isAir() && !before.isAir()) {
+            for (Direction facing : Direction.values()) {
+                BlockPos head = pos.relative(facing.getOpposite());
+                BlockState piston = taken.getBlockState(head);
+                BlockState behind = taken.getBlockState(head.relative(facing.getOpposite()));
+                if (isExtended(piston, facing)) {
+                    return new Stroke(head.immutable(), facing, false, ticks, new ArrayList<>());
+                }
+                if (isExtended(behind, facing) && behind.is(Blocks.STICKY_PISTON)
+                        && piston.is(Blocks.PISTON_HEAD) && isPulledOrPushed(before)) {
+                    return new Stroke(head.relative(facing.getOpposite()).immutable(), facing, false, ticks,
+                            new ArrayList<>(List.of(Map.entry(pos.immutable(), before))));
+                }
+            }
+        }
+        return null;
+    }
+
+    /** Whether a piston moves this block as it is: most blocks; a torch or a rail it breaks instead, and those it leaves alone. */
+    private static boolean isPulledOrPushed(BlockState state) {
+        return !state.isAir() && (state.getPistonPushReaction() == PushReaction.NORMAL
+                || state.is(Blocks.PISTON) || state.is(Blocks.STICKY_PISTON));
+    }
+
+    /** Whether {@code pos} lies before the piston on the line it moves blocks along: a block that leaves such a place leaves with the stroke. */
+    private static boolean onTheLineOf(Stroke stroke, BlockPos pos) {
+        int dx = pos.getX() - stroke.piston().getX();
+        int dy = pos.getY() - stroke.piston().getY();
+        int dz = pos.getZ() - stroke.piston().getZ();
+        Direction facing = stroke.facing();
+        int along = dx * facing.getStepX() + dy * facing.getStepY() + dz * facing.getStepZ();
+        if (dx != along * facing.getStepX() || dy != along * facing.getStepY() || dz != along * facing.getStepZ()) {
+            return false;
+        }
+        // The head's place is the first; what a push moves from there is kept with the stroke already.
+        return along >= 2 && along <= 12;
+    }
+
+    /** Whether a piston stands at {@code pos}, facing {@code facing} and drawn out. */
+    private static boolean isExtended(BlockState state, Direction facing) {
+        return state.getBlock() instanceof PistonBaseBlock && state.getValue(PistonBaseBlock.FACING) == facing
+                && state.getValue(PistonBaseBlock.EXTENDED);
+    }
+
+    /**
+     * Makes the change once the sandbox's server has said the word and the wire is quiet for it, see
+     * {@link #theWireIsQuietForTheChange}; called from that word and then once a tick until it is
+     * made, for a bounded time. On the client's thread.
+     */
+    private void takeOverWhenNoStrokeIsOnTheWire(Minecraft mc) {
+        if (!theWireIsQuietForTheChange(wordHeardAtTick)) {
+            return;
+        }
+        if (ticks > wordHeardAtTick) {
+            OlelandClient.LOGGER.info("Sandbox: the change waited {} ticks after the word{}, {} ms after the last block packet of the real server",
+                    ticks - wordHeardAtTick, ticks < strokeOnTheWireUntilTick ? " and was made with a piston stroke half told" : "",
+                    (System.nanoTime() - lastBlockPacketNanos) / 1_000_000L);
+        }
+        takeOverNow(mc);
+    }
+
+    /**
+     * Whether the change may be made now. Not while a piston stroke is half told on the wire, unless
+     * that is waited out ({@link #STROKE_WAIT_TICKS}): then the stroke is finished in the sandbox from
+     * what its first packets said of it, see {@link #finishTheStrokesOnTheWire}. And not inside a burst
+     * of the real server's block packets ({@link #QUIET_NANOS} after the last of them), unless that is
+     * waited out too. On the client's thread.
+     *
+     * @param askedAtTick the tick after which waiting began: the word's, or the late entities'
+     */
+    private boolean theWireIsQuietForTheChange(long askedAtTick) {
+        long waited = ticks - askedAtTick;
+        if (waited < STROKE_WAIT_TICKS && ticks < strokeOnTheWireUntilTick) {
+            return false;
+        }
+        return waited >= STROKE_WAIT_TICKS + QUIET_WAIT_TICKS || System.nanoTime() - lastBlockPacketNanos >= QUIET_NANOS;
+    }
+
+    /**
+     * Ends the takeover once the wire is quiet for it, as the change does: called when the late entities
+     * are made and then once a tick until it is done, for a bounded time, see
+     * {@link #takeOverWhenNoStrokeIsOnTheWire}. On the client's thread.
+     */
+    private void releaseWhenNoStrokeIsOnTheWire(SandboxServer started) {
+        if (!theWireIsQuietForTheChange(releaseAskedAtTick)) {
+            return;
+        }
+        releaseAsked = false;
+        finishTakeIn(started, true);
     }
 
     private void catchUpBlockEntity(BlockPos pos, BlockEntityType<?> type, CompoundTag tag) {
@@ -2667,9 +2922,10 @@ public final class SandboxSession {
     }
 
     /**
-     * On the sandbox server's thread: materializes pending takeover-window updates in chunks that
-     * are loaded now. Updates for chunks that load later stay pending until {@link #chunkLoaded}
-     * applies them before the chunk's first tick.
+     * On the sandbox server's thread: materializes pending takeover-window updates in chunks that are
+     * loaded now, with the four chunks beside them, since setting a block looks at its neighbours.
+     * Updates elsewhere stay pending until the start of the next tick, see {@link #serverStartingTick};
+     * they are not applied from {@link #chunkLoaded}, see there.
      */
     private void flushTakeInWorldState(SandboxServer started) {
         if (returning || server != started) {
@@ -2679,12 +2935,18 @@ public final class SandboxSession {
         for (Map.Entry<Long, BlockState> entry : caughtUpBlocksOnTheWayIn.entrySet()) {
             BlockPos pos = BlockPos.of(entry.getKey());
             BlockState state = entry.getValue();
-            if (level.getChunkSource().getChunkNow(pos.getX() >> 4, pos.getZ() >> 4) == null) {
+            LevelChunk chunk = loadedChunk(level, pos.getX() >> 4, pos.getZ() >> 4);
+            if (chunk == null || !chunksBesideLoaded(level, pos.getX() >> 4, pos.getZ() >> 4)) {
                 continue;
             }
             try {
-                if (level.getBlockState(pos).equals(state) || level.setBlock(pos, state, 2)) {
+                if (chunk.getBlockState(pos).equals(state)) {
                     started.generator().noteBlockState(pos, state);
+                } else if (level.setBlock(pos, state, 2)) {
+                    started.generator().noteBlockState(pos, state);
+                    // What reads this block may have been looked at for its tick before this arrived:
+                    // the catch-up's writes do not tell the neighbours.
+                    started.generator().noteNeighbours(pos, level);
                 }
                 caughtUpBlocksOnTheWayIn.remove(entry.getKey(), state);
             } catch (RuntimeException failure) {
@@ -2696,11 +2958,12 @@ public final class SandboxSession {
         }
         for (Map.Entry<Long, HeldBlockEntity> entry : caughtUpBlockEntitiesOnTheWayIn.entrySet()) {
             HeldBlockEntity held = entry.getValue();
-            if (level.getChunkSource().getChunkNow(held.pos().getX() >> 4, held.pos().getZ() >> 4) == null) {
+            LevelChunk chunk = loadedChunk(level, held.pos().getX() >> 4, held.pos().getZ() >> 4);
+            if (chunk == null) {
                 continue;
             }
             try {
-                BlockState state = level.getBlockState(held.pos());
+                BlockState state = chunk.getBlockState(held.pos());
                 if (!state.hasBlockEntity()) {
                     // A block update may still be on its way behind the block-entity packet.
                     continue;
@@ -2714,6 +2977,28 @@ public final class SandboxSession {
                         held.pos(), failure);
             }
         }
+    }
+
+    /**
+     * The chunk at {@code (chunkX, chunkZ)} as the level has it loaded whole, or {@code null} when it has
+     * not, or has it only partly: {@link Level#getChunk} and everything built on it wait for a chunk
+     * that is not whole yet. With C2ME a chunk can be asked for from inside the very event that says it
+     * has been loaded, while it is still on its way to its full status, and asking then waits for what
+     * cannot finish while the asker does (the sandbox's server stood still that way, with Lithium and
+     * C2ME installed). So nothing of the takeover touches a chunk through this that is not whole.
+     */
+    public static LevelChunk loadedChunk(ServerLevel level, int chunkX, int chunkZ) {
+        return level.getChunkSource().getChunkNow(chunkX, chunkZ) instanceof LevelChunk chunk
+                && chunk.getFullStatus().isOrAfter(FullChunkStatus.FULL) ? chunk : null;
+    }
+
+    /** Whether the chunk a block is in and the four beside it are loaded whole, see {@link #loadedChunk}. */
+    public static boolean chunksBesideLoaded(ServerLevel level, int chunkX, int chunkZ) {
+        return loadedChunk(level, chunkX, chunkZ) != null
+                && loadedChunk(level, chunkX + 1, chunkZ) != null
+                && loadedChunk(level, chunkX - 1, chunkZ) != null
+                && loadedChunk(level, chunkX, chunkZ + 1) != null
+                && loadedChunk(level, chunkX, chunkZ - 1) != null;
     }
 
     /** Applies a real-server world change to the sandbox's world, and shows it on the screen as it comes. */
@@ -2793,17 +3078,137 @@ public final class SandboxSession {
         }
     }
 
-    /** Runs an action of the sandbox's server that copies real-server state, without marking it as sandbox-owned. */
+    /** Runs {@code action} on the sandbox's server with real-server state counted as replayed, see {@link #REPLAYING_REAL_BLOCK}; without marking it as sandbox-owned. */
     private void withSandboxServerReplayingReal(java.util.function.Consumer<SandboxServer> action) {
-        withSandboxServer(started -> {
-            int depth = REPLAYING_REAL_BLOCK.get();
-            REPLAYING_REAL_BLOCK.set(depth + 1);
-            try {
-                action.accept(started);
-            } finally {
-                REPLAYING_REAL_BLOCK.set(depth);
+        withSandboxServer(started -> replayingReal(() -> action.accept(started)));
+    }
+
+    /** Runs {@code action} on the calling thread with real-server state counted as replayed, see {@link #REPLAYING_REAL_BLOCK}. */
+    private static void replayingReal(Runnable action) {
+        int depth = REPLAYING_REAL_BLOCK.get();
+        REPLAYING_REAL_BLOCK.set(depth + 1);
+        try {
+            action.run();
+        } finally {
+            REPLAYING_REAL_BLOCK.set(depth);
+        }
+    }
+
+    /**
+     * On the sandbox server's thread, in the last step of the takeover: the block events its level has
+     * queued since the way in began are dropped. Nothing of the sandbox ran in that time, but a block
+     * the catch-up wrote next to a piston tells that piston, as a replaced block tells its neighbours,
+     * and the piston asks for a stroke by the state and the signals of that moment. By the time the
+     * sandbox runs, the real server has made that stroke and its packets are caught up: run, the old
+     * events asked a piston already drawn in to draw back once more, which takes the block in front of
+     * it away (piston clocks over the player's head lost their blocks that way, at every entry). A
+     * piston that had an event is asked once what it wants now.
+     */
+    private static void forgetTheBlockEventsQueuedOnTheWayIn(ServerLevel level) {
+        ServerLevelAccessor access = (ServerLevelAccessor) level;
+        Set<BlockPos> pistons = new HashSet<>();
+        java.util.function.Consumer<BlockEventData> remember = event -> {
+            if (event.block() instanceof PistonBaseBlock) {
+                pistons.add(event.pos().immutable());
             }
-        });
+        };
+        access.oleland$blockEvents().forEach(remember);
+        access.oleland$blockEventsToReschedule().forEach(remember);
+        access.oleland$blockEvents().clear();
+        access.oleland$blockEventsToReschedule().clear();
+        for (BlockPos pos : pistons) {
+            LevelChunk chunk = loadedChunk(level, pos.getX() >> 4, pos.getZ() >> 4);
+            if (chunk != null && chunk.getBlockState(pos).getBlock() instanceof PistonBaseBlock) {
+                level.neighborChanged(pos, Blocks.AIR, ExperimentalRedstoneUtils.initialOrientation(level, Direction.UP, null));
+            }
+        }
+    }
+
+    /**
+     * On the sandbox server's thread, in the last step of the takeover: a stroke that is still half
+     * told is made whole, as the real server made it. The packets that empty the places the moved
+     * blocks leave come first and the ones that put them where they go two ticks later, and the block
+     * itself is in none of them; a change made in between left the sandbox the places empty and no
+     * block (a TNT duper's redstone block was lost for good, and piston clocks over the player's head
+     * lost theirs at every entry). What each stroke moves was noted as it began, see
+     * {@link #noteTheStrokesThatBegin}; a stroke whose packets have told it whole is left as it is.
+     */
+    private void finishTheStrokesOnTheWire(SandboxServer started, ServerLevel level) {
+        for (Stroke stroke : strokesOnTheWire.values()) {
+            BlockPos pistonAt = stroke.piston();
+            BlockState piston = stateIn(level, pistonAt);
+            // Drawn in again: what came after has told it whole.
+            if (piston == null || !piston.hasProperty(PistonBaseBlock.EXTENDED)
+                    || !piston.getValue(PistonBaseBlock.EXTENDED)) {
+                continue;
+            }
+            Direction facing = stroke.facing();
+            BlockPos head = pistonAt.relative(facing);
+            BlockState atHead = stateIn(level, head);
+            if (atHead == null) {
+                continue;
+            }
+            if (stroke.drawing() && atHead.is(Blocks.PISTON_HEAD)) {
+                continue;
+            }
+            // What the stroke moves, from the piston outwards: a block noted as it left, else one still
+            // standing there whose packet had not come when the way in closed.
+            List<Map.Entry<BlockPos, BlockState>> moves = new ArrayList<>();
+            for (int along = stroke.drawing() ? 1 : 2; along <= 12; along++) {
+                BlockPos at = pistonAt.relative(facing, along);
+                BlockState noted = null;
+                for (Map.Entry<BlockPos, BlockState> move : stroke.moves()) {
+                    if (move.getKey().equals(at)) {
+                        noted = move.getValue();
+                    }
+                }
+                BlockState standing = stateIn(level, at);
+                if (noted != null) {
+                    moves.add(Map.entry(at, noted));
+                } else if (standing != null && isPulledOrPushed(standing)) {
+                    moves.add(Map.entry(at, standing));
+                } else {
+                    break;
+                }
+            }
+            Direction to = stroke.drawing() ? facing : facing.getOpposite();
+            for (int i = moves.size() - 1; i >= 0; i--) {
+                putDown(started, level, moves.get(i).getKey().relative(to), moves.get(i).getValue());
+            }
+            if (stroke.drawing()) {
+                putDown(started, level, head, Blocks.PISTON_HEAD.defaultBlockState().setValue(PistonHeadBlock.FACING, facing)
+                        .setValue(PistonHeadBlock.TYPE, piston.is(Blocks.STICKY_PISTON) ? PistonType.STICKY : PistonType.DEFAULT));
+            } else {
+                if (!moves.isEmpty()) {
+                    putDown(started, level, moves.get(moves.size() - 1).getKey(), Blocks.AIR.defaultBlockState());
+                }
+                putDown(started, level, pistonAt, piston.setValue(PistonBaseBlock.EXTENDED, false));
+            }
+            OlelandClient.LOGGER.info("Sandbox: the {} the piston at {} had begun is finished in the sandbox, {} block(s) moved",
+                    stroke.drawing() ? "push" : "pull", pistonAt, moves.size());
+        }
+        strokesOnTheWire.clear();
+    }
+
+    /** The block at {@code pos} in the sandbox, or {@code null} where its chunk is not loaded whole: nothing is waited for here. */
+    private static BlockState stateIn(ServerLevel level, BlockPos pos) {
+        LevelChunk chunk = loadedChunk(level, pos.getX() >> 4, pos.getZ() >> 4);
+        return chunk == null ? null : chunk.getBlockState(pos);
+    }
+
+    /**
+     * Writes a block of a stroke the sandbox finishes as the real server lands it: telling the
+     * neighbours, since the packets that would have told them for it never come (a wire next to the
+     * block that came home stayed off for good otherwise), and noted for what reads it.
+     */
+    private static void putDown(SandboxServer started, ServerLevel level, BlockPos pos, BlockState state) {
+        if (stateIn(level, pos) == null) {
+            return;
+        }
+        if (level.setBlock(pos, state, 67)) {
+            started.generator().noteBlockState(pos, state);
+            started.generator().noteNeighbours(pos, level);
+        }
     }
 
     private static boolean applyBlockEntityData(ServerLevel level, BlockPos pos,
@@ -3261,7 +3666,7 @@ public final class SandboxSession {
             long key = entry.getKey();
             int chunkX = ChunkPos.getX(key);
             int chunkZ = ChunkPos.getZ(key);
-            LevelChunk loaded = level.getChunkSource().getChunkNow(chunkX, chunkZ);
+            LevelChunk loaded = loadedChunk(level, chunkX, chunkZ);
             if (loaded == null) {
                 continue;
             }
@@ -3525,9 +3930,9 @@ public final class SandboxSession {
                 || level.getServer() != session.server || REPLAYING_REAL_BLOCK.get() > 0) {
             return;
         }
-        if (!(level instanceof ServerLevel serverLevel)
-                || serverLevel.getChunkSource().getChunkNow(pos.getX() >> 4, pos.getZ() >> 4) == null
-                || serverLevel.getBlockState(pos) == state) {
+        LevelChunk chunk = level instanceof ServerLevel serverLevel
+                ? loadedChunk(serverLevel, pos.getX() >> 4, pos.getZ() >> 4) : null;
+        if (chunk == null || chunk.getBlockState(pos) == state) {
             return;
         }
         long key = pos.asLong();
@@ -4266,6 +4671,7 @@ public final class SandboxSession {
         returning = true;
         makingMirrors = false;
         makingLateMirrors = false;
+        releaseAsked = false;
         discardTakeInRuntimeState();
         endAsking();
         // A real server that is gone cannot be handed what the player said while the sandbox was prepared.
@@ -4387,6 +4793,7 @@ public final class SandboxSession {
             active = false;
             makingMirrors = false;
             makingLateMirrors = false;
+            releaseAsked = false;
             standingWord = null;
             pendingRealTeleport = null;
             realTeleportOpenedTerrain = false;
@@ -4525,6 +4932,10 @@ public final class SandboxSession {
         if (session != null && !session.returning) {
             session.ticks++;
             session.advance();
+            SandboxServer releasing = session.server;
+            if (session.releaseAsked && releasing != null) {
+                session.releaseWhenNoStrokeIsOnTheWire(releasing);
+            }
             if (session.makingMirrors && System.nanoTime() - session.lastMirrorMakingNanos > MIRROR_MAKING_NO_FRAME_NANOS) {
                 // No frame has come for a while, the window not being drawn: the work goes on in the tick
                 // instead, so that the way in does not run out of time.
@@ -4638,9 +5049,16 @@ public final class SandboxSession {
     }
 
     /**
-     * Applies pending takeover-window state to a sandbox chunk as soon as it loads, before its first
-     * tick. This closes the race where a generation worker had already copied an older snapshot record
-     * when the real-server update arrived.
+     * A sandbox chunk has just been loaded. It is only noted: what the takeover still has to write into
+     * it is written at the start of the next tick, see {@link #serverStartingTick}, and not here.
+     *
+     * <p>With C2ME this event comes while the chunk is still on its way to its full status, in the
+     * middle of the work the server's thread does for it. Writing a block into it from here, with
+     * Lithium's looking the chunk up again in every block that is set, waited for the chunk to be whole,
+     * which could not happen while the event was still being handled: the sandbox's server stood still
+     * (the sandbox did not take the player in within 20 s, and closing the game hung). A chunk that
+     * loads during a tick does not simulate before the next one starts, and during the takeover window
+     * nothing simulates at all, so nothing is lost by waiting for the tick.
      */
     public static void chunkLoaded(ServerLevel level, LevelChunk chunk) {
         SandboxServer started = level.getServer() instanceof SandboxServer server ? server : null;
@@ -4651,14 +5069,7 @@ public final class SandboxSession {
         if (session == null || session.returning || session.server != started) {
             return;
         }
-        int depth = REPLAYING_REAL_BLOCK.get();
-        REPLAYING_REAL_BLOCK.set(depth + 1);
-        try {
-            session.flushTakeInWorldState(started);
-            session.pendingPointsOfInterest.add(chunk.getPos().toLong());
-        } finally {
-            REPLAYING_REAL_BLOCK.set(depth);
-        }
+        session.pendingPointsOfInterest.add(chunk.getPos().toLong());
     }
 
     /**
@@ -4701,14 +5112,16 @@ public final class SandboxSession {
             if (handled >= maxChunks || System.nanoTime() >= until) {
                 return;
             }
+            LevelChunk chunk = loadedChunk(level, ChunkPos.getX(key), ChunkPos.getZ(key));
+            if (chunk == null) {
+                // Still on its way: it stays in the list and is asked for again next tick.
+                continue;
+            }
             if (!pendingPointsOfInterest.remove(key)) {
                 continue;
             }
             handled++;
-            LevelChunk chunk = level.getChunkSource().getChunkNow(ChunkPos.getX(key), ChunkPos.getZ(key));
-            if (chunk != null) {
-                SnapshotChunkGenerator.registerPointsOfInterest(level, chunk);
-            }
+            SnapshotChunkGenerator.registerPointsOfInterest(level, chunk);
         }
     }
 

@@ -10,6 +10,7 @@ import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.ListTag;
 import net.minecraft.nbt.NbtAccounter;
 import net.minecraft.nbt.NbtIo;
+import net.minecraft.nbt.ReportedNbtException;
 import net.minecraft.world.level.block.Blocks;
 
 import java.io.IOException;
@@ -182,7 +183,9 @@ final class ExportTest implements Stage {
     private static CompoundTag readOrNull(Path file) {
         try {
             return NbtIo.readCompressed(file, NbtAccounter.unlimitedHeap());
-        } catch (IOException e) {
+        } catch (IOException | ReportedNbtException e) {
+            // Vanilla reports a file it cannot read (half written, as it may be while a write is on
+            // the way) as a ReportedNbtException, not as the IOException it declares.
             return null;
         }
     }

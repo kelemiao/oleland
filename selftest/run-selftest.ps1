@@ -19,7 +19,11 @@ The scenario to run: "smoke" joins the test server and checks that the connectio
 directions; "sandbox" opens and closes the sandbox a number of times and checks the sandbox and the
 real world each time; "soak" keeps the sandbox open for some minutes while the test server goes on,
 then tries a transfer and a kick from inside sandboxes; "heavy" fills the world with thousands of
-entities before entering the sandbox and checks entry, exit and frame pauses.
+entities before entering the sandbox and checks entry, exit and frame pauses; "tntdupe" builds a TNT
+duper on the test server and checks that it goes on duplicating in two sandboxes, that breaking it in
+one leaves the real machine alone, and that the real server is clean afterwards; "pistonclock" runs
+three piston clocks over the player's head that never stand still and checks that their blocks are
+not lost as the sandbox takes charge in the middle of a stroke, and that they go on in the sandbox.
 
 .PARAMETER Iterations
 "sandbox": how often the sandbox is opened and closed. 20 by default.
@@ -66,7 +70,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File selftest\run-selftest.ps1 -S
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('smoke', 'sandbox', 'soak', 'sync', 'camera', 'carpet', 'heavy', 'singleplayer', 'export', 'litematica', 'dimension')]
+    [ValidateSet('smoke', 'sandbox', 'soak', 'sync', 'camera', 'carpet', 'heavy', 'singleplayer', 'export', 'litematica', 'dimension', 'tntdupe', 'pistonclock')]
     [string]$Scenario = 'smoke',
 
     [ValidateRange(60, 7200)]
@@ -98,7 +102,7 @@ Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
 # The scenarios that exist so far. Later milestones extend this table.
-$implementedScenarios = @('smoke', 'sandbox', 'soak', 'sync', 'camera', 'carpet', 'heavy', 'export', 'singleplayer', 'litematica', 'dimension')
+$implementedScenarios = @('smoke', 'sandbox', 'soak', 'sync', 'camera', 'carpet', 'heavy', 'export', 'singleplayer', 'litematica', 'dimension', 'tntdupe', 'pistonclock')
 if ($implementedScenarios -notcontains $Scenario) {
     throw "Scenario '$Scenario' does not exist yet. Available: $($implementedScenarios -join ', ')."
 }
@@ -898,6 +902,54 @@ function Invoke-Client {
                     }
                     Write-Log 'The filtered command did not reach the real server.'
                     Set-Content -LiteralPath $ackFile -Encoding Ascii -Value 'filter-ok'
+                }
+                elseif ($Scenario -eq 'sync' -and $line -match '^STATE SYNC_REOP') {
+                    # The commands that clear what the scenario built are the player's own, and a player that
+                    # is not an operator is kicked for them: the real server counts 20 against 200 for every
+                    # command of theirs and takes one off a tick, and the scenario has them send thirty-odd
+                    # in its first second.
+                    $Server.Send("op $playerName")
+                    $serverLines += $Server.WaitForOutput('Made .* a server operator|already', 30)
+                    Write-Log 'The test server made the player an operator again for the clearing commands.'
+                    Set-Content -LiteralPath $ackFile -Encoding Ascii -Value 'reop-done'
+                }
+                elseif ($Scenario -eq 'tntdupe' -and $line -match '^STATE TNTDUPE_BROKEN pistonX=(-?\d+) pistonY=(-?\d+) pistonZ=(-?\d+) markerX=(-?\d+) markerY=(-?\d+) markerZ=(-?\d+)') {
+                    # A sandbox is open, and the piston of the TNT duper was taken out in it with a marker
+                    # laid beside the machine. On the real server the machine goes on running by itself:
+                    # its piston is still there, whatever state it is in, and the marker's place is air.
+                    $Server.Send("execute if block $($Matches[1]) $($Matches[2]) $($Matches[3]) minecraft:sticky_piston")
+                    $answer = $Server.WaitForOutput('Tests? passed|Tests? failed', 30)
+                    $serverLines += $answer
+                    if (@($answer | Where-Object { $_ -match 'Tests? passed' }).Count -eq 0) {
+                        throw "The piston of the TNT duper is gone from the test server at $($Matches[1]) $($Matches[2]) $($Matches[3]) while a sandbox is open: what was done in the sandbox reached the server."
+                    }
+                    $Server.Send("execute if block $($Matches[4]) $($Matches[5]) $($Matches[6]) minecraft:air")
+                    $answer = $Server.WaitForOutput('Tests? passed|Tests? failed', 30)
+                    $serverLines += $answer
+                    if (@($answer | Where-Object { $_ -match 'Tests? passed' }).Count -eq 0) {
+                        throw "The marker laid in the sandbox is on the test server at $($Matches[4]) $($Matches[5]) $($Matches[6]): what was done in the sandbox reached the server."
+                    }
+                    Write-Log 'The TNT duper on the real server is untouched while the sandbox is open.'
+                    Set-Content -LiteralPath $ackFile -Encoding Ascii -Value 'break-ok'
+                }
+                elseif ($Scenario -eq 'tntdupe' -and $line -match '^STATE TNTDUPE_CLEANED x1=(-?\d+) y1=(-?\d+) z1=(-?\d+) x2=(-?\d+) y2=(-?\d+) z2=(-?\d+)') {
+                    # Back in the real world: the client has cleared the machine there. The whole build
+                    # area is air, and no TNT is left anywhere on the server. This version's `execute if
+                    # blocks` compares two regions, so the fill is asked to fill air and has to find nothing to do.
+                    $Server.Send("fill $($Matches[1]) $($Matches[2]) $($Matches[3]) $($Matches[4]) $($Matches[5]) $($Matches[6]) minecraft:air")
+                    $answer = $Server.WaitForOutput('No blocks were filled|Successfully filled|blocks? .*filled', 30)
+                    $serverLines += $answer
+                    if (@($answer | Where-Object { $_ -match 'No blocks were filled' }).Count -eq 0) {
+                        throw "The build area of the TNT duper is not air on the test server after the cleanup: $($answer -join ' | ')"
+                    }
+                    $Server.Send('execute unless entity @e[type=minecraft:tnt]')
+                    $answer = $Server.WaitForOutput('Tests? passed|Tests? failed', 30)
+                    $serverLines += $answer
+                    if (@($answer | Where-Object { $_ -match 'Tests? passed' }).Count -eq 0) {
+                        throw 'A primed TNT is still on the test server after the cleanup.'
+                    }
+                    Write-Log 'The TNT duper is gone from the test server and no TNT is left.'
+                    Set-Content -LiteralPath $ackFile -Encoding Ascii -Value 'clean-ok'
                 }
                 elseif ($Scenario -eq 'sandbox' -and $line -match '^STATE SANDBOX_DONE') {
                     # The player has to be in the server for this: the client waits for the acknowledgement

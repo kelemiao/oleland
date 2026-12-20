@@ -222,33 +222,9 @@ final class EntityMirrors {
     }
 
     /**
-     * On the client's thread, after any bounded late-entity batching has finished: takes every mirror
-     * again from the screen object it still shares, so all of them are refreshed to the same instant.
-     */
-    void snapshotCurrentFromScreen() {
-        refreshSnapshots(mirrors);
-        refreshSnapshots(late);
-    }
-
-    private static void refreshSnapshots(List<Mirror> records) {
-        for (int at = 0; at < records.size(); at++) {
-            Mirror mirror = records.get(at);
-            Entity now = mirror.onScreen();
-            if (now.isRemoved()) {
-                continue;
-            }
-            try {
-                records.set(at, Mirror.of(now));
-            } catch (RuntimeException failure) {
-                OlelandClient.LOGGER.warn("Sandbox: could not refresh the {} with id {} from the screen",
-                        mirror.type(), mirror.id(), failure);
-            }
-        }
-    }
-
-    /**
      * On the sandbox server's thread, before its first simulated tick after takeover: puts every
-     * mirror, including the late arrivals, at the exact state the screen shows at this instant.
+     * mirror, including the late arrivals, at the state {@link #catchUp} took from the screen as the
+     * sandbox took over.
      */
     void refreshAll(ServerLevel level) {
         SandboxTerms terms = new SandboxTerms(clientRegistries, level.registryAccess());

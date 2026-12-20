@@ -74,6 +74,18 @@ final class SyncTest implements Stage {
      * chunks around the player first; this is generous for that.
      */
     private static final int POI_WAIT_TICKS = 100;
+    /**
+     * How many ticks the sandbox's fuse may be behind the screen's as the sandbox took over: it is read
+     * on the sandbox's server's thread, after the ticks that passed before the question was answered.
+     */
+    private static final int FUSE_SLACK_TICKS = 20;
+    /**
+     * The screen counts a TNT's fuse itself, and is put right by what the sandbox says of it, whose first
+     * word comes with the sandbox's first tick. That tick can be long on a machine that is busy with other
+     * things, so the two are read until they agree, this long at most.
+     */
+    private static final int AGREEMENT_WAIT_TICKS = 60;
+    private static final int AGREEMENT_EVERY_TICKS = 5;
     private static final int DEOP_WAIT_TICKS = 200;
     private static final int TARGET_DAY_TIME = 18000;
     private static final String CHAT_WORD = "OLELAND-SYNC-CHAT-1";
@@ -157,6 +169,19 @@ final class SyncTest implements Stage {
     private volatile int sandboxHoldingTntFuse = -1;
     private volatile boolean sandboxHoldingLateTntFound;
     private volatile int sandboxHoldingLateTntFuse = -1;
+    /** The last the screen showed of the two fuses before the sandbox took over: what the mirrors are taken from. */
+    private int holdingScreenFuseAtTheChange = -1;
+    private int holdingLateScreenFuseAtTheChange = -1;
+    private boolean holdingFuseChecked;
+    /** The two fuses are read again and again until the screen and the sandbox agree, see {@code HOLDING_CATCHUP}. */
+    private boolean holdingAgreeAsked;
+    private volatile boolean holdingAgreeAnswered;
+    private int holdingAgreeScreenWhenAsked = -1;
+    private int holdingAgreeLateScreenWhenAsked = -1;
+    /** What the last part has the real server do, one command a tick; see {@code LEAVING_FINAL}. */
+    private final java.util.ArrayDeque<String> cleanupCommands = new java.util.ArrayDeque<>();
+    private boolean cleanupListed;
+    private boolean reopAsked;
     private volatile boolean hopperUnblocked;
     private volatile boolean hopperHadItem;
     private volatile boolean hopperChestReceived;
@@ -324,7 +349,16 @@ final class SyncTest implements Stage {
             }
             case ENTERING -> {
                 SandboxSession open = SandboxSession.current();
-                if (open != null && open.inCharge()) {
+                boolean inCharge = open != null && open.inCharge();
+                if (!inCharge) {
+                    // The last the screen showed of the two before the sandbox took over. The mirrors are
+                    // taken from the screen at that moment, and from nothing older.
+                    holdingScreenFuseAtTheChange = mc.level.getEntity(holdingTntId) instanceof PrimedTnt tnt
+                            ? tnt.getFuse() : -1;
+                    holdingLateScreenFuseAtTheChange = holdingLateTntSent
+                            && mc.level.getEntity(lateTntEntityId) instanceof PrimedTnt tnt ? tnt.getFuse() : -1;
+                }
+                if (inCharge) {
                     session = open;
                     checkTheCommandTree(mc, run, "merged-command-tree");
                     go(Part.HOLDING_CATCHUP);
@@ -387,14 +421,14 @@ final class SyncTest implements Stage {
                     });
                     return this;
                 }
-                if (holdingReadComplete) {
+                if (!holdingReadComplete) {
+                    return this;
+                }
+                if (!holdingFuseChecked) {
+                    holdingFuseChecked = true;
                     BlockState screenBlock = mc.level.getBlockState(holdingBlockPos);
-                    Entity screenTnt = mc.level.getEntity(holdingTntId);
-                    BlockState screenTntState = screenTnt instanceof PrimedTnt tnt
+                    BlockState screenTntState = mc.level.getEntity(holdingTntId) instanceof PrimedTnt tnt
                             ? tnt.getBlockState() : Blocks.VOID_AIR.defaultBlockState();
-                    int screenTntFuse = screenTnt instanceof PrimedTnt tnt ? tnt.getFuse() : -1;
-                    Entity screenLateTnt = mc.level.getEntity(lateTntEntityId);
-                    int screenLateTntFuse = screenLateTnt instanceof PrimedTnt tnt ? tnt.getFuse() : -1;
                     run.check("holding-block-syncs-before-takeover",
                             sandboxHoldingBlock.is(Blocks.DIAMOND_BLOCK) && screenBlock.is(Blocks.DIAMOND_BLOCK),
                             "a real-server block update during the takeover window is on screen as " + screenBlock
@@ -403,18 +437,70 @@ final class SyncTest implements Stage {
                             sandboxHoldingTntState.is(Blocks.STONE) && screenTntState.is(Blocks.STONE),
                             "the primed TNT's synced block state during the takeover window is on screen as "
                                     + screenTntState + " and in the sandbox as " + sandboxHoldingTntState);
+                    // Of the sandbox's fuse, what is asked is where it started from: no further back than the
+                    // screen was as the sandbox took over. Its key-time fuse is what the sandbox said of the
+                    // TNT on the way in; read back from the screen after the change, it put the sandbox that
+                    // far behind the real server (1183 at the key, 1177 as it took over, and 1183 in the sandbox).
                     run.check("holding-tnt-fuse-syncs-before-takeover",
-                            holdingTntFuseAtKey > 0 && screenTntFuse > 0 && screenTntFuse < holdingTntFuseAtKey
-                                    && Math.abs(sandboxHoldingTntFuse - screenTntFuse) <= 2,
-                            "the primed TNT's fuse advanced from " + holdingTntFuseAtKey + " at the key to "
-                                    + screenTntFuse + " on screen during the takeover window and is "
-                                    + sandboxHoldingTntFuse + " in the sandbox");
+                            holdingTntFuseAtKey > 0 && holdingScreenFuseAtTheChange > 0 && sandboxHoldingTntFuse > 0
+                                    && sandboxHoldingTntFuse < holdingTntFuseAtKey
+                                    && sandboxHoldingTntFuse <= holdingScreenFuseAtTheChange
+                                    && sandboxHoldingTntFuse >= holdingScreenFuseAtTheChange - FUSE_SLACK_TICKS,
+                            "the primed TNT's fuse went from " + holdingTntFuseAtKey + " at the key to "
+                                    + holdingScreenFuseAtTheChange + " on the screen as the sandbox took over, and is "
+                                    + sandboxHoldingTntFuse + " in the sandbox when it was first asked");
                     run.check("late-tnt-spawned-during-takeover-enters-the-sandbox",
-                            screenLateTnt instanceof PrimedTnt && sandboxHoldingLateTntFound
-                                    && Math.abs(sandboxHoldingLateTntFuse - screenLateTntFuse) <= 2,
-                            "a TNT spawned during the takeover window is on screen with fuse " + screenLateTntFuse
-                                    + " and in the sandbox as "
-                                    + (sandboxHoldingLateTntFound ? "fuse " + sandboxHoldingLateTntFuse : "nothing"));
+                            holdingLateScreenFuseAtTheChange > 0 && sandboxHoldingLateTntFound && sandboxHoldingLateTntFuse > 0
+                                    && sandboxHoldingLateTntFuse <= holdingLateScreenFuseAtTheChange
+                                    && sandboxHoldingLateTntFuse >= holdingLateScreenFuseAtTheChange - FUSE_SLACK_TICKS,
+                            "a TNT spawned during the takeover window was at fuse " + holdingLateScreenFuseAtTheChange
+                                    + " on the screen as the sandbox took over, and is "
+                                    + (sandboxHoldingLateTntFound ? "fuse " + sandboxHoldingLateTntFuse : "nothing")
+                                    + " in the sandbox when it was first asked");
+                }
+                // From the takeover on, the screen shows what the sandbox says of them, but the first of it comes
+                // with the sandbox's first tick, and on a machine that is busy that tick can be long. Until then
+                // the screen counts on from what the sandbox said of them on the way in, which is the key-time
+                // fuse. So the two are read until they agree, and not once in that window.
+                if (!holdingAgreeAnswered) {
+                    if (partTicks > AGREEMENT_WAIT_TICKS) {
+                        run.check("screen-and-sandbox-agree-on-the-tnt-after-takeover", false,
+                                "the screen's fuse " + holdingAgreeScreenWhenAsked + " (" + holdingAgreeLateScreenWhenAsked
+                                        + " of the late TNT) and the sandbox's " + sandboxHoldingTntFuse + " ("
+                                        + sandboxHoldingLateTntFuse + ") still differ " + partTicks + " ticks after the takeover");
+                        go(Part.HOPPER_UNBLOCK);
+                    } else if (!holdingAgreeAsked && partTicks % AGREEMENT_EVERY_TICKS == 0) {
+                        holdingAgreeAsked = true;
+                        holdingAgreeScreenWhenAsked = mc.level.getEntity(holdingTntId) instanceof PrimedTnt tnt
+                                ? tnt.getFuse() : -1;
+                        holdingAgreeLateScreenWhenAsked = mc.level.getEntity(lateTntEntityId) instanceof PrimedTnt tnt
+                                ? tnt.getFuse() : -1;
+                        session.server().execute(() -> {
+                            try {
+                                var level = session.server().sandboxLevel();
+                                sandboxHoldingTntFuse = level.getEntity(holdingTntId) instanceof PrimedTnt tnt
+                                        ? tnt.getFuse() : -1;
+                                sandboxHoldingLateTntFuse = level.getEntity(lateTntEntityId) instanceof PrimedTnt tnt
+                                        ? tnt.getFuse() : -1;
+                            } finally {
+                                holdingAgreeAnswered = true;
+                            }
+                        });
+                    }
+                    return this;
+                }
+                holdingAgreeAnswered = false;
+                holdingAgreeAsked = false;
+                // Between what the screen showed when the sandbox was asked and what it shows now, a tick either way.
+                int screenLateNow = mc.level.getEntity(lateTntEntityId) instanceof PrimedTnt tnt ? tnt.getFuse() : -1;
+                int screenNow = mc.level.getEntity(holdingTntId) instanceof PrimedTnt tnt ? tnt.getFuse() : -1;
+                if (sandboxHoldingTntFuse >= screenNow - 1 && sandboxHoldingTntFuse <= holdingAgreeScreenWhenAsked + 1
+                        && sandboxHoldingLateTntFuse >= screenLateNow - 1
+                        && sandboxHoldingLateTntFuse <= holdingAgreeLateScreenWhenAsked + 1) {
+                    run.check("screen-and-sandbox-agree-on-the-tnt-after-takeover", true,
+                            "the screen's fuse " + screenNow + " (" + screenLateNow + " of the late TNT) and the sandbox's "
+                                    + sandboxHoldingTntFuse + " (" + sandboxHoldingLateTntFuse + ") agree "
+                                    + partTicks + " ticks after the takeover");
                     go(Part.HOPPER_UNBLOCK);
                 }
             }
@@ -763,10 +849,13 @@ final class SyncTest implements Stage {
                 BlockState sandboxUnder = sandboxBlock;
                 boolean terrainThere = !shownUnder.isAir() && shownUnder.equals(sandboxUnder);
                 boolean terrainDrawn = sectionHasTerrainMesh(mc, underTarget);
-                if (session.patchedTerrainChunks() > 0 && patchedSample == null) {
+                // Read once a tick: the sandbox's server counts a patch the moment it makes it, and read
+                // twice the sample was left unset by the first reading and looked up by the second.
+                int patchedChunks = session.patchedTerrainChunks();
+                if (patchedChunks > 0 && patchedSample == null) {
                     patchedSample = underTarget;
                 }
-                boolean patchedDrawn = session.patchedTerrainChunks() == 0 || terrainThere && terrainDrawn;
+                boolean patchedDrawn = patchedChunks == 0 || terrainThere && terrainDrawn;
                 boolean movedIntoCrowd = arrivedExactly && teleportMapped && newTerrain && oldKept && terrainThere;
                 if (movedIntoCrowd && !farChestEditApplied) {
                     if (!farChestEditRequested && !farChestEditApplied) {
@@ -798,12 +887,13 @@ final class SyncTest implements Stage {
                             "the chunk section under the teleport target has a compiled mesh with renderable layers at "
                                     + underTarget);
                     run.check("teleported-patched-chunks-are-drawn", true,
-                            session.patchedTerrainChunks() == 0
+                            patchedChunks == 0
                                     ? "no chunk had to be patched: complete new terrain was published before the "
                                             + "sandbox generated the landing chunks"
-                                    : session.patchedTerrainChunks() + " already-loaded void chunk(s) were patched with real terrain "
-                                            + "and resent; the landing chunk has " + mc.level.getBlockState(patchedSample)
-                                            + " on screen and a compiled mesh");
+                                    : patchedChunks + " already-loaded void chunk(s) were patched with real terrain "
+                                    + "and resent; the landing chunk has "
+                                    + (patchedSample == null ? "no sample position" : mc.level.getBlockState(patchedSample))
+                                    + " on screen and a compiled mesh");
                     run.check("servux-syncs-new-terrain-before-publish", true,
                             session.terrainChunksStaged() + " new terrain chunk(s) were staged; "
                                     + session.terrainChunksSyncedBeforePublish()
@@ -991,24 +1081,49 @@ final class SyncTest implements Stage {
                     return this;
                 }
                 if (SandboxManager.state() == SandboxManager.State.IDLE && SandboxSession.current() == null) {
-                    boolean restored = realListener.getCommands() == commandsBeforeSecond;
-                    run.check("commands-restored-after-second-leaving", restored, restored
-                            ? "the screen's command tree is the real server's own dispatcher again"
-                            : "the screen's command tree was not put back to the real server's dispatcher after the second sandbox");
-                    // What this scenario built near the test spot goes: the world is reused by every other
-                    // scenario, and a clock left running there would go on changing blocks under them.
-                    if (mc.player != null && entryComposter != null) {
-                        for (BlockPos built : new BlockPos[]{entryComposter, entryBell, clockA, clockB, stableRepeaterPos,
-                                hopperPos, hopperPos == null ? null : hopperPos.above(), hopperChestPos}) {
-                            if (built != null) {
-                                mc.player.connection.sendCommand("setblock " + built.getX() + " " + built.getY() + " "
-                                        + built.getZ() + " minecraft:air");
+                    if (!cleanupListed) {
+                        cleanupListed = true;
+                        boolean restored = realListener.getCommands() == commandsBeforeSecond;
+                        run.check("commands-restored-after-second-leaving", restored, restored
+                                ? "the screen's command tree is the real server's own dispatcher again"
+                                : "the screen's command tree was not put back to the real server's dispatcher after the second sandbox");
+                        // What this scenario built near the test spot goes: the world is reused by every other
+                        // scenario, and a clock left running there would go on changing blocks under them.
+                        if (mc.player != null && entryComposter != null) {
+                            for (BlockPos built : new BlockPos[]{entryComposter, entryBell, clockA, clockB, stableRepeaterPos,
+                                    hopperPos, hopperPos == null ? null : hopperPos.above(), hopperChestPos}) {
+                                if (built != null) {
+                                    cleanupCommands.add("setblock " + built.getX() + " " + built.getY() + " "
+                                            + built.getZ() + " minecraft:air");
+                                }
                             }
+                            // The TNT summoned before the key has a long fuse: gone before it can go off under the next
+                            // scenario, and the far chunk is not kept loaded any longer.
+                            cleanupCommands.add("kill @e[type=minecraft:tnt]");
+                            cleanupCommands.add("forceload remove all");
                         }
-                        // The TNT summoned before the key has a long fuse: gone before it can go off under the next
-                        // scenario, and the far chunk is not kept loaded any longer.
-                        mc.player.connection.sendCommand("kill @e[type=minecraft:tnt]");
-                        mc.player.connection.sendCommand("forceload remove all");
+                    }
+                    if (!reopAsked) {
+                        reopAsked = true;
+                        // The player was de-opped for the filtering part. What clears the scenario's blocks is
+                        // theirs to command, and a player that is not an operator is kicked for it: the real
+                        // server counts 20 against 200 for each of their commands and takes one off a tick,
+                        // and this scenario had them send thirty-odd within its first second. With Lithium
+                        // and C2ME in the client the whole scenario is over before that has gone down.
+                        run.state("SYNC_REOP");
+                        return this;
+                    }
+                    if (!fileSays(properties.ackFile(), "reop-done")) {
+                        if (partTicks > ACTION_WAIT_TICKS) {
+                            run.check("reop-heard", false, "the launcher did not make the player an operator again within "
+                                    + partTicks + " ticks");
+                        }
+                        return this;
+                    }
+                    if (mc.player != null && !cleanupCommands.isEmpty()) {
+                        // One a tick, for the same count: it is only an operator that is not kicked for it.
+                        mc.player.connection.sendCommand(cleanupCommands.poll());
+                        return this;
                     }
                     go(Part.CLEANUP);
                 } else if (partTicks > LEAVE_WAIT_TICKS) {

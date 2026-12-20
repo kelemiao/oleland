@@ -1,10 +1,12 @@
 package io.github.kelemiao.oleland.snapshot;
 
 import io.github.kelemiao.oleland.sandbox.RecentBlockChanges;
+import io.github.kelemiao.oleland.sandbox.SandboxSession;
 import io.github.kelemiao.oleland.mixin.session.DiodeBlockInvoker;
 import io.github.kelemiao.oleland.mixin.session.LevelChunkAccessor;
 import io.github.kelemiao.oleland.mixin.session.RedstoneTorchBlockInvoker;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.core.Holder;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.core.Registry;
@@ -351,6 +353,51 @@ public final class SnapshotChunkGenerator extends FlatLevelSource {
     }
 
     /**
+     * A block the takeover catch-up has just written is read by what is next to it: a repeater or a
+     * comparator takes its input and its lock from the blocks beside it, and a torch goes by the blocks
+     * beside it or by one of them being strongly powered. Each of them is looked at once when its turn
+     * comes, and the catch-up writes without telling the neighbours, as vanilla does when it sends a
+     * block to a client. So a wire that arrives after the repeater reading it was looked at would leave
+     * that repeater off for good, with its input on and no tick to come (a clock in the sandbox stood
+     * still that way). They are queued again, to be looked at once more after this write.
+     *
+     * <p>Only chunks that are loaded whole are read, from the chunk itself and not through the level:
+     * under C2ME asking the level for a chunk that is still on its way waits for it, see
+     * {@link SandboxSession#loadedChunk}.
+     */
+    public void noteNeighbours(BlockPos pos, ServerLevel level) {
+        for (Direction direction : Direction.values()) {
+            BlockPos beside = pos.relative(direction);
+            LevelChunk besideChunk = SandboxSession.loadedChunk(level, beside.getX() >> 4, beside.getZ() >> 4);
+            if (besideChunk == null) {
+                continue;
+            }
+            BlockState besideState = besideChunk.getBlockState(beside);
+            queueIfWakes(beside, besideState);
+            if (!besideState.isRedstoneConductor(level, beside)) {
+                continue;
+            }
+            // The block beside conducts: what powers it strongly reaches everything next to it, the torch
+            // or repeater taking it as input included, which is two blocks away from the one that was written.
+            for (Direction side : Direction.values()) {
+                if (side != direction.getOpposite()) {
+                    BlockPos next = beside.relative(side);
+                    LevelChunk nextChunk = SandboxSession.loadedChunk(level, next.getX() >> 4, next.getZ() >> 4);
+                    if (nextChunk != null) {
+                        queueIfWakes(next, nextChunk.getBlockState(next));
+                    }
+                }
+            }
+        }
+    }
+
+    private void queueIfWakes(BlockPos pos, BlockState state) {
+        if (needsWake(state) && wakeQueued.add(pos.asLong())) {
+            toWake.add(pos.immutable());
+        }
+    }
+
+    /**
      * Schedules the collected blocks whose chunks the sandbox server has loaded. Called once per tick
      * on the sandbox server's thread. A block's state is read now: one the sandbox changed since is
      * left to the sandbox's own logic.
@@ -378,13 +425,17 @@ public final class SnapshotChunkGenerator extends FlatLevelSource {
                 break;
             }
             checked++;
-            if (level.getChunkSource().getChunkNow(pos.getX() >> 4, pos.getZ() >> 4) == null) {
+            int chunkX = pos.getX() >> 4;
+            int chunkZ = pos.getZ() >> 4;
+            LevelChunk chunk = SandboxSession.loadedChunk(level, chunkX, chunkZ);
+            if (chunk == null) {
                 toWake.add(pos);
                 continue;
             }
-            BlockState state = level.getBlockState(pos);
+            BlockState state = chunk.getBlockState(pos);
             Block block = state.getBlock();
-            if ((block instanceof DiodeBlock || block instanceof RedstoneTorchBlock) && !neighboursLoaded(level, pos)) {
+            if ((block instanceof DiodeBlock || block instanceof RedstoneTorchBlock)
+                    && !SandboxSession.chunksBesideLoaded(level, chunkX, chunkZ)) {
                 // A diode or torch decides from the signals around it. With a neighbour chunk not
                 // loaded yet the signals read as zero, which would look like a state that needs
                 // changing and could pulse a quiet machine. Wait until the neighbours are there.
@@ -455,16 +506,6 @@ public final class SnapshotChunkGenerator extends FlatLevelSource {
             return delay;
         }
         return (int) Math.max(1L, delay - elapsed);
-    }
-
-    private static boolean neighboursLoaded(ServerLevel level, BlockPos pos) {
-        int chunkX = pos.getX() >> 4;
-        int chunkZ = pos.getZ() >> 4;
-        var chunks = level.getChunkSource();
-        return chunks.getChunkNow(chunkX + 1, chunkZ) != null
-                && chunks.getChunkNow(chunkX - 1, chunkZ) != null
-                && chunks.getChunkNow(chunkX, chunkZ + 1) != null
-                && chunks.getChunkNow(chunkX, chunkZ - 1) != null;
     }
 
     /**

@@ -60,6 +60,7 @@
     "session.ServerboundInteractPacketAccessor",
     "session.ServerDisconnectMixin",
     "session.ServerGamePacketListenerImplMixin",
+    "session.ServerLevelAccessor",
     "session.ServerLevelMixin",
     "session.SpawnedPlayerMixin",
     "session.SynchedEntityDataAccessor",
