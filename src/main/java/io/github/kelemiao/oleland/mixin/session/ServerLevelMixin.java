@@ -12,6 +12,7 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 import java.util.function.BiConsumer;
 
@@ -23,6 +24,11 @@ import java.util.function.BiConsumer;
  * <p>Chunk loading and the server's connection work stay active. Scheduled block and fluid ticks are
  * skipped at their queue rather than their callbacks: ticking the callback would already have removed
  * the due tick from the queue and silently lost part of the machine's timing.
+ *
+ * <p>After that, a chunk whose block entities are not told in full through Servux yet is kept from
+ * simulating the same way, see {@link SandboxSession#chunkMayTick}: it is as out of simulation range
+ * to everything that asks. The game itself then leaves its block entities unticked, its scheduled
+ * ticks in their queues and its block events put back for a later tick.
  */
 @Mixin(ServerLevel.class)
 public abstract class ServerLevelMixin {
@@ -38,8 +44,20 @@ public abstract class ServerLevelMixin {
 
     @Inject(method = "tickChunk(Lnet/minecraft/world/level/chunk/LevelChunk;I)V", at = @At("HEAD"), cancellable = true)
     private void oleland$freezeChunkTicksDuringTakeIn(LevelChunk chunk, int randomTickSpeed, CallbackInfo ci) {
-        if (SandboxSession.shouldFreezeForTakeIn((ServerLevel) (Object) this)) {
+        if (SandboxSession.shouldFreezeForTakeIn((ServerLevel) (Object) this)
+                || !SandboxSession.chunkMayTick((ServerLevel) (Object) this, chunk.getPos().toLong())) {
             ci.cancel();
+        }
+    }
+
+    /**
+     * Asked of every block entity's ticker, of every chunk that has a scheduled tick due, and of
+     * every block event, before it runs.
+     */
+    @Inject(method = "shouldTickBlocksAt(J)Z", at = @At("HEAD"), cancellable = true)
+    private void oleland$holdWhatIsNotToldInFull(long chunkKey, CallbackInfoReturnable<Boolean> cir) {
+        if (!SandboxSession.chunkMayTick((ServerLevel) (Object) this, chunkKey)) {
+            cir.setReturnValue(false);
         }
     }
 

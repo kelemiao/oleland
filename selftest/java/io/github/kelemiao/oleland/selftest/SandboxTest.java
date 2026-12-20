@@ -1507,10 +1507,11 @@ final class SandboxTest implements Stage {
                     if (allAsked || partTicks > ACTION_WAIT_TICKS) {
                         questionsLookedAt = true;
                         SandboxSession.InFull inFull = SandboxSession.current().inFull();
-                        run.check("questions-in-the-servers-words#" + iteration, allAsked && pretend.malformed() == 0 && inFull.askedOfEntities() == pretend.entitiesAsked()
-                                        && inFull.askedOfBlocks() == pretend.blocksAsked(),
+                        run.check("questions-in-the-servers-words#" + iteration, allAsked && pretend.malformed() == 0 && inFull.askedOfEntities() == pretend.entitiesAskedOnce()
+                                        && inFull.askedOfBlocks() == pretend.blocksAskedOnce(),
                                 "protocol " + Servux.version() + ": the sandbox asked of " + inFull.askedOfEntities() + " entities and " + inFull.askedOfBlocks()
-                                        + " block entities, and the server read " + pretend.entitiesAsked() + " and " + pretend.blocksAsked() + " of its questions"
+                                        + " block entities, and the server read questions of " + pretend.entitiesAskedOnce() + " and " + pretend.blocksAskedOnce()
+                                        + " different ones (" + pretend.entitiesAsked() + " and " + pretend.blocksAsked() + " questions, asked again where unanswered)"
                                         + (pretend.malformed() == 0 ? ", each as its generation has them" : "; " + pretend.malformed() + " of them not as its generation has them")
                                         + ", " + partTicks + " ticks into the sandbox");
                     }

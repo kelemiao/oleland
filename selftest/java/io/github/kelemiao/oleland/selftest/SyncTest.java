@@ -37,6 +37,7 @@ import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.entity.ChestBlockEntity;
+import net.minecraft.world.level.block.entity.ComparatorBlockEntity;
 import net.minecraft.world.level.block.entity.HopperBlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.BlockStateProperties;
@@ -90,11 +91,26 @@ final class SyncTest implements Stage {
     private static final int TARGET_DAY_TIME = 18000;
     private static final String CHAT_WORD = "OLELAND-SYNC-CHAT-1";
     private static final int FAR_CHUNKS = 125;
+    /**
+     * The rings of the chunks, from the one the player is in at the key, of three chests put there
+     * before it: the sandbox is to ask of the block entities of the nearest chunks first. The test
+     * server lets the client see four chunks round it in each direction.
+     */
+    private static final int[] ASKED_IN_RING = {1, 3, 4};
+    /**
+     * How many ticks the server keeps its answer of a chest two chunks from the teleport target
+     * back, from the first question of it: the machine beside it must stand still meanwhile, see
+     * {@code PROBE_GATE}. The server answers by itself when the time is up; well short of the ten
+     * seconds of silence after which the sandbox takes a server for one that answers nothing.
+     */
+    private static final int PROBE_HELD_TICKS = 40;
+    /** What the comparator's remembered output is set to in the sandbox while the answer is kept back: nothing gives that, neither the empty chest nor the full one. */
+    private static final int PROBE_OUTPUT_SET = 7;
 
     private enum Part {
         READY, PLACE_REPEATER, PREPARE_FAR, ENTERING, HOLDING_CATCHUP, HOPPER_UNBLOCK, HOPPER_DELIVERED, ENTRY_POI,
         STABLE_REPEATER, CLOCK_BREAK, WORLD_BLOCK, OTHER_PLAYER, REDSTONE_BUILD, REDSTONE_DROPPED, TIME_CMD,
-        COMMAND_EFFECT, CHAT, PRELOAD_VOID, TELEPORT, PATCHED_HOPPER,
+        COMMAND_EFFECT, CHAT, PRELOAD_VOID, TELEPORT, PROBE_GATE, PATCHED_HOPPER,
         SWITCH, LEAVING_FOR_DEOP, DEOPPING, FILTER_ENTERING, FILTER_CMD, FILTER_DONE, LEAVING_FINAL, CLEANUP
     }
 
@@ -124,6 +140,11 @@ final class SyncTest implements Stage {
     private BlockPos farHopper;
     private BlockPos farHopperChest;
     private BlockPos farComposter;
+    /** A chest two chunks from the teleport target with a comparator reading it: its answer is kept back, see {@code PROBE_GATE}. */
+    private BlockPos probeChest;
+    private BlockPos probeComparator;
+    /** Chests in the chunks of {@link #ASKED_IN_RING} round the player at the key. */
+    private final BlockPos[] ringChests = new BlockPos[ASKED_IN_RING.length];
     private BlockPos entryComposter;
     private BlockPos entryBell;
     private Vec3 farTarget;
@@ -156,7 +177,18 @@ final class SyncTest implements Stage {
     private volatile String editedChestName = "";
     private volatile boolean farChestEditApplied;
     private volatile boolean farChestEditRequested;
-    private boolean stagedNewTerrainSeen;
+    private boolean askedNearestFirstLookedAt;
+    /** What the sandbox's server reads of the probe each tick while its answer is kept back, see {@code PROBE_GATE}. */
+    private volatile boolean probeChunkLoaded;
+    private volatile int probeTicksBeforeTheAnswer;
+    private volatile int probeTicksAfterTheAnswer;
+    private volatile int probeOutputBeforeTheAnswer = -1;
+    private volatile int probeOutputAfterTheAnswer = -1;
+    private volatile boolean probeOutputWasChanged;
+    private int probeFollowedAtTick = -1;
+    private int chatSizeBeforeAsking;
+    private int clockPlacedAgainAtTick = -1;
+    private volatile int hopperChestDiamonds;
     private int holdingTntId = -1;
     private boolean holdingBlockSent;
     private boolean holdingEntityTweaked;
@@ -244,6 +276,14 @@ final class SyncTest implements Stage {
                     farHopper = new BlockPos(targetX + 9, -60, targetZ);
                     farHopperChest = farHopper.below();
                     farComposter = new BlockPos(targetX + 12, -60, targetZ);
+                    // Two chunks east of the target's chunk: outside the nine the sandbox waits for
+                    // before it follows, inside what it simulates once it has followed.
+                    probeChest = new BlockPos(targetX + 36, -60, targetZ);
+                    // A comparator is asked of the block in the direction it faces.
+                    probeComparator = probeChest.west();
+                    for (int i = 0; i < ringChests.length; i++) {
+                        ringChests[i] = mc.player.blockPosition().east(16 * ASKED_IN_RING[i]).above(4);
+                    }
                     // Points of interest of chunks that are in the snapshot from the key on, unlike the
                     // composter of the far area, which comes in as new terrain.
                     entryComposter = mc.player.blockPosition().south(6);
@@ -253,10 +293,14 @@ final class SyncTest implements Stage {
                     mc.player.connection.sendCommand("forceload add " + targetX + " " + targetZ);
                     clockA = stableRepeaterPos.west(6).above(4);
                     clockB = clockA.east();
+                    // The world is used again by every run, and what clears it at the end does not always
+                    // reach these, see LEAVING_FINAL. An observer clock left behind can be standing still,
+                    // one of them on for good; setting the same block again does not stir it. So they are
+                    // taken away here and placed anew on the next tick, see PREPARE_FAR.
                     mc.player.connection.sendCommand("setblock " + clockA.getX() + " " + clockA.getY() + " " + clockA.getZ()
-                            + " minecraft:observer[facing=east]");
+                            + " minecraft:air");
                     mc.player.connection.sendCommand("setblock " + clockB.getX() + " " + clockB.getY() + " " + clockB.getZ()
-                            + " minecraft:observer[facing=west]");
+                            + " minecraft:air");
                     mc.player.connection.sendCommand("setblock " + entryComposter.getX() + " " + entryComposter.getY() + " "
                             + entryComposter.getZ() + " minecraft:composter");
                     mc.player.connection.sendCommand("setblock " + entryBell.getX() + " " + entryBell.getY() + " "
@@ -268,6 +312,13 @@ final class SyncTest implements Stage {
                 }
             }
             case PREPARE_FAR -> {
+                if (partTicks == 1) {
+                    // Placed the one and then the other: the first sees the place it watches change, and starts.
+                    mc.player.connection.sendCommand("setblock " + clockA.getX() + " " + clockA.getY() + " " + clockA.getZ()
+                            + " minecraft:observer[facing=east]");
+                    mc.player.connection.sendCommand("setblock " + clockB.getX() + " " + clockB.getY() + " " + clockB.getZ()
+                            + " minecraft:observer[facing=west]");
+                }
                 if (partTicks == 5) {
                     holdingBlockPos = mc.player.blockPosition().north(8).above(4);
                     hopperPos = mc.player.blockPosition().north(6).above(4);
@@ -296,6 +347,22 @@ final class SyncTest implements Stage {
                     mc.player.connection.sendCommand("setblock " + hopperPos.getX() + " " + (hopperPos.getY() + 1) + " "
                             + hopperPos.getZ() + " minecraft:redstone_block");
                 }
+                if (partTicks == 5) {
+                    for (BlockPos chest : ringChests) {
+                        mc.player.connection.sendCommand("setblock " + chest.getX() + " " + chest.getY() + " " + chest.getZ()
+                                + " minecraft:chest");
+                    }
+                    mc.player.connection.sendCommand("setblock " + probeChest.getX() + " " + probeChest.getY() + " "
+                            + probeChest.getZ() + " minecraft:chest");
+                    mc.player.connection.sendCommand("item replace block " + probeChest.getX() + " " + probeChest.getY() + " "
+                            + probeChest.getZ() + " container.0 with minecraft:diamond 64");
+                }
+                if (partTicks == 12 || partTicks == 19) {
+                    // Placed once the chest is full, so that it reads a full chest as it is placed: the
+                    // real server then has it on, and the sandbox is started from that.
+                    mc.player.connection.sendCommand("setblock " + probeComparator.getX() + " " + probeComparator.getY() + " "
+                            + probeComparator.getZ() + " minecraft:comparator[facing=east]");
+                }
                 if (clockA != null) {
                     BlockState observer = mc.level.getBlockState(clockA);
                     if (observer.is(Blocks.OBSERVER)) {
@@ -317,17 +384,59 @@ final class SyncTest implements Stage {
                     }
                 }
                 clockRunningSeen = clockToggleChanges >= 2;
+                // Asked of the server twice, two ticks apart, what it has of the two: whether it is the
+                // clock that stands still or the screen that hears nothing of it.
+                if (clockA != null && (partTicks == 40 || partTicks == 42)) {
+                    if (partTicks == 40) {
+                        chatSizeBeforeAsking = ((ChatComponentAccessor) (Object) mc.gui.getChat()).oleland$allMessages().size();
+                    }
+                    for (BlockPos of : new BlockPos[]{clockA, clockB}) {
+                        mc.player.connection.sendCommand("execute if block " + of.getX() + " " + of.getY() + " " + of.getZ()
+                                + " minecraft:observer[powered=true]");
+                    }
+                }
+                if (clockA != null && !clockRunningSeen && (partTicks == 70 || partTicks == 140)) {
+                    // An observer clock has been seen to stand still after it was placed, one of them on
+                    // for good (runs of 2026-12-21). Placed once more before the part gives up.
+                    for (BlockPos of : new BlockPos[]{clockA, clockB}) {
+                        mc.player.connection.sendCommand("setblock " + of.getX() + " " + of.getY() + " " + of.getZ()
+                                + " minecraft:air");
+                    }
+                    clockPlacedAgainAtTick = partTicks + 1;
+                }
+                if (clockA != null && partTicks == clockPlacedAgainAtTick) {
+                    mc.player.connection.sendCommand("setblock " + clockA.getX() + " " + clockA.getY() + " " + clockA.getZ()
+                            + " minecraft:observer[facing=east]");
+                    mc.player.connection.sendCommand("setblock " + clockB.getX() + " " + clockB.getY() + " " + clockB.getZ()
+                            + " minecraft:observer[facing=west]");
+                }
                 boolean hopperReady = hopperPos != null && hopperChestPos != null
                         && mc.level.getBlockState(hopperPos).is(Blocks.HOPPER)
                         && mc.level.getBlockState(hopperChestPos).is(Blocks.CHEST)
                         && mc.level.getBlockState(hopperPos.above()).is(Blocks.REDSTONE_BLOCK);
                 if (partTicks >= 22 && clockRunningSeen && holdingTntId >= 0 && hopperReady) {
                     pretend = new PretendServux(2, mc.level.registryAccess(), realListener);
+                    // The world has block entities standing about that other scenarios left: of those too
+                    // the server says what it has, as one with Servux does of every block entity.
+                    pretend.answerWhatItFinds(mc.level);
                     pretend.of(farChest, chestTold("remote-untouched", mc.level.registryAccess()));
                     pretend.of(editedFarChest, chestTold("remote-edited", mc.level.registryAccess()));
                     pretend.of(farHopper, blockTold("minecraft:hopper"));
                     pretend.of(farHopperChest, blockTold("minecraft:chest"));
                     pretend.of(farComposter, blockTold("minecraft:composter"));
+                    // What the real server has of what is round the player: the screen knows nothing
+                    // of what is in a container, and the sandbox is to be told before it simulates.
+                    pretend.of(hopperPos, hopperTold(mc.level.registryAccess()));
+                    pretend.of(hopperChestPos, blockTold("minecraft:chest"));
+                    pretend.of(entryComposter, blockTold("minecraft:composter"));
+                    pretend.of(entryBell, blockTold("minecraft:bell"));
+                    for (BlockPos chest : ringChests) {
+                        pretend.of(chest, blockTold("minecraft:chest"));
+                    }
+                    pretend.of(probeChest, chestFullOfDiamonds(mc.level.registryAccess()));
+                    // The comparator beside it is a block entity too, and asked of: a real server answers of it,
+                    // and the chunk is not told in full before every answer of it is given.
+                    pretend.of(probeComparator, blockTold("minecraft:comparator"));
                     CompoundTag tntTold = new CompoundTag();
                     tntTold.putString("id", "minecraft:tnt");
                     tntTold.putString("block_state", "minecraft:tnt");
@@ -342,9 +451,15 @@ final class SyncTest implements Stage {
                             "opened=" + opened + ", current=" + SandboxSession.current() + ", failure=" + SandboxSession.lastFailure());
                     go(Part.ENTERING);
                 } else if (partTicks > ACTION_WAIT_TICKS) {
-                    run.check("real-observer-clock-running", false, "the observer clock on the real server did not toggle in "
-                            + partTicks + " ticks: A=" + (clockA == null ? "none" : mc.level.getBlockState(clockA))
-                            + " B=" + (clockB == null ? "none" : mc.level.getBlockState(clockB)));
+                    if (!clockRunningSeen) {
+                        run.check("real-observer-clock-running", false, "the observer clock on the real server did not toggle in "
+                                + partTicks + " ticks: A=" + (clockA == null ? "none" : mc.level.getBlockState(clockA))
+                                + " B=" + (clockB == null ? "none" : mc.level.getBlockState(clockB))
+                                + "; asked of the server on ticks 40 and 42, A then B, whether each is on: " + whatTheServerSaid(mc));
+                    }
+                    run.check("what-the-entry-needs-is-there", false, "after " + partTicks + " ticks: holding TNT " + holdingTntId
+                            + ", hopper ready " + hopperReady + " (hopper " + (hopperPos == null ? "none" : mc.level.getBlockState(hopperPos))
+                            + ", chest " + (hopperChestPos == null ? "none" : mc.level.getBlockState(hopperChestPos)) + ")");
                 }
             }
             case ENTERING -> {
@@ -426,9 +541,9 @@ final class SyncTest implements Stage {
                 }
                 if (!holdingFuseChecked) {
                     holdingFuseChecked = true;
-                    BlockState screenBlock = mc.level.getBlockState(holdingBlockPos);
-                    BlockState screenTntState = mc.level.getEntity(holdingTntId) instanceof PrimedTnt tnt
-                            ? tnt.getBlockState() : Blocks.VOID_AIR.defaultBlockState();
+                            BlockState screenBlock = mc.level.getBlockState(holdingBlockPos);
+                            BlockState screenTntState = mc.level.getEntity(holdingTntId) instanceof PrimedTnt tnt
+                                    ? tnt.getBlockState() : Blocks.VOID_AIR.defaultBlockState();
                     run.check("holding-block-syncs-before-takeover",
                             sandboxHoldingBlock.is(Blocks.DIAMOND_BLOCK) && screenBlock.is(Blocks.DIAMOND_BLOCK),
                             "a real-server block update during the takeover window is on screen as " + screenBlock
@@ -457,6 +572,25 @@ final class SyncTest implements Stage {
                                     + " on the screen as the sandbox took over, and is "
                                     + (sandboxHoldingLateTntFound ? "fuse " + sandboxHoldingLateTntFuse : "nothing")
                                     + " in the sandbox when it was first asked");
+                }
+                if (!askedNearestFirstLookedAt) {
+                    // Once, the first time the sandbox's simulation is seen to run: in what order the
+                    // block entities were asked of at the key, and how soon the farthest of these was.
+                    askedNearestFirstLookedAt = true;
+                    List<BlockPos> asked = pretend.blocksAskedInOrder();
+                    int ofTheHopper = asked.indexOf(hopperPos);
+                    int[] ofTheChests = new int[ringChests.length];
+                    boolean nearestFirst = ofTheHopper >= 0;
+                    StringBuilder order = new StringBuilder("the hopper of the player's chunk is no. " + ofTheHopper);
+                    for (int i = 0; i < ringChests.length; i++) {
+                        ofTheChests[i] = asked.indexOf(ringChests[i]);
+                        nearestFirst &= i == 0 ? ofTheChests[i] > ofTheHopper : ofTheChests[i] > ofTheChests[i - 1];
+                        order.append(", the chest ").append(ASKED_IN_RING[i]).append(" chunk(s) off is no. ").append(ofTheChests[i]);
+                    }
+                    int askedWithin = pretend.firstAskedTick(ringChests[ringChests.length - 1]) - pretend.firstAskedTick(hopperPos);
+                    run.check("asks-nearest-first", nearestFirst && askedWithin <= 5,
+                            "of " + asked.size() + " block entities asked of at the key, " + order + "; the last of them was asked "
+                                    + askedWithin + " tick(s) after the first, " + partTicks + " ticks after the key");
                 }
                 // From the takeover on, the screen shows what the sandbox says of them, but the first of it comes
                 // with the sandbox's first tick, and on a machine that is busy that tick can be long. Until then
@@ -528,25 +662,31 @@ final class SyncTest implements Stage {
                         var level = session.server().sandboxLevel();
                         var chunk = level.getChunkSource().getChunkNow(hopperChestPos.getX() >> 4,
                                 hopperChestPos.getZ() >> 4);
-                        hopperChestReceived = chunk != null
-                                && chunk.getBlockEntity(hopperChestPos) instanceof ChestBlockEntity chest
-                                && chest.getItem(0).is(Items.DIAMOND);
+                        if (chunk != null && chunk.getBlockEntity(hopperChestPos) instanceof ChestBlockEntity chest) {
+                            hopperChestReceived = chest.getItem(0).is(Items.DIAMOND);
+                            // Both diamonds: the one the real server had in the hopper, which the screen never
+                            // knew of and the sandbox was told in full, and the one dropped into it here.
+                            hopperChestDiamonds = chest.countItem(Items.DIAMOND);
+                        }
                     } catch (RuntimeException ignored) {
                     }
                 });
-                if (hopperChestReceived) {
-                    boolean running = !session.isSimulationFrozenForTakeIn();
-                    run.check("preexisting-hopper-continues-running-in-sandbox", running,
-                            "a hopper placed and blocked before entry ran after the sandbox unblocked it and " +
-                                    "moved its item into the chest below; simulation frozen="
+                long toldRoundAfter = session.toldRoundAfterMillis();
+                if (hopperChestDiamonds >= 2 || partTicks > ACTION_WAIT_TICKS) {
+                    run.check("container-is-told-in-full-before-it-simulates", hopperChestDiamonds >= 2
+                                    && toldRoundAfter >= 0 && toldRoundAfter < 1500,
+                            "the hopper placed before the key, with a diamond in it on the real server that the screen never knew of, "
+                                    + "let run in the sandbox with another diamond dropped into it, moved " + hopperChestDiamonds
+                                    + " diamond(s) into the chest below, of 2: the server was asked of "
+                                    + session.inFull().askedOfBlocks() + " block entities and heard of " + session.inFull().toldOfBlocks()
+                                    + ", " + session.inFull().unanswered() + " never answered; " + toldRoundAfter
+                                    + " ms after the key the nine chunks round the player were told in full, and the sandbox's server kept a chunk "
+                                    + "from simulating " + session.heldUntilTold() + " times");
+                    run.check("preexisting-hopper-continues-running-in-sandbox", hopperChestDiamonds >= 1 && !session.isSimulationFrozenForTakeIn(),
+                            "a hopper placed and blocked before entry ran after the sandbox unblocked it and "
+                                    + "moved its item into the chest below " + partTicks + " ticks after it was let run; simulation frozen="
                                     + session.isSimulationFrozenForTakeIn());
                     go(Part.ENTRY_POI);
-                } else if (partTicks > ACTION_WAIT_TICKS) {
-                    run.check("preexisting-hopper-continues-running-in-sandbox", false,
-                            "after " + partTicks + " ticks the pre-entry hopper did not move its diamond into "
-                                    + hopperChestPos + ": unblocked=" + hopperUnblocked + ", hadItem=" + hopperHadItem
-                                    + ", received=" + hopperChestReceived + ", frozen="
-                                    + session.isSimulationFrozenForTakeIn());
                 }
             }
             case ENTRY_POI -> {
@@ -818,7 +958,10 @@ final class SyncTest implements Stage {
                 refreshTheSandboxServer(session.server(), null);
                 if (!sentTeleport) {
                     sentTeleport = true;
+                    // One question is lost on the way, and is to be asked again for; and the answer of the
+                    // probe's chest is kept back, see PROBE_GATE.
                     pretend.dropNextQuestion(farChest);
+                    pretend.hold(probeChest, PROBE_HELD_TICKS);
                     int x = (int) Math.floor(farTarget.x);
                     int y = (int) Math.floor(farTarget.y);
                     int z = (int) Math.floor(farTarget.z);
@@ -831,9 +974,6 @@ final class SyncTest implements Stage {
                 refreshTheSandboxServer(session.server(), underTarget);
                 refreshFarChests(session.server());
                 var snapshot = session.snapshot();
-                if (session.hasStagedRealTerrain() || session.terrainChunksStaged() > 0) {
-                    stagedNewTerrainSeen = true;
-                }
                 if (patchedChunkKey == Long.MIN_VALUE && session.patchedTerrainChunks() >= 1) {
                     patchedChunkKey = session.lastPatchedTerrainChunkKey();
                 }
@@ -863,21 +1003,23 @@ final class SyncTest implements Stage {
                         requestSandboxChestEdit(session.server(), editedFarChest);
                     }
                 }
-                boolean servuxSyncedFirst = stagedNewTerrainSeen
-                        && session.terrainChunksSyncedBeforePublish() >= 1
-                        && session.terrainChunksSyncedBeforePublish() == session.terrainChunksStaged()
-                        && session.terrainChunksPublishedWithoutFullSync() == 0
-                        && pretend.droppedQuestion();
+                // The sandbox followed once the nine chunks round the target were told in full, and the
+                // chest's lost question was asked again for and answered before that: a question the
+                // server has passed over is given half a second before it is asked again.
+                boolean followedWhenTold = session.teleportFollowedWhenTold()
+                        && session.teleportFollowDelayMillis() >= 400
+                        && pretend.droppedQuestion() && pretend.asksOf(farChest) >= 2
+                        && pretend.answeredAtTick(farChest) > pretend.firstAskedTick(farChest);
                 boolean untouchedSynced = untouchedChestItem.contains("diamond")
                         && "remote-untouched".equals(untouchedChestName);
                 boolean editedPreserved = editedChestItem.contains("gold_ingot")
                         && "remote-edited".equals(editedChestName);
-                if (movedIntoCrowd && terrainDrawn && patchedDrawn && servuxSyncedFirst && farChestEditApplied
+                if (movedIntoCrowd && terrainDrawn && patchedDrawn && followedWhenTold && farChestEditApplied
                         && untouchedSynced && editedPreserved) {
                     run.check("command-teleport-followed-with-new-terrain", true,
                             "a mapped /tp moved the screen player to " + mc.player.position() + " and the sandbox player exactly to "
                                     + farTarget
-                                    + "; " + snapshot.addedChunkCount() + " new real terrain chunk(s) were added to the snapshot, the old centre chunk is kept, and both the screen and the sandbox have "
+                                    + "; " + snapshot.addedChunkCount() + " new real terrain chunk(s) went into the snapshot as they came, the old centre chunk is kept, and both the screen and the sandbox have "
                                     + shownUnder + " under the target (sandbox: " + sandboxUnder
                                     + ")");
                     run.check("teleported-position-matches-target-exactly", arrivedExactly,
@@ -888,23 +1030,27 @@ final class SyncTest implements Stage {
                                     + underTarget);
                     run.check("teleported-patched-chunks-are-drawn", true,
                             patchedChunks == 0
-                                    ? "no chunk had to be patched: complete new terrain was published before the "
+                                    ? "no chunk had to be patched: complete new terrain was in the snapshot before the "
                                             + "sandbox generated the landing chunks"
                                     : patchedChunks + " already-loaded void chunk(s) were patched with real terrain "
-                                    + "and resent; the landing chunk has "
-                                    + (patchedSample == null ? "no sample position" : mc.level.getBlockState(patchedSample))
-                                    + " on screen and a compiled mesh");
-                    run.check("servux-syncs-new-terrain-before-publish", true,
-                            session.terrainChunksStaged() + " new terrain chunk(s) were staged; "
-                                    + session.terrainChunksSyncedBeforePublish()
-                                    + " were published only after every block entity answer, with "
-                                    + session.terrainChunksPublishedWithoutFullSync() + " unsynced release(s); "
-                                    + "the untouched chest already had " + untouchedChestItem + " and CustomName="
-                                    + untouchedChestName + " when its chunk was published");
+                                            + "and resent; the landing chunk has "
+                                            + (patchedSample == null ? "no sample position" : mc.level.getBlockState(patchedSample))
+                                            + " on screen and a compiled mesh");
+                    run.check("new-terrain-is-told-in-full-before-the-sandbox-follows", true,
+                            "the sandbox followed " + session.teleportFollowDelayMillis() + " ms after the terrain round the target "
+                                    + "was at hand, the nine chunks there told in full first: the untouched chest's question, dropped "
+                                    + "on the way, was asked again (asked " + pretend.asksOf(farChest) + " times, answered on tick "
+                                    + pretend.answeredAtTick(farChest) + " of the first asked on " + pretend.firstAskedTick(farChest)
+                                    + ") and the chest had " + untouchedChestItem + " and CustomName=" + untouchedChestName
+                                    + " when the sandbox followed; the sandbox's server had kept a chunk from simulating "
+                                    + session.heldUntilTold() + " times; of " + session.inFull().askedOfBlocks()
+                                    + " block entities asked of, " + session.inFull().toldOfBlocks() + " heard of and "
+                                    + session.inFull().unanswered() + " never answered");
                     run.check("sandbox-edits-survive-complete-new-terrain-sync", true,
-                            "the sandbox player's gold ingot and the remote CustomName both survived the completed sync ("
+                            "the sandbox player's gold ingot and the remote CustomName are both in the edited chest ("
                                     + editedChestItem + ", CustomName=" + editedChestName + ")");
-                    go(Part.PATCHED_HOPPER);
+                    probeFollowedAtTick = pretend.ticks();
+                    go(Part.PROBE_GATE);
                 } else if (partTicks > ACTION_WAIT_TICKS * 2) {
                     run.check("command-teleport-followed-with-new-terrain", false, "after " + partTicks + " ticks: player at "
                             + mc.player.position() + " target " + farTarget + ", screen error squared="
@@ -920,16 +1066,50 @@ final class SyncTest implements Stage {
                             + ", untouched chest=" + untouchedChestItem
                             + " CustomName=" + untouchedChestName + ", edited chest=" + editedChestItem
                             + " CustomName=" + editedChestName + ", edit applied=" + farChestEditApplied
-                            + ", staged=" + session.terrainChunksStaged() + ", staged seen=" + stagedNewTerrainSeen
-                            + ", synced before publish=" + session.terrainChunksSyncedBeforePublish()
-                            + ", unsynced publishes=" + session.terrainChunksPublishedWithoutFullSync()
-                            + " (Servux told " + session.inFull().toldOfBlocks() + " block(s)), waiting=" + session.waitingForRealTeleportTerrain()
+                            + ", followed when told=" + session.teleportFollowedWhenTold() + " after "
+                            + session.teleportFollowDelayMillis() + " ms, asks of the untouched chest=" + pretend.asksOf(farChest)
+                            + ", dropped=" + pretend.droppedQuestion() + ", kept from simulating=" + session.heldUntilTold()
+                            + ", told in full round the player after " + session.toldRoundAfterMillis() + " ms"
+                            + " (Servux asked of " + session.inFull().askedOfBlocks() + " block(s), told of "
+                            + session.inFull().toldOfBlocks() + ", " + session.inFull().unanswered() + " never answered)"
                             + ", sandbox packets: centers=" + session.chunkCentersFromSandbox() + " chunks="
                             + session.chunksFromSandbox() + " dropped=" + session.chunksDroppedFromSandbox()
                             + " batches=" + session.chunkBatchesFromSandbox()
                             + ", client chunk present=" + (mc.level.getChunkSource().getChunk(targetChunkX, targetChunkZ,
                                     net.minecraft.world.level.chunk.status.ChunkStatus.FULL, false) != null)
                             );
+                }
+            }
+            case PROBE_GATE -> {
+                SandboxServer server = session.server();
+                if (server != null && !server.isShutdown()) {
+                    server.execute(() -> probeOnTheServer(server));
+                }
+                if (probeTicksAfterTheAnswer >= 5 || partTicks > ACTION_WAIT_TICKS) {
+                    // While the answer was kept back, the chunk was loaded in the sandbox with a tick
+                    // waiting to run in the comparator: had it run there, it would have read the chest as
+                    // the screen has it, empty, and put nothing out. It waited; once the answer was
+                    // given it ran, and read the full chest.
+                    boolean stoodStill = probeTicksBeforeTheAnswer >= 3 && probeOutputWasChanged
+                            && probeOutputBeforeTheAnswer == PROBE_OUTPUT_SET;
+                    run.check("chunk-waits-to-be-told-in-full-before-it-simulates",
+                            stoodStill && probeTicksAfterTheAnswer >= 5 && probeOutputAfterTheAnswer == 15
+                                    && session.heldUntilTold() > 0,
+                            "two chunks from the teleport target, where the server kept its answer of a full chest back "
+                                    + PROBE_HELD_TICKS + " ticks from the first question of it, the chunk "
+                                    + (probeChunkLoaded ? "was" : "was never") + " loaded in the sandbox: for "
+                                    + probeTicksBeforeTheAnswer + " tick(s) the chest was not told and for "
+                                    + probeTicksAfterTheAnswer + " it was; a tick was scheduled for the comparator beside it and its "
+                                    + "remembered output was set to " + PROBE_OUTPUT_SET + (probeOutputWasChanged ? "" : " (it could not be)")
+                                    + ", and it was read back as " + probeOutputBeforeTheAnswer
+                                    + " while the chest was untold and as " + probeOutputAfterTheAnswer
+                                    + " once it was told; the sandbox's server kept a chunk from simulating " + session.heldUntilTold()
+                                    + " times; the question was first asked on tick " + pretend.firstAskedTick(probeChest) + " of "
+                                    + pretend.ticks() + ", asked " + pretend.asksOf(probeChest) + " times and answered on tick "
+                                    + pretend.answeredAtTick(probeChest) + "; the sandbox followed the teleport on tick "
+                                    + probeFollowedAtTick + "; asked of " + pretend.blocksAskedInOrder() + ", of which not answered "
+                                    + pretend.neverAnswered());
+                    go(Part.PATCHED_HOPPER);
                 }
             }
             case PATCHED_HOPPER -> {
@@ -1317,6 +1497,67 @@ final class SyncTest implements Stage {
         });
     }
 
+    /** What the real server has of the probe's chest: full of diamonds, which a comparator reads as fifteen. */
+    private static CompoundTag chestFullOfDiamonds(RegistryAccess registries) {
+        ChestBlockEntity sample = new ChestBlockEntity(BlockPos.ZERO, Blocks.CHEST.defaultBlockState());
+        for (int slot = 0; slot < sample.getContainerSize(); slot++) {
+            sample.setItem(slot, new ItemStack(Items.DIAMOND, 64));
+        }
+        return sample.saveWithFullMetadata(registries);
+    }
+
+    /** What the real server has of the hopper near the player: the diamond the test put in its first slot. */
+    private static CompoundTag hopperTold(RegistryAccess registries) {
+        HopperBlockEntity sample = new HopperBlockEntity(BlockPos.ZERO, Blocks.HOPPER.defaultBlockState());
+        sample.setItem(0, new ItemStack(Items.DIAMOND));
+        return sample.saveWithFullMetadata(registries);
+    }
+
+    /**
+     * On the sandbox's server, once a tick while the probe's answer is kept back, see {@code PROBE_GATE}:
+     * as soon as its chunk is loaded, a tick is scheduled for the comparator and its remembered output
+     * is set to {@link #PROBE_OUTPUT_SET}, which is neither what the screen's empty chest gives it,
+     * nothing, nor what the full one does, fifteen. While the chunk is not told in full the tick
+     * waits and the output stays as it was set; once the answer is given the tick runs and reads the
+     * full chest, and the output is fifteen.
+     */
+    private void probeOnTheServer(SandboxServer server) {
+        try {
+            var level = server.sandboxLevel();
+            var chunk = level.getChunkSource().getChunkNow(probeComparator.getX() >> 4, probeComparator.getZ() >> 4);
+            if (chunk == null) {
+                return;
+            }
+            probeChunkLoaded = true;
+            if (!chunk.getBlockState(probeComparator).is(Blocks.COMPARATOR)) {
+                // Loaded as void still, or not patched with the real terrain yet: nothing to read.
+                probeChunkLoaded = false;
+                return;
+            }
+            if (!(chunk.getBlockEntity(probeComparator) instanceof ComparatorBlockEntity comparator)) {
+                return;
+            }
+            boolean told = chunk.getBlockEntity(probeChest) instanceof ChestBlockEntity chest
+                    && chest.getItem(0).is(Items.DIAMOND);
+            if (told) {
+                probeTicksAfterTheAnswer++;
+                probeOutputAfterTheAnswer = comparator.getOutputSignal();
+                return;
+            }
+            probeTicksBeforeTheAnswer++;
+            if (!probeOutputWasChanged) {
+                if (!level.getBlockTicks().hasScheduledTick(probeComparator, Blocks.COMPARATOR)) {
+                    level.scheduleTick(probeComparator, Blocks.COMPARATOR, 1);
+                }
+                comparator.setOutputSignal(PROBE_OUTPUT_SET);
+                probeOutputWasChanged = true;
+            }
+            probeOutputBeforeTheAnswer = comparator.getOutputSignal();
+        } catch (RuntimeException ignored) {
+            // The server may be stopping; the check times out with what it had.
+        }
+    }
+
     private static CompoundTag chestTold(String customName, RegistryAccess registries) {
         ChestBlockEntity sample = new ChestBlockEntity(BlockPos.ZERO, Blocks.CHEST.defaultBlockState());
         sample.setItem(0, new ItemStack(Items.DIAMOND, 3));
@@ -1341,6 +1582,19 @@ final class SyncTest implements Stage {
             }
         }
         return false;
+    }
+
+    /** What the real server answered in the chat since the clock was asked of, with what it has of it. */
+    private String whatTheServerSaid(Minecraft mc) {
+        var all = ((ChatComponentAccessor) (Object) mc.gui.getChat()).oleland$allMessages();
+        StringBuilder said = new StringBuilder();
+        for (int i = Math.min(chatSizeBeforeAsking, all.size()); i < all.size(); i++) {
+            String line = all.get(i).content().getString();
+            if (line.contains("Test")) {
+                said.append(said.length() == 0 ? "" : ", ").append(line);
+            }
+        }
+        return said.length() == 0 ? "nothing" : said.toString();
     }
 
     private static boolean fileSays(Path file, String word) {

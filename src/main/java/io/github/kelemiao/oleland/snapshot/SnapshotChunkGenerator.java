@@ -23,7 +23,6 @@ import net.minecraft.world.level.StructureManager;
 import net.minecraft.world.level.block.BasePressurePlateBlock;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.ButtonBlock;
-import net.minecraft.world.level.block.ComparatorBlock;
 import net.minecraft.world.level.block.DispenserBlock;
 import net.minecraft.world.level.block.DiodeBlock;
 import net.minecraft.world.level.block.ObserverBlock;
@@ -402,16 +401,18 @@ public final class SnapshotChunkGenerator extends FlatLevelSource {
      * on the sandbox server's thread. A block's state is read now: one the sandbox changed since is
      * left to the sandbox's own logic.
      */
-    public void wakeOnServerTick(ServerLevel level, boolean holdComparators) {
-        wakeOnServerTick(level, holdComparators, 256, 1_000_000L);
+    public void wakeOnServerTick(ServerLevel level) {
+        wakeOnServerTick(level, 256, 1_000_000L);
     }
 
     /**
      * The bounded form used by the final takeover step: it may schedule a larger batch of already
      * loaded components before simulation resumes, but still gives up its turn after a short budget
-     * so entering a very large redstone world cannot stall a server tick.
+     * so entering a very large redstone world cannot stall a server tick. A tick it schedules for a
+     * chunk whose block entities are not told in full waits in the queue until they are, see
+     * {@link SandboxSession#chunkMayTick}.
      */
-    public void wakeOnServerTick(ServerLevel level, boolean holdComparators, int maxWakeups, long budgetNanos) {
+    public void wakeOnServerTick(ServerLevel level, int maxWakeups, long budgetNanos) {
         if (toWake.isEmpty()) {
             return;
         }
@@ -439,12 +440,6 @@ public final class SnapshotChunkGenerator extends FlatLevelSource {
                 // A diode or torch decides from the signals around it. With a neighbour chunk not
                 // loaded yet the signals read as zero, which would look like a state that needs
                 // changing and could pulse a quiet machine. Wait until the neighbours are there.
-                toWake.add(pos);
-                continue;
-            }
-            if (holdComparators && block instanceof ComparatorBlock) {
-                // A comparator's output can depend on a container whose contents only arrive from Servux
-                // after entry. Let it keep its snapshot state until that data is given.
                 toWake.add(pos);
                 continue;
             }

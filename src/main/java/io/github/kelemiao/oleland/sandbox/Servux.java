@@ -76,7 +76,7 @@ public final class Servux {
     /** The most an answer may be as it comes, and the most it may come to once unfolded: a chest is some kilobytes, and a server that says more is not telling of a block. */
     static final int MOST_AN_ANSWER_IS = 1 << 20;
     private static final int MOST_IT_COMES_TO = 8 << 20;
-    private static final int MOST_QUESTIONS_KEPT = 512;
+    private static final int MOST_QUESTIONS_KEPT = 2048;
     /** How long after the client came to a server before it is asked whether it tells in full, then how long before it is asked again, and how long after the first time without an answer it is left for one that does not. */
     private static final long ASK_AFTER_NANOS = 1_000_000_000L;
     private static final long ASK_AGAIN_AFTER_NANOS = 2_000_000_000L;
@@ -443,12 +443,14 @@ public final class Servux {
 
     /** The game's connection has written a question out, as a frame on its way to the server. */
     public static void written(Question question) {
-        if (question.ofTheServer()) {
-            registrations.incrementAndGet();
-        } else {
-            questions.incrementAndGet();
-        }
         synchronized (written) {
+            // Counted as it is put in the journal, under one lock: the count and the journal agree
+            // with each other for whoever reads both, see {@link #journal}.
+            if (question.ofTheServer()) {
+                registrations.incrementAndGet();
+            } else {
+                questions.incrementAndGet();
+            }
             written.add(question.bytes());
             while (written.size() > MOST_QUESTIONS_KEPT) {
                 written.remove(0);
@@ -466,10 +468,22 @@ public final class Servux {
         return questions.get();
     }
 
+    /**
+     * The journal as it stands: the questions the connection has written that it still keeps, the
+     * oldest first, and by which number the first of them was written, questions being numbered from
+     * zero as they are written.
+     */
+    public record Journal(long firstKept, List<byte[]> questions) {
+    }
+
+    public static Journal journal() {
+        synchronized (written) {
+            return new Journal(questions.get() - written.size(), new ArrayList<>(written));
+        }
+    }
+
     /** What the client's connection has written on the channel, the oldest first; a copy. */
     public static List<byte[]> written() {
-        synchronized (written) {
-            return new ArrayList<>(written);
-        }
+        return journal().questions();
     }
 }
