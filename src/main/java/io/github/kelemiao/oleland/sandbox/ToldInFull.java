@@ -52,7 +52,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  *
  * <p><b>Asking</b> goes in the order of how far a chunk is from the player, nearest first, and as
  * fast as the real server answers: what is near goes out at once, up to {@link #WINDOW} questions
- * on their way at a time and {@link #MOST_IN_A_TICK} in a tick, then at {@link #REFILL_A_TICK} a
+ * on their way at a time and {@link #MOST_IN_A_TICK} per
  * tick. A window of so many keeps a slow server from being sent more than it answers in a moment;
  * its answers coming back slowly is what lets the next questions go. After a command teleport the
  * nearest chunks are the ones round the target, see {@link #retarget}, and room in the window is
@@ -91,18 +91,11 @@ import java.util.concurrent.atomic.AtomicInteger;
  * giving it is the sandbox server's thread's work, and costs the screen nothing.
  */
 final class ToldInFull {
-    /**
-     * Questions that may be on their way to the real server at once. A window of a quarter of this
-     * size asked of the eighteen and a half thousand block entities of a large base at no more than
-     * a few thousand a second on a network of some latency; this one asks them all in as many
-     * round trips as the server takes to answer them.
-     */
-    private static final int WINDOW = 1024;
-    /** Of the window, what is kept free for the chunks nearest the player when there are any left to ask of. */
-    private static final int NEAR_RESERVE = 128;
-    /** How many questions go out in a tick once the first burst is spent, and the most in any one tick. */
-    private static final float REFILL_A_TICK = 256F;
-    private static final float MOST_IN_A_TICK = 512F;
+    // Reserve capacity for normal play traffic in large bases.
+    private static final int WINDOW = 256;
+    private static final int NEAR_RESERVE = 64;
+    private static final int MOST_IN_A_TICK = 64;
+    private long lastSendNanos;
     /** Every fourth question is one of an entity while any are left: the block entities of the machines round the player are not to wait for a crowd. */
     private static final int BLOCKS_TO_AN_ENTITY = 3;
     /** How long the screen's chunks may be looked through for block entities in a tick, and how long when there is nothing left to send. */
@@ -205,7 +198,6 @@ final class ToldInFull {
     private final Map<Integer, Sent> sentOfEntities = new HashMap<>();
     /** The keys of what was sent, the oldest first: each a {@link Long} of a block or an {@link Integer} of an entity. */
     private final Deque<Object> sentOrder = new ArrayDeque<>();
-    private float credit = MOST_IN_A_TICK;
     private int sentCount;
     private int heardCount;
     /** The place of the last question sent, and of the last an answer came to. */
@@ -364,7 +356,6 @@ final class ToldInFull {
             // giveUpAsUnheard emptied the queues. A server may have stopped answering
             // only because the last requests referred to unloaded blocks or dead entities.
             deaf = false;
-            credit = MOST_IN_A_TICK;
             OlelandClient.LOGGER.info("Sandbox: resuming Servux requests at the teleport destination");
         }
         // Outstanding requests from the previous area must not trip the silence
@@ -427,7 +418,11 @@ final class ToldInFull {
             // Let the sandbox server's thread catch up instead of piling answers into memory.
             return;
         }
-        credit = Math.min(MOST_IN_A_TICK, credit + REFILL_A_TICK);
+        // make() and the ordinary tick callback can both run on the entry tick.
+        long now = System.nanoTime();
+        if (lastSendNanos != 0 && now - lastSendNanos < 40_000_000L) {
+            return;
+        }
         int room = WINDOW - onTheirWay;
         ChunkQuestions nearest = byNearness.peek();
         if (nearest != null && ring(nearest.chunkX, nearest.chunkZ) > 1) {
@@ -435,12 +430,12 @@ final class ToldInFull {
             // kept for those: after a teleport they are not to wait behind a window full of the far.
             room -= NEAR_RESERVE;
         }
-        int maySend = (int) Math.min(credit, Math.max(0, room));
+        int maySend = Math.min(MOST_IN_A_TICK, Math.max(0, room));
         for (int i = 0; i < maySend; i++) {
             if (!sendOne()) {
                 break;
             }
-            credit--;
+            lastSendNanos = now;
         }
     }
 
@@ -1172,6 +1167,14 @@ final class ToldInFull {
         } catch (RuntimeException ignored) {
             // The live entity is still updated from what both tags have in common.
             return baseline;
+        }
+    }
+
+    /** No further replies can arrive. Apply the queued data before releasing the chunk gates. */
+    void releaseAfterDisconnect() {
+        if (!deaf && queuedAnswers.get() == 0) {
+            unanswered.addAndGet(outstandingBlocks.size());
+            deaf = true;
         }
     }
 

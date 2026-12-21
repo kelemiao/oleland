@@ -478,6 +478,8 @@ final class SyncTest implements Stage {
                 if (inCharge) {
                     session = open;
                     checkTheCommandTree(mc, run, "merged-command-tree");
+                    run.check("no-extra-movement-on-entry", open.idleMovesToTheRealServer() == 0,
+                            "real body updates at takeover: " + open.idleMovesToTheRealServer());
                     go(Part.HOLDING_CATCHUP);
                 } else if (open != null && open.isHolding()) {
                     if (!holdingBlockSent) {

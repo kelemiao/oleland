@@ -745,7 +745,7 @@ public final class SandboxSession {
     /** What the sandbox's server says to the mods on its own connection that was kept for once it is in charge; see {@link #payWhatTheModsWaitFor}. */
     private final Deque<Early> afterTakeOver = new ArrayDeque<>();
     /** The word sent on the body's behalf that it still stands where the real server last had it; see {@link #sayTheBodyStillStands}. */
-    private volatile ServerboundMovePlayerPacket.Pos standingWord;
+    private volatile ServerboundMovePlayerPacket.PosRot standingWord;
     private int ticksSinceTheBodySpoke;
     private volatile int idleMovesSentToTheRealServer;
     /** The sandbox whose own connection is having its say to the mods before it is in charge, if any; see {@link #payWhileWaiting}. */
@@ -1252,11 +1252,7 @@ public final class SandboxSession {
         LocalPlayerInputAccessor input = (LocalPlayerInputAccessor) player;
         input.oleland$lastInput(Input.EMPTY);
         input.oleland$wasSprinting(false);
-        if (!player.isPassenger()) {
-            // What the client sends when nothing moves. It has the server look at where the body is now
-            // and find it standing on something, instead of going by the body's last movement.
-            real.send(new ServerboundMovePlayerPacket.StatusOnly(player.onGround(), player.horizontalCollision));
-        }
+        // Vanilla already reported the body. Do not inject a ground-only move here.
     }
 
     /**
@@ -1616,7 +1612,7 @@ public final class SandboxSession {
 
         long stepCatch = System.nanoTime();
         active = true;
-        sayTheBodyStillStands();
+        ticksSinceTheBodySpoke = 0;
         if (commandsFromTheSandbox != null) {
             // In charge, the commands of the world on the screen are the sandbox's; its own listener read
             // them as they came, see fromSandbox.
@@ -3404,13 +3400,20 @@ public final class SandboxSession {
             yRot = after.yRot();
             xRot = after.xRot();
         }
+        if (!validBodyPose(pos.x, pos.y, pos.z, yRot, xRot)) {
+            OlelandClient.LOGGER.warn("Sandbox: ignored invalid teleport");
+            return;
+        }
+        bodyMotion = null;
+        ticksSinceTheBodySpoke = 0;
         body = new Stance(old.entityId(), pos.x, pos.y, pos.z, yRot, xRot, yRot, yRot, false, false);
         realTraffic++;
         try {
             Connection connection = realConnection;
             if (connection != null && connection.isConnected()) {
                 connection.send(new ServerboundAcceptTeleportationPacket(packet.id()));
-                connection.send(new ServerboundMovePlayerPacket.PosRot(pos.x, pos.y, pos.z, yRot, xRot, false, false));
+                standingWord = new ServerboundMovePlayerPacket.PosRot(pos.x, pos.y, pos.z, yRot, xRot, false, false);
+                connection.send(standingWord);
             }
         } finally {
             realTraffic--;
@@ -4017,6 +4020,11 @@ public final class SandboxSession {
         if (session == null || session.realConnection != connection) {
             return false;
         }
+        // A real packet can trigger callbacks using the sandbox camera.
+        if (packet instanceof ServerboundMovePlayerPacket && session.inCharge()
+                && packet != session.standingWord && session.realTraffic > 0) {
+            return true;
+        }
         if (session.realTraffic > 0) {
             // A real packet shown on purpose, or a command, chat or teleport answer sent on purpose as
             // the real player: everything its handler sends belongs to the real connection.
@@ -4148,7 +4156,7 @@ public final class SandboxSession {
      * it 30 s into the sandbox).
      */
     private void keepTheRealServerHearingOfTheBody() {
-        if (!inCharge() || body == null) {
+        if (!inCharge() || body == null || remoteFailure != null || ticks == ticksAtTakeOver) {
             return;
         }
         if (bodyMotion != null) {
@@ -4184,8 +4192,16 @@ public final class SandboxSession {
         } else {
             delta = delta.add(0.0, -0.08, 0.0);
         }
+        if (!Double.isFinite(delta.lengthSqr())) {
+            bodyMotion = null;
+            return;
+        }
         AABB box = new AABB(motion.x - 0.3, motion.y, motion.z - 0.3, motion.x + 0.3, motion.y + 1.8, motion.z + 0.3);
         Vec3 moved = collideWithTheWorld(level, box, delta);
+        if (!validBodyPose(motion.x + moved.x, motion.y + moved.y, motion.z + moved.z, motion.yRot, motion.xRot)) {
+            bodyMotion = null;
+            return;
+        }
         motion.x += moved.x;
         motion.y += moved.y;
         motion.z += moved.z;
@@ -4218,15 +4234,7 @@ public final class SandboxSession {
             body = new Stance(stance.entityId(), motion.x, motion.y, motion.z, motion.yRot, motion.xRot,
                     motion.yHeadRot, motion.yBodyRot, motion.onGround, motion.horizontalCollision);
         }
-        Connection connection = realConnection;
-        if (connection != null && connection.isConnected()) {
-            ticksSinceTheBodySpoke = 0;
-            ServerboundMovePlayerPacket.Pos word = new ServerboundMovePlayerPacket.Pos(
-                    new Vec3(motion.x, motion.y, motion.z), motion.onGround, motion.horizontalCollision);
-            standingWord = word;
-            connection.send(word);
-            idleMovesSentToTheRealServer++;
-        }
+        sayTheBodyStillStands();
         if (motion.onGround && motion.vx * motion.vx + motion.vz * motion.vz < 4.0E-8) {
             // Come to rest: from here on the body is only said to still stand where it is, once a second.
             bodyMotion = null;
@@ -4279,6 +4287,11 @@ public final class SandboxSession {
         return moved;
     }
 
+    private static boolean validBodyPose(double x, double y, double z, float yaw, float pitch) {
+        return Double.isFinite(x) && Double.isFinite(y) && Double.isFinite(z)
+                && Float.isFinite(yaw) && Float.isFinite(pitch);
+    }
+
     /** Sends the real server the body's word that it still stands, as vanilla's client does when it has not moved for a second. */
     private void sayTheBodyStillStands() {
         Stance stance = body;
@@ -4287,8 +4300,12 @@ public final class SandboxSession {
             return;
         }
         ticksSinceTheBodySpoke = 0;
-        ServerboundMovePlayerPacket.Pos word = new ServerboundMovePlayerPacket.Pos(
-                new Vec3(stance.x(), stance.y(), stance.z()), stance.onGround(), stance.horizontalCollision());
+        if (!validBodyPose(stance.x(), stance.y(), stance.z(), stance.yRot(), stance.xRot())) {
+            OlelandClient.LOGGER.warn("Sandbox: refused invalid body position or rotation");
+            return;
+        }
+        ServerboundMovePlayerPacket.PosRot word = new ServerboundMovePlayerPacket.PosRot(
+                stance.x(), stance.y(), stance.z(), stance.yRot(), stance.xRot(), stance.onGround(), stance.horizontalCollision());
         standingWord = word;
         // The ordinary way to the real server, so a packet aggregator packs it too, with its stream in step.
         connection.send(word);
@@ -4924,7 +4941,7 @@ public final class SandboxSession {
             session.seeWhetherTheSandboxHasThemRiding();
             session.maybeFinishRealTeleport();
             ToldInFull asking = session.told;
-            if (asking != null) {
+            if (asking != null && session.remoteFailure == null) {
                 asking.askOn();
             }
         }
@@ -4970,6 +4987,9 @@ public final class SandboxSession {
         // them from the screen snapshot, so keep the answers queued until refreshAll has run.
         if (asking != null && started != null && !session.takingInFrozen) {
             asking.giveWhatWaits(started.sandboxLevel());
+            if (session.remoteFailure != null) {
+                asking.releaseAfterDisconnect();
+            }
         }
         if (started != null && !session.returning && session.inCharge() && !session.takingInFrozen) {
             session.patchTerrainOnServer(started);
@@ -5423,6 +5443,8 @@ public final class SandboxSession {
 
     /** The real server disconnected while the sandbox was in charge; its screen is kept for when the player is back. */
     public void remoteDisconnected(DisconnectionDetails details, Screen screen) {
+        OlelandClient.LOGGER.warn("Sandbox: real connection lost {} ticks after takeover, {} body updates, {} mapped teleports, Servux {}",
+                ticks - ticksAtTakeOver, idleMovesSentToTheRealServer, mappedRealTeleports, inFull());
         remoteFailure = details;
         remoteDisconnectScreen = screen;
     }
