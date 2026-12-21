@@ -1,6 +1,8 @@
 package io.github.kelemiao.oleland.selftest;
 
+import io.github.kelemiao.oleland.OlelandClient;
 import io.github.kelemiao.oleland.selftest.SelfTestRun.Stage;
+import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.Minecraft;
 
 /**
@@ -50,6 +52,10 @@ final class SmokeTest implements Stage {
             case WAIT_FOR_TIME -> {
                 JoinWorld.requireInWorld(mc, run);
                 if (!timeRequested) {
+                    String loaded = FabricLoader.getInstance().getModContainer(OlelandClient.MOD_ID)
+                            .orElseThrow().getMetadata().getVersion().getFriendlyString();
+                    run.check("display-version-matches-fabric", loaded.equals(OlelandClient.VERSION),
+                            "Fabric " + loaded + ", display " + OlelandClient.VERSION);
                     timeRequested = true;
                     requestTime(mc, run);
                 } else {

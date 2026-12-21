@@ -114,7 +114,7 @@ M1 和 M2 交付的是内核，只在**多人服务器**上可用：
 | `./gradlew "Reset active project"` | 切回提交时使用的版本，提交前运行；跑完重新编译一次再提交 |
 | `./gradlew :<版本>:runClient` | 启动开发客户端 |
 
-每个版本的模组元数据和依赖版本在 `stonecutter.properties.toml` 里。
+每个版本的模组元数据和依赖版本在 `stonecutter.properties.toml` 里。更新 Oleland 版本时，只需修改 `mod.version` 并重新构建。自 0.3.39 起，启动日志和沙盒 HUD 直接读取 Fabric 加载的模组版本，与 jar 中的 `fabric.mod.json` 一致。
 
 ## 自测
 
