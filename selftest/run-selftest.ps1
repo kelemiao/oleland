@@ -926,11 +926,25 @@ function Invoke-Client {
                     # A sandbox is open, and the piston of the TNT duper was taken out in it with a marker
                     # laid beside the machine. On the real server the machine goes on running by itself:
                     # its piston is still there, whatever state it is in, and the marker's place is air.
-                    $Server.Send("execute if block $($Matches[1]) $($Matches[2]) $($Matches[3]) minecraft:sticky_piston")
+                    $pistonPos = "$($Matches[1]) $($Matches[2]) $($Matches[3])"
+                    $Server.Send("execute if block $pistonPos minecraft:sticky_piston")
                     $answer = $Server.WaitForOutput('Tests? passed|Tests? failed', 30)
                     $serverLines += $answer
                     if (@($answer | Where-Object { $_ -match 'Tests? passed' }).Count -eq 0) {
-                        throw "The piston of the TNT duper is gone from the test server at $($Matches[1]) $($Matches[2]) $($Matches[3]) while a sandbox is open: what was done in the sandbox reached the server."
+                        # During retraction the base briefly becomes a moving piston. Only
+                        # allow that intermediate state, then require the actual base again.
+                        $Server.Send("execute if block $pistonPos minecraft:moving_piston")
+                        $motion = $Server.WaitForOutput('Tests? passed|Tests? failed', 30)
+                        $serverLines += $motion
+                        if (@($motion | Where-Object { $_ -match 'Tests? passed' }).Count -gt 0) {
+                            Start-Sleep -Milliseconds 200
+                        }
+                        $Server.Send("execute if block $pistonPos minecraft:sticky_piston")
+                        $settled = $Server.WaitForOutput('Tests? passed|Tests? failed', 30)
+                        $serverLines += $settled
+                        if (@($settled | Where-Object { $_ -match 'Tests? passed' }).Count -eq 0) {
+                            throw "The TNT duper piston did not return at $pistonPos on the real server."
+                        }
                     }
                     $Server.Send("execute if block $($Matches[4]) $($Matches[5]) $($Matches[6]) minecraft:air")
                     $answer = $Server.WaitForOutput('Tests? passed|Tests? failed', 30)

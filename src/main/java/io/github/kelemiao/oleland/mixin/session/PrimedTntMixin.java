@@ -13,7 +13,7 @@ public abstract class PrimedTntMixin {
     @Inject(method = "tick()V", at = @At("HEAD"), cancellable = true)
     private void oleland$holdWithMachine(CallbackInfo ci) {
         PrimedTnt tnt = (PrimedTnt) (Object) this;
-        if (SandboxSession.holdTnt(tnt)) {
+        if (SandboxSession.holdMotion(tnt.level(), tnt.blockPosition())) {
             ci.cancel();
         }
     }

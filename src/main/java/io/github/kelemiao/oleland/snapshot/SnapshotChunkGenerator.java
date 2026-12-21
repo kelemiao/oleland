@@ -3,6 +3,7 @@ package io.github.kelemiao.oleland.snapshot;
 import io.github.kelemiao.oleland.sandbox.RecentBlockChanges;
 import io.github.kelemiao.oleland.sandbox.SandboxSession;
 import io.github.kelemiao.oleland.mixin.session.DiodeBlockInvoker;
+import io.github.kelemiao.oleland.mixin.session.ComparatorBlockInvoker;
 import io.github.kelemiao.oleland.mixin.session.LevelChunkAccessor;
 import io.github.kelemiao.oleland.mixin.session.RedstoneTorchBlockInvoker;
 import net.minecraft.core.BlockPos;
@@ -24,6 +25,8 @@ import net.minecraft.world.level.block.BasePressurePlateBlock;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.ButtonBlock;
 import net.minecraft.world.level.block.DispenserBlock;
+import net.minecraft.world.level.block.ComparatorBlock;
+import net.minecraft.world.level.block.entity.ComparatorBlockEntity;
 import net.minecraft.world.level.block.DiodeBlock;
 import net.minecraft.world.level.block.ObserverBlock;
 import net.minecraft.world.level.block.RedstoneTorchBlock;
@@ -415,15 +418,38 @@ public final class SnapshotChunkGenerator extends FlatLevelSource {
      * {@link SandboxSession#chunkMayTick}.
      */
     public void wakeOnServerTick(ServerLevel level, int maxWakeups, long budgetNanos) {
-        if (toWake.isEmpty()) {
+        wake(level, toWake, maxWakeups, budgetNanos, level.getGameTime(), (pos, state) -> 0);
+    }
+
+    /** Restore queued delays relative to the captured frame, before the first simulation step. */
+    public void wakeMachines(ServerLevel level, Set<Long> released, long frameTime, java.util.function.ToIntBiFunction<BlockPos, BlockState> timing) {
+        var ready = new java.util.ArrayDeque<BlockPos>();
+        int count = toWake.size();
+        for (int i = 0; i < count; i++) {
+            BlockPos pos = toWake.poll();
+            if (pos == null) {
+                break;
+            }
+            if (released.contains(ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4))) {
+                ready.add(pos);
+            } else {
+                toWake.add(pos);
+            }
+        }
+        wake(level, ready, 8192, 8_000_000L, frameTime, timing);
+        toWake.addAll(ready);
+    }
+
+    private void wake(ServerLevel level, java.util.Queue<BlockPos> queue, int maxWakeups, long budgetNanos, long frameTime, java.util.function.ToIntBiFunction<BlockPos, BlockState> timing) {
+        if (queue.isEmpty()) {
             return;
         }
         int checked = 0;
         int wokeCount = 0;
-        int waiting = toWake.size();
+        int waiting = queue.size();
         long until = System.nanoTime() + budgetNanos;
         while (checked < waiting && wokeCount < maxWakeups && System.nanoTime() < until) {
-            BlockPos pos = toWake.poll();
+            BlockPos pos = queue.poll();
             if (pos == null) {
                 break;
             }
@@ -447,10 +473,14 @@ public final class SnapshotChunkGenerator extends FlatLevelSource {
             }
             wakeQueued.remove(pos.asLong());
             boolean woke = false;
-            if (needsWakeNow(level, pos, state)) {
+            int edgeDelay = block instanceof ObserverBlock || block instanceof RepeaterBlock ? timing.applyAsInt(pos, state) : 0;
+            if (edgeDelay < 0 && !state.getValue(ObserverBlock.POWERED)) {
+                continue;
+            }
+            if (edgeDelay > 0 || needsWakeNow(level, pos, state, frameTime)) {
                 if (!level.getBlockTicks().hasScheduledTick(pos, block)) {
                     int delay = wakeDelay(state);
-                    level.scheduleTick(pos, block, remainingDelay(level, pos, state, delay));
+                    level.scheduleTick(pos, block, edgeDelay > 0 ? edgeDelay : remainingDelay(frameTime, pos, state, delay));
                     woke = true;
                 }
             }
@@ -458,7 +488,7 @@ public final class SnapshotChunkGenerator extends FlatLevelSource {
             if (!fluid.isEmpty() && !fluid.isSource()) {
                 Fluid type = fluid.getType();
                 if (!level.getFluidTicks().hasScheduledTick(pos, type)) {
-                    level.scheduleTick(pos, type, remainingFluidDelay(level, pos, 5));
+                    level.scheduleTick(pos, type, remainingFluidDelay(frameTime, pos, 5));
                     woke = true;
                 }
             }
@@ -474,18 +504,20 @@ public final class SnapshotChunkGenerator extends FlatLevelSource {
      * the previous behaviour; with history a repeater caught mid-delay resumes on the real tick
      * instead of starting its delay again from the takeover moment.
      */
-    private static int remainingDelay(ServerLevel level, BlockPos pos, BlockState state, int delay) {
+    private static int remainingDelay(long frameTime, BlockPos pos, BlockState state, int delay) {
         Block block = state.getBlock();
         long changedAt;
         if (block instanceof DiodeBlock || block instanceof RedstoneTorchBlock) {
             changedAt = RecentBlockChanges.latestAround(pos);
+        } else if (block instanceof ObserverBlock && !state.getValue(ObserverBlock.POWERED)) {
+            changedAt = RecentBlockChanges.at(pos.relative(state.getValue(ObserverBlock.FACING)));
         } else {
             changedAt = RecentBlockChanges.at(pos);
         }
         if (changedAt == Long.MIN_VALUE) {
             return delay;
         }
-        long elapsed = level.getGameTime() - changedAt;
+        long elapsed = frameTime - changedAt;
         if (elapsed < 0 || elapsed > delay + 2L) {
             return delay;
         }
@@ -493,12 +525,12 @@ public final class SnapshotChunkGenerator extends FlatLevelSource {
     }
 
     /** The same estimate for a flowing fluid, whose next spread is normally five ticks after a change. */
-    private static int remainingFluidDelay(ServerLevel level, BlockPos pos, int delay) {
+    private static int remainingFluidDelay(long frameTime, BlockPos pos, int delay) {
         long changedAt = RecentBlockChanges.at(pos);
         if (changedAt == Long.MIN_VALUE) {
             return delay;
         }
-        long elapsed = level.getGameTime() - changedAt;
+        long elapsed = frameTime - changedAt;
         if (elapsed < 0 || elapsed > delay + 2L) {
             return delay;
         }
@@ -512,11 +544,17 @@ public final class SnapshotChunkGenerator extends FlatLevelSource {
      * pulse every quiet repeater/comparator when the sandbox is entered. Only components whose state
      * disagrees with what their inputs say are scheduled.
      */
-    private static boolean needsWakeNow(ServerLevel level, BlockPos pos, BlockState state) {
+    private static boolean needsWakeNow(ServerLevel level, BlockPos pos, BlockState state, long frameTime) {
         Block block = state.getBlock();
         if (block instanceof DiodeBlock diode) {
             if (diode.isLocked(level, pos, state)) {
                 return false;
+            }
+            if (diode instanceof ComparatorBlock comparator
+                    && level.getBlockEntity(pos) instanceof ComparatorBlockEntity stored
+                    && ((ComparatorBlockInvoker) comparator).oleland$calculateOutputSignal(level, pos, state)
+                    != stored.getOutputSignal()) {
+                return true;
             }
             boolean powered = state.getValue(BlockStateProperties.POWERED);
             return powered != ((DiodeBlockInvoker) (Object) diode).oleland$shouldTurnOn(level, pos, state);
@@ -539,6 +577,11 @@ public final class SnapshotChunkGenerator extends FlatLevelSource {
             LevelChunk other = SandboxSession.loadedChunk(level, front.getX() >> 4, front.getZ() >> 4);
             if (other == null) {
                 return false;
+            }
+            // A change on the watched face schedules an observer two ticks later, even
+            // when the observer was still dark at the snapshot (e.g. a note block chain).
+            if (edge <= frameTime && frameTime - edge < 2) {
+                return true;
             }
             BlockState watched = other.getBlockState(front);
             return watched.getBlock() instanceof ObserverBlock

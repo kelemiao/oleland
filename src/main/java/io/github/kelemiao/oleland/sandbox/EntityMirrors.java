@@ -11,6 +11,7 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.network.protocol.game.ClientboundAddEntityPacket;
+import net.minecraft.network.protocol.game.ClientboundSetEntityDataPacket;
 import net.minecraft.network.syncher.SynchedEntityData;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.level.ServerLevel;
@@ -253,6 +254,13 @@ final class EntityMirrors {
                 mirror.refresh(entity, terms);
                 if (entity instanceof PrimedTnt tnt) {
                     alignWithChannel(tnt);
+                    // The tracking client may still have the fuse sent when this mirror
+                    // first spawned. Restoring synced data does not mark it dirty.
+                    tnt.needsSync = true;
+                    if (tnt.level() instanceof ServerLevel level) {
+                        level.getChunkSource().sendToTrackingPlayers(tnt,
+                                new ClientboundSetEntityDataPacket(tnt.getId(), everyValue(tnt.getEntityData())));
+                    }
                 }
             } catch (RuntimeException failure) {
                 OlelandClient.LOGGER.warn("Sandbox: its server could not refresh the {} with id {}",

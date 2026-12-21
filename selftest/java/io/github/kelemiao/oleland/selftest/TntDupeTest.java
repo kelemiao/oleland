@@ -8,6 +8,7 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.entity.item.PrimedTnt;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.RedStoneWireBlock;
@@ -311,6 +312,7 @@ final class TntDupeTest implements Stage {
     /** What the sandbox server itself had, read on its own thread. */
     private volatile boolean serverSawRest;
     private volatile boolean serverSawMoved;
+    private volatile boolean splitClock;
     private volatile int serverMovingSeen;
     private volatile int serverTicksSeen;
     private volatile boolean serverRead;
@@ -336,7 +338,7 @@ final class TntDupeTest implements Stage {
     /** How many ticks have passed since a push was seen before the second key. */
     private int lateTicks;
     private PretendServux pretend;
-    private static final Placed DELAYED = p(-1, -3, 0, "minecraft:chest");
+    private static final Placed DELAYED = p(-16, -3, 0, "minecraft:chest");
     /** Whether the count of the part that runs the machine has begun: at its first tick without the takeover freeze. */
     private boolean counting;
 
@@ -492,6 +494,7 @@ final class TntDupeTest implements Stage {
                 readSandbox(session);
                 observe(mc);
                 if (tally.arrivals >= WANTED && tally.made >= WANTED && tally.made == tally.arrivals) {
+                    run.check("machine-chunks-resume-together", !splitClock, "split clock=" + splitClock);
                     run.check("machine-waited-for-servux", pretend.answeredAtTick(pos(DELAYED)) >= 24
                                     && session.heldUntilTold() > 0,
                             "chest answered on tick " + pretend.answeredAtTick(pos(DELAYED))
@@ -871,6 +874,12 @@ final class TntDupeTest implements Stage {
         server.execute(() -> {
             try {
                 ServerLevel level = server.sandboxLevel();
+                // The delayed chest is one chunk west of the piston, outside the eastern
+                // neighbour's Servux ring. Both ends of the stroke must still resume together.
+                if (!open.isSimulationFrozenForTakeIn()) {
+                    splitClock |= SandboxSession.chunkMayTick(level, new ChunkPos(pistonAt).toLong())
+                            != SandboxSession.chunkMayTick(level, new ChunkPos(pistonAt.east(4)).toLong());
+                }
                 serverSawRest |= level.getBlockState(tntAt).is(Blocks.TNT);
                 serverSawMoved |= level.getBlockState(movedAt).is(Blocks.TNT);
                 int moving = 0;

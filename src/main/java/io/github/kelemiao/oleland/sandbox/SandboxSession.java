@@ -511,6 +511,7 @@ public final class SandboxSession {
     private volatile long takingInFreezeDeadlineNanos;
     // Captured alongside the entities, before showing any queued sandbox packet.
     private long takeoverGameTime;
+    private volatile MachineRegions machines = new MachineRegions(Set.of());
     private long takeoverDayTime;
     /** Kept while {@link #holding}, in their turn. Used on the client thread only. */
     private final Deque<Packet<?>> held = new ArrayDeque<>();
@@ -1411,6 +1412,15 @@ public final class SandboxSession {
                 positions.add(held.pos());
             }
         }
+        Set<Long> footprint = new HashSet<>();
+        positions.forEach(pos -> MachineRegions.include(footprint, pos));
+        strokesOnTheWire.values().forEach(stroke -> MachineRegions.include(footprint, stroke.piston()));
+        for (Entity entity : level.entitiesForRendering()) {
+            if (entity instanceof PrimedTnt && !entity.isRemoved()) {
+                MachineRegions.include(footprint, entity.blockPosition());
+            }
+        }
+        machines = new MachineRegions(footprint);
         // A nearby piston is simulated by the client from a block event. A state
         // packet alone need not describe either the moving payload or its origin.
         // Copy both from this frame before writing any progress tags.
@@ -2207,6 +2217,10 @@ public final class SandboxSession {
 
     /** A packet of the real server. {@code show} hands it to the client as vanilla would. */
     private void fromReal(Packet<?> packet, Runnable show) {
+        if (inCharge() && ticks - ticksAtTakeOver <= 8
+                && packet instanceof ClientboundSectionBlocksUpdatePacket section && machines.waiting()) {
+            machines.observe(section, snapshot);
+        }
         if (inCharge() && packet instanceof ClientboundSetTimePacket time) {
             // Kept for the way back, see returnToRemote: noted here when it came, and what it said of the day.
             realDayTimeGoes = time.tickDayTime();
@@ -2994,6 +3008,14 @@ public final class SandboxSession {
         if (taken == null) {
             return false;
         }
+        // The payload can be a normal block many blocks away from its piston. Once
+        // a moving column forks, even air from the remote explosion would corrupt it.
+        if (machines.covers(pos)) {
+            long lastChange = RecentBlockChanges.at(pos);
+            if (lastChange >= takeoverGameTime - 12 && lastChange <= takeoverGameTime) {
+                return true;
+            }
+        }
         BlockState original = taken.getBlockState(pos);
         if (machinePart(original) || incoming != null && machinePart(incoming)) {
             return true;
@@ -3018,7 +3040,7 @@ public final class SandboxSession {
                 || state.is(Blocks.REDSTONE_BLOCK) || state.is(Blocks.REDSTONE_WIRE)
                 || state.is(Blocks.COMPARATOR) || state.is(Blocks.REPEATER) || state.is(Blocks.OBSERVER)
                 || state.is(Blocks.REDSTONE_TORCH) || state.is(Blocks.REDSTONE_WALL_TORCH)
-                || state.is(Blocks.NOTE_BLOCK) || state.is(Blocks.DETECTOR_RAIL);
+                || state.is(Blocks.NOTE_BLOCK) || state.is(Blocks.POWERED_RAIL) || state.is(Blocks.IRON_TRAPDOOR) || state.is(Blocks.DETECTOR_RAIL);
     }
 
     /** Applies a real-server world change to the sandbox's world, and shows it on the screen as it comes. */
@@ -3136,13 +3158,23 @@ public final class SandboxSession {
         access.oleland$blockEventsToReschedule().forEach(remember);
         access.oleland$blockEvents().clear();
         access.oleland$blockEventsToReschedule().clear();
-        for (BlockPos pos : pistons) {
+        recheckReadyPistons(level);
+    }
+
+    private void recheckReadyPistons(ServerLevel level) {
+        // Read the final comparator and container inputs, never a partially restored signal.
+        var pending = pistonsToCheck.iterator();
+        while (pending.hasNext()) {
+            BlockPos pos = pending.next();
+            if (machines.holds(ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4))) {
+                continue;
+            }
+            pending.remove();
             LevelChunk chunk = loadedChunk(level, pos.getX() >> 4, pos.getZ() >> 4);
             if (chunk != null && chunk.getBlockState(pos).getBlock() instanceof PistonBaseBlock) {
                 level.neighborChanged(pos, Blocks.AIR, ExperimentalRedstoneUtils.initialOrientation(level, Direction.UP, null));
             }
         }
-        pistons.clear();
     }
 
     /**
@@ -3889,7 +3921,8 @@ public final class SandboxSession {
     public static void blockAboutToChange(Level level, BlockPos pos, BlockState state) {
         SandboxSession session = current;
         if (level.isClientSide() && Minecraft.getInstance().level == level
-                && (session == null || !session.inCharge() || session.takingInFrozen)
+                && (session == null || !session.inCharge())
+                && level.getBlockState(pos) != state
                 && OlelandConfig.contentSource() != OlelandConfig.ContentSource.LITEMATICA) {
             RecentBlockChanges.record(level, pos);
         }
@@ -5036,6 +5069,13 @@ public final class SandboxSession {
             if (!session.takingInFrozen && session.inCharge()) {
                 session.flushPendingPointsOfInterest(started, POINTS_OF_INTEREST_CHUNKS_A_TICK,
                         POINTS_OF_INTEREST_BUDGET_NANOS);
+                Set<Long> released = session.machines.releaseReady(asking);
+                if (!released.isEmpty()) {
+                    session.recheckReadyPistons(started.sandboxLevel());
+                    // Block packets are stamped before ClientLevel advances its clock. Takeover
+                    // happens at END_CLIENT_TICK, one tick later than that last packet batch.
+                    started.generator().wakeMachines(started.sandboxLevel(), released, session.takeoverGameTime - 1, session.machines::edgeDelay);
+                }
                 started.generator().wakeOnServerTick(started.sandboxLevel());
             }
         } finally {
@@ -5133,19 +5173,20 @@ public final class SandboxSession {
                 && started != null && started.sandboxLevel() == level;
     }
 
-    /** Keep a primed charge and its machine on the same clock on both sides of the local connection. */
-    public static boolean holdTnt(Entity tnt) {
+    /** Keep moving pistons, primed charges and their machine on the same clock on both sides of the local connection. */
+    public static boolean holdMotion(Level level, BlockPos pos) {
         SandboxSession session = current;
         if (session == null || session.returning || !session.inCharge()) {
             return false;
         }
         SandboxServer started = session.server;
-        if (started == null || (tnt.level() != session.levelAtSnapshot && tnt.level() != started.sandboxLevel())) {
+        if (started == null || (level != session.levelAtSnapshot && level != started.sandboxLevel())) {
             return false;
         }
         ToldInFull asking = session.told;
-        ChunkPos at = tnt.chunkPosition();
-        return session.takingInFrozen || asking != null && !asking.toldRound(at.x, at.z);
+        ChunkPos at = new ChunkPos(pos);
+        return session.takingInFrozen || session.machines.holds(at.toLong())
+                || asking != null && !asking.toldRound(at.x, at.z);
     }
 
     /**
@@ -5163,7 +5204,7 @@ public final class SandboxSession {
             return true;
         }
         ToldInFull asking = session.told;
-        return asking == null || asking.toldAround(level, chunkKey);
+        return !session.machines.holds(chunkKey) && (asking == null || asking.toldAround(level, chunkKey));
     }
 
     /** The sandbox made ready for the next time the key is pressed, or {@code null}. */
