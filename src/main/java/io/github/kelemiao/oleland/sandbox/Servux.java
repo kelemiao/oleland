@@ -3,6 +3,7 @@ package io.github.kelemiao.oleland.sandbox;
 import io.github.kelemiao.oleland.OlelandClient;
 import io.github.kelemiao.oleland.mixin.session.PayloadTypeRegistryImplAccessor;
 import io.netty.buffer.Unpooled;
+import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
 import net.fabricmc.fabric.impl.networking.PayloadTypeRegistryImpl;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientPacketListener;
@@ -170,6 +171,17 @@ public final class Servux {
         }
         if (toClientCodec == null) {
             toClientCodec = installCodec(PayloadTypeRegistryImpl.PLAY_S2C, false);
+            // Servux sends metadata directly but checks ServerPlayNetworking.canSend
+            // before sending NBT. A codec by itself does not advertise a receiver.
+            // Leave any handler already installed by MiniHUD or another mod intact.
+            if (!ClientPlayNetworking.getGlobalReceivers().contains(CHANNEL)) {
+                ClientPlayNetworking.registerGlobalReceiver(new CustomPacketPayload.Type<CustomPacketPayload>(CHANNEL),
+                        (payload, context) -> {
+                            if (payload instanceof Answered answer) {
+                                hearFromFabric(answer);
+                            }
+                        });
+            }
         }
     }
 

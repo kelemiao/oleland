@@ -17,6 +17,7 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.entity.BlockEntityType;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
@@ -195,8 +196,8 @@ final class ToldInFull {
     private int blocksSinceAnEntity;
     /** The chunks of the screen that are not looked through yet, the nearest first. */
     private final Deque<ChunkPos> toLookThrough = new ArrayDeque<>();
-    /** Block positions already asked of. */
-    private final Set<Long> blocksAsked = new HashSet<>();
+    /** Positions registered by the client and whether the server has accepted a matching answer. */
+    private final Map<Long, Boolean> blockAnswers = new ConcurrentHashMap<>();
     /** Of which entities it has asked: what is answered of another was not asked for here. */
     private final Set<Integer> asked = ConcurrentHashMap.newKeySet();
     /** What is on its way to the real server, by the key of what it asks of. */
@@ -215,7 +216,7 @@ final class ToldInFull {
     private int heardLastSecond;
     private long secondStartedNanos = begunNanos;
     private long lastHeardNanos;
-    /** Set when the server has answered nothing of all it was asked, or has stopped answering: it is not asked any more, and nothing waits for it. */
+    /** Silence in one area must not disable questions for the next teleport. */
     private volatile boolean deaf;
     /** Block positions whose question is not given yet and not given up on. */
     private final Set<Long> outstandingBlocks = ConcurrentHashMap.newKeySet();
@@ -359,6 +360,15 @@ final class ToldInFull {
         if (over) {
             return;
         }
+        if (deaf) {
+            // giveUpAsUnheard emptied the queues. A server may have stopped answering
+            // only because the last requests referred to unloaded blocks or dead entities.
+            deaf = false;
+            credit = MOST_IN_A_TICK;
+            OlelandClient.LOGGER.info("Sandbox: resuming Servux requests at the teleport destination");
+        }
+        // Outstanding requests from the previous area must not trip the silence
+        // timeout immediately after arrival, before the first new reply can arrive.
         centreX = chunkX;
         centreZ = chunkZ;
         List<ChunkQuestions> waiting = new ArrayList<>();
@@ -468,12 +478,15 @@ final class ToldInFull {
             for (int y = 0; y < 16; y++) {
                 for (int z = 0; z < 16; z++) {
                     for (int x = 0; x < 16; x++) {
-                        if (!section.getBlockState(x, y, z).hasBlockEntity()) {
+                        BlockState state = section.getBlockState(x, y, z);
+                        // The screen's moving block already holds the captured stroke. A
+                        // three-tick piston usually no longer exists when Servux looks it up.
+                        if (!state.hasBlockEntity() || state.is(Blocks.MOVING_PISTON)) {
                             continue;
                         }
                         BlockPos pos = new BlockPos((chunkX << 4) + x, baseY + y, (chunkZ << 4) + z);
                         long block = pos.asLong();
-                        if (!blocksAsked.add(block)) {
+                        if (blockAnswers.putIfAbsent(block, false) != null) {
                             continue;
                         }
                         questions.unsent.add(new Unsent(block, Servux.ofABlock(pos, version), 1));
@@ -555,13 +568,14 @@ final class ToldInFull {
             long age = now - sent.sentNanos();
             if (oldest) {
                 oldest = false;
-                if (age >= SILENCE_NANOS && now - lastHeardNanos >= SILENCE_NANOS) {
+                if (age >= SILENCE_NANOS && now - Math.max(lastHeardNanos, centreSinceNanos) >= SILENCE_NANOS) {
                     deaf = true;
                     giveUpAsUnheard(true);
                     return;
                 }
             }
-            if (heardCount == 0 && sentCount >= 64 && age >= ANSWER_WAIT_NANOS) {
+            if (heardCount == 0 && sentCount >= 64 && age >= ANSWER_WAIT_NANOS
+                    && now - centreSinceNanos >= ANSWER_WAIT_NANOS) {
                 // Sixty-four questions and more went out, and the oldest still on its way has not
                 // come back in time: this server tells in full in name only, see giveUpAsUnheard.
                 // Nothing more is sent it.
@@ -579,7 +593,12 @@ final class ToldInFull {
             // answers were last heard; a server that says nothing for good is given up on as a whole.
             long silentFor = heardCount == 0 ? 0L : now - lastHeardNanos - PASSED_OVER_NANOS;
             long waited = silentFor > 0 ? age - silentFor : age;
-            if (!passedOver && waited < answerWait(onTheirWay)) {
+            // The last missing chest has no later reply to trigger passedOver.
+            // Retry a small tail even during silence, but never release a chunk
+            // early merely because a stalled server has not answered a retry.
+            boolean retryTail = key instanceof Long && onTheirWay <= FEW_ON_THE_WAY
+                    && sent.tries() < MOST_TRIES && age >= ANSWER_WAIT_NANOS;
+            if (!retryTail && !passedOver && waited < answerWait(onTheirWay)) {
                 continue;
             }
             it.remove();
@@ -858,7 +877,15 @@ final class ToldInFull {
             if (answer.isOfAnEntity()) {
                 tellOfEntity(level, answer.entityId(), answer.tag());
             } else if (answer.isOfABlock()) {
-                if (tellOfBlock(level, answer.block(), answer.tag())) {
+                long key = answer.block().asLong();
+                if (Boolean.FALSE.equals(blockAnswers.get(key))) {
+                    // Count the response once. Replaying it into a just-loaded chunk
+                    // is part of the same answer. A mismatched type can precede the
+                    // correct reply, even after the chunk has stopped waiting.
+                    if (tellOfBlock(level, answer.block(), answer.tag())) {
+                        blockAnswers.put(key, true);
+                        toldOfBlocks.incrementAndGet();
+                    }
                     blockQuestionDone(answer.block());
                 }
             }
@@ -936,12 +963,21 @@ final class ToldInFull {
 
     private boolean tellOfBlock(ServerLevel level, BlockPos pos, CompoundTag told) {
         if (over || told == null) {
-            return true;
+            return false;
         }
         CompoundTag full = told.copy();
         BlockEntityDataCompat.normalize(full, level.registryAccess());
-        LevelChunk chunk = level.getChunkSource().getChunkNow(pos.getX() >> 4, pos.getZ() >> 4);
+        LevelChunk chunk = terrainChunk(level, pos.getX() >> 4, pos.getZ() >> 4);
         return tellOfBlock(level, pos, chunk, full, null);
+    }
+
+    // A previously generated void chunk is a placeholder. Testing its air against a
+    // chest reply loses the reply before patchLoadedChunk can install the terrain.
+    private LevelChunk terrainChunk(ServerLevel level, int x, int z) {
+        LevelChunk chunk = SandboxSession.loadedChunk(level, x, z);
+        SandboxServer server = session.server();
+        return chunk == null || server == null || server.generator().wasGeneratedWhileVoid(ChunkPos.asLong(x, z))
+                ? null : chunk;
     }
 
     /**
@@ -956,7 +992,7 @@ final class ToldInFull {
      * Gives an answer to the block entity at {@code pos}, to the block entity itself if the sandbox's
      * server has its chunk, and to the snapshot for when it loads it. {@code fromTheScreen} is what
      * the snapshot had of the block entity before any answer was stored in it, or {@code null} to
-     * take the snapshot's now. Whether it is done with.
+     * take the snapshot's now. Returns whether the answer was accepted.
      */
     private boolean tellOfBlock(ServerLevel level, BlockPos pos, LevelChunk chunk, CompoundTag full,
                                 CompoundTag fromTheScreen) {
@@ -971,26 +1007,31 @@ final class ToldInFull {
             }
         }
         String toldId = full.getStringOr("id", "");
+        // The moving piston belongs to the captured stroke. A reply for the same
+        // position can describe a different half-stroke by the time it arrives.
+        if ("minecraft:piston".equals(toldId)) {
+            return false;
+        }
         if (baseline != null) {
             String baselineId = baseline.getStringOr("id", "");
             if (!baselineId.isEmpty() && !baselineId.equals(toldId)) {
                 // An answer of another kind of block entity for this position must not replace what the
                 // snapshot knows; doing so would also poison the baseline used below to keep sandbox edits.
                 notRead.incrementAndGet();
-                return true;
+                return false;
             }
         }
         if (chunk != null) {
             BlockState stateNow = chunk.getBlockState(pos);
             if (!stateNow.hasBlockEntity()) {
                 notRead.incrementAndGet();
-                return true;
+                return false;
             }
             BlockEntity current = chunk.getBlockEntity(pos);
             if (current != null
                     && !String.valueOf(BlockEntityType.getKey(current.getType())).equals(toldId)) {
                 notRead.incrementAndGet();
-                return true;
+                return false;
             }
         }
         boolean stored = taken != null && taken.putBlockEntity(chunkX, chunkZ, pos, full);
@@ -1006,16 +1047,15 @@ final class ToldInFull {
                 saidWhileTheChunkWasNotThere.computeIfAbsent(chunkKey, key -> new HashMap<>())
                         .put(pos, new Said(full, baseline == null ? null : baseline.copy()));
                 chunksToGiveTo.add(chunkKey);
-                toldOfBlocks.incrementAndGet();
             }
-            return true;
+            return stored;
         }
         BlockEntity blockEntity = chunk.getBlockEntity(pos);
         if (blockEntity == null) {
             BlockState state = chunk.getBlockState(pos);
             if (!state.hasBlockEntity()) {
                 notRead.incrementAndGet();
-                return true;
+                return false;
             }
             // A loaded chunk can be waiting for its real terrain to be patched. The snapshot now has
             // this answer, so either the patch uses it or a block entity made from it is put in now.
@@ -1024,14 +1064,14 @@ final class ToldInFull {
                     : taken.loadBlockEntity(new WorldSnapshot.BlockEntityData(pos, full), state, level.registryAccess());
             if (blockEntity == null) {
                 notRead.incrementAndGet();
-                return true;
+                return false;
             }
             chunk.setBlockEntity(blockEntity);
             ((LevelChunkAccessor) (Object) chunk).oleland$updateBlockEntityTicker(blockEntity);
         }
         if (!String.valueOf(BlockEntityType.getKey(blockEntity.getType())).equals(full.getStringOr("id", ""))) {
             notRead.incrementAndGet();
-            return true;
+            return false;
         }
         CompoundTag asItIs = blockEntity.saveWithFullMetadata(level.registryAccess());
         CompoundTag initial = initiallyLoaded(level, pos, chunk.getBlockState(pos), baseline,
@@ -1056,7 +1096,6 @@ final class ToldInFull {
             }
         }
         if (!changed) {
-            toldOfBlocks.incrementAndGet();
             return true;
         }
         BlockEntityDataCompat.normalize(asItIs, level.registryAccess());
@@ -1069,7 +1108,6 @@ final class ToldInFull {
         // A comparator reading this container was told the snapshot's empty copy before. Tell it the
         // real contents have come, so it updates once instead of firing on the empty copy at entry.
         level.updateNeighbourForOutputSignal(pos, blockEntity.getBlockState().getBlock());
-        toldOfBlocks.incrementAndGet();
         return true;
     }
 
@@ -1089,7 +1127,7 @@ final class ToldInFull {
             if (said == null) {
                 continue;
             }
-            LevelChunk chunk = SandboxSession.loadedChunk(level, ChunkPos.getX(chunkKey), ChunkPos.getZ(chunkKey));
+            LevelChunk chunk = terrainChunk(level, ChunkPos.getX(chunkKey), ChunkPos.getZ(chunkKey));
             if (chunk == null) {
                 chunksToGiveTo.add(chunkKey);
                 continue;

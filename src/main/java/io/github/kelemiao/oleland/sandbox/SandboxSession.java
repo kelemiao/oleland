@@ -10,6 +10,7 @@ import io.github.kelemiao.oleland.mixin.session.LocalPlayerInputAccessor;
 import io.github.kelemiao.oleland.mixin.session.MoveEntityPacketAccessor;
 import io.github.kelemiao.oleland.mixin.session.OptionsAccessor;
 import io.github.kelemiao.oleland.mixin.session.PistonMovingBlockEntityAccessor;
+import io.github.kelemiao.oleland.mixin.session.LevelChunkAccessor;
 import io.github.kelemiao.oleland.mixin.session.PlayerInfoUpdatePacketAccessor;
 import io.github.kelemiao.oleland.mixin.session.RotateHeadPacketAccessor;
 import io.github.kelemiao.oleland.mixin.session.ServerLevelAccessor;
@@ -54,6 +55,7 @@ import net.minecraft.sounds.SoundEvents;
 import net.minecraft.sounds.SoundSource;
 import net.minecraft.util.ProblemReporter;
 import net.minecraft.world.InteractionHand;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.entity.BlockEntityType;
@@ -163,6 +165,7 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.item.PrimedTnt;
 import net.minecraft.world.entity.PositionMoveRotation;
 import net.minecraft.world.entity.player.Input;
 import net.minecraft.world.entity.player.Player;
@@ -171,7 +174,6 @@ import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.BlockEventData;
-import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.level.dimension.BuiltinDimensionTypes;
 import net.minecraft.world.level.dimension.DimensionType;
@@ -503,22 +505,13 @@ public final class SandboxSession {
      * once from an older state.
      */
     private volatile boolean takingInFrozen;
+    // State packets describe an already completed change. Replaying onPlace here
+    // primes a powered TNT block a second time, even with UPDATE_NEIGHBORS off.
+    private static final int RESTORE_STATE = Block.UPDATE_CLIENTS | Block.UPDATE_SKIP_ALL_SIDEEFFECTS;
     private volatile long takingInFreezeDeadlineNanos;
-    /**
-     * Set on the client's thread at the moment the final takeover step reads the screen. From that
-     * moment no real-server packet is folded into the takeover state any more, though the server's
-     * thread may still be applying what was folded: the state read and the state folded are of one
-     * instant. A piston's stroke is told in packets over three ticks, see {@link #STROKE_ON_THE_WIRE_TICKS};
-     * packets folded after the reading could cut one in half again. Used on the client thread only.
-     */
-    private boolean takeInStateClosed;
-    /**
-     * The late entities are all made, see {@link #makeTheLateMirrors(SandboxServer, ServerLevel, long)};
-     * the last takeover step waits from then on only for no piston stroke to be half told on the wire,
-     * see {@link #releaseWhenNoStrokeIsOnTheWire}. Used on the client thread only.
-     */
-    private boolean releaseAsked;
-    private long releaseAskedAtTick;
+    // Captured alongside the entities, before showing any queued sandbox packet.
+    private long takeoverGameTime;
+    private long takeoverDayTime;
     /** Kept while {@link #holding}, in their turn. Used on the client thread only. */
     private final Deque<Packet<?>> held = new ArrayDeque<>();
     /** What the player said while {@link #holding}. Used on the client thread only. */
@@ -580,6 +573,8 @@ public final class SandboxSession {
     }
     /** The last stroke each piston began since the way in started, by the piston's position. */
     private final Map<Long, Stroke> strokesOnTheWire = new ConcurrentHashMap<>();
+    /** Inputs changed while placement side effects were suppressed. Server thread only. */
+    private final Set<BlockPos> pistonsToCheck = new HashSet<>();
     /**
      * The id of the ping that is the word, see {@link #sayWhenSettled}. A ping with an id like this is
      * nobody's but Oleland's: vanilla sends a ping in the configuration only, and then ids of its own.
@@ -1113,8 +1108,6 @@ public final class SandboxSession {
         wordHeard = false;
         strokeOnTheWireUntilTick = 0L;
         strokesOnTheWire.clear();
-        releaseAsked = false;
-        takeInStateClosed = false;
         mirrorMakingNanos = 0L;
         // Made here and not on the sandbox server's thread: the constructor of an entity may need what only a
         // client's thread has. mcedia's media player makes an OpenGL texture of its own in it, and made on the
@@ -1215,11 +1208,7 @@ public final class SandboxSession {
             });
             if (waitingForLateMirrorsBeforeTakeIn) {
                 waitingForLateMirrorsBeforeTakeIn = false;
-                // The real server went on being folded in while these were made, so a piston stroke may
-                // be half told on the wire now, as it may be at the word, see takeOverWhenNoStrokeIsOnTheWire.
-                releaseAsked = true;
-                releaseAskedAtTick = ticks;
-                releaseWhenNoStrokeIsOnTheWire(started);
+                finishTakeIn(started, true);
             }
             OlelandClient.LOGGER.info("Sandbox: {} late entities are made in batches ({} ms of work); they are linked on its server",
                     entities.lateMade(), lateMirrorMakingNanos / 1_000_000L);
@@ -1350,26 +1339,6 @@ public final class SandboxSession {
      */
     private void finishTakeIn(SandboxServer started, boolean releaseSimulation) {
         EntityMirrors entities = mirrors;
-        Minecraft mc = Minecraft.getInstance();
-        long screenGameTime = 0L;
-        long screenDayTime = 0L;
-        boolean hasScreenClock = false;
-        if (!returning && mc.level != null) {
-            if (releaseSimulation) {
-                refreshMovingPistons(mc.level);
-                screenGameTime = mc.level.getGameTime();
-                screenDayTime = mc.level.getDayTime();
-                hasScreenClock = true;
-            }
-        }
-        if (releaseSimulation) {
-            // The screen has been read for the last time: what the real server says after this moment is
-            // not the sandbox's, whether or not the server's thread has applied the rest yet.
-            takeInStateClosed = true;
-        }
-        long capturedGameTime = screenGameTime;
-        long capturedDayTime = screenDayTime;
-        boolean capturedClock = hasScreenClock;
         takingInFreezeDeadlineNanos = System.nanoTime() + TAKE_IN_FREEZE_WATCHDOG_NANOS;
         started.execute(() -> {
             if (returning || server != started) {
@@ -1391,13 +1360,10 @@ public final class SandboxSession {
                 if (entities != null) {
                     entities.refreshAll(level);
                 }
-                if (capturedClock) {
-                    ServerLevelData data = (ServerLevelData) level.getLevelData();
-                    data.setGameTime(capturedGameTime);
-                    data.setDayTime(capturedDayTime);
-                }
                 if (releaseSimulation) {
-                    ToldInFull asking = told;
+                    ServerLevelData data = (ServerLevelData) level.getLevelData();
+                    data.setGameTime(takeoverGameTime);
+                    data.setDayTime(takeoverDayTime);
                     started.generator().wakeOnServerTick(level, 2048, 4_000_000L);
                 }
             } catch (RuntimeException | Error failure) {
@@ -1449,6 +1415,34 @@ public final class SandboxSession {
                 positions.add(held.pos());
             }
         }
+        // A nearby piston is simulated by the client from a block event. A state
+        // packet alone need not describe either the moving payload or its origin.
+        // Copy both from this frame before writing any progress tags.
+        Map<BlockPos, BlockState> motion = new HashMap<>();
+        for (BlockPos pos : positions) {
+            if (level.getBlockEntity(pos) instanceof PistonMovingBlockEntity piston) {
+                if (piston.isSourcePiston()) {
+                    BlockPos base = piston.isExtending() ? pos.relative(piston.getDirection().getOpposite()) : pos;
+                    strokesOnTheWire.remove(base.asLong());
+                    motion.put(base, level.getBlockState(base));
+                } else {
+                    BlockPos from = pos.relative(piston.getPushDirection().getOpposite());
+                    motion.put(from, level.getBlockState(from));
+                }
+            }
+            motion.put(pos, level.getBlockState(pos));
+        }
+        List<BlockPos> changed = new ArrayList<>();
+        List<BlockState> states = new ArrayList<>();
+        motion.forEach((pos, state) -> {
+            if (taken.getBlockState(pos) != state) {
+                changed.add(pos);
+                states.add(state);
+                caughtUpBlocksOnTheWayIn.put(pos.asLong(), state);
+                caughtUpBlockEntitiesOnTheWayIn.remove(pos.asLong());
+            }
+        });
+        taken.setBlockStates(changed, states);
         for (BlockPos pos : positions) {
             BlockEntity screen = level.getBlockEntity(pos);
             if (!(screen instanceof PistonMovingBlockEntity piston)) {
@@ -1564,6 +1558,9 @@ public final class SandboxSession {
             player.stopFallFlying();
         }
         screenState = WorldState.of(mc.level, player, realDayTimeGoes, screenRainGoesUp, screenThunderGoesUp);
+        takeoverGameTime = mc.level.getGameTime();
+        takeoverDayTime = mc.level.getDayTime();
+        refreshMovingPistons(mc.level);
         ticksAtTakeOver = ticks;
         undo = new WorldUndo(mc.level, real);
         deferred = new DeferredPackets();
@@ -1817,11 +1814,10 @@ public final class SandboxSession {
                     local.send(new ServerboundPongPacket(ping.getId()));
                 }
                 if (holding) {
-                    // From here on the change is made as soon as no piston stroke is half told, see
-                    // takeOverWhenNoStrokeIsOnTheWire: at once, as a rule.
+                    // The ping can be between two packets of the same real tick.
+                    // Commit only from advance() after the client drains that batch.
                     wordHeard = true;
                     wordHeardAtTick = ticks;
-                    takeOverWhenNoStrokeIsOnTheWire(Minecraft.getInstance());
                 }
                 return;
             }
@@ -2257,13 +2253,6 @@ public final class SandboxSession {
             }
             return;
         }
-        if (takingInFrozen && !takeInStateClosed) {
-            // The player is formally in charge, but late mirrors may still be made before simulation
-            // resumes. Keep folding real block and block-entity packets into the takeover state until
-            // the final refresh reads the screen; from that moment on the screen is no longer the real
-            // server's word of the world.
-            catchUpOnTheWayIn(packet);
-        }
         if (OlelandConfig.syncOtherPlayers() && showARealPlayersAction(packet, show)) {
             return;
         }
@@ -2330,7 +2319,7 @@ public final class SandboxSession {
                 showReal(show);
             }
         }
-        if (OlelandConfig.syncRealWorldChanges() || OlelandConfig.syncServerCommands()) {
+        if (!takingInFrozen && (OlelandConfig.syncRealWorldChanges() || OlelandConfig.syncServerCommands())) {
             applyRealWorldChange(packet, show);
         }
         if (RemoteTransient.is(packet)) {
@@ -2800,12 +2789,18 @@ public final class SandboxSession {
 
     /**
      * Makes the change once the sandbox's server has said the word and the wire is quiet for it, see
-     * {@link #theWireIsQuietForTheChange}; called from that word and then once a tick until it is
+     * {@link #theWireIsQuietForTheChange}; called once a tick after the packet queue drains until it is
      * made, for a bounded time. On the client's thread.
      */
     private void takeOverWhenNoStrokeIsOnTheWire(Minecraft mc) {
-        if (!theWireIsQuietForTheChange(wordHeardAtTick)) {
-            return;
+        if (ticks - wordHeardAtTick < STROKE_WAIT_TICKS + QUIET_WAIT_TICKS + 10) {
+            ChargePhase phase = chargePhase(mc.level);
+            // A running duper can have one settled frame per cycle. The generic
+            // stroke timer can miss it even when all local strokes have ended.
+            if (phase == ChargePhase.MOVING
+                    || (phase != ChargePhase.SETTLED && !theWireIsQuietForTheChange(wordHeardAtTick))) {
+                return;
+            }
         }
         if (ticks > wordHeardAtTick) {
             OlelandClient.LOGGER.info("Sandbox: the change waited {} ticks after the word{}, {} ms after the last block packet of the real server",
@@ -2813,6 +2808,46 @@ public final class SandboxSession {
                     (System.nanoTime() - lastBlockPacketNanos) / 1_000_000L);
         }
         takeOverNow(mc);
+    }
+
+    // Piston events can precede the block-state burst. In particular a client
+    // piston can momentarily push the locally predicted TNT into a wall before
+    // the next server position correction. Prefer a frame with the source
+    // charge back in place and the newly primed one clear of the piston.
+    private enum ChargePhase { NONE, MOVING, SETTLED }
+
+    private static ChargePhase chargePhase(ClientLevel level) {
+        if (level == null) {
+            return ChargePhase.NONE;
+        }
+        ChargePhase phase = ChargePhase.NONE;
+        for (Entity entity : level.entitiesForRendering()) {
+            if (!(entity instanceof PrimedTnt tnt) || tnt.getFuse() < 70 || tnt.getFuse() > 80) {
+                continue;
+            }
+            BlockPos at = tnt.blockPosition();
+            for (BlockPos pos : BlockPos.betweenClosed(at.offset(-2, -1, -2), at.offset(2, 2, 2))) {
+                BlockState state = level.getBlockState(pos);
+                // The payload may have settled while the piston base is still
+                // retracting. The next push is then pending only on the real
+                // server. Do not split that push from the priming event.
+                if (state.is(Blocks.MOVING_PISTON)) {
+                    return ChargePhase.MOVING;
+                }
+                if (state.getBlock() instanceof PistonBaseBlock) {
+                    Direction facing = state.getValue(PistonBaseBlock.FACING);
+                    BlockState front = level.getBlockState(pos.relative(facing));
+                    if (front.is(Blocks.TNT)) {
+                        return ChargePhase.MOVING;
+                    }
+                    if (front.isAir() && !state.getValue(PistonBaseBlock.EXTENDED)
+                            && level.getBlockState(pos.relative(facing, 2)).is(Blocks.TNT)) {
+                        phase = ChargePhase.SETTLED;
+                    }
+                }
+            }
+        }
+        return phase;
     }
 
     /**
@@ -2830,19 +2865,6 @@ public final class SandboxSession {
             return false;
         }
         return waited >= STROKE_WAIT_TICKS + QUIET_WAIT_TICKS || System.nanoTime() - lastBlockPacketNanos >= QUIET_NANOS;
-    }
-
-    /**
-     * Ends the takeover once the wire is quiet for it, as the change does: called when the late entities
-     * are made and then once a tick until it is done, for a bounded time, see
-     * {@link #takeOverWhenNoStrokeIsOnTheWire}. On the client's thread.
-     */
-    private void releaseWhenNoStrokeIsOnTheWire(SandboxServer started) {
-        if (!theWireIsQuietForTheChange(releaseAskedAtTick)) {
-            return;
-        }
-        releaseAsked = false;
-        finishTakeIn(started, true);
     }
 
     private void catchUpBlockEntity(BlockPos pos, BlockEntityType<?> type, CompoundTag tag) {
@@ -2881,9 +2903,21 @@ public final class SandboxSession {
                 continue;
             }
             try {
+                if (takingInFrozen) {
+                    if (state.getBlock() instanceof PistonBaseBlock) {
+                        pistonsToCheck.add(pos);
+                    }
+                    for (Direction direction : Direction.values()) {
+                        BlockPos near = pos.relative(direction);
+                        BlockState neighbour = stateIn(level, near);
+                        if (neighbour != null && neighbour.getBlock() instanceof PistonBaseBlock) {
+                            pistonsToCheck.add(near);
+                        }
+                    }
+                }
                 if (chunk.getBlockState(pos).equals(state)) {
                     started.generator().noteBlockState(pos, state);
-                } else if (level.setBlock(pos, state, 2)) {
+                } else if (level.setBlock(pos, state, RESTORE_STATE)) {
                     started.generator().noteBlockState(pos, state);
                     // What reads this block may have been looked at for its tick before this arrived:
                     // the catch-up's writes do not tell the neighbours.
@@ -2908,6 +2942,17 @@ public final class SandboxSession {
                 if (!state.hasBlockEntity()) {
                     // A block update may still be on its way behind the block-entity packet.
                     continue;
+                }
+                if (held.type() == BlockEntityType.PISTON && state.is(Blocks.MOVING_PISTON)
+                        && chunk.getBlockEntity(held.pos()) == null) {
+                    // MOVING_PISTON normally receives its entity from the piston event,
+                    // which must not be replayed when restoring the captured frame.
+                    BlockEntity moving = snapshot.loadBlockEntity(
+                            new WorldSnapshot.BlockEntityData(held.pos(), held.tag()), state, level.registryAccess());
+                    if (moving != null) {
+                        chunk.setBlockEntity(moving);
+                        ((LevelChunkAccessor) (Object) chunk).oleland$updateBlockEntityTicker(moving);
+                    }
                 }
                 if (applyBlockEntityData(level, held.pos(), held.type(), held.tag())) {
                     caughtUpBlockEntitiesOnTheWayIn.remove(entry.getKey(), held);
@@ -2942,54 +2987,90 @@ public final class SandboxSession {
                 && loadedChunk(level, chunkX, chunkZ - 1) != null;
     }
 
+    // Both servers continue ticking. The first remote edge can arrive before the
+    // local machine has written anything, especially while waiting for Servux.
+    // Keep the captured circuit and the blocks it moves on one timeline.
+    private boolean localSimulation(BlockPos pos, BlockState incoming) {
+        if (sandboxOwns(pos)) {
+            return true;
+        }
+        WorldSnapshot taken = snapshot;
+        if (taken == null) {
+            return false;
+        }
+        BlockState original = taken.getBlockState(pos);
+        if (machinePart(original) || incoming != null && machinePart(incoming)) {
+            return true;
+        }
+        // A sticky block carries its neighbours one block sideways. Its payload
+        // can land diagonally from where the sticky block was in the snapshot.
+        for (BlockPos around : BlockPos.betweenClosed(pos.offset(-1, -1, -1), pos.offset(1, 1, 1))) {
+            BlockState adjacent = taken.getBlockState(around);
+            if (adjacent.getBlock() instanceof PistonBaseBlock || adjacent.is(Blocks.PISTON_HEAD)
+                    || adjacent.is(Blocks.MOVING_PISTON) || adjacent.is(Blocks.SLIME_BLOCK)
+                    || adjacent.is(Blocks.HONEY_BLOCK) || adjacent.is(Blocks.TNT)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean machinePart(BlockState state) {
+        return state.getBlock() instanceof PistonBaseBlock || state.is(Blocks.PISTON_HEAD)
+                || state.is(Blocks.MOVING_PISTON) || state.is(Blocks.TNT)
+                || state.is(Blocks.SLIME_BLOCK) || state.is(Blocks.HONEY_BLOCK)
+                || state.is(Blocks.REDSTONE_BLOCK) || state.is(Blocks.REDSTONE_WIRE)
+                || state.is(Blocks.COMPARATOR) || state.is(Blocks.REPEATER) || state.is(Blocks.OBSERVER)
+                || state.is(Blocks.REDSTONE_TORCH) || state.is(Blocks.REDSTONE_WALL_TORCH)
+                || state.is(Blocks.NOTE_BLOCK) || state.is(Blocks.DETECTOR_RAIL);
+    }
+
     /** Applies a real-server world change to the sandbox's world, and shows it on the screen as it comes. */
     private void applyRealWorldChange(Packet<?> packet, Runnable show) {
         if (packet instanceof ClientboundBlockUpdatePacket update) {
             BlockPos pos = update.getPos();
             BlockState state = update.getBlockState();
-            if (sandboxOwns(pos)) {
+            if (localSimulation(pos, state)) {
                 ownedRealUpdatesIgnored++;
                 return;
             }
             showReal(show);
             // A mirrored change is already the real server's result: update the sandbox's copy and its
             // screen, without letting sandbox-side neighbour updates run the machine a second time.
-            if (!takingInFrozen) {
-                withSandboxServerReplayingReal(started -> started.sandboxLevel().setBlock(pos, state, 2));
-            }
+            withSandboxServerReplayingReal(started -> {
+                if (!sandboxOwns(pos)) {
+                    started.sandboxLevel().setBlock(pos, state, RESTORE_STATE);
+                }
+            });
         } else if (packet instanceof ClientboundSectionBlocksUpdatePacket section) {
             List<BlockPos> positions = new ArrayList<>();
             List<BlockState> states = new ArrayList<>();
-            List<BlockPos> owned = new ArrayList<>();
-            List<BlockState> kept = new ArrayList<>();
-            Minecraft mc = Minecraft.getInstance();
+            int before = ownedRealUpdatesIgnored;
             section.runUpdates((pos, state) -> {
-                BlockPos immutable = pos.immutable();
-                positions.add(immutable);
-                states.add(state);
-                if (sandboxOwns(immutable)) {
-                    owned.add(immutable);
-                    kept.add(mc.level == null ? state : mc.level.getBlockState(immutable));
+                if (localSimulation(pos, state)) {
+                    ownedRealUpdatesIgnored++;
+                } else {
+                    positions.add(pos.immutable());
+                    states.add(state);
                 }
             });
-            if (owned.isEmpty()) {
+            if (before == ownedRealUpdatesIgnored) {
                 showReal(show);
             } else {
-                // The screen has the sandbox's state for the owned positions. The real packet may also
-                // carry changes for other positions in the same section, so show it and put the owned
-                // positions back in the same client tick.
-                showReal(show);
-                for (int i = 0; i < owned.size(); i++) {
-                    real.handleBlockUpdate(new ClientboundBlockUpdatePacket(owned.get(i), kept.get(i)));
-                }
-                ownedRealUpdatesIgnored += owned.size();
+                // Applying and then reverting an owned position can delete a live
+                // moving-piston block entity even when the final block looks identical.
+                showReal(() -> {
+                    for (int i = 0; i < positions.size(); i++) {
+                        real.handleBlockUpdate(new ClientboundBlockUpdatePacket(positions.get(i), states.get(i)));
+                    }
+                });
             }
-            if (!takingInFrozen) {
+            if (!positions.isEmpty()) {
                 withSandboxServerReplayingReal(started -> {
                     ServerLevel level = started.sandboxLevel();
                     for (int i = 0; i < positions.size(); i++) {
                         if (!sandboxOwns(positions.get(i))) {
-                            level.setBlock(positions.get(i), states.get(i), 2);
+                            level.setBlock(positions.get(i), states.get(i), RESTORE_STATE);
                         }
                     }
                 });
@@ -2998,24 +3079,26 @@ public final class SandboxSession {
             BlockPos pos = data.getPos();
             CompoundTag tag = data.getTag();
             var type = data.getType();
-            showReal(show);
-            if (!takingInFrozen) {
-                withSandboxServer(started -> applyBlockEntityData(started.sandboxLevel(), pos, type, tag));
+            if (type == BlockEntityType.PISTON || localSimulation(pos, null)) {
+                ownedRealUpdatesIgnored++;
+                return;
             }
+            showReal(show);
+            withSandboxServer(started -> {
+                if (!sandboxOwns(pos)) {
+                    applyBlockEntityData(started.sandboxLevel(), pos, type, tag);
+                }
+            });
         } else if (packet instanceof ClientboundBlockEventPacket event) {
             BlockPos pos = event.getPos();
-            if (sandboxOwns(pos)) {
+            if (event.getBlock() instanceof PistonBaseBlock || localSimulation(pos, null)) {
                 ownedRealUpdatesIgnored++;
                 return;
             }
             var block = event.getBlock();
             int b0 = event.getB0();
             int b1 = event.getB1();
-            // A block event's resulting state updates are already part of the takeover catch-up. Running
-            // the event again on the sandbox would perform a piston action twice.
-            if (!takingInFrozen) {
-                withSandboxServer(started -> started.sandboxLevel().blockEvent(pos, block, b0, b1));
-            }
+            withSandboxServer(started -> started.sandboxLevel().blockEvent(pos, block, b0, b1));
         }
     }
 
@@ -3045,9 +3128,9 @@ public final class SandboxSession {
      * it away (piston clocks over the player's head lost their blocks that way, at every entry). A
      * piston that had an event is asked once what it wants now.
      */
-    private static void forgetTheBlockEventsQueuedOnTheWayIn(ServerLevel level) {
+    private void forgetTheBlockEventsQueuedOnTheWayIn(ServerLevel level) {
         ServerLevelAccessor access = (ServerLevelAccessor) level;
-        Set<BlockPos> pistons = new HashSet<>();
+        Set<BlockPos> pistons = pistonsToCheck;
         java.util.function.Consumer<BlockEventData> remember = event -> {
             if (event.block() instanceof PistonBaseBlock) {
                 pistons.add(event.pos().immutable());
@@ -3063,6 +3146,7 @@ public final class SandboxSession {
                 level.neighborChanged(pos, Blocks.AIR, ExperimentalRedstoneUtils.initialOrientation(level, Direction.UP, null));
             }
         }
+        pistons.clear();
     }
 
     /**
@@ -3146,7 +3230,7 @@ public final class SandboxSession {
         if (stateIn(level, pos) == null) {
             return;
         }
-        if (level.setBlock(pos, state, 67)) {
+        if (level.setBlock(pos, state, state.is(Blocks.TNT) ? RESTORE_STATE : 67)) {
             started.generator().noteBlockState(pos, state);
             started.generator().noteNeighbours(pos, level);
         }
@@ -3438,6 +3522,13 @@ public final class SandboxSession {
                         }
                     }
                     patchTerrainOnServer(started);
+                    // Generation can finish with the pre-answer snapshot. Deliver
+                    // retained replies before the first landing packet or interaction,
+                    // even if this task runs between two server tick callbacks.
+                    ToldInFull landingData = told;
+                    if (landingData != null) {
+                        landingData.giveToChunksLoadedSince(level);
+                    }
                     // Position must not reach the client before its destination chunks. Otherwise
                     // the client predicts movement through unloaded terrain (falling below the
                     // landing block) and the real body and sandbox player part ways vertically.
@@ -4560,7 +4651,6 @@ public final class SandboxSession {
         returning = true;
         makingMirrors = false;
         makingLateMirrors = false;
-        releaseAsked = false;
         discardTakeInRuntimeState();
         endAsking();
         // A real server that is gone cannot be handed what the player said while the sandbox was prepared.
@@ -4682,7 +4772,6 @@ public final class SandboxSession {
             active = false;
             makingMirrors = false;
             makingLateMirrors = false;
-            releaseAsked = false;
             standingWord = null;
             pendingRealTeleport = null;
             realTeleportOpenedTerrain = false;
@@ -4821,10 +4910,6 @@ public final class SandboxSession {
         if (session != null && !session.returning) {
             session.ticks++;
             session.advance();
-            SandboxServer releasing = session.server;
-            if (session.releaseAsked && releasing != null) {
-                session.releaseWhenNoStrokeIsOnTheWire(releasing);
-            }
             if (session.makingMirrors && System.nanoTime() - session.lastMirrorMakingNanos > MIRROR_MAKING_NO_FRAME_NANOS) {
                 // No frame has come for a while, the window not being drawn: the work goes on in the tick
                 // instead, so that the way in does not run out of time.
@@ -5026,6 +5111,21 @@ public final class SandboxSession {
         SandboxServer started = session == null ? null : session.server;
         return session != null && session.takingInFrozen && !session.returning
                 && started != null && started.sandboxLevel() == level;
+    }
+
+    /** Keep a primed charge and its machine on the same clock on both sides of the local connection. */
+    public static boolean holdTnt(Entity tnt) {
+        SandboxSession session = current;
+        if (session == null || session.returning || !session.inCharge()) {
+            return false;
+        }
+        SandboxServer started = session.server;
+        if (started == null || (tnt.level() != session.levelAtSnapshot && tnt.level() != started.sandboxLevel())) {
+            return false;
+        }
+        ToldInFull asking = session.told;
+        ChunkPos at = tnt.chunkPosition();
+        return session.takingInFrozen || asking != null && !asking.toldRound(at.x, at.z);
     }
 
     /**

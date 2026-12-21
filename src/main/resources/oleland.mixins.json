@@ -48,6 +48,7 @@
     "session.MultiPlayerGameModeMixin",
     "session.OptionsAccessor",
     "session.PlayerListMixin",
+    "session.PrimedTntMixin",
     "session.PacketMixin",
     "session.PauseScreenMixin",
     "session.PendingTagsAccessor",

@@ -297,7 +297,9 @@ public final class SnapshotChunkGenerator extends FlatLevelSource {
             return state.hasProperty(DispenserBlock.TRIGGERED) && state.getValue(DispenserBlock.TRIGGERED);
         }
         if (block instanceof ObserverBlock) {
-            return state.hasProperty(ObserverBlock.POWERED) && state.getValue(ObserverBlock.POWERED);
+            // A face-to-face clock can be captured between the falling edge
+            // of one observer and the scheduled rising edge of the other.
+            return true;
         }
         if (block instanceof ButtonBlock) {
             return state.hasProperty(ButtonBlock.POWERED) && state.getValue(ButtonBlock.POWERED);
@@ -429,7 +431,7 @@ public final class SnapshotChunkGenerator extends FlatLevelSource {
             int chunkX = pos.getX() >> 4;
             int chunkZ = pos.getZ() >> 4;
             LevelChunk chunk = SandboxSession.loadedChunk(level, chunkX, chunkZ);
-            if (chunk == null) {
+            if (chunk == null || !SandboxSession.chunkMayTick(level, ChunkPos.asLong(chunkX, chunkZ))) {
                 toWake.add(pos);
                 continue;
             }
@@ -524,7 +526,25 @@ public final class SnapshotChunkGenerator extends FlatLevelSource {
             boolean signal = ((RedstoneTorchBlockInvoker) (Object) torch).oleland$hasNeighborSignal(level, pos, state);
             return lit == signal;
         }
-        if (block instanceof ObserverBlock || block instanceof ButtonBlock
+        if (block instanceof ObserverBlock) {
+            if (state.getValue(ObserverBlock.POWERED)) {
+                return true;
+            }
+            Direction facing = state.getValue(ObserverBlock.FACING);
+            BlockPos front = pos.relative(facing);
+            long edge = RecentBlockChanges.at(front);
+            if (edge == Long.MIN_VALUE || edge <= RecentBlockChanges.at(pos)) {
+                return false;
+            }
+            LevelChunk other = SandboxSession.loadedChunk(level, front.getX() >> 4, front.getZ() >> 4);
+            if (other == null) {
+                return false;
+            }
+            BlockState watched = other.getBlockState(front);
+            return watched.getBlock() instanceof ObserverBlock
+                    && watched.getValue(ObserverBlock.FACING) == facing.getOpposite();
+        }
+        if (block instanceof ButtonBlock
                 || block instanceof BasePressurePlateBlock || block instanceof TripWireBlock) {
             return state.hasProperty(BlockStateProperties.POWERED) && state.getValue(BlockStateProperties.POWERED);
         }

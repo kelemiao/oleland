@@ -201,6 +201,8 @@ final class SyncTest implements Stage {
     private volatile int sandboxHoldingTntFuse = -1;
     private volatile boolean sandboxHoldingLateTntFound;
     private volatile int sandboxHoldingLateTntFuse = -1;
+    private volatile double lateTntWallClearance = Double.NaN;
+    private volatile double lateTntRimClearance = Double.NaN;
     /** The last the screen showed of the two fuses before the sandbox took over: what the mirrors are taken from. */
     private int holdingScreenFuseAtTheChange = -1;
     private int holdingLateScreenFuseAtTheChange = -1;
@@ -377,7 +379,7 @@ final class SyncTest implements Stage {
                 }
                 if (holdingTntId < 0) {
                     for (Entity entity : mc.level.entitiesForRendering()) {
-                        if (entity instanceof PrimedTnt) {
+                        if (entity instanceof PrimedTnt tnt && tnt.getFuse() > 1000 && tnt.getBlockState().is(Blocks.STONE)) {
                             holdingTntId = entity.getId();
                             break;
                         }
@@ -491,11 +493,15 @@ final class SyncTest implements Stage {
                     }
                     if (!holdingLateTntSent) {
                         holdingLateTntSent = true;
-                        Vec3 at = mc.player.position().add(-3.0, 1.0, 3.0);
+                        // The predicted position of a 0.98-wide charge is 0.01 inside the wall.
+                        // Also reproduce the packet rounding at the lip of a one-block opening.
+                        Vec3 at = holdingBlockPos.getCenter().add(-0.98, -0.45, -41.0 / 4096.0);
                         sendPacket(new ClientboundAddEntityPacket(lateTntEntityId, lateTntId, at.x, at.y, at.z,
                                 0.0F, 0.0F, EntityType.TNT, 0, Vec3.ZERO, 0.0));
                         if (mc.level.getEntity(lateTntEntityId) instanceof PrimedTnt lateTnt) {
                             lateTnt.setFuse(500);
+                            lateTnt.setNoGravity(true);
+                            lateTnt.setDeltaMovement(0, -0.001, 0);
                         }
                     }
                 } else if (partTicks > ENTER_WAIT_TICKS) {
@@ -528,6 +534,8 @@ final class SyncTest implements Stage {
                             if (lateTnt instanceof PrimedTnt tnt) {
                                 sandboxHoldingLateTntFound = true;
                                 sandboxHoldingLateTntFuse = tnt.getFuse();
+                                lateTntWallClearance = holdingBlockPos.getX() - tnt.getBoundingBox().maxX;
+                                lateTntRimClearance = tnt.getBoundingBox().minZ - holdingBlockPos.getZ();
                             }
                         } catch (RuntimeException ignored) {
                         } finally {
@@ -572,6 +580,10 @@ final class SyncTest implements Stage {
                                     + " on the screen as the sandbox took over, and is "
                                     + (sandboxHoldingLateTntFound ? "fuse " + sandboxHoldingLateTntFuse : "nothing")
                                     + " in the sandbox when it was first asked");
+                    run.check("late-tnt-stays-in-channel", Math.abs(lateTntWallClearance) < 1.0e-6,
+                            "distance from the restored TNT to the wall was " + lateTntWallClearance);
+                    run.check("falling-tnt-clears-rim", Math.abs(lateTntRimClearance) < 1.0e-6,
+                            "distance to the edge of the opening was " + lateTntRimClearance);
                 }
                 if (!askedNearestFirstLookedAt) {
                     // Once, the first time the sandbox's simulation is seen to run: in what order the
@@ -958,6 +970,18 @@ final class SyncTest implements Stage {
                 refreshTheSandboxServer(session.server(), null);
                 if (!sentTeleport) {
                     sentTeleport = true;
+                    // Reproduce a server which stopped answering in the old area, without a ten
+                    // second sleep or relying on the precise order of unanswered entity requests.
+                    try {
+                        Field field = SandboxSession.class.getDeclaredField("told");
+                        field.setAccessible(true);
+                        Object asking = field.get(session);
+                        Field deaf = asking.getClass().getDeclaredField("deaf");
+                        deaf.setAccessible(true);
+                        deaf.setBoolean(asking, true);
+                    } catch (ReflectiveOperationException failure) {
+                        throw new AssertionError(failure);
+                    }
                     // One question is lost on the way, and is to be asked again for; and the answer of the
                     // probe's chest is kept back, see PROBE_GATE.
                     pretend.dropNextQuestion(farChest);
@@ -1016,6 +1040,8 @@ final class SyncTest implements Stage {
                         && "remote-edited".equals(editedChestName);
                 if (movedIntoCrowd && terrainDrawn && patchedDrawn && followedWhenTold && farChestEditApplied
                         && untouchedSynced && editedPreserved) {
+                    run.check("servux-resumes-at-teleport", pretend.asksOf(farChest) > 0,
+                            "the new area was queried after silence in the previous one");
                     run.check("command-teleport-followed-with-new-terrain", true,
                             "a mapped /tp moved the screen player to " + mc.player.position() + " and the sandbox player exactly to "
                                     + farTarget

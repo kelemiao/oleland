@@ -31,6 +31,7 @@ import net.minecraft.world.entity.boss.enderdragon.EnderDragonPart;
 import net.minecraft.world.entity.decoration.BlockAttachedEntity;
 import net.minecraft.world.entity.decoration.HangingEntity;
 import net.minecraft.world.entity.item.FallingBlockEntity;
+import net.minecraft.world.entity.item.PrimedTnt;
 import net.minecraft.world.entity.monster.Creeper;
 import net.minecraft.world.entity.monster.warden.Warden;
 import net.minecraft.world.entity.player.Player;
@@ -38,7 +39,9 @@ import net.minecraft.world.entity.projectile.FishingHook;
 import net.minecraft.world.entity.projectile.Projectile;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.block.Block;
+import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.phys.shapes.VoxelShape;
 
 import java.util.ArrayList;
 import java.util.EnumMap;
@@ -240,11 +243,67 @@ final class EntityMirrors {
             }
             try {
                 mirror.refresh(entity, terms);
+                if (entity instanceof PrimedTnt tnt) {
+                    alignWithChannel(tnt);
+                }
             } catch (RuntimeException failure) {
                 OlelandClient.LOGGER.warn("Sandbox: its server could not refresh the {} with id {}",
                         mirror.type(), mirror.id(), failure);
             }
         }
+    }
+
+    // A position packet can put predicted TNT a fraction of a block into a channel wall.
+    // Vanilla clips movement starting outside the wall, so a charge already overlapping it
+    // can travel straight through. Only undo shallow, unambiguous horizontal overlaps.
+    private static void alignWithChannel(PrimedTnt tnt) {
+        AABB box = tnt.getBoundingBox();
+        // Relative movement packets are quantised to 1/4096. While falling
+        // through a wall block the charge can already overlap its centre, yet
+        // clip the rim of the opening below by just one network unit.
+        if (tnt.getDeltaMovement().y < 0) {
+            double x = edgeCorrection(box.minX, box.maxX);
+            double z = edgeCorrection(box.minZ, box.maxZ);
+            if (x != 0 || z != 0) {
+                tnt.setPos(tnt.getX() + x, tnt.getY(), tnt.getZ() + z);
+                box = tnt.getBoundingBox();
+            }
+        }
+        double dx = 0, dz = 0;
+        for (VoxelShape shape : tnt.level().getBlockCollisions(tnt, box)) {
+            for (AABB wall : shape.toAabbs()) {
+                if (!wall.intersects(box)) {
+                    continue;
+                }
+                double x = wall.minX - box.maxX;
+                double z = wall.minZ - box.maxZ;
+                if (wall.maxX - box.minX < -x) x = wall.maxX - box.minX;
+                if (wall.maxZ - box.minZ < -z) z = wall.maxZ - box.minZ;
+                if (Math.min(Math.abs(x), Math.abs(z)) > 1.0 / 16.0) {
+                    return;
+                }
+                if (Math.abs(x) < Math.abs(z)) {
+                    if (Math.abs(x) > Math.abs(dx)) dx = x;
+                } else if (Math.abs(z) > Math.abs(dz)) {
+                    dz = z;
+                }
+            }
+        }
+        if ((dx == 0 && dz == 0)
+                || tnt.level().getBlockCollisions(tnt, box.move(dx, 0, dz)).iterator().hasNext()) {
+            return;
+        }
+        tnt.setPos(tnt.getX() + dx, tnt.getY(), tnt.getZ() + dz);
+        Vec3 motion = tnt.getDeltaMovement();
+        tnt.setDeltaMovement(dx * motion.x < 0 ? 0 : motion.x, motion.y, dz * motion.z < 0 ? 0 : motion.z);
+    }
+
+    private static double edgeCorrection(double min, double max) {
+        double lower = Math.ceil(min) - min;
+        double upper = max - Math.floor(max);
+        if (lower <= 1.0 / 4096.0) return lower;
+        if (upper <= 1.0 / 4096.0) return -upper;
+        return 0;
     }
 
     boolean hasLateOnes() {

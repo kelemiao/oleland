@@ -6,6 +6,7 @@ import io.github.kelemiao.oleland.sandbox.SandboxSession;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.vehicle.minecart.AbstractMinecart;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.ticks.LevelTicks;
 import org.spongepowered.asm.mixin.Mixin;
@@ -63,7 +64,9 @@ public abstract class ServerLevelMixin {
 
     @Inject(method = "tickNonPassenger(Lnet/minecraft/world/entity/Entity;)V", at = @At("HEAD"), cancellable = true)
     private void oleland$freezeEntityTicksDuringTakeIn(Entity entity, CallbackInfo ci) {
-        if (SandboxSession.shouldFreezeForTakeIn((ServerLevel) (Object) this)) {
+        ServerLevel level = (ServerLevel) (Object) this;
+        if (SandboxSession.shouldFreezeForTakeIn(level)
+                || entity instanceof AbstractMinecart && !SandboxSession.chunkMayTick(level, entity.chunkPosition().toLong())) {
             ci.cancel();
         }
     }

@@ -335,6 +335,8 @@ final class TntDupeTest implements Stage {
     private int serverLinesKept;
     /** How many ticks have passed since a push was seen before the second key. */
     private int lateTicks;
+    private PretendServux pretend;
+    private static final Placed DELAYED = p(-1, -3, 0, "minecraft:chest");
     /** Whether the count of the part that runs the machine has begun: at its first tick without the takeover freeze. */
     private boolean counting;
 
@@ -355,6 +357,9 @@ final class TntDupeTest implements Stage {
     @Override
     public Stage tick(Minecraft mc, SelfTestRun run) {
         partTicks++;
+        if (pretend != null) {
+            pretend.answer();
+        }
         if (part != Part.CLEARING && part != Part.BUILDING && part != Part.STARTING && screenLines.size() < TRACE_KEPT) {
             SandboxSession open = SandboxSession.current();
             screenLines.add((System.nanoTime() - keyNanos) / 1_000_000L + "ms t" + mc.level.getGameTime() + " " + part + "/" + partTicks
@@ -405,6 +410,7 @@ final class TntDupeTest implements Stage {
                     mc.player.connection.sendCommand("setblock " + coords(placed) + " " + placed.state());
                 }
                 if (laid >= LAYOUT.size()) {
+                    mc.player.connection.sendCommand("setblock " + coords(DELAYED) + " " + DELAYED.state());
                     go(Part.STARTING);
                 }
             }
@@ -438,6 +444,10 @@ final class TntDupeTest implements Stage {
                 if (tally.arrivals >= WANTED && tally.made >= WANTED) {
                     run.check("duplicates-on-the-real-server", true, tally.arrivals + " pushes and " + tally.made
                             + " TNT made " + partTicks + " ticks after the clock was started; " + describe(mc));
+                    pretend = new PretendServux(2, mc.level.registryAccess(), mc.getConnection());
+                    pretend.answerWhatItFinds(mc.level);
+                    pretend.hold(pos(DELAYED), 24);
+                    pretend.saysWhatItIs();
                     keyNanos = System.nanoTime();
                     boolean asked = SandboxManager.enter();
                     run.check("sandbox-asked-for", asked || SandboxSession.current() != null,
@@ -482,6 +492,10 @@ final class TntDupeTest implements Stage {
                 readSandbox(session);
                 observe(mc);
                 if (tally.arrivals >= WANTED && tally.made >= WANTED && tally.made == tally.arrivals) {
+                    run.check("machine-waited-for-servux", pretend.answeredAtTick(pos(DELAYED)) >= 24
+                                    && session.heldUntilTold() > 0,
+                            "chest answered on tick " + pretend.answeredAtTick(pos(DELAYED))
+                                    + ", simulation held " + session.heldUntilTold() + " times");
                     run.check("duplicates-in-the-sandbox", true, tally.arrivals + " pushes and " + tally.made
                             + " TNT made " + partTicks + " ticks after the sandbox took charge; " + describe(mc));
                     run.check("moving-pistons-tick-in-the-sandbox", serverMovingSeen > 0,
@@ -521,7 +535,7 @@ final class TntDupeTest implements Stage {
                             "markerZ", Integer.toString(marker.getZ()));
                 }
                 // The real server goes on running its own copy of the machine while the sandbox is open; what
-                // it sends for the piston's place is not applied with the default settings, so the place has
+                // it sends for the piston's place must not overwrite the local simulation, so the place has
                 // to stay air on the screen. (The launcher looks at the real server's piston next.)
                 observe(mc);
                 boolean stopped = tally.sinceArrival >= SILENT_TICKS && mc.level.getBlockState(piston).isAir()
