@@ -12,6 +12,7 @@ import net.minecraft.core.Holder;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.network.protocol.game.ClientboundAddEntityPacket;
 import net.minecraft.network.syncher.SynchedEntityData;
+import net.minecraft.resources.Identifier;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.effect.MobEffect;
 import net.minecraft.world.effect.MobEffectInstance;
@@ -75,6 +76,16 @@ import java.util.function.Consumer;
  * images stand still on the screen.
  */
 final class EntityMirrors {
+    private static final Identifier MEDIA_AGENT = Identifier.fromNamespaceAndPath("mcedia", "player_agent");
+
+    // MCedia allocates an OpenGL texture in the constructor. Even a mirror made on the
+    // render thread would be persisted on chunk unload and recreated on the server
+    // thread when teleporting back. Keep this client-side agent out of server storage.
+    private static boolean canMirror(Entity entity) {
+        return !entity.isRemoved() && !(entity instanceof Player) && !(entity instanceof EnderDragonPart)
+                && !(entity instanceof Marker) && !MEDIA_AGENT.equals(EntityType.getKey(entity.getType()));
+    }
+
     /** How the game writes "no entity" as the owner in a spawn packet. */
     private static final int NO_ENTITY = 0;
 
@@ -115,8 +126,7 @@ final class EntityMirrors {
     static EntityMirrors capture(ClientLevel level, Entity player) {
         List<Mirror> found = new ArrayList<>();
         for (Entity entity : level.entitiesForRendering()) {
-            if (entity instanceof Player || entity instanceof EnderDragonPart || entity instanceof Marker) {
-                // The dragon's parts are not the server's entities but the dragon's own.
+            if (!canMirror(entity)) {
                 continue;
             }
             try {
@@ -181,8 +191,7 @@ final class EntityMirrors {
         List<Integer> gone = new ArrayList<>();
         Map<Integer, Entity> nowOnScreen = new HashMap<>();
         for (Entity entity : level.entitiesForRendering()) {
-            if (!entity.isRemoved() && !(entity instanceof Player) && !(entity instanceof EnderDragonPart)
-                    && !(entity instanceof Marker)) {
+            if (canMirror(entity)) {
                 nowOnScreen.put(entity.getId(), entity);
             }
         }
@@ -204,8 +213,7 @@ final class EntityMirrors {
             at++;
         }
         for (Entity entity : level.entitiesForRendering()) {
-            if (ids.contains(entity.getId()) || entity instanceof Player || entity instanceof EnderDragonPart
-                    || entity instanceof Marker || entity.isRemoved()) {
+            if (ids.contains(entity.getId()) || !canMirror(entity)) {
                 continue;
             }
             try {

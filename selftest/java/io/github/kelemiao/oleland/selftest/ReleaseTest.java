@@ -133,6 +133,11 @@ final class ReleaseTest implements Stage {
     private int readyAfter = -1;
     /** Whether the structure-block compatibility with an installed Tweakeroo was checked already. */
     private boolean tweakerooChecked;
+    private Entity mediaAgent;
+    private volatile Boolean mediaAgentAbsent;
+    private volatile boolean mediaChunkUnloaded;
+    private volatile boolean mediaChunkReloaded;
+    private boolean returningToMedia;
 
     ReleaseTest(SelfTestProperties properties) {
         this.host = properties.host();
@@ -246,6 +251,33 @@ final class ReleaseTest implements Stage {
                 }
             }
             case IN_SANDBOX -> {
+                if (entry == 2 && mediaAgent != null) {
+                    SandboxServer local = SandboxSession.current().server();
+                    BlockPos origin = mediaAgent.blockPosition();
+                    int id = mediaAgent.getId();
+                    boolean away = partTicks == 1;
+                    boolean back = mediaChunkUnloaded && !returningToMedia;
+                    if (back) returningToMedia = true;
+                    local.execute(() -> {
+                        ServerLevel level = local.sandboxLevel();
+                        if (away || back) {
+                            var player = local.getPlayerList().getPlayers().getFirst();
+                            player.teleportTo(level, origin.getX() + (away ? 2048.5 : 0.5), origin.getY(),
+                                    origin.getZ() + 0.5, java.util.Set.of(), 0, 0, false);
+                        }
+                        boolean loaded = level.getChunkSource().getChunkNow(origin.getX() >> 4, origin.getZ() >> 4) != null;
+                        if (!loaded) mediaChunkUnloaded = true;
+                        if (mediaChunkUnloaded && loaded && level.getEntity(id) == null) mediaChunkReloaded = true;
+                    });
+                    if (partTicks < IN_SANDBOX_TICKS || (!mediaChunkReloaded && partTicks < 400)) break;
+                    run.check("mcedia-return-to-chunk", mediaChunkReloaded && returningToMedia,
+                            "original chunk unloaded=" + mediaChunkUnloaded + ", reloaded=" + mediaChunkReloaded);
+                }
+                if (entry == 1 && partTicks == 5 && mediaAgent != null) {
+                    SandboxServer local = SandboxSession.current().server();
+                    int id = mediaAgent.getId();
+                    local.execute(() -> mediaAgentAbsent = local.sandboxLevel().getEntity(id) == null);
+                }
                 if (entry == 1 && partTicks == 5) {
                     checkTweakerooRelatedCorners(mc, run);
                 }
@@ -260,6 +292,11 @@ final class ReleaseTest implements Stage {
                 }
                 SandboxServer server = SandboxSession.current().server();
                 String suffix = entry == 1 ? "" : "-again";
+                if (entry == 1 && mediaAgent != null) {
+                    run.check("mcedia-client-only", Boolean.TRUE.equals(mediaAgentAbsent)
+                                    && mc.level.getEntity(mediaAgent.getId()) == mediaAgent,
+                            "original on client, absent on server: " + mediaAgentAbsent);
+                }
                 run.check("same-world" + suffix, mc.level == realLevel && mc.player == realPlayer && mc.getConnection() == realListener
                         && mc.getSingleplayerServer() == null && mc.screen == null, "level is the real one=" + (mc.level == realLevel)
                         + ", player=" + (mc.player == realPlayer) + ", listener=" + (mc.getConnection() == realListener) + ", screen=" + mc.screen);
@@ -374,10 +411,9 @@ final class ReleaseTest implements Stage {
      * If this game has mcedia, puts one of its media player agents on the screen, where the real server had
      * it: that entity makes an OpenGL texture in its constructor, and made on the sandbox server's thread it
      * ended the whole game ("No context is current", run 1243, a server with 315 entities around the
-     * player). Nothing is checked of it here: what is checked is that the game is still there after the
-     * key, which every check of the sandbox taking charge is.
+     * player). Check both sides once the sandbox has taken charge.
      */
-    private static void putAnEntityThatNeedsTheRenderThread(Minecraft mc, SelfTestRun run) {
+    private void putAnEntityThatNeedsTheRenderThread(Minecraft mc, SelfTestRun run) {
         Identifier id = Identifier.tryParse("mcedia:player_agent");
         EntityType<?> type = id == null ? null : BuiltInRegistries.ENTITY_TYPE.getValue(id);
         if (type == null) {
@@ -391,6 +427,7 @@ final class ReleaseTest implements Stage {
         }
         agent.absSnapTo(mc.player.getX() + 2.0, mc.player.getY(), mc.player.getZ(), 0.0F, 0.0F);
         mc.level.addEntity(agent);
+        mediaAgent = agent;
         run.check("an-entity-that-needs-the-render-thread", !agent.isRemoved(), "an mcedia:player_agent was put on the screen with id " + agent.getId());
     }
 
