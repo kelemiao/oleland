@@ -55,7 +55,7 @@ final class SelfTestRun {
     private static final int HEARTBEAT_TICKS = 20;
 
     private final SelfTestProperties properties;
-    private final List<String> report = new ArrayList<>();
+    private final List<String> report = java.util.Collections.synchronizedList(new ArrayList<>());
     private final long startedNanos = System.nanoTime();
 
     private Stage stage;
@@ -249,7 +249,7 @@ final class SelfTestRun {
         text.append("STAGE ").append(stage.name()).append(System.lineSeparator());
         text.append("TICKS ").append(ticks).append(System.lineSeparator());
         text.append("MILLIS ").append(elapsedMillis(startedNanos)).append(System.lineSeparator());
-        for (String line : report) {
+        for (String line : List.copyOf(report)) {
             text.append(line).append(System.lineSeparator());
         }
 

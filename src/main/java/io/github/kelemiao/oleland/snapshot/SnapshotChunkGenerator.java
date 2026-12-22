@@ -28,6 +28,7 @@ import net.minecraft.world.level.block.DispenserBlock;
 import net.minecraft.world.level.block.ComparatorBlock;
 import net.minecraft.world.level.block.entity.ComparatorBlockEntity;
 import net.minecraft.world.level.block.DiodeBlock;
+import net.minecraft.world.ticks.TickPriority;
 import net.minecraft.world.level.block.ObserverBlock;
 import net.minecraft.world.level.block.RedstoneTorchBlock;
 import net.minecraft.world.level.block.RepeaterBlock;
@@ -480,7 +481,15 @@ public final class SnapshotChunkGenerator extends FlatLevelSource {
             if (edgeDelay > 0 || needsWakeNow(level, pos, state, frameTime)) {
                 if (!level.getBlockTicks().hasScheduledTick(pos, block)) {
                     int delay = wakeDelay(state);
-                    level.scheduleTick(pos, block, edgeDelay > 0 ? edgeDelay : remainingDelay(frameTime, pos, state, delay));
+                    int remaining = edgeDelay > 0 ? edgeDelay : remainingDelay(frameTime, pos, state, delay);
+                    if (block instanceof DiodeBlock diode) {
+                        TickPriority priority = diode.shouldPrioritize(level, pos, state) ? TickPriority.EXTREMELY_HIGH
+                                : block instanceof RepeaterBlock && state.getValue(RepeaterBlock.POWERED)
+                                ? TickPriority.VERY_HIGH : TickPriority.HIGH;
+                        level.scheduleTick(pos, block, remaining, priority);
+                    } else {
+                        level.scheduleTick(pos, block, remaining);
+                    }
                     woke = true;
                 }
             }

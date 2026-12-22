@@ -511,6 +511,7 @@ public final class SandboxSession {
     private volatile long takingInFreezeDeadlineNanos;
     // Captured alongside the entities, before showing any queued sandbox packet.
     private long takeoverGameTime;
+    private final IntSet chargesAtHandoff = new IntOpenHashSet();
     private volatile MachineRegions machines = new MachineRegions(Set.of());
     private long takeoverDayTime;
     /** Kept while {@link #holding}, in their turn. Used on the client thread only. */
@@ -1566,6 +1567,9 @@ public final class SandboxSession {
         screenState = WorldState.of(mc.level, player, realDayTimeGoes, screenRainGoesUp, screenThunderGoesUp);
         takeoverGameTime = mc.level.getGameTime();
         takeoverDayTime = mc.level.getDayTime();
+        if (chargePhase(mc.level) == ChargePhase.SETTLED) {
+            rememberChargeTrains(mc.level);
+        }
         refreshMovingPistons(mc.level);
         ticksAtTakeOver = ticks;
         undo = new WorldUndo(mc.level, real);
@@ -2217,7 +2221,7 @@ public final class SandboxSession {
 
     /** A packet of the real server. {@code show} hands it to the client as vanilla would. */
     private void fromReal(Packet<?> packet, Runnable show) {
-        if (inCharge() && ticks - ticksAtTakeOver <= 8
+        if (inCharge() && ticks - ticksAtTakeOver <= MachineRegions.OBSERVATION_TICKS
                 && packet instanceof ClientboundSectionBlocksUpdatePacket section && machines.waiting()) {
             machines.observe(section, snapshot);
         }
@@ -2825,6 +2829,36 @@ public final class SandboxSession {
     // the next server position correction. Prefer a frame with the source
     // charge back in place and the newly primed one clear of the piston.
     private enum ChargePhase { NONE, MOVING, SETTLED }
+
+    // Client prediction trails the block-event frame by one entity step. Only correct
+    // a running stream with an established cadence, never a single ignited TNT.
+    private void rememberChargeTrains(ClientLevel level) {
+        for (Entity entity : level.entitiesForRendering()) {
+            if (!(entity instanceof PrimedTnt latest) || latest.getFuse() < 70) continue;
+            List<PrimedTnt> nearby = level.getEntitiesOfClass(PrimedTnt.class, latest.getBoundingBox().inflate(3, 12, 3));
+            if (nearby.size() < 3) continue;
+            nearby.sort(java.util.Comparator.comparingInt(PrimedTnt::getFuse).reversed());
+            if (nearby.getFirst() != latest) continue;
+            int gap = latest.getFuse() - nearby.get(1).getFuse();
+            if (gap < 2 || gap != nearby.get(1).getFuse() - nearby.get(2).getFuse()) continue;
+            int expected = latest.getFuse();
+            for (PrimedTnt charge : nearby) {
+                if (charge.getFuse() != expected) break;
+                chargesAtHandoff.add(charge.getId());
+                expected -= gap;
+            }
+        }
+    }
+
+    private void alignChargeTrains(ServerLevel level, Set<Long> released) {
+        if (chargesAtHandoff.isEmpty()) return;
+        for (Entity entity : level.getAllEntities()) {
+            if (entity instanceof PrimedTnt charge && released.contains(charge.chunkPosition().toLong())
+                    && chargesAtHandoff.remove(charge.getId()) && charge.getFuse() > 1 && !charge.isRemoved()) {
+                charge.tick();
+            }
+        }
+    }
 
     private static ChargePhase chargePhase(ClientLevel level) {
         if (level == null) {
@@ -5071,6 +5105,8 @@ public final class SandboxSession {
                         POINTS_OF_INTEREST_BUDGET_NANOS);
                 Set<Long> released = session.machines.releaseReady(asking);
                 if (!released.isEmpty()) {
+                    session.machines.restoreLava(started.sandboxLevel(), released);
+                    session.alignChargeTrains(started.sandboxLevel(), released);
                     session.recheckReadyPistons(started.sandboxLevel());
                     // Block packets are stamped before ClientLevel advances its clock. Takeover
                     // happens at END_CLIENT_TICK, one tick later than that last packet batch.
