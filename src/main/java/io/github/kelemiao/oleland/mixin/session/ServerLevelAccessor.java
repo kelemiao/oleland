@@ -16,6 +16,9 @@ import java.util.List;
  */
 @Mixin(ServerLevel.class)
 public interface ServerLevelAccessor {
+    @Accessor("entityTickList")
+    net.minecraft.world.level.entity.EntityTickList oleland$entityTickList();
+
     @Accessor("blockEvents")
     ObjectLinkedOpenHashSet<BlockEventData> oleland$blockEvents();
 

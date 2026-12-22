@@ -36,6 +36,7 @@ final class MachineRegions {
     private int waitingTicks;
     private final Map<BlockPos, Set<Integer>> stone = new ConcurrentHashMap<>();
     private final Map<Long, Integer> batches = new ConcurrentHashMap<>();
+    private final Map<BlockPos, BlockState> signals = new ConcurrentHashMap<>();
     private final Map<Long, Integer> edges = new ConcurrentHashMap<>();
 
     static void include(Set<Long> chunks, BlockPos pos) {
@@ -105,7 +106,19 @@ final class MachineRegions {
         return latestBatch;
     }
 
+    void finishSignals(Set<Long> released, java.util.function.BiConsumer<BlockPos, BlockState> apply) {
+        signals.forEach((pos, state) -> {
+            if (released.contains(new ChunkPos(pos).toLong()) && signals.remove(pos, state)) apply.accept(pos, state);
+        });
+    }
+
     private void observeAt(BlockPos pos, BlockState state, WorldSnapshot snapshot, int batch) {
+        // The first broadcast also carries direct effects of piston events that
+        // happened after the previous broadcast. Never import later pulses.
+        if (batch == 1 && (state.is(Blocks.REDSTONE_WIRE) || state.is(Blocks.NOTE_BLOCK))
+                && snapshot.getBlockState(pos).is(state.getBlock())) {
+            signals.put(pos.immutable(), state);
+        }
         if (batch <= OBSERVATION_TICKS && state.is(Blocks.COBBLESTONE) && covers(pos)) {
             formingStone.add(ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4));
             stone.computeIfAbsent(pos.immutable(), k -> ConcurrentHashMap.newKeySet()).add(batch);

@@ -516,6 +516,7 @@ public final class SandboxSession {
     private volatile long takingInFreezeDeadlineNanos;
     // Captured alongside the entities, before showing any queued sandbox packet.
     private long takeoverGameTime;
+    private final IntSet orderedCharges = new IntOpenHashSet();
     private final IntSet chargesAtHandoff = new IntOpenHashSet();
     private volatile MachineRegions machines = new MachineRegions(Set.of());
     private long takeoverDayTime;
@@ -2870,11 +2871,24 @@ public final class SandboxSession {
             if (nearby.size() < 3) continue;
             nearby.sort(java.util.Comparator.comparingInt(PrimedTnt::getFuse).reversed());
             if (nearby.getFirst() != latest) continue;
-            int gap = latest.getFuse() - nearby.get(1).getFuse();
-            if (gap < 2 || gap != nearby.get(1).getFuse() - nearby.get(2).getFuse()) continue;
-            int expected = latest.getFuse();
+            int gap = nearby.get(1).getFuse() - nearby.get(2).getFuse();
+            int first = latest.getFuse() - nearby.get(1).getFuse();
+            if (gap < 2) continue;
+            // The spawn and the next position packet sometimes reach the client together.
+            // A short first interval means the leading charge has already taken its step.
+            // Require two matching intervals behind it before advancing only the tail.
+            boolean leadingAlreadyAdvanced = first == gap - 1 && nearby.size() >= 4
+                    && nearby.get(2).getFuse() - nearby.get(3).getFuse() == gap;
+            if (first != gap && !leadingAlreadyAdvanced) continue;
+            int expected = nearby.get(1).getFuse() + gap;
             for (PrimedTnt charge : nearby) {
+                if (leadingAlreadyAdvanced && charge == latest) {
+                    orderedCharges.add(charge.getId());
+                    expected -= gap;
+                    continue;
+                }
                 if (charge.getFuse() != expected) break;
+                orderedCharges.add(charge.getId());
                 chargesAtHandoff.add(charge.getId());
                 expected -= gap;
             }
@@ -2906,13 +2920,28 @@ public final class SandboxSession {
     }
 
     private void alignChargeTrains(ServerLevel level, Set<Long> released) {
-        if (chargesAtHandoff.isEmpty()) return;
-        for (Entity entity : level.getAllEntities()) {
+        if (orderedCharges.isEmpty()) return;
+        // Mirrors can be inserted in chunk order. An older explosion must run before
+        // the next falling charge moves, even if that charge came from another chunk.
+        var ticking = ((ServerLevelAccessor) level).oleland$entityTickList();
+        List<PrimedTnt> train = new ArrayList<>();
+        ticking.forEach(entity -> {
             if (entity instanceof PrimedTnt charge && released.contains(charge.chunkPosition().toLong())
-                    && chargesAtHandoff.remove(charge.getId()) && charge.getFuse() > 1 && !charge.isRemoved()) {
-                charge.tick();
-            }
+                    && orderedCharges.remove(charge.getId()) && !charge.isRemoved()) train.add(charge);
+        });
+        boolean inverted = false;
+        for (int i = 1; i < train.size(); ++i) {
+            if (train.get(i - 1).getFuse() > train.get(i).getFuse()) inverted = true;
         }
+        if (inverted) {
+            train.sort(java.util.Comparator.comparingInt(PrimedTnt::getFuse));
+            train.forEach(ticking::remove);
+            train.forEach(ticking::add);
+        }
+        for (PrimedTnt charge : train) {
+            if (chargesAtHandoff.remove(charge.getId()) && charge.getFuse() > 1) charge.tick();
+        }
+        OlelandClient.LOGGER.info("Sandbox: {} ticking charges, restored chronological order={}", train.size(), inverted);
     }
 
     private ChargePhase chargePhase(ClientLevel level) {
@@ -5260,6 +5289,23 @@ public final class SandboxSession {
                         POINTS_OF_INTEREST_BUDGET_NANOS);
                 Set<Long> released = session.machines.releaseReady(asking);
                 if (!released.isEmpty()) {
+                    session.machines.finishSignals(released, (pos, state) -> {
+                        ServerLevel level = started.sandboxLevel();
+                        if (session.chargeFrame.isEmpty() || session.sandboxOwns(pos)
+                                || loadedChunk(level, pos.getX() >> 4, pos.getZ() >> 4) == null) return;
+                        BlockState currentState = level.getBlockState(pos);
+                        // Preserve wire topology and note settings. A shape change can
+                        // deliberately power a TNT block without sending a neighbour update.
+                        if (!currentState.is(state.getBlock())) return;
+                        BlockState corrected = state.is(Blocks.REDSTONE_WIRE)
+                                ? currentState.setValue(net.minecraft.world.level.block.RedStoneWireBlock.POWER,
+                                        state.getValue(net.minecraft.world.level.block.RedStoneWireBlock.POWER))
+                                : currentState.setValue(net.minecraft.world.level.block.NoteBlock.POWERED,
+                                        state.getValue(net.minecraft.world.level.block.NoteBlock.POWERED));
+                        if (currentState != corrected && level.setBlock(pos, corrected, RESTORE_STATE)) {
+                            started.generator().noteNeighbours(pos, level);
+                        }
+                    });
                     session.checkChargeFrame(started, released);
                     session.machines.restoreLava(started.sandboxLevel(), released);
                     session.alignChargeTrains(started.sandboxLevel(), released);
