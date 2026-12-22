@@ -10,6 +10,7 @@ import io.github.kelemiao.oleland.selftest.SelfTestRun.Stage;
 import com.mojang.authlib.GameProfile;
 import net.minecraft.client.GuiMessage;
 import net.minecraft.client.Minecraft;
+import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
 import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.client.multiplayer.ClientSuggestionProvider;
 import net.minecraft.core.BlockPos;
@@ -1197,6 +1198,18 @@ final class SyncTest implements Stage {
                     return this;
                 }
                 if (SandboxManager.state() == SandboxManager.State.IDLE && SandboxSession.current() == null) {
+                    // Exercise routing only. Never send a malformed packet onto either connection.
+                    if (!sentDeopState) {
+                        var wire = realListener.getConnection();
+                        run.check("reject-invalid-return-movement",
+                                SandboxSession.toTheSandbox(wire, new ServerboundMovePlayerPacket.Pos(
+                                        Double.NaN, 64, 0, true, false))
+                                && SandboxSession.toTheSandbox(wire, new ServerboundMovePlayerPacket.Rot(
+                                        0, Float.POSITIVE_INFINITY, false, false))
+                                && !SandboxSession.toTheSandbox(wire, new ServerboundMovePlayerPacket.PosRot(
+                                        1, 64, 1, 30, 20, true, false)),
+                                "invalid position and rotation blocked, finite movement allowed");
+                    }
                     boolean restored = realListener.getCommands() == commandsBefore;
                     run.check("commands-restored-after-leaving", restored, restored
                             ? "the screen's command tree is the real server's again, the very same dispatcher as before the sandbox"

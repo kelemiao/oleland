@@ -341,6 +341,9 @@ public final class SandboxSession {
     /** How far above every id the real server has used the ids of the sandbox's entities start. */
     private static final int ID_MARGIN = 10_000;
     private static volatile SandboxSession current;
+    private static volatile WeakReference<Connection> returnedConnection = new WeakReference<>(null);
+    private static volatile long returnGuardUntil;
+    private int blockedReturnMoves;
     /**
      * The sandbox made ready for the next time the key is pressed: at most one, and none while the
      * player is not on a server. It is not {@link #current} until it is asked for, so that the rest of
@@ -532,6 +535,8 @@ public final class SandboxSession {
     /** The word has come, see {@link #sayWhenSettled}; the change is made from here on as soon as no piston stroke is half told. Used on the client thread only. */
     private boolean wordHeard;
     private long wordHeardAtTick;
+    private long lastMovingChargeTick = -100;
+    private static final int CHARGE_WAIT_TICKS = 80;
     /**
      * How many client ticks a piston stroke takes to be told whole once the real server has begun: the
      * first packet has the places the moved blocks leave, the block that moves is on the wire in no
@@ -1426,6 +1431,25 @@ public final class SandboxSession {
         // packet alone need not describe either the moving payload or its origin.
         // Copy both from this frame before writing any progress tags.
         Map<BlockPos, BlockState> motion = new HashMap<>();
+        // A settled charge is no longer a piston block entity. Its final state may
+        // only exist on the client when the piston event finished locally.
+        for (Entity entity : level.entitiesForRendering()) {
+            if (!(entity instanceof PrimedTnt tnt) || tnt.getFuse() < 70 || tnt.isRemoved()) continue;
+            BlockPos at = tnt.blockPosition();
+            for (BlockPos pos : BlockPos.betweenClosed(at.offset(-2, -1, -2), at.offset(2, 2, 2))) {
+                BlockState state = level.getBlockState(pos);
+                if (!(state.getBlock() instanceof PistonBaseBlock) || state.getValue(PistonBaseBlock.EXTENDED)) continue;
+                Direction facing = state.getValue(PistonBaseBlock.FACING);
+                BlockPos head = pos.relative(facing);
+                BlockPos charge = head.relative(facing);
+                if (level.getBlockState(head).isAir() && level.getBlockState(charge).is(Blocks.TNT)) {
+                    strokesOnTheWire.remove(pos.asLong());
+                    motion.put(pos.immutable(), state);
+                    motion.put(head, level.getBlockState(head));
+                    motion.put(charge, level.getBlockState(charge));
+                }
+            }
+        }
         for (BlockPos pos : positions) {
             if (level.getBlockEntity(pos) instanceof PistonMovingBlockEntity piston) {
                 if (piston.isSourcePiston()) {
@@ -2807,20 +2831,26 @@ public final class SandboxSession {
      * made, for a bounded time. On the client's thread.
      */
     private void takeOverWhenNoStrokeIsOnTheWire(Minecraft mc) {
-        if (ticks - wordHeardAtTick < STROKE_WAIT_TICKS + QUIET_WAIT_TICKS + 10) {
-            ChargePhase phase = chargePhase(mc.level);
-            // A running duper can have one settled frame per cycle. The generic
-            // stroke timer can miss it even when all local strokes have ended.
-            if (phase == ChargePhase.MOVING
-                    || (phase != ChargePhase.SETTLED && !theWireIsQuietForTheChange(wordHeardAtTick))) {
+        long waited = ticks - wordHeardAtTick;
+        ChargePhase phase = chargePhase(mc.level);
+        if (phase == ChargePhase.MOVING) {
+            lastMovingChargeTick = ticks;
+        }
+        // Network bursts can skip the single settled frame for several cycles.
+        // Never interpret the general piston timer expiring as proof that TNT has landed.
+        if (phase != ChargePhase.SETTLED) {
+            if (ticks - lastMovingChargeTick <= 2) {
+                if (waited >= CHARGE_WAIT_TICKS) {
+                    throw new IllegalStateException("TNT 活塞仍在运动，未能安全接管，请稍后重试");
+                }
+                return;
+            }
+            if (!theWireIsQuietForTheChange(wordHeardAtTick)) {
                 return;
             }
         }
-        if (ticks > wordHeardAtTick) {
-            OlelandClient.LOGGER.info("Sandbox: the change waited {} ticks after the word{}, {} ms after the last block packet of the real server",
-                    ticks - wordHeardAtTick, ticks < strokeOnTheWireUntilTick ? " and was made with a piston stroke half told" : "",
-                    (System.nanoTime() - lastBlockPacketNanos) / 1_000_000L);
-        }
+        OlelandClient.LOGGER.info("Sandbox: takeover after {} ticks, TNT phase {}, last block packet {} ms ago",
+                waited, phase, lastBlockPacketNanos == 0 ? -1 : (System.nanoTime() - lastBlockPacketNanos) / 1_000_000L);
         takeOverNow(mc);
     }
 
@@ -4061,6 +4091,23 @@ public final class SandboxSession {
      * would kick the player without and asks for on its own.
      */
     public static boolean toTheSandbox(Connection connection, Packet<?> packet) {
+        if (packet instanceof ServerboundMovePlayerPacket move) {
+            SandboxSession open = current;
+            boolean real = open != null && open.realConnection == connection;
+            boolean justReturned = returnedConnection.get() == connection && System.nanoTime() < returnGuardUntil;
+            if ((real || justReturned) && !validBodyPose(move.getX(0), move.getY(0), move.getZ(0),
+                    move.getYRot(0), move.getXRot(0))) {
+                OlelandClient.LOGGER.warn("Sandbox: discarded non-finite movement (position={}, rotation={}, returning={}, after={})",
+                        move.hasPosition(), move.hasRotation(), real && open.returning, justReturned);
+                return true;
+            }
+            // Dismounting and closing menus can send a move from the sandbox camera
+            // while the local connection is being detached. Never forward that pose.
+            if (real && open.returning && open.active && packet != open.standingWord) {
+                open.blockedReturnMoves++;
+                return true;
+            }
+        }
         if (Neb.isAggregationPacket(packet)) {
             // A wrapper NEB has already made on this connection: its zstd stream state has moved with it,
             // and the real server's side must move with ours, so it goes to the real server as it is.
@@ -4909,6 +4956,25 @@ public final class SandboxSession {
         forcedExit = null;
         keptTransfer = null;
         undo.reportIfIncomplete();
+        LocalPlayer restoredPlayer = mc.player;
+        if (restoredPlayer != null && restoredPlayer.level() == levelAtSnapshot && body != null) {
+            Vec3 velocity = restoredPlayer.getDeltaMovement();
+            if (!Double.isFinite(velocity.lengthSqr())) {
+                restoredPlayer.setDeltaMovement(Vec3.ZERO);
+                OlelandClient.LOGGER.warn("Sandbox: cleared non-finite velocity after replay");
+            }
+            if (!validBodyPose(restoredPlayer.getX(), restoredPlayer.getY(), restoredPlayer.getZ(),
+                    restoredPlayer.getYRot(), restoredPlayer.getXRot())
+                    && validBodyPose(body.x(), body.y(), body.z(), body.yRot(), body.xRot())) {
+                restoredPlayer.absSnapTo(body.x(), body.y(), body.z(), body.yRot(), body.xRot());
+                OlelandClient.LOGGER.warn("Sandbox: restored body pose after non-finite replay");
+            }
+        }
+        returnedConnection = new WeakReference<>(realConnection);
+        returnGuardUntil = System.nanoTime() + 5_000_000_000L;
+        if (blockedReturnMoves != 0) {
+            OlelandClient.LOGGER.info("Sandbox: discarded {} camera moves while restoring the body", blockedReturnMoves);
+        }
         current = null;
         lastExitNanos = System.nanoTime() - exitStarted;
         OlelandClient.LOGGER.info("Sandbox left in {} ms in all: the player and the world back after {} ({}), {} packets of the real server handed over"
