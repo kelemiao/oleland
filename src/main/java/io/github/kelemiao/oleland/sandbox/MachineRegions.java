@@ -32,6 +32,8 @@ final class MachineRegions {
     // One overworld lava tick. Packet batches are estimates and must fit in the delay mask.
     static final int OBSERVATION_TICKS = 30;
     private int latestBatch;
+    private final Set<Long> formingStone = ConcurrentHashMap.newKeySet();
+    private int waitingTicks;
     private final Map<BlockPos, Set<Integer>> stone = new ConcurrentHashMap<>();
     private final Map<Long, Integer> batches = new ConcurrentHashMap<>();
     private final Map<Long, Integer> edges = new ConcurrentHashMap<>();
@@ -84,40 +86,53 @@ final class MachineRegions {
     void observe(ClientboundSectionBlocksUpdatePacket section, WorldSnapshot snapshot) {
         int[] batch = {0};
         section.runUpdates((pos, state) -> {
-            if (batch[0] == 0) {
-                long key = SectionPos.of(pos).asLong();
-                int next = Math.max(latestBatch, batches.getOrDefault(key, 0) + 1);
-                batches.put(key, next);
-                latestBatch = next;
-                batch[0] = next;
-            }
-            if (batch[0] <= OBSERVATION_TICKS && state.is(Blocks.COBBLESTONE) && covers(pos)) {
-                stone.computeIfAbsent(pos.immutable(), k -> ConcurrentHashMap.newKeySet()).add(batch[0]);
-            }
-            if (batch[0] > 8 || !(state.is(Blocks.OBSERVER) || state.is(Blocks.REPEATER))
-                    || !holds(ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4))) {
-                return;
-            }
-            BlockState previous = snapshot.getBlockState(pos);
-            if (state.is(Blocks.REPEATER)) {
-                if (previous.is(Blocks.REPEATER) && !previous.getValue(RepeaterBlock.LOCKED)
-                        && previous.getValue(RepeaterBlock.FACING) == state.getValue(RepeaterBlock.FACING)
-                        && batch[0] <= previous.getValue(RepeaterBlock.DELAY) * 2
-                        && previous.getValue(RepeaterBlock.POWERED) != state.getValue(RepeaterBlock.POWERED)) {
-                    edges.putIfAbsent(pos.asLong(), batch[0]);
-                }
-                return;
-            }
-            if (batch[0] > 6) {
-                return;
-            }
-            if (previous.is(Blocks.OBSERVER)
-                    && previous.getValue(ObserverBlock.FACING) == state.getValue(ObserverBlock.FACING)
-                    && (batch[0] <= 2 || !previous.getValue(ObserverBlock.POWERED))
-                    && previous.getValue(ObserverBlock.POWERED) != state.getValue(ObserverBlock.POWERED)) {
-                edges.putIfAbsent(pos.asLong(), batch[0]);
-            }
+            if (batch[0] == 0) batch[0] = nextBatch(pos);
+            if (batch[0] > 0) observeAt(pos, state, snapshot, batch[0]);
         });
+    }
+
+    // A section changing just one block uses a different packet for the same tick.
+    void observe(BlockPos pos, BlockState state, WorldSnapshot snapshot) {
+        int batch = nextBatch(pos);
+        if (batch > 0) observeAt(pos, state, snapshot, batch);
+    }
+
+    private int nextBatch(BlockPos pos) {
+        if (!holds(ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4))) return -1;
+        long key = SectionPos.of(pos).asLong();
+        latestBatch = Math.max(latestBatch, batches.getOrDefault(key, 0) + 1);
+        batches.put(key, latestBatch);
+        return latestBatch;
+    }
+
+    private void observeAt(BlockPos pos, BlockState state, WorldSnapshot snapshot, int batch) {
+        if (batch <= OBSERVATION_TICKS && state.is(Blocks.COBBLESTONE) && covers(pos)) {
+            formingStone.add(ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4));
+            stone.computeIfAbsent(pos.immutable(), k -> ConcurrentHashMap.newKeySet()).add(batch);
+        }
+        if (batch > 8 || !(state.is(Blocks.OBSERVER) || state.is(Blocks.REPEATER))
+                || !holds(ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4))) {
+            return;
+        }
+        BlockState previous = snapshot.getBlockState(pos);
+        if (state.is(Blocks.REPEATER)) {
+            if (previous.is(Blocks.REPEATER) && !previous.getValue(RepeaterBlock.LOCKED)
+                    && previous.getValue(RepeaterBlock.FACING) == state.getValue(RepeaterBlock.FACING)
+                    && batch <= previous.getValue(RepeaterBlock.DELAY) * 2
+                    && previous.getValue(RepeaterBlock.POWERED) != state.getValue(RepeaterBlock.POWERED)) {
+                edges.putIfAbsent(pos.asLong(), batch);
+            }
+            return;
+        }
+        if (batch > 6) {
+            return;
+        }
+        if (previous.is(Blocks.OBSERVER)
+                && previous.getValue(ObserverBlock.FACING) == state.getValue(ObserverBlock.FACING)
+                && (batch <= 2 || !previous.getValue(ObserverBlock.POWERED))
+                && previous.getValue(ObserverBlock.POWERED) != state.getValue(ObserverBlock.POWERED)) {
+            edges.putIfAbsent(pos.asLong(), batch);
+        }
     }
 
     /**
@@ -240,9 +255,14 @@ final class MachineRegions {
         if (groups.isEmpty()) {
             return Set.of();
         }
+        // Servux may finish before the lava cycle. A partial sample leaves some
+        // sources without a first tick, permanently reducing the running machine.
+        // Count sandbox ticks so a stalled network cannot hold a machine forever.
+        waitingTicks++;
         Set<Long> released = new HashSet<>();
         groups.removeIf(group -> {
             for (long key : group) {
+                if (waitingTicks <= OBSERVATION_TICKS && formingStone.contains(key)) return false;
                 if (asking != null && !asking.toldRound(ChunkPos.getX(key), ChunkPos.getZ(key))) {
                     return false;
                 }

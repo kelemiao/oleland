@@ -6,6 +6,8 @@ import net.minecraft.network.Connection;
 import net.minecraft.network.ProtocolInfo;
 import net.minecraft.network.PacketListener;
 import net.minecraft.network.protocol.Packet;
+import net.minecraft.network.protocol.game.ServerboundAcceptTeleportationPacket;
+import org.spongepowered.asm.mixin.Unique;
 import org.jetbrains.annotations.Nullable;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
@@ -25,6 +27,8 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  */
 @Mixin(value = Connection.class, priority = 0)
 public abstract class ConnectionMixin implements SandboxSession.Wire {
+    @Unique private Integer oleland$lastConfirmed;
+
     @Shadow
     @Nullable
     private volatile PacketListener packetListener;
@@ -34,11 +38,25 @@ public abstract class ConnectionMixin implements SandboxSession.Wire {
         SandboxSession.rememberListener((Connection) (Object) this, listener);
     }
 
+    @Inject(method = "doSendPacket", at = @At("HEAD"), cancellable = true)
+    private void oleland$validateMove(Packet<?> packet, ChannelFutureListener listener, boolean flush, CallbackInfo ci) {
+        if (SandboxSession.rejectWireMove((Connection) (Object) this, packet)) ci.cancel();
+    }
+
     /** Every way of sending a packet goes through this one in the end. */
     @Inject(method = "send(Lnet/minecraft/network/protocol/Packet;Lio/netty/channel/ChannelFutureListener;Z)V", at = @At("HEAD"), cancellable = true)
     private void oleland$outbound(Packet<?> packet, ChannelFutureListener listener, boolean flush, CallbackInfo ci) {
-        if (SandboxSession.toTheSandbox((Connection) (Object) this, packet)) {
+        Connection connection = (Connection) (Object) this;
+        if (SandboxSession.toTheSandbox(connection, packet)) {
             ci.cancel();
+        } else if (packet instanceof ServerboundAcceptTeleportationPacket ack) {
+            // Remember only packets actually routed to THIS wire. The local server
+            // and the remote server have independent teleport number sequences.
+            if (SandboxSession.rejectTeleportConfirmation(connection, oleland$lastConfirmed, ack.getId())) {
+                ci.cancel();
+            } else {
+                oleland$lastConfirmed = ack.getId();
+            }
         }
     }
 

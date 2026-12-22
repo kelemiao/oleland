@@ -437,8 +437,9 @@ public final class SnapshotChunkGenerator extends FlatLevelSource {
                 toWake.add(pos);
             }
         }
-        wake(level, ready, 8192, 8_000_000L, frameTime, timing);
-        toWake.addAll(ready);
+        // The batch is bounded by the captured queue. Splitting it on a wall-clock
+        // deadline loses the remaining edge delays and starts half a circuit a tick late.
+        wake(level, ready, ready.size(), 0, frameTime, timing);
     }
 
     private void wake(ServerLevel level, java.util.Queue<BlockPos> queue, int maxWakeups, long budgetNanos, long frameTime, java.util.function.ToIntBiFunction<BlockPos, BlockState> timing) {
@@ -449,7 +450,7 @@ public final class SnapshotChunkGenerator extends FlatLevelSource {
         int wokeCount = 0;
         int waiting = queue.size();
         long until = System.nanoTime() + budgetNanos;
-        while (checked < waiting && wokeCount < maxWakeups && System.nanoTime() < until) {
+        while (checked < waiting && wokeCount < maxWakeups && (budgetNanos == 0 || System.nanoTime() < until)) {
             BlockPos pos = queue.poll();
             if (pos == null) {
                 break;

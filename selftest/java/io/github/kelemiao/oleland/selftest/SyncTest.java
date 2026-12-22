@@ -1209,6 +1209,19 @@ final class SyncTest implements Stage {
                                 && !SandboxSession.toTheSandbox(wire, new ServerboundMovePlayerPacket.PosRot(
                                         1, 64, 1, 30, 20, true, false)),
                                 "invalid position and rotation blocked, finite movement allowed");
+                        run.check("reject-repeated-return-teleport",
+                                SandboxSession.rejectTeleportConfirmation(wire, 420, 420)
+                                && !SandboxSession.rejectTeleportConfirmation(wire, 420, 421)
+                                && !SandboxSession.rejectTeleportConfirmation(wire, null, 420),
+                                "duplicate rejected, independent and next confirmations allowed");
+                        run.check("validate-final-return-write",
+                                SandboxSession.rejectWireMove(wire, new ServerboundMovePlayerPacket.Pos(
+                                        30_000_001, 64, 1, false, false))
+                                && SandboxSession.rejectWireMove(wire, new ServerboundMovePlayerPacket.Rot(
+                                        Float.NaN, 0, false, false))
+                                && !SandboxSession.rejectWireMove(wire, new ServerboundMovePlayerPacket.PosRot(
+                                        1, 64, 1, 370, 20, true, false)),
+                                "rejected invalid final writes and accepted a valid multi-turn yaw");
                     }
                     boolean restored = realListener.getCommands() == commandsBefore;
                     run.check("commands-restored-after-leaving", restored, restored

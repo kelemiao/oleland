@@ -344,6 +344,8 @@ public final class SandboxSession {
     private static volatile WeakReference<Connection> returnedConnection = new WeakReference<>(null);
     private static volatile long returnGuardUntil;
     private int blockedReturnMoves;
+    private boolean acknowledgingReturnTeleport;
+    private static volatile int movesToTrace;
     /**
      * The sandbox made ready for the next time the key is pressed: at most one, and none while the
      * player is not on a server. It is not {@link #current} until it is asked for, so that the rest of
@@ -535,6 +537,9 @@ public final class SandboxSession {
     /** The word has come, see {@link #sayWhenSettled}; the change is made from here on as soon as no piston stroke is half told. Used on the client thread only. */
     private boolean wordHeard;
     private long wordHeardAtTick;
+    // Client thread only until the handoff. Block updates survive gaps in TNT entity tracking.
+    private final Map<BlockPos, Long> recentChargeBlocks = new HashMap<>();
+    private final Map<BlockPos, BlockState> chargeFrame = new HashMap<>();
     private long lastMovingChargeTick = -100;
     private static final int CHARGE_WAIT_TICKS = 80;
     /**
@@ -1426,30 +1431,20 @@ public final class SandboxSession {
                 MachineRegions.include(footprint, entity.blockPosition());
             }
         }
+        chargeFrame.keySet().forEach(pos -> MachineRegions.include(footprint, pos));
         machines = new MachineRegions(footprint);
         // A nearby piston is simulated by the client from a block event. A state
         // packet alone need not describe either the moving payload or its origin.
         // Copy both from this frame before writing any progress tags.
         Map<BlockPos, BlockState> motion = new HashMap<>();
-        // A settled charge is no longer a piston block entity. Its final state may
-        // only exist on the client when the piston event finished locally.
-        for (Entity entity : level.entitiesForRendering()) {
-            if (!(entity instanceof PrimedTnt tnt) || tnt.getFuse() < 70 || tnt.isRemoved()) continue;
-            BlockPos at = tnt.blockPosition();
-            for (BlockPos pos : BlockPos.betweenClosed(at.offset(-2, -1, -2), at.offset(2, 2, 2))) {
-                BlockState state = level.getBlockState(pos);
-                if (!(state.getBlock() instanceof PistonBaseBlock) || state.getValue(PistonBaseBlock.EXTENDED)) continue;
-                Direction facing = state.getValue(PistonBaseBlock.FACING);
-                BlockPos head = pos.relative(facing);
-                BlockPos charge = head.relative(facing);
-                if (level.getBlockState(head).isAir() && level.getBlockState(charge).is(Blocks.TNT)) {
-                    strokesOnTheWire.remove(pos.asLong());
-                    motion.put(pos.immutable(), state);
-                    motion.put(head, level.getBlockState(head));
-                    motion.put(charge, level.getBlockState(charge));
-                }
-            }
-        }
+        // Always queue the confirmed row, even if the snapshot already agrees.
+        // The preloaded server chunk and its pending writes may still be older.
+        chargeFrame.forEach((pos, state) -> {
+            strokesOnTheWire.remove(pos.asLong());
+            motion.put(pos, state);
+            caughtUpBlocksOnTheWayIn.put(pos.asLong(), state);
+            caughtUpBlockEntitiesOnTheWayIn.remove(pos.asLong());
+        });
         for (BlockPos pos : positions) {
             if (level.getBlockEntity(pos) instanceof PistonMovingBlockEntity piston) {
                 if (piston.isSourcePiston()) {
@@ -2245,9 +2240,12 @@ public final class SandboxSession {
 
     /** A packet of the real server. {@code show} hands it to the client as vanilla would. */
     private void fromReal(Packet<?> packet, Runnable show) {
-        if (inCharge() && ticks - ticksAtTakeOver <= MachineRegions.OBSERVATION_TICKS
-                && packet instanceof ClientboundSectionBlocksUpdatePacket section && machines.waiting()) {
-            machines.observe(section, snapshot);
+        if (inCharge() && ticks - ticksAtTakeOver <= MachineRegions.OBSERVATION_TICKS && machines.waiting()) {
+            if (packet instanceof ClientboundSectionBlocksUpdatePacket section) {
+                machines.observe(section, snapshot);
+            } else if (packet instanceof ClientboundBlockUpdatePacket update) {
+                machines.observe(update.getPos(), update.getBlockState(), snapshot);
+            }
         }
         if (inCharge() && packet instanceof ClientboundSetTimePacket time) {
             // Kept for the way back, see returnToRemote: noted here when it came, and what it said of the day.
@@ -2740,6 +2738,9 @@ public final class SandboxSession {
         for (int i = 0; i < positions.size(); i++) {
             BlockPos pos = positions.get(i);
             BlockState before = taken.getBlockState(pos);
+            if (before.is(Blocks.TNT) || states.get(i).is(Blocks.TNT)) {
+                recentChargeBlocks.put(pos.immutable(), ticks);
+            }
             Stroke stroke = theStrokeThatBeginsAt(taken, pos, before, states.get(i));
             if (stroke != null) {
                 begun.put(stroke.piston().asLong(), stroke);
@@ -2880,6 +2881,30 @@ public final class SandboxSession {
         }
     }
 
+    // Last check before the region's first simulated tick. Consume once, never repair a player edit.
+    private void checkChargeFrame(SandboxServer started, Set<Long> released) {
+        ServerLevel level = started.sandboxLevel();
+        int checked = 0, corrected = 0;
+        var pending = chargeFrame.entrySet().iterator();
+        while (pending.hasNext()) {
+            var entry = pending.next();
+            BlockPos pos = entry.getKey();
+            if (!released.contains(new ChunkPos(pos).toLong())) continue;
+            BlockState state = entry.getValue();
+            pending.remove();
+            if (sandboxOwns(pos) || loadedChunk(level, pos.getX() >> 4, pos.getZ() >> 4) == null) continue;
+            checked++;
+            BlockState actual = level.getBlockState(pos);
+            if (actual != state && level.setBlock(pos, state, RESTORE_STATE)) {
+                started.generator().noteBlockState(pos, state);
+                corrected++;
+                OlelandClient.LOGGER.info("Sandbox: before first tick at {} restored {} from {}", pos, state, actual);
+            }
+        }
+        if (checked != 0) OlelandClient.LOGGER.info("Sandbox: TNT row before first tick: {} checked, {} corrected, {} charges",
+                checked, corrected, chargesAtHandoff.size());
+    }
+
     private void alignChargeTrains(ServerLevel level, Set<Long> released) {
         if (chargesAtHandoff.isEmpty()) return;
         for (Entity entity : level.getAllEntities()) {
@@ -2890,38 +2915,60 @@ public final class SandboxSession {
         }
     }
 
-    private static ChargePhase chargePhase(ClientLevel level) {
-        if (level == null) {
-            return ChargePhase.NONE;
-        }
-        ChargePhase phase = ChargePhase.NONE;
+    private ChargePhase chargePhase(ClientLevel level) {
+        chargeFrame.clear();
+        if (level == null) return ChargePhase.NONE;
+        Set<BlockPos> centres = new HashSet<>();
+        recentChargeBlocks.forEach((pos, seen) -> {
+            if (ticks - seen <= 12) centres.add(pos);
+        });
         for (Entity entity : level.entitiesForRendering()) {
-            if (!(entity instanceof PrimedTnt tnt) || tnt.getFuse() < 70 || tnt.getFuse() > 80) {
-                continue;
+            if (entity instanceof PrimedTnt tnt && !tnt.isRemoved() && tnt.getFuse() >= 70 && tnt.getFuse() <= 80) {
+                centres.add(tnt.blockPosition());
             }
-            BlockPos at = tnt.blockPosition();
+        }
+        boolean moving = false;
+        for (BlockPos at : centres) {
             for (BlockPos pos : BlockPos.betweenClosed(at.offset(-2, -1, -2), at.offset(2, 2, 2))) {
                 BlockState state = level.getBlockState(pos);
-                // The payload may have settled while the piston base is still
-                // retracting. The next push is then pending only on the real
-                // server. Do not split that push from the priming event.
-                if (state.is(Blocks.MOVING_PISTON)) {
-                    return ChargePhase.MOVING;
+                if (state.is(Blocks.MOVING_PISTON)) moving = true;
+                if (!(state.getBlock() instanceof PistonBaseBlock)) continue;
+                Direction facing = state.getValue(PistonBaseBlock.FACING);
+                BlockPos head = pos.relative(facing);
+                BlockPos charge = head.relative(facing);
+                BlockState front = level.getBlockState(head);
+                if (front.is(Blocks.TNT)) moving = true;
+                if (!front.isAir() || state.getValue(PistonBaseBlock.EXTENDED)
+                        || !level.getBlockState(charge).is(Blocks.TNT)) continue;
+                BlockPos payload = charge.relative(facing);
+                BlockPos opposite = payload.relative(facing);
+                BlockState other = level.getBlockState(opposite);
+                // A retracting opposite piston can be outside the primed entity's search box.
+                if (other.is(Blocks.MOVING_PISTON) || level.getBlockState(payload).is(Blocks.MOVING_PISTON)) {
+                    moving = true;
+                    continue;
                 }
-                if (state.getBlock() instanceof PistonBaseBlock) {
-                    Direction facing = state.getValue(PistonBaseBlock.FACING);
-                    BlockState front = level.getBlockState(pos.relative(facing));
-                    if (front.is(Blocks.TNT)) {
-                        return ChargePhase.MOVING;
+                if (other.getBlock() instanceof PistonBaseBlock
+                        && other.getValue(PistonBaseBlock.FACING) == facing.getOpposite()) {
+                    if (other.getValue(PistonBaseBlock.EXTENDED) || level.getBlockState(payload).isAir()) {
+                        moving = true;
+                        continue;
                     }
-                    if (front.isAir() && !state.getValue(PistonBaseBlock.EXTENDED)
-                            && level.getBlockState(pos.relative(facing, 2)).is(Blocks.TNT)) {
-                        phase = ChargePhase.SETTLED;
+                    if (!level.getBlockState(payload).hasBlockEntity()) {
+                        chargeFrame.put(payload, level.getBlockState(payload));
+                        chargeFrame.put(opposite, other);
                     }
                 }
+                chargeFrame.put(pos.immutable(), state);
+                chargeFrame.put(head, front);
+                chargeFrame.put(charge, level.getBlockState(charge));
             }
         }
-        return phase;
+        if (moving) {
+            chargeFrame.clear();
+            return ChargePhase.MOVING;
+        }
+        return chargeFrame.isEmpty() ? ChargePhase.NONE : ChargePhase.SETTLED;
     }
 
     /**
@@ -4103,7 +4150,7 @@ public final class SandboxSession {
             }
             // Dismounting and closing menus can send a move from the sandbox camera
             // while the local connection is being detached. Never forward that pose.
-            if (real && open.returning && open.active && packet != open.standingWord) {
+            if (real && open.returning && !open.acknowledgingReturnTeleport && packet != open.standingWord) {
                 open.blockedReturnMoves++;
                 return true;
             }
@@ -4399,6 +4446,42 @@ public final class SandboxSession {
             moved = moved.with(axis, e);
         }
         return moved;
+    }
+
+    // Vanilla disconnects with invalid_player_movement when the current teleport
+    // is acknowledged twice (awaitingPositionFromClient is already null).
+    public static boolean rejectTeleportConfirmation(Connection connection, Integer previous, int id) {
+        SandboxSession session = current;
+        boolean real = session != null && session.realConnection == connection;
+        boolean returned = returnedConnection.get() == connection && System.nanoTime() < returnGuardUntil;
+        if (!real && !returned) return false;
+        boolean replay = real && session.returning && !session.acknowledgingReturnTeleport;
+        if (replay || previous != null && previous == id) {
+            OlelandClient.LOGGER.warn("Sandbox: suppressed teleport confirmation id={} previous={} restoring={}", id, previous, replay);
+            return true;
+        }
+        OlelandClient.LOGGER.info("Sandbox: real teleport confirmation id={} afterReturn={}", id, returned);
+        return false;
+    }
+
+    // Final event-loop check, after routing and any changes made by other send hooks.
+    public static boolean rejectWireMove(Connection connection, Packet<?> packet) {
+        if (!(packet instanceof ServerboundMovePlayerPacket move)) return false;
+        SandboxSession session = current;
+        boolean returned = returnedConnection.get() == connection && System.nanoTime() < returnGuardUntil;
+        if (!returned && (session == null || session.realConnection != connection)) return false;
+        double x = move.getX(0), y = move.getY(0), z = move.getZ(0);
+        float yaw = move.getYRot(0), pitch = move.getXRot(0);
+        if (!validBodyPose(x, y, z, yaw, pitch) || Math.abs(x) > 3.0E7 || Math.abs(z) > 3.0E7 || Math.abs(y) > 2.0E7) {
+            OlelandClient.LOGGER.warn("Sandbox: rejected out-of-range wire move {},{},{} yaw={} pitch={}", x, y, z, yaw, pitch);
+            return true;
+        }
+        if (returned && movesToTrace > 0) {
+            movesToTrace--;
+            OlelandClient.LOGGER.info("Sandbox: return move position={} rotation={} ground={} yaw={} pitch={}",
+                    move.hasPosition(), move.hasRotation(), move.isOnGround(), yaw, pitch);
+        }
+        return false;
     }
 
     private static boolean validBodyPose(double x, double y, double z, float yaw, float pitch) {
@@ -4938,7 +5021,12 @@ public final class SandboxSession {
                 packet = new ClientboundSetTimePacket(time.gameTime() + waited, time.dayTime() + (time.tickDayTime() ? waited : 0L),
                         time.tickDayTime());
             }
-            ((Packet<ClientGamePacketListener>) packet).handle(real);
+            acknowledgingReturnTeleport = packet instanceof ClientboundPlayerPositionPacket;
+            try {
+                ((Packet<ClientGamePacketListener>) packet).handle(real);
+            } finally {
+                acknowledgingReturnTeleport = false;
+            }
         }), "hand over what the real server sent in the meantime");
         if (noWordOfTheTime && screenState != null) {
             // The sandbox was shorter than the real server's interval between its words of the time. The
@@ -4970,6 +5058,7 @@ public final class SandboxSession {
                 OlelandClient.LOGGER.warn("Sandbox: restored body pose after non-finite replay");
             }
         }
+        movesToTrace = 4;
         returnedConnection = new WeakReference<>(realConnection);
         returnGuardUntil = System.nanoTime() + 5_000_000_000L;
         if (blockedReturnMoves != 0) {
@@ -5171,6 +5260,7 @@ public final class SandboxSession {
                         POINTS_OF_INTEREST_BUDGET_NANOS);
                 Set<Long> released = session.machines.releaseReady(asking);
                 if (!released.isEmpty()) {
+                    session.checkChargeFrame(started, released);
                     session.machines.restoreLava(started.sandboxLevel(), released);
                     session.alignChargeTrains(started.sandboxLevel(), released);
                     session.recheckReadyPistons(started.sandboxLevel());
