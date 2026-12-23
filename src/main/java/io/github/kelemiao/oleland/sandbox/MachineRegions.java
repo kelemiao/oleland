@@ -78,6 +78,23 @@ final class MachineRegions {
         return !footprint.isEmpty() && footprint.contains(ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4));
     }
 
+    // Only called on the client before activation, before releaseReady can mutate groups.
+    Set<Long> dependenciesNear(int x, int z) {
+        Set<Long> required = new HashSet<>();
+        for (Set<Long> group : groups) {
+            if (group.stream().noneMatch(k -> Math.abs(ChunkPos.getX(k) - x) <= 1
+                    && Math.abs(ChunkPos.getZ(k) - z) <= 1)) continue;
+            for (long key : group) {
+                for (int dx = -1; dx <= 1; dx++) {
+                    for (int dz = -1; dz <= 1; dz++) {
+                        required.add(ChunkPos.asLong(ChunkPos.getX(key) + dx, ChunkPos.getZ(key) + dz));
+                    }
+                }
+            }
+        }
+        return required;
+    }
+
     boolean waiting() {
         return !held.isEmpty();
     }
@@ -280,6 +297,9 @@ final class MachineRegions {
                     return false;
                 }
             }
+            io.github.kelemiao.oleland.OlelandClient.LOGGER.info(
+                    "Sandbox: releasing {} machine chunks after {} server ticks, Servux present={}, stone window={}",
+                    group.size(), waitingTicks, asking != null, group.stream().anyMatch(formingStone::contains));
             released.addAll(group);
             return true;
         });

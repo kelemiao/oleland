@@ -1641,6 +1641,7 @@ public final class SandboxSession {
             told = asking;
         }
         if (asking != null) {
+            asking.prioritizeMachines(machines);
             asking.includeNewEntities(player);
         }
 
@@ -3151,6 +3152,10 @@ public final class SandboxSession {
         // The payload can be a normal block many blocks away from its piston. Once
         // a moving column forks, even air from the remote explosion would corrupt it.
         if (machines.covers(pos)) {
+            // During the Servux barrier the real server keeps moving payloads
+            // and exploding blocks. Even a previously quiet cell belongs to the
+            // frozen frame. Servux NBT and timing observations use separate paths.
+            if (machines.holds(new ChunkPos(pos).toLong())) return true;
             long lastChange = RecentBlockChanges.at(pos);
             if (lastChange >= takeoverGameTime - 12 && lastChange <= takeoverGameTime) {
                 return true;

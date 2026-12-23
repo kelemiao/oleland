@@ -331,8 +331,27 @@ final class ToldInFull {
         }
     }
 
+    private Set<Long> machineDependencies = Set.of();
+
+    void prioritizeMachines(MachineRegions machines) {
+        machineDependencies = machines.dependenciesNear(centreX, centreZ);
+        if (!machineDependencies.isEmpty()) reorderPending();
+    }
+
     private int ring(int chunkX, int chunkZ) {
-        return Math.max(Math.abs(chunkX - centreX), Math.abs(chunkZ - centreZ));
+        int distance = Math.max(Math.abs(chunkX - centreX), Math.abs(chunkZ - centreZ));
+        if (distance <= 1) return distance;
+        return machineDependencies.contains(ChunkPos.asLong(chunkX, chunkZ)) ? 2 : distance + 1;
+    }
+
+    private void reorderPending() {
+        var pending = new ArrayList<>(byNearness);
+        byNearness.clear();
+        byNearness.addAll(pending);
+        var unseen = new ArrayList<>(toLookThrough);
+        unseen.sort(Comparator.comparingInt(where -> ring(where.x, where.z)));
+        toLookThrough.clear();
+        toLookThrough.addAll(unseen);
     }
 
     /** Puts a chunk among those to send from, the nearest first, when it has questions and is not among them. */
@@ -360,23 +379,10 @@ final class ToldInFull {
         }
         // Outstanding requests from the previous area must not trip the silence
         // timeout immediately after arrival, before the first new reply can arrive.
+        machineDependencies = Set.of();
         centreX = chunkX;
         centreZ = chunkZ;
-        List<ChunkQuestions> waiting = new ArrayList<>();
-        for (ChunkQuestions questions : chunks.values()) {
-            if (!questions.unsent.isEmpty()) {
-                questions.inOrder = false;
-                waiting.add(questions);
-            }
-        }
-        byNearness.clear();
-        for (ChunkQuestions questions : waiting) {
-            inOrder(questions);
-        }
-        List<ChunkPos> notLooked = new ArrayList<>(toLookThrough);
-        notLooked.sort(Comparator.comparingInt(where -> ring(where.x, where.z)));
-        toLookThrough.clear();
-        toLookThrough.addAll(notLooked);
+        reorderPending();
         // Said again of the new centre.
         nearSaid.set(false);
         nearToldNanos = 0L;
