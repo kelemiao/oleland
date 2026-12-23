@@ -472,6 +472,7 @@ public final class SandboxSession {
     private final Connection realConnection;
     /** The id the player has on the client, which the sandbox's player is given too, see {@code SpawnedPlayerMixin}. */
     private final int playerId;
+    private volatile UUID sandboxHost;
     /** What the player carried and how they were when the client logged into the sandbox; what its player is started with. */
     private volatile PlayerLoadout loadout;
     private volatile SandboxServer.Pending pending;
@@ -1284,16 +1285,14 @@ public final class SandboxSession {
      * the player then wants before the server has them are loaded then and there, as on any server.
      */
     private void takeThePlayerIn(SandboxServer started) {
-        List<ServerPlayer> players = started.getPlayerList().getPlayers();
+        ServerPlayer player = sandboxHost == null ? null : started.getPlayerList().getPlayer(sandboxHost);
         PlayerLoadout taken = loadout;
         Stance stance = body;
-        if (players.size() != 1 || taken == null || stance == null) {
-            OlelandClient.LOGGER.warn("Sandbox: the server has {} player(s), so the player could not be taken in",
-                    players.size());
+        if (player == null || taken == null || stance == null) {
+            OlelandClient.LOGGER.warn("Sandbox: missing host, loadout or stance during takeover");
             return;
         }
         long tookInAt = System.nanoTime();
-        ServerPlayer player = players.get(0);
         taken.applyTo(player);
         long appliedLoadout = System.nanoTime();
         WorldState world = worldState;
@@ -1333,13 +1332,13 @@ public final class SandboxSession {
                 millisBetween(appliedWorld, linked), millisBetween(linked, placed), puttingMirrorsNanos.get() / 1_000_000L, puttingMirrorBatches.get());
     }
 
-    /** The one player the sandbox's server has; it has none, or more than one, when this throws. */
+    // Carpet players keep their own vanilla tickets. Only the local login follows the remote body.
     private static ServerPlayer theSandboxPlayer(SandboxServer started) {
-        List<ServerPlayer> players = started.getPlayerList().getPlayers();
-        if (players.size() != 1) {
-            throw new IllegalStateException("The sandbox's server has " + players.size() + " player(s)");
-        }
-        return players.get(0);
+        SandboxSession session = ofServer(started);
+        UUID host = session == null ? null : session.sandboxHost;
+        ServerPlayer player = host == null ? null : started.getPlayerList().getPlayer(host);
+        if (player == null) throw new IllegalStateException("Sandbox host is not connected");
+        return player;
     }
 
     /**
@@ -1541,7 +1540,7 @@ public final class SandboxSession {
                 // Only a player who is in the snapshot counts. Until the server has moved them there they
                 // wait in another dimension, settled all right, and would be taken for settled: the sandbox
                 // would be in charge while its player is still on their way.
-                if (player.level() == snapshot && settled(player)) {
+                if (player.getUUID().equals(sandboxHost) && player.level() == snapshot && settled(player)) {
                     wordSaid = true;
                     player.connection.send(new ClientboundPingPacket(SETTLED));
                     started.settle();
@@ -4774,6 +4773,14 @@ public final class SandboxSession {
             if (!OlelandConfig.syncServerCommands()) {
                 return false;
             }
+            // Both servers can expose Carpet. Never spawn or remove a sandbox loader on
+            // the remote server just because its command tree accepts the same command.
+            String text = words.startsWith("/") ? words.substring(1) : words;
+            if (text.startsWith("player ") && sandbox != null
+                    && sandbox.getCommands().getRoot().getChild("player") != null
+                    && net.fabricmc.loader.api.FabricLoader.getInstance().isModLoaded("carpet")) {
+                return false;
+            }
             if (!commandMayGoToTheRealServer(words)) {
                 filteredAdminCommands++;
                 OlelandClient.LOGGER.info("Sandbox: command /{} is filtered as an administrator command and stays local", words);
@@ -4955,7 +4962,8 @@ public final class SandboxSession {
         if (session == null) {
             return;
         }
-        player.setId(session.playerId);
+        if (session.sandboxHost == null) session.sandboxHost = player.getUUID();
+        if (session.sandboxHost.equals(player.getUUID())) player.setId(session.playerId);
     }
 
     /** The session whose sandbox runs on {@code server}: the one asked for, or the one made ready. */

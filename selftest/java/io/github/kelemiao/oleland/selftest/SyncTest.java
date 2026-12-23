@@ -111,7 +111,7 @@ final class SyncTest implements Stage {
     private enum Part {
         READY, PLACE_REPEATER, PREPARE_FAR, ENTERING, HOLDING_CATCHUP, HOPPER_UNBLOCK, HOPPER_DELIVERED, ENTRY_POI,
         STABLE_REPEATER, CLOCK_BREAK, WORLD_BLOCK, OTHER_PLAYER, REDSTONE_BUILD, REDSTONE_DROPPED, TIME_CMD,
-        COMMAND_EFFECT, CHAT, PRELOAD_VOID, TELEPORT, PROBE_GATE, PATCHED_HOPPER,
+        COMMAND_EFFECT, CHAT, SPAWN_LOADER, PRELOAD_VOID, TELEPORT, PROBE_GATE, PATCHED_HOPPER, LOADER_ACTIVE, LOADER_GONE, RELOAD_ORIGIN,
         SWITCH, LEAVING_FOR_DEOP, DEOPPING, FILTER_ENTERING, FILTER_CMD, FILTER_DONE, LEAVING_FINAL, CLEANUP
     }
 
@@ -150,6 +150,15 @@ final class SyncTest implements Stage {
     private BlockPos entryBell;
     private Vec3 farTarget;
     private long oldChunkKey;
+    private volatile int loaderTicks;
+    private volatile UUID loaderCharge;
+    private volatile int suspendedFuse;
+    private volatile int resumedFuse = -1;
+    private BlockPos loaderPos;
+    private volatile boolean oldSuspended;
+    private volatile boolean oldUnloaded;
+    private int firstLoaderTick = -1;
+    private static final String LOADER = "OlelandLoader";
     private long patchedChunkKey = Long.MIN_VALUE;
     private BlockPos patchedSample;
     private boolean requestedReturn;
@@ -950,10 +959,21 @@ final class SyncTest implements Stage {
                 if (heardByReal && shown) {
                     run.check("sandbox-chat-reaches-real-server-and-returns", true,
                             "the real server received and broadcast '" + CHAT_WORD + "', and the sandbox shows it");
-                    go(Part.PRELOAD_VOID);
+                    loaderPos = mc.player.blockPosition();
+                    mc.player.connection.sendCommand("player " + LOADER + " spawn");
+                    go(Part.SPAWN_LOADER);
                 } else if (partTicks > ACTION_WAIT_TICKS) {
                     run.check("sandbox-chat-reaches-real-server-and-returns", false, "after " + partTicks + " ticks: the real server saw it="
                             + heardByReal + ", the chat shows it=" + shown);
+                }
+            }
+            case SPAWN_LOADER -> {
+                var bot = session.server().getPlayerList().getPlayerByName(LOADER);
+                if (bot != null) {
+                    run.check("loader-distinct", bot.getId() != mc.player.getId(), "host and Carpet loader have distinct IDs");
+                    go(Part.PRELOAD_VOID);
+                } else if (partTicks > 200) {
+                    run.check("loader-distinct", false, "Carpet loader did not spawn");
                 }
             }
             case PRELOAD_VOID -> {
@@ -1221,7 +1241,7 @@ final class SyncTest implements Stage {
                     run.check("patched-chunk-points-of-interest-registered", true,
                             "the composter copied from real terrain is registered as a point of interest in the sandbox "
                                     + partTicks + " ticks after the landing");
-                    go(Part.SWITCH);
+                    go(Part.LOADER_ACTIVE);
                 } else if (farHopperReceived && partTicks > POI_WAIT_TICKS) {
                     run.check("patched-chunk-hopper-picks-up-dropped-item", session.patchedTerrainChunks() >= 1,
                             "after replacing a preloaded void chunk, its hopper picked up an iron ingot dropped inside "
@@ -1235,6 +1255,63 @@ final class SyncTest implements Stage {
                             "the hopper in the patched chunk did not move a sandbox-dropped iron ingot into "
                                     + farHopperChest + " after " + partTicks + " ticks; patched chunks="
                                     + session.patchedTerrainChunks() + ", item entity spawned=" + farItemDropped);
+                }
+            }
+            case LOADER_ACTIVE -> {
+                var server = session.server();
+                server.execute(() -> {
+                    var level = server.sandboxLevel();
+                    var bot = server.getPlayerList().getPlayerByName(LOADER);
+                    if (bot != null && bot.level() == level && bot.chunkPosition().toLong() == oldChunkKey
+                            && level.shouldTickBlocksAt(oldChunkKey) && level.isPositionTickingWithEntitiesLoaded(oldChunkKey)
+                            && level.getEntity(holdingTntId) instanceof PrimedTnt charge) {
+                        loaderCharge = charge.getUUID();
+                        suspendedFuse = charge.getFuse();
+                        loaderTicks = charge.tickCount;
+                    }
+                });
+                if (loaderTicks > 0 && firstLoaderTick < 0) firstLoaderTick = loaderTicks;
+                if (firstLoaderTick > 0 && loaderTicks - firstLoaderTick >= 50) {
+                    run.check("carpet-keeps-origin-ticking", true, "old chunk ticking with Carpet only, TNT ticks="
+                            + (loaderTicks - firstLoaderTick));
+                    mc.player.connection.sendCommand("player " + LOADER + " kill");
+                    go(Part.LOADER_GONE);
+                } else if (partTicks > 200) {
+                    run.check("carpet-keeps-origin-ticking", false, "old chunk TNT ticks=" + loaderTicks);
+                }
+            }
+            case LOADER_GONE -> {
+                var server = session.server();
+                server.execute(() -> {
+                    var level = server.sandboxLevel();
+                    oldSuspended = server.getPlayerList().getPlayerByName(LOADER) == null
+                            && !level.shouldTickBlocksAt(oldChunkKey) && !level.isPositionTickingWithEntitiesLoaded(oldChunkKey)
+                            && level.shouldTickBlocksAt(ChunkPos.asLong(farChest));
+                    oldUnloaded = level.getChunkSource().getChunkNow(ChunkPos.getX(oldChunkKey), ChunkPos.getZ(oldChunkKey)) == null;
+                });
+                if ((oldSuspended && oldUnloaded) || partTicks > 220) {
+                    run.check("origin-suspends-after-loader-leaves", oldSuspended && oldUnloaded,
+                            "old ticking stopped=" + oldSuspended + ", unloaded=" + oldUnloaded);
+                    mc.player.connection.sendCommand("player " + LOADER + " spawn at " + loaderPos.getX()
+                            + " " + loaderPos.getY() + " " + loaderPos.getZ());
+                    go(Part.RELOAD_ORIGIN);
+                }
+            }
+            case RELOAD_ORIGIN -> {
+                var server = session.server();
+                server.execute(() -> {
+                    var level = server.sandboxLevel();
+                    var bot = server.getPlayerList().getPlayerByName(LOADER);
+                    if (bot != null && bot.chunkPosition().toLong() == oldChunkKey && level.shouldTickBlocksAt(oldChunkKey)
+                            && level.getEntity(loaderCharge) instanceof PrimedTnt charge) {
+                        resumedFuse = charge.getFuse();
+                    }
+                });
+                if ((resumedFuse > 0 && resumedFuse < suspendedFuse - 5) || partTicks > 220) {
+                    run.check("carpet-reloads-suspended-origin", resumedFuse > 0 && resumedFuse < suspendedFuse - 5
+                                    && mc.player.position().distanceToSqr(farTarget) < 1,
+                            "same TNT UUID after reload, fuse before=" + suspendedFuse + ", resumed=" + resumedFuse);
+                    go(Part.SWITCH);
                 }
             }
             case SWITCH -> {
