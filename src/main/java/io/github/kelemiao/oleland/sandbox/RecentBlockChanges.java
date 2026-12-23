@@ -65,6 +65,14 @@ public final class RecentBlockChanges {
         return iterator;
     }
 
+    /** Take a one-time cut of recent activity on the client thread, before changing worlds. */
+    static void forEachRecent(Level level, long frameTime, java.util.function.Consumer<BlockPos> action) {
+        if (recordedLevel != level) return;
+        WHEN.forEach((key, tick) -> {
+            if (tick >= frameTime - 12 && tick <= frameTime) action.accept(BlockPos.of(key));
+        });
+    }
+
     /** The tick the block last changed, or {@code Long.MIN_VALUE} when it is not known. */
     public static long at(BlockPos pos) {
         Long when = WHEN.get(pos.asLong());

@@ -9,4 +9,7 @@ import org.spongepowered.asm.mixin.gen.Accessor;
 public interface PistonMovingBlockEntityAccessor {
     @Accessor("progress")
     float oleland$progress();
+
+    @Accessor("progress")
+    void oleland$setProgress(float progress);
 }

@@ -57,6 +57,7 @@ import net.minecraft.util.ProblemReporter;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.ObserverBlock;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.entity.BlockEntityType;
 import net.minecraft.world.level.block.piston.PistonBaseBlock;
@@ -1439,6 +1440,14 @@ public final class SandboxSession {
             }
         }
         chargeFrame.keySet().forEach(pos -> MachineRegions.include(footprint, pos));
+        // A running circuit may have no pistons or entities at all. Include both
+        // sides of chunk boundaries before Servux chooses its dependency order.
+        RecentBlockChanges.forEachRecent(level, takeoverGameTime, pos -> {
+            BlockState state = taken.getBlockState(pos);
+            if (machinePart(state) || state.is(Blocks.DISPENSER) || state.is(Blocks.DROPPER)) {
+                MachineRegions.include(footprint, pos);
+            }
+        });
         machines = new MachineRegions(footprint);
         if (previousCycle != null && chargeFrame.get(sampledSource) != null
                 && chargeFrame.get(sampledSource).is(Blocks.TNT)) {
@@ -1492,6 +1501,7 @@ public final class SandboxSession {
                 continue;
             }
             try {
+                machines.trackMotion(pos, piston.getMovedState());
                 CompoundTag tag = piston.saveWithFullMetadata(level.registryAccess());
                 tag.putFloat("progress", ((PistonMovingBlockEntityAccessor) piston).oleland$progress());
                 BlockEntityDataCompat.normalize(tag, level.registryAccess());
@@ -2260,8 +2270,10 @@ public final class SandboxSession {
     private void fromReal(Packet<?> packet, Runnable show) {
         if (inCharge() && ticks - ticksAtTakeOver <= MachineRegions.OBSERVATION_TICKS && machines.waiting()) {
             if (packet instanceof ClientboundSectionBlocksUpdatePacket section) {
+                machines.beginFrame(ticks - ticksAtTakeOver);
                 machines.observe(section, snapshot);
             } else if (packet instanceof ClientboundBlockUpdatePacket update) {
+                machines.beginFrame(ticks - ticksAtTakeOver);
                 machines.observe(update.getPos(), update.getBlockState(), snapshot);
             }
         }
@@ -3277,6 +3289,18 @@ public final class SandboxSession {
         if (machinePart(original) || incoming != null && machinePart(incoming)) {
             return true;
         }
+        // A watched block can carry a signal through its shape alone (e.g. a
+        // pane next to a trapdoor). A silent remote write two ticks early
+        // consumes the transition that should have notified the local observer.
+        // Keep state changes on the local clock, without blocking replacement
+        // of an ordinary block by a different type on the original server.
+        if (incoming != null && !original.isAir() && incoming.is(original.getBlock()) && machines.covers(pos)) {
+            for (Direction side : Direction.values()) {
+                BlockState neighbour = taken.getBlockState(pos.relative(side));
+                if (neighbour.is(Blocks.OBSERVER)
+                        && neighbour.getValue(ObserverBlock.FACING) == side.getOpposite()) return true;
+            }
+        }
         // A sticky block carries its neighbours one block sideways. Its payload
         // can land diagonally from where the sticky block was in the snapshot.
         for (BlockPos around : BlockPos.betweenClosed(pos.offset(-1, -1, -1), pos.offset(1, 1, 1))) {
@@ -3297,7 +3321,7 @@ public final class SandboxSession {
                 || state.is(Blocks.REDSTONE_BLOCK) || state.is(Blocks.REDSTONE_WIRE)
                 || state.is(Blocks.COMPARATOR) || state.is(Blocks.REPEATER) || state.is(Blocks.OBSERVER)
                 || state.is(Blocks.REDSTONE_TORCH) || state.is(Blocks.REDSTONE_WALL_TORCH)
-                || state.is(Blocks.NOTE_BLOCK) || state.is(Blocks.POWERED_RAIL) || state.is(Blocks.IRON_TRAPDOOR) || state.is(Blocks.DETECTOR_RAIL);
+                || state.is(Blocks.NOTE_BLOCK) || state.is(Blocks.REDSTONE_LAMP) || state.is(Blocks.POWERED_RAIL) || state.is(Blocks.IRON_TRAPDOOR) || state.is(Blocks.DETECTOR_RAIL);
     }
 
     /** Applies a real-server world change to the sandbox's world, and shows it on the screen as it comes. */
@@ -5407,6 +5431,23 @@ public final class SandboxSession {
                         POINTS_OF_INTEREST_BUDGET_NANOS);
                 Set<Long> released = session.machines.releaseReady(asking);
                 if (!released.isEmpty()) {
+                    session.machines.finishMotion(released, (pos, batch) -> {
+                        ServerLevel level = started.sandboxLevel();
+                        BlockState state = stateIn(level, pos);
+                        if (session.sandboxOwns(pos) || state == null || !state.is(Blocks.MOVING_PISTON)
+                                || !(level.getBlockEntity(pos) instanceof PistonMovingBlockEntity piston)
+                                || !session.machines.matchesPayload(pos, piston.getMovedState())) return;
+                        var motion = (PistonMovingBlockEntityAccessor) piston;
+                        if (batch == 1 && motion.oleland$progress() >= 1.0F) {
+                            BlockState landed = piston.getMovedState();
+                            if (level.setBlock(pos, landed, RESTORE_STATE)) {
+                                started.generator().noteBlockState(pos, landed);
+                                started.generator().noteNeighbours(pos, level);
+                            }
+                        } else if (batch == 2 && motion.oleland$progress() == 0.5F) {
+                            motion.oleland$setProgress(1.0F);
+                        }
+                    });
                     session.machines.finishSignals(released, (pos, state) -> {
                         ServerLevel level = started.sandboxLevel();
                         if (session.chargeFrame.isEmpty() || session.sandboxOwns(pos)
@@ -5430,7 +5471,10 @@ public final class SandboxSession {
                     session.recheckReadyPistons(started.sandboxLevel());
                     // Block packets are stamped before ClientLevel advances its clock. Takeover
                     // happens at END_CLIENT_TICK, one tick later than that last packet batch.
-                    started.generator().wakeMachines(started.sandboxLevel(), released, session.takeoverGameTime - 1, session.machines::edgeDelay);
+                    started.generator().wakeMachines(started.sandboxLevel(), released, session.takeoverGameTime - 1,
+                            (pos, state) -> session.sandboxOwns(pos) ? 0 : session.machines.edgeDelay(pos, state),
+                            session::sandboxOwns,
+                            ready -> session.machines.orderObservers(ready, session.snapshot, session::sandboxOwns));
                 }
                 started.generator().wakeOnServerTick(started.sandboxLevel());
             }

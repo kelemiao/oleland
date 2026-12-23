@@ -24,6 +24,7 @@ import net.minecraft.world.level.StructureManager;
 import net.minecraft.world.level.block.BasePressurePlateBlock;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.ButtonBlock;
+import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.DispenserBlock;
 import net.minecraft.world.level.block.ComparatorBlock;
 import net.minecraft.world.level.block.entity.ComparatorBlockEntity;
@@ -294,6 +295,7 @@ public final class SnapshotChunkGenerator extends FlatLevelSource {
     /** Whether a block in this state normally has a block tick scheduled that the client's copy does not carry. */
     private static boolean needsWake(BlockState state) {
         Block block = state.getBlock();
+        if (state.is(Blocks.REDSTONE_LAMP)) return state.getValue(BlockStateProperties.LIT);
         if (block instanceof DiodeBlock || block instanceof RedstoneTorchBlock) {
             return true;
         }
@@ -328,7 +330,7 @@ public final class SnapshotChunkGenerator extends FlatLevelSource {
         if (block instanceof DiodeBlock) {
             return 2;
         }
-        if (block instanceof DispenserBlock) {
+        if (block instanceof DispenserBlock || state.is(Blocks.REDSTONE_LAMP)) {
             return 4;
         }
         if (block instanceof ButtonBlock) {
@@ -423,8 +425,10 @@ public final class SnapshotChunkGenerator extends FlatLevelSource {
     }
 
     /** Restore queued delays relative to the captured frame, before the first simulation step. */
-    public void wakeMachines(ServerLevel level, Set<Long> released, long frameTime, java.util.function.ToIntBiFunction<BlockPos, BlockState> timing) {
-        var ready = new java.util.ArrayDeque<BlockPos>();
+    public void wakeMachines(ServerLevel level, Set<Long> released, long frameTime,
+                             java.util.function.ToIntBiFunction<BlockPos, BlockState> timing,
+                             Predicate<BlockPos> edited, java.util.function.Consumer<java.util.List<BlockPos>> order) {
+        var ready = new java.util.ArrayList<BlockPos>();
         int count = toWake.size();
         for (int i = 0; i < count; i++) {
             BlockPos pos = toWake.poll();
@@ -437,9 +441,61 @@ public final class SnapshotChunkGenerator extends FlatLevelSource {
                 toWake.add(pos);
             }
         }
+        // Servux may have sampled the comparator a few ticks later than the
+        // POWERED bit. Restore its latch before any downstream diode reads it.
+        for (BlockPos pos : ready) {
+            LevelChunk chunk = SandboxSession.loadedChunk(level, pos.getX() >> 4, pos.getZ() >> 4);
+            if (chunk == null) continue;
+            BlockState state = chunk.getBlockState(pos);
+            if (state.is(Blocks.COMPARATOR) && !edited.test(pos)
+                    && chunk.getBlockEntity(pos) instanceof ComparatorBlockEntity comparator) {
+                alignComparator(level, pos, state, comparator, edited);
+            }
+        }
         // The batch is bounded by the captured queue. Splitting it on a wall-clock
         // deadline loses the remaining edge delays and starts half a circuit a tick late.
-        wake(level, ready, ready.size(), 0, frameTime, timing);
+        order.accept(ready);
+        wake(level, new java.util.ArrayDeque<>(ready), ready.size(), 0, frameTime, timing);
+    }
+
+    private static void alignComparator(ServerLevel level, BlockPos pos, BlockState state,
+                                        ComparatorBlockEntity comparator, Predicate<BlockPos> edited) {
+        boolean powered = state.getValue(BlockStateProperties.POWERED);
+        if (powered == (comparator.getOutputSignal() > 0)) return;
+        if (!powered) {
+            comparator.setOutputSignal(0);
+            return;
+        }
+        // A direct output wire can preserve the old signal even when the
+        // input has already changed. Avoid guessing on shared wire networks.
+        Direction output = state.getValue(ComparatorBlock.FACING).getOpposite();
+        BlockPos wire = pos.relative(output);
+        LevelChunk chunk = SandboxSession.loadedChunk(level, wire.getX() >> 4, wire.getZ() >> 4);
+        if (chunk == null || edited.test(wire)) return;
+        BlockState dust = chunk.getBlockState(wire);
+        if (!dust.is(Blocks.REDSTONE_WIRE)) return;
+        int signal = dust.getValue(BlockStateProperties.POWER);
+        if (signal == 0) return;
+        for (Direction side : Direction.values()) {
+            if (side == output.getOpposite()) continue;
+            BlockPos neighbour = wire.relative(side);
+            LevelChunk other = SandboxSession.loadedChunk(level, neighbour.getX() >> 4, neighbour.getZ() >> 4);
+            if (other == null) return;
+            BlockState adjacent = other.getBlockState(neighbour);
+            if (adjacent.is(Blocks.REDSTONE_WIRE) || adjacent.isSignalSource()) return;
+            if (side.getAxis().isHorizontal()
+                    && (other.getBlockState(neighbour.above()).is(Blocks.REDSTONE_WIRE)
+                    || other.getBlockState(neighbour.below()).is(Blocks.REDSTONE_WIRE))) return;
+            if (adjacent.isRedstoneConductor(level, neighbour)) {
+                for (Direction incoming : Direction.values()) {
+                    if (incoming == side.getOpposite()) continue;
+                    BlockPos source = neighbour.relative(incoming);
+                    LevelChunk next = SandboxSession.loadedChunk(level, source.getX() >> 4, source.getZ() >> 4);
+                    if (next == null || next.getBlockState(source).getDirectSignal(level, source, incoming) > 0) return;
+                }
+            }
+        }
+        comparator.setOutputSignal(signal);
     }
 
     private void wake(ServerLevel level, java.util.Queue<BlockPos> queue, int maxWakeups, long budgetNanos, long frameTime, java.util.function.ToIntBiFunction<BlockPos, BlockState> timing) {
@@ -465,7 +521,7 @@ public final class SnapshotChunkGenerator extends FlatLevelSource {
             }
             BlockState state = chunk.getBlockState(pos);
             Block block = state.getBlock();
-            if ((block instanceof DiodeBlock || block instanceof RedstoneTorchBlock)
+            if ((block instanceof DiodeBlock || block instanceof RedstoneTorchBlock || state.is(Blocks.REDSTONE_LAMP))
                     && !SandboxSession.chunksBesideLoaded(level, chunkX, chunkZ)) {
                 // A diode or torch decides from the signals around it. With a neighbour chunk not
                 // loaded yet the signals read as zero, which would look like a state that needs
@@ -475,8 +531,10 @@ public final class SnapshotChunkGenerator extends FlatLevelSource {
             }
             wakeQueued.remove(pos.asLong());
             boolean woke = false;
-            int edgeDelay = block instanceof ObserverBlock || block instanceof RepeaterBlock ? timing.applyAsInt(pos, state) : 0;
-            if (edgeDelay < 0 && !state.getValue(ObserverBlock.POWERED)) {
+            int edgeDelay = block instanceof ObserverBlock || block instanceof DiodeBlock
+                    || block instanceof RedstoneTorchBlock || state.is(Blocks.REDSTONE_LAMP)
+                    ? timing.applyAsInt(pos, state) : 0;
+            if (edgeDelay < 0 && (!(block instanceof ObserverBlock) || !state.getValue(ObserverBlock.POWERED))) {
                 continue;
             }
             if (edgeDelay > 0 || needsWakeNow(level, pos, state, frameTime)) {
@@ -517,7 +575,7 @@ public final class SnapshotChunkGenerator extends FlatLevelSource {
     private static int remainingDelay(long frameTime, BlockPos pos, BlockState state, int delay) {
         Block block = state.getBlock();
         long changedAt;
-        if (block instanceof DiodeBlock || block instanceof RedstoneTorchBlock) {
+        if (block instanceof DiodeBlock || block instanceof RedstoneTorchBlock || state.is(Blocks.REDSTONE_LAMP)) {
             changedAt = RecentBlockChanges.latestAround(pos);
         } else if (block instanceof ObserverBlock && !state.getValue(ObserverBlock.POWERED)) {
             changedAt = RecentBlockChanges.at(pos.relative(state.getValue(ObserverBlock.FACING)));
@@ -556,6 +614,9 @@ public final class SnapshotChunkGenerator extends FlatLevelSource {
      */
     private static boolean needsWakeNow(ServerLevel level, BlockPos pos, BlockState state, long frameTime) {
         Block block = state.getBlock();
+        if (state.is(Blocks.REDSTONE_LAMP)) {
+            return state.getValue(BlockStateProperties.LIT) && !level.hasNeighborSignal(pos);
+        }
         if (block instanceof DiodeBlock diode) {
             if (diode.isLocked(level, pos, state)) {
                 return false;

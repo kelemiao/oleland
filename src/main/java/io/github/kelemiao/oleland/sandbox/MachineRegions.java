@@ -11,7 +11,9 @@ import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.ObserverBlock;
 import net.minecraft.world.level.block.RepeaterBlock;
+import net.minecraft.world.level.block.RedstoneTorchBlock;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.world.level.material.Fluids;
 
 import java.util.ArrayDeque;
@@ -32,12 +34,30 @@ final class MachineRegions {
     // One overworld lava tick. Packet batches are estimates and must fit in the delay mask.
     static final int OBSERVATION_TICKS = 30;
     private int latestBatch;
+    private long lastPacketFrame = -1;
+    private long packetFrame;
+    private volatile long observedTicks;
+
+    // A quiet section can be the first one sent in the new frame. It must
+    // not inherit the previous tick's delay just because a busier section
+    // happens to be sent last. Count at most one boundary per client frame,
+    // and let repeated sections account for packets delivered in a burst.
+    void beginFrame(long elapsed) {
+        packetFrame = elapsed;
+        observedTicks = elapsed + 1;
+    }
     private final Set<Long> formingStone = ConcurrentHashMap.newKeySet();
     private int waitingTicks;
     private final Map<BlockPos, Set<Integer>> stone = new ConcurrentHashMap<>();
     private final Map<Long, Integer> batches = new ConcurrentHashMap<>();
+    private final Map<BlockPos, BlockState> payloads = new HashMap<>();
+    private final Map<BlockPos, Integer> landings = new ConcurrentHashMap<>();
     private final Map<BlockPos, BlockState> signals = new ConcurrentHashMap<>();
     private final Map<Long, Integer> edges = new ConcurrentHashMap<>();
+    private final Map<Long, Integer> fallingInputs = new ConcurrentHashMap<>();
+    private final Map<Long, Integer> restoredInputs = new ConcurrentHashMap<>();
+    private final Map<Long, Integer> secondEdges = new ConcurrentHashMap<>();
+    private final Map<Long, Long> facingObservers = new ConcurrentHashMap<>();
 
     static void include(Set<Long> chunks, BlockPos pos) {
         // A piston can push twelve blocks. Include the far end even across a chunk edge.
@@ -117,10 +137,28 @@ final class MachineRegions {
 
     private int nextBatch(BlockPos pos) {
         if (!holds(ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4))) return -1;
+        if (lastPacketFrame != packetFrame) {
+            if (latestBatch > 0 && latestBatch <= packetFrame) latestBatch++;
+            lastPacketFrame = packetFrame;
+        }
         long key = SectionPos.of(pos).asLong();
         latestBatch = Math.max(latestBatch, batches.getOrDefault(key, 0) + 1);
         batches.put(key, latestBatch);
         return latestBatch;
+    }
+
+    void trackMotion(BlockPos pos, BlockState moved) {
+        payloads.put(pos.immutable(), moved);
+    }
+
+    boolean matchesPayload(BlockPos pos, BlockState state) {
+        return payloads.get(pos) == state;
+    }
+
+    void finishMotion(Set<Long> released, java.util.function.BiConsumer<BlockPos, Integer> apply) {
+        landings.forEach((pos, batch) -> {
+            if (released.contains(new ChunkPos(pos).toLong()) && landings.remove(pos, batch)) apply.accept(pos, batch);
+        });
     }
 
     void finishSignals(Set<Long> released, java.util.function.BiConsumer<BlockPos, BlockState> apply) {
@@ -130,6 +168,9 @@ final class MachineRegions {
     }
 
     private void observeAt(BlockPos pos, BlockState state, WorldSnapshot snapshot, int batch) {
+        // Server block entities advance after the section broadcast. A landing
+        // in the next broadcast has already happened at the end of the cut tick.
+        if (batch <= 2 && state == payloads.get(pos)) landings.putIfAbsent(pos.immutable(), batch);
         // The first broadcast also carries direct effects of piston events that
         // happened after the previous broadcast. Never import later pulses.
         if (batch == 1 && (state.is(Blocks.REDSTONE_WIRE) || state.is(Blocks.NOTE_BLOCK))
@@ -140,10 +181,30 @@ final class MachineRegions {
             formingStone.add(ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4));
             stone.computeIfAbsent(pos.immutable(), k -> ConcurrentHashMap.newKeySet()).add(batch);
         }
-        if (batch > 8 || !(state.is(Blocks.OBSERVER) || state.is(Blocks.REPEATER))
-                || !holds(ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4))) {
+        if (batch > 8) return;
+        if (state.is(Blocks.REDSTONE_WIRE)) {
+            BlockState input = snapshot.getBlockState(pos);
+            if (input.is(Blocks.REDSTONE_WIRE)) {
+                boolean high = state.getValue(BlockStateProperties.POWER) > 0;
+                if (high != (input.getValue(BlockStateProperties.POWER) > 0)) {
+                    (high ? restoredInputs : fallingInputs).putIfAbsent(pos.asLong(), batch);
+                }
+            }
             return;
         }
+        if (state.is(Blocks.COMPARATOR) || state.getBlock() instanceof RedstoneTorchBlock
+                || state.is(Blocks.REDSTONE_LAMP)) {
+            boolean lamp = state.is(Blocks.REDSTONE_LAMP);
+            if (batch > (lamp ? 4 : 2)) return;
+            BlockState previous = snapshot.getBlockState(pos);
+            var property = state.is(Blocks.COMPARATOR) ? BlockStateProperties.POWERED : BlockStateProperties.LIT;
+            if (previous.is(state.getBlock()) && previous.getValue(property) != state.getValue(property)
+                    && (!lamp || previous.getValue(property))) {
+                edges.putIfAbsent(pos.asLong(), batch);
+            }
+            return;
+        }
+        if (!state.is(Blocks.OBSERVER) && !state.is(Blocks.REPEATER)) return;
         BlockState previous = snapshot.getBlockState(pos);
         if (state.is(Blocks.REPEATER)) {
             if (previous.is(Blocks.REPEATER) && !previous.getValue(RepeaterBlock.LOCKED)
@@ -154,6 +215,9 @@ final class MachineRegions {
             }
             return;
         }
+        if (state == previous && facingObservers.containsKey(pos.asLong()) && edges.containsKey(pos.asLong())) {
+            secondEdges.putIfAbsent(pos.asLong(), batch);
+        }
         if (batch > 6) {
             return;
         }
@@ -161,6 +225,12 @@ final class MachineRegions {
                 && previous.getValue(ObserverBlock.FACING) == state.getValue(ObserverBlock.FACING)
                 && (batch <= 2 || !previous.getValue(ObserverBlock.POWERED))
                 && previous.getValue(ObserverBlock.POWERED) != state.getValue(ObserverBlock.POWERED)) {
+            Direction facing = state.getValue(ObserverBlock.FACING);
+            BlockPos front = pos.relative(facing);
+            BlockState watched = snapshot.getBlockState(front);
+            if (watched.is(Blocks.OBSERVER) && watched.getValue(ObserverBlock.FACING) == facing.getOpposite()) {
+                facingObservers.put(pos.asLong(), front.asLong());
+            }
             edges.putIfAbsent(pos.asLong(), batch);
         }
     }
@@ -279,8 +349,40 @@ final class MachineRegions {
 
     int edgeDelay(BlockPos pos, BlockState state) {
         Integer delay = edges.get(pos.asLong());
+        if (state.is(Blocks.REPEATER) && delay != null && delay == state.getValue(RepeaterBlock.DELAY) * 2) {
+            // The first input edge after the cut can look like a pending
+            // transition when sparse packets compress a full delay by one tick.
+            // Only discard a full-delay estimate. A shorter delay can belong to
+            // a pulse that ended before the snapshot, even if a new one arrives.
+            BlockPos input = pos.relative(state.getValue(RepeaterBlock.FACING));
+            var changes = state.getValue(RepeaterBlock.POWERED) ? fallingInputs : restoredInputs;
+            if (changes.getOrDefault(input.asLong(), Integer.MAX_VALUE) < delay) return 0;
+        }
         if (delay != null) {
+            // In a face-to-face pair, only the first edge (or two simultaneous
+            // edges) is pending. A later rise is generated by the other observer.
+            // Scheduling it as well shortens a six-tick period to four ticks
+            // when their quiet section sends no packet in the intervening tick.
+            Long front = facingObservers.get(pos.asLong());
+            if (front != null && state.is(Blocks.OBSERVER) && !state.getValue(ObserverBlock.POWERED)
+                    && edges.getOrDefault(front, Integer.MAX_VALUE) < delay) return -1;
             return delay;
+        }
+        // A comparator rejects pulses that end before it evaluates its
+        // input. Do not turn one into a pulse by evaluating it a tick early.
+        if (state.is(Blocks.COMPARATOR) && !state.getValue(BlockStateProperties.POWERED)
+                && observedTicks >= 2 && fallingInputs.getOrDefault(
+                        pos.relative(state.getValue(BlockStateProperties.HORIZONTAL_FACING)).asLong(),
+                        Integer.MAX_VALUE) <= 2) return -1;
+        // A repeater can bridge a short low pulse. If its wire recovered
+        // inside the delay and a whole delay was observed without a falling
+        // edge, inferring a tick from the last input change would turn a
+        // steady output into a clock. Future input changes run normally.
+        if (state.is(Blocks.REPEATER) && state.getValue(RepeaterBlock.POWERED)) {
+            int window = state.getValue(RepeaterBlock.DELAY) * 2;
+            BlockPos input = pos.relative(state.getValue(RepeaterBlock.FACING));
+            if (restoredInputs.getOrDefault(input.asLong(), Integer.MAX_VALUE) <= window
+                    && observedTicks >= window) return -1;
         }
         if (state.is(Blocks.OBSERVER) && batches.getOrDefault(SectionPos.of(pos).asLong(), 0) < 2) {
             return cycleEdges.getOrDefault(pos.asLong(), 0);
@@ -288,6 +390,37 @@ final class MachineRegions {
         // Two full batches with no rising edge rule out a speculative pulse on
         // a dark observer. A powered observer must still turn itself off.
         return state.is(Blocks.OBSERVER) && batches.getOrDefault(SectionPos.of(pos).asLong(), 0) >= 2 ? -1 : 0;
+    }
+
+    // The order of equal-delay observer ticks matters. If both observers
+    // switch together and the next changes are separate, the rising observer
+    // must tick first while its counterpart is still powered. Reversing them
+    // schedules an extra pulse. Swap only the two entries, leaving all other
+    // scheduled ticks in their original order.
+    void orderObservers(List<BlockPos> ready, WorldSnapshot snapshot, java.util.function.Predicate<BlockPos> edited) {
+        if (facingObservers.isEmpty()) return;
+        Map<Long, Integer> index = new HashMap<>();
+        for (int i = 0; i < ready.size(); i++) {
+            long key = ready.get(i).asLong();
+            if (facingObservers.containsKey(key)) index.put(key, i);
+        }
+        index.forEach((key, i) -> {
+            long mate = facingObservers.get(key);
+            Integer j = index.get(mate);
+            if (j == null || j <= i || !key.equals(facingObservers.get(mate))
+                    || !edges.containsKey(key) || !edges.get(key).equals(edges.get(mate))) return;
+            BlockPos first = ready.get(i);
+            BlockPos second = ready.get(j);
+            if (edited.test(first) || edited.test(second)) return;
+            BlockState a = snapshot.getBlockState(first);
+            BlockState b = snapshot.getBlockState(second);
+            if (!a.is(Blocks.OBSERVER) || !b.is(Blocks.OBSERVER)
+                    || a.getValue(ObserverBlock.POWERED) == b.getValue(ObserverBlock.POWERED)) return;
+            boolean fallFirst = secondEdges.containsKey(key) && secondEdges.get(key).equals(secondEdges.get(mate));
+            if (a.getValue(ObserverBlock.POWERED) != fallFirst) {
+                java.util.Collections.swap(ready, i, j);
+            }
+        });
     }
 
     boolean holds(long key) {
@@ -305,7 +438,9 @@ final class MachineRegions {
         Set<Long> released = new HashSet<>();
         groups.removeIf(group -> {
             for (long key : group) {
-                if (waitingTicks <= OBSERVATION_TICKS && formingStone.contains(key)) return false;
+                // Capture the first transition of a pending four-delay repeater,
+                // even on worlds where there are no Servux questions to wait for.
+                if (waitingTicks <= 8 || (waitingTicks <= OBSERVATION_TICKS && formingStone.contains(key))) return false;
                 if (asking != null && !asking.toldRound(ChunkPos.getX(key), ChunkPos.getZ(key))) {
                     return false;
                 }

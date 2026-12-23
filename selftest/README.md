@@ -43,7 +43,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File selftest\run-selftest.ps1
 
 | 参数 | 含义 |
 |---|---|
-| `-Scenario <名称>` | 要跑的场景：`smoke`（默认）、`sandbox`、`soak`、`sync`、`camera`、`carpet`、`heavy`、`export`、`singleplayer`、`litematica`、`dimension`、`tntdupe` 或 `pistonclock` |
+| `-Scenario <名称>` | 要跑的场景：`smoke`（默认）、`sandbox`、`soak`、`sync`、`camera`、`carpet`、`heavy`、`export`、`singleplayer`、`litematica`、`dimension`、`tntdupe`、`redstoneclock` 或 `pistonclock` |
 | `-StaySeconds <秒>` | `smoke`：客户端进入世界后停留多久，默认 10 秒 |
 | `-Iterations <次数>` | `sandbox`：打开并关闭沙盒多少轮，默认 20 |
 | `-SoakSeconds <秒>` | `soak`：沙盒开多久，期间测试服照常运转，默认 600 |
@@ -286,6 +286,12 @@ python -I selftest/audit-mixins.py <游戏 jar> <解包后的 Fabric API 类目�
 这台机器抓到了三件事，都记在上面“实现时确认过的几件事”里：接管时读一个补写进来的方块的元件只被看一次（内核的毛病，0.3.37 修）；自测的 `kill` 抢在观察之前（自测自己的毛病）；切换落在活塞行程中间时被推的方块丢失（内核的毛病，0.3.37 修）。
 
 **边界。** 只变形状的红石线客户端收不到，所以屏幕上、以及照着屏幕复制的快照里，X 的形状可能是旧的：结果里屏幕上的 `X points at T` 一直是假，就是这个原因。沙盒服务端在下一次邻居更新时把它改回来（H 每动一次就改一次），实测没有因此少掉 TNT；但沙盒开局时红石线的形状未必和真实服务器一致，直到它旁边有方块变化。失败时结果里带着沙盒服务端逐拍的机器状态的开头和结尾（时钟每个中继器通不通、有没有计划刻、每根红石线的强度，另有 R 的两个位置和珊瑚扇各是什么）；从头到尾的完整记录在 `build/selftest/result.txt.trace` 里，屏幕一侧和沙盒服务端一侧各一段，照着它就能看出停在哪一环、切换那一刻两侧各在周期的哪一拍。
+
+## `redstoneclock` 场景
+
+运行 `powershell -NoProfile -ExecutionPolicy Bypass -File selftest/run-selftest.ps1 -Scenario redstoneclock`。
+
+两枚相对的侦测器跨区块驱动二档中继器、比较器、红石粉、红石火把和灯，电路内没有活塞和 TNT。沙盒服务端逐刻检查两边是否一起开始模拟、比较器输出是否与通电状态及独立输出线一致。让启动瞬态经过后，连续 96 个游戏刻内两个侦测器各应翻转 32 次，其余五个采样点各 16 次。另一条三档中继器线路应跨过短暂的低电平并保持通电。测试退出后清除临时电路。翻转次数只验证频率，原服和沙盒逐刻的相位比较另见整机记录。
 
 ## `pistonclock` 场景
 
