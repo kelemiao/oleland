@@ -8,6 +8,7 @@ import com.mojang.serialization.DataResult;
 import com.mojang.serialization.JsonOps;
 import com.mojang.serialization.Lifecycle;
 import io.github.kelemiao.oleland.OlelandClient;
+import io.github.kelemiao.oleland.mixin.session.RegistryIdsAccessor;
 import net.minecraft.core.Holder;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.core.HolderSet;
@@ -59,6 +60,49 @@ final class RealRegistriesPack {
                     + "\"min_format\": 94, \"max_format\": 94}}";
     private static final Pattern MISSING_TAG = Pattern.compile("Missing tag: '([^']+)' in '([^']+)'");
     private static final int TAGS_FILLED_AT_MOST = 16;
+
+    // The local connection decodes against the live client's numeric IDs. Data packs preserve
+    // names, but loading their files again does not preserve the remote registration order.
+    // Only reorder private world registries, before publishing the sandbox world to any reader.
+    static void alignIds(RegistryAccess source, HolderLookup.Provider world) {
+        if (source == null) return;
+        for (var data : RegistryDataLoader.SYNCHRONIZED_REGISTRIES) {
+            alignRegistry(source, world, data.key());
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T> void alignRegistry(RegistryAccess source, HolderLookup.Provider world,
+                                           ResourceKey<? extends Registry<T>> key) {
+        Registry<T> remote = source.lookup(key).orElse(null);
+        var local = world.lookup(key).orElse(null);
+        if (remote == null || local == null || local == remote) return;
+        if (!(local instanceof RegistryIdsAccessor<?> access)) {
+            OlelandClient.LOGGER.warn("Sandbox: cannot align registry {}", key.identifier());
+            return;
+        }
+        var ids = (RegistryIdsAccessor<T>) access;
+        var entries = ids.oleland$byId();
+        Map<ResourceKey<T>, Integer> order = new HashMap<>();
+        for (int i = 0; i < remote.size(); i++) {
+            var name = remote.get(i).orElseThrow().key();
+            if (local.get(name).isPresent()) order.put(name, i);
+        }
+        if (order.size() != remote.size()) {
+            OlelandClient.LOGGER.warn("Sandbox: incomplete {} registry ({}/{}), cannot align all IDs",
+                    key.identifier(), order.size(), remote.size());
+            return;
+        }
+        int changed = 0;
+        for (int i = 0; i < entries.size(); i++) {
+            if (order.getOrDefault(entries.get(i).key(), i) != i) changed++;
+        }
+        if (changed == 0) return;
+        entries.sort(java.util.Comparator.comparingInt(h -> order.getOrDefault(h.key(), Integer.MAX_VALUE)));
+        var reverse = ids.oleland$toId();
+        for (int i = 0; i < entries.size(); i++) reverse.put(entries.get(i).value(), i);
+        OlelandClient.LOGGER.info("Sandbox: aligned {} network IDs in {}", changed, key.identifier());
+    }
 
     private RealRegistriesPack() {
     }

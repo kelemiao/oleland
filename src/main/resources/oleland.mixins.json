@@ -68,6 +68,7 @@
     "session.SpawnedPlayerMixin",
     "session.SynchedEntityDataAccessor",
     "session.ViewAreaAccessor",
+    "session.RegistryIdsAccessor",
     "session.WorldLoaderMixin",
     "timestop.GameRendererMixin",
     "timestop.GuiMixin",

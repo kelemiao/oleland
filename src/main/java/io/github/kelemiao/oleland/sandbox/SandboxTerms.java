@@ -44,7 +44,7 @@ import java.util.Optional;
  * the name of is left out.
  *
  * <p>The other way needs nothing: the server writes the number an entry has in its registry, and the
- * client reads the number in its own, where the vanilla entries are in the same order.
+ * client reads the number in its own, whose order is imposed on the sandbox by RealRegistriesPack.alignIds.
  *
  * <p>A reference to another entity is said by name too, as a server says it to a client: who owns a
  * tamed animal, whom a fox trusts. The client's own object of it does not cross. Such a reference keeps

@@ -158,6 +158,8 @@ final class SyncTest implements Stage {
     private boolean sentTimeCommand;
     private boolean sentEffectCommand;
     private boolean sentChat;
+    private volatile boolean serverCow;
+    private volatile boolean idsMatch;
     private boolean sentTeleport;
     private boolean farVoidPreloadRequested;
     private volatile boolean farVoidPreloaded;
@@ -329,6 +331,14 @@ final class SyncTest implements Stage {
                     mc.player.connection.sendCommand("summon minecraft:tnt " + (mc.player.getX() + 4.0) + " "
                             + (mc.player.getY() + 4.0) + " " + mc.player.getZ()
                             + " {fuse:1200,NoGravity:1b,block_state:{Name:\"minecraft:stone\"}}");
+                }
+                if (partTicks == 18) {
+                    mc.player.connection.sendCommand("kill @e[tag=oleland_tp_probe]");
+                    mc.player.connection.sendCommand("summon cow " + (farTarget.x - 2) + " -60 " + farTarget.z
+                            + " {Tags:[\"oleland_tp_probe\"],NoAI:1b,PersistenceRequired:1b,CustomName:\"oleland_tp_probe\"}");
+                    mc.player.connection.sendCommand("item replace entity @s inventory.15 with trident[enchantments={"
+                            + "\"minecraft:riptide\":3,\"minecraft:impaling\":5,\"minecraft:unbreaking\":3,"
+                            + "\"minecraft:mending\":1,\"momo:riptide\":1}]");
                 }
                 if (partTicks == 5 || partTicks == 12 || partTicks == 19) {
                     mc.player.connection.sendCommand("setblock " + farChest.getX() + " " + farChest.getY() + " "
@@ -951,9 +961,31 @@ final class SyncTest implements Stage {
                 int targetChunkZ = (int) Math.floor(farTarget.z) >> 4;
                 if (!farVoidPreloadRequested) {
                     farVoidPreloadRequested = true;
+                    var remote = mc.level.registryAccess().lookupOrThrow(net.minecraft.core.registries.Registries.ENCHANTMENT);
+                    var trident = mc.player.getInventory().getItem(24);
+                    run.check("reversed-enchantment-ids",
+                            io.github.kelemiao.oleland.sandbox.RegistryOrderRegression.roundTrip(mc.level.registryAccess(), trident),
+                            "network round trip with the full enchantment registry in reverse order");
+                    var levels = new java.util.HashMap<String, Integer>();
+                    boolean named = false;
+                    for (var entry : trident.getEnchantments().entrySet()) {
+                        var description = entry.getKey().value().description();
+                        if (entry.getKey().unwrapKey().orElseThrow().identifier().toString().equals("momo:riptide")) {
+                            named = "\u6fc0\u6d41\u5f3a\u5316".equals(description.getString())
+                                    && description.getStyle().getColor() != null
+                                    && description.getStyle().getColor().getValue() == 0x88EEFF;
+                        }
+                        levels.put(entry.getKey().unwrapKey().orElseThrow().identifier().toString(), entry.getIntValue());
+                    }
+                    run.check("trident-enchantment-keys", named && trident.is(Items.TRIDENT) && levels.equals(java.util.Map.of(
+                            "minecraft:riptide", 3, "minecraft:impaling", 5, "minecraft:unbreaking", 3,
+                            "minecraft:mending", 1, "momo:riptide", 1)), "client trident " + levels);
                     session.server().execute(() -> {
                         try {
                             var level = session.server().sandboxLevel();
+                            var local = level.registryAccess().lookupOrThrow(net.minecraft.core.registries.Registries.ENCHANTMENT);
+                            idsMatch = remote.size() == local.size() && java.util.stream.IntStream.range(0, remote.size())
+                                    .allMatch(i -> remote.get(i).orElseThrow().key().equals(local.get(i).orElseThrow().key()));
                             level.setChunkForced(targetChunkX * 16, targetChunkZ * 16, true);
                             level.getChunk(targetChunkX, targetChunkZ,
                                     net.minecraft.world.level.chunk.status.ChunkStatus.FULL, true);
@@ -1037,12 +1069,26 @@ final class SyncTest implements Stage {
                         && session.teleportFollowDelayMillis() >= 400
                         && pretend.droppedQuestion() && pretend.asksOf(farChest) >= 2
                         && pretend.answeredAtTick(farChest) > pretend.firstAskedTick(farChest);
+                int cows = 0;
+                for (Entity entity : mc.level.entitiesForRendering()) {
+                    if (entity.getType() == EntityType.COW && "oleland_tp_probe".equals(entity.getName().getString())) {
+                        cows++;
+                        UUID id = entity.getUUID();
+                        if (!serverCow) session.server().execute(() -> {
+                            var copy = session.server().sandboxLevel().getEntity(id);
+                            serverCow = copy instanceof net.minecraft.world.entity.Mob mob && mob.isNoAi();
+                        });
+                    }
+                }
                 boolean untouchedSynced = untouchedChestItem.contains("diamond")
                         && "remote-untouched".equals(untouchedChestName);
                 boolean editedPreserved = editedChestItem.contains("gold_ingot")
                         && "remote-edited".equals(editedChestName);
                 if (movedIntoCrowd && terrainDrawn && patchedDrawn && followedWhenTold && farChestEditApplied
                         && untouchedSynced && editedPreserved) {
+                    if ((!serverCow || cows != 1) && partTicks < 160) return this;
+                    run.check("teleport-mob", serverCow && cows == 1, "named cows=" + cows + ", server NoAI=" + serverCow);
+                    run.check("enchantment-network-ids", idsMatch, "all enchantment keys match by network ID=" + idsMatch);
                     run.check("servux-resumes-at-teleport", pretend.asksOf(farChest) > 0,
                             "the new area was queried after silence in the previous one");
                     run.check("command-teleport-followed-with-new-terrain", true,
@@ -1334,6 +1380,7 @@ final class SyncTest implements Stage {
                             // The TNT summoned before the key has a long fuse: gone before it can go off under the next
                             // scenario, and the far chunk is not kept loaded any longer.
                             cleanupCommands.add("kill @e[type=minecraft:tnt]");
+                            cleanupCommands.add("kill @e[tag=oleland_tp_probe]");
                             cleanupCommands.add("forceload remove all");
                         }
                     }

@@ -680,7 +680,8 @@ public final class SandboxSession {
     private static final ThreadLocal<Integer> REPLAYING_REAL_BLOCK = ThreadLocal.withInitial(() -> 0);
     private int realTerrainChunks;
     private int realTerrainChunksAtTeleport;
-    private long teleportSerial;
+    private volatile long teleportSerial;
+    private final TeleportMobs teleportMobs = new TeleportMobs();
     /**
      * When the terrain of the nine chunks round a real teleport's target was all in the snapshot, and
      * whether they were told in full when the sandbox followed. For the log and the self-test.
@@ -1640,6 +1641,7 @@ public final class SandboxSession {
             // refreshed to the screen's current fuse, block state, position and synced data. This is
             // the one moment that state is read: from here the screen shows what the sandbox says.
             EntityMirrors.CatchUp caught = entities.catchUp(mc.level, player);
+            teleportMobs.rememberInitial(entities);
             List<Integer> gone = caught.gone();
             started.execute(() -> {
                 ServerLevel its = started.sandboxLevel();
@@ -2369,6 +2371,9 @@ public final class SandboxSession {
                 // real player, and the sandbox's player follows once the target chunk is at hand.
                 handleRealTeleport(position);
                 return;
+            }
+            if (realTeleportOpenedTerrain && System.nanoTime() <= realTerrainWindowUntilNanos) {
+                teleportMobs.observe(packet, realTerrainCentreChunkX, realTerrainCentreChunkZ, REAL_TERRAIN_RADIUS_CHUNKS);
             }
             if (packet instanceof ClientboundChunkBatchStartPacket || packet instanceof ClientboundChunkBatchFinishedPacket) {
                 // Around the chunks the real server sends after a teleport: shown so the client sends
@@ -3688,6 +3693,24 @@ public final class SandboxSession {
         return lastServerTeleportErrorSqr;
     }
 
+    private void importTeleportMobs() {
+        SandboxServer started = server;
+        if (returning || started == null || pendingRealTeleport != null || snapshot == null || teleportMobs.empty()) return;
+        if (System.nanoTime() > realTerrainWindowUntilNanos) {
+            teleportMobs.reset();
+            return;
+        }
+        var batch = teleportMobs.ready(snapshot);
+        if (batch.isEmpty()) return;
+        long serial = teleportSerial;
+        var registries = levelAtSnapshot.registryAccess();
+        started.execute(() -> {
+            if (!returning && started == server && serial == teleportSerial) {
+                teleportMobs.spawn(batch, started.sandboxLevel(), registries);
+            }
+        });
+    }
+
     /** A command of the real server teleported the real body: accept it for the real player and follow in the sandbox. */
     private void handleRealTeleport(ClientboundPlayerPositionPacket packet) {
         Stance old = body;
@@ -3737,6 +3760,7 @@ public final class SandboxSession {
         realTerrainCentreChunkX = ((int) Math.floor(pos.x)) >> 4;
         realTerrainCentreChunkZ = ((int) Math.floor(pos.z)) >> 4;
         teleportSerial++;
+        teleportMobs.reset();
         realTerrainChunksAtTeleport = realTerrainChunks;
         teleportTerrainReadyNanos = 0L;
         teleportFollowedNanos = 0L;
@@ -5332,6 +5356,7 @@ public final class SandboxSession {
             session.payWhatTheModsWaitFor();
             session.seeWhetherTheSandboxHasThemRiding();
             session.maybeFinishRealTeleport();
+            session.importTeleportMobs();
             ToldInFull asking = session.told;
             if (asking != null && session.remoteFailure == null) {
                 asking.askOn();

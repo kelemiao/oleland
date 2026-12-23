@@ -508,6 +508,7 @@ public final class SandboxServer extends IntegratedServer {
         ResourceKey<LevelStem> sourceStem = stemOf(pending.dimension);
         ResourceKey<LevelStem> waitingStem = waitingStemOf(sourceStem);
         return WorldLoader.load(initConfig, context -> {
+            RealRegistriesPack.alignIds(pending.clientRegistries, context.datapackWorldgen());
             HolderGetter<DimensionType> types = context.datapackWorldgen().lookupOrThrow(Registries.DIMENSION_TYPE);
             Holder<Biome> voidBiome = context.datapackWorldgen().lookupOrThrow(Registries.BIOME)
                     .getOrThrow(Biomes.THE_VOID);

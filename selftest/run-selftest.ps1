@@ -1103,7 +1103,7 @@ $server = $null
 try {
     Write-Log "Oleland self-test: scenario '$Scenario', Minecraft $minecraftVersion"
     if ($Scenario -eq 'soak') { Install-SoakDataPack }
-    if ($Scenario -eq 'sandbox' -or $Scenario -eq 'soak') { Install-RegistryTestDataPack }
+    if ($Scenario -eq 'sandbox' -or $Scenario -eq 'soak' -or $Scenario -eq 'sync') { Install-RegistryTestDataPack }
     $server = Start-TestServer $ServerJar $javaPath
 
     if ($Scenario -eq 'soak') {
@@ -1188,6 +1188,6 @@ finally {
     if ($null -ne $server) { $server.Stop() }
     # Every scenario uses the same test world, which is not to keep the soak's tags.
     if ($Scenario -eq 'soak') { Remove-SoakDataPack }
-    if ($Scenario -eq 'sandbox' -or $Scenario -eq 'soak') { Remove-RegistryTestDataPack }
+    if ($Scenario -eq 'sandbox' -or $Scenario -eq 'soak' -or $Scenario -eq 'sync') { Remove-RegistryTestDataPack }
 }
 exit $exitCode

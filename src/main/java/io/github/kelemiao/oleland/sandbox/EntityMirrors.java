@@ -229,6 +229,14 @@ final class EntityMirrors {
         return new CatchUp(List.copyOf(gone));
     }
 
+    void rememberMobs(Consumer<java.util.UUID> remember) {
+        for (var group : List.of(mirrors, late)) {
+            for (var mirror : group) {
+                if (mirror.onScreen() instanceof net.minecraft.world.entity.Mob) remember.accept(mirror.spawn().getUUID());
+            }
+        }
+    }
+
     /** One takeover catch-up: the mirrors the real server removed. */
     record CatchUp(List<Integer> gone) {
     }
@@ -524,7 +532,7 @@ final class EntityMirrors {
     }
 
     /** The values of an entity's synced data as the sandbox's server can write them; one it has nothing by the name of is left out. */
-    private static List<SynchedEntityData.DataValue<?>> saidIn(List<SynchedEntityData.DataValue<?>> values, SandboxTerms terms) {
+    static List<SynchedEntityData.DataValue<?>> saidIn(List<SynchedEntityData.DataValue<?>> values, SandboxTerms terms) {
         List<SynchedEntityData.DataValue<?>> said = new ArrayList<>(values.size());
         for (SynchedEntityData.DataValue<?> value : values) {
             SynchedEntityData.DataValue<?> inItsTerms = saidIn(value, terms);
