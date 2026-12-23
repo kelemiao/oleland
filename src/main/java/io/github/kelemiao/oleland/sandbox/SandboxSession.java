@@ -541,8 +541,14 @@ public final class SandboxSession {
     // Client thread only until the handoff. Block updates survive gaps in TNT entity tracking.
     private final Map<BlockPos, Long> recentChargeBlocks = new HashMap<>();
     private final Map<BlockPos, BlockState> chargeFrame = new HashMap<>();
+    private MachineRegions previousCycle;
+    private final Map<BlockPos, BlockState> sampledObservers = new HashMap<>();
+    private final Set<Integer> sampledCharges = new HashSet<>();
+    private BlockPos sampledSource;
+    private long sampleStarted;
     private long lastMovingChargeTick = -100;
     private static final int CHARGE_WAIT_TICKS = 80;
+    private static final int CYCLE_SAMPLE_TICKS = 32;
     /**
      * How many client ticks a piston stroke takes to be told whole once the real server has begun: the
      * first packet has the places the moved blocks leave, the block that moves is on the wire in no
@@ -1434,6 +1440,16 @@ public final class SandboxSession {
         }
         chargeFrame.keySet().forEach(pos -> MachineRegions.include(footprint, pos));
         machines = new MachineRegions(footprint);
+        if (previousCycle != null && chargeFrame.get(sampledSource) != null
+                && chargeFrame.get(sampledSource).is(Blocks.TNT)) {
+            sampledObservers.entrySet().removeIf(e -> level.getBlockState(e.getKey()) != e.getValue());
+            int count = machines.rememberCycle(previousCycle, sampledObservers);
+            OlelandClient.LOGGER.info("Sandbox: sampled {} observer timings at {} over {} client ticks",
+                    count, sampledSource, ticks - sampleStarted);
+        }
+        previousCycle = null;
+        sampledObservers.clear();
+        sampledCharges.clear();
         // A nearby piston is simulated by the client from a block event. A state
         // packet alone need not describe either the moving payload or its origin.
         // Copy both from this frame before writing any progress tags.
@@ -2265,6 +2281,13 @@ public final class SandboxSession {
                     // player back to, or a container that is one server's and used with the other, see advance.
                     wayInDisturbed = true;
                 }
+                if (previousCycle != null && ticks - sampleStarted <= 8) {
+                    if (packet instanceof ClientboundSectionBlocksUpdatePacket section) {
+                        previousCycle.observe(section, snapshot);
+                    } else if (packet instanceof ClientboundBlockUpdatePacket update) {
+                        previousCycle.observe(update.getPos(), update.getBlockState(), snapshot);
+                    }
+                }
                 catchUpOnTheWayIn(packet);
             }
             noteId(packet);
@@ -2836,13 +2859,17 @@ public final class SandboxSession {
     private void takeOverWhenNoStrokeIsOnTheWire(Minecraft mc) {
         long waited = ticks - wordHeardAtTick;
         ChargePhase phase = chargePhase(mc.level);
+        if (phase == ChargePhase.SETTLED && waited < CHARGE_WAIT_TICKS - 1
+                && (previousCycle != null || (sampledSource == null && waited <= CHARGE_WAIT_TICKS - CYCLE_SAMPLE_TICKS))
+                && sampleRunningCycle(mc.level)) return;
         if (phase == ChargePhase.MOVING) {
             lastMovingChargeTick = ticks;
         }
         // Network bursts can skip the single settled frame for several cycles.
         // Never interpret the general piston timer expiring as proof that TNT has landed.
         if (phase != ChargePhase.SETTLED) {
-            if (ticks - lastMovingChargeTick <= 2) {
+            if (previousCycle != null && ticks - sampleStarted > CYCLE_SAMPLE_TICKS) previousCycle = null;
+            if (previousCycle != null || ticks - lastMovingChargeTick <= 2) {
                 if (waited >= CHARGE_WAIT_TICKS) {
                     throw new IllegalStateException("TNT 活塞仍在运动，未能安全接管，请稍后重试");
                 }
@@ -2855,6 +2882,46 @@ public final class SandboxSession {
         OlelandClient.LOGGER.info("Sandbox: takeover after {} ticks, TNT phase {}, last block packet {} ms ago",
                 waited, phase, lastBlockPacketNanos == 0 ? -1 : (System.nanoTime() - lastBlockPacketNanos) / 1_000_000L);
         takeOverNow(mc);
+    }
+
+    // A live observer duper may stop sending useful transitions during the Servux wait.
+    // Learn its first edges before switching connections. Wait for a different primed
+    // entity at the same settled row, not merely another rendering of the same frame.
+    private boolean sampleRunningCycle(ClientLevel level) {
+        if (previousCycle != null) {
+            if (ticks - sampleStarted >= CYCLE_SAMPLE_TICKS || !chargeFrame.containsKey(sampledSource)) {
+                previousCycle = null;
+                return false;
+            }
+            for (Entity entity : level.entitiesForRendering()) {
+                if (entity instanceof PrimedTnt tnt && !tnt.isRemoved() && tnt.getFuse() >= 70
+                        && tnt.distanceToSqr(sampledSource.getCenter()) < 9 && !sampledCharges.contains(tnt.getId())) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        for (var entry : chargeFrame.entrySet()) {
+            if (!entry.getValue().is(Blocks.TNT)) continue;
+            BlockPos centre = entry.getKey();
+            if (chargeFrame.entrySet().stream().noneMatch(e -> e.getValue().is(Blocks.OBSERVER)
+                    && e.getKey().distManhattan(centre) == 1)) continue;
+            var nearby = level.getEntitiesOfClass(PrimedTnt.class,
+                    new net.minecraft.world.phys.AABB(centre).inflate(3, 12, 3));
+            if (nearby.size() < 3) continue;
+            for (PrimedTnt c : nearby) sampledCharges.add(c.getId());
+            sampledSource = centre;
+            sampleStarted = ticks;
+            Set<Long> area = new HashSet<>();
+            MachineRegions.include(area, centre);
+            previousCycle = new MachineRegions(area);
+            for (BlockPos pos : BlockPos.betweenClosed(centre.offset(-4, -4, -4), centre.offset(4, 4, 4))) {
+                BlockState state = level.getBlockState(pos);
+                if (state.is(Blocks.OBSERVER)) sampledObservers.put(pos.immutable(), state);
+            }
+            return true;
+        }
+        return false;
     }
 
     // Piston events can precede the block-state burst. In particular a client
@@ -2896,6 +2963,50 @@ public final class SandboxSession {
         }
     }
 
+    // Observe the first strokes without writing back or protecting the mechanism from edits.
+    private final Map<BlockPos, Integer> chargeChecks = new HashMap<>();
+
+    private void traceChargeSources(ServerLevel level) {
+        if (chargeChecks.isEmpty()) return;
+        var it = chargeChecks.entrySet().iterator();
+        while (it.hasNext()) {
+            var entry = it.next();
+            BlockPos source = entry.getKey();
+            int step = entry.getValue() + 1;
+            boolean moving = false, present = false;
+            StringBuilder row = new StringBuilder();
+            for (Direction direction : Direction.values()) {
+                BlockPos pos = source.relative(direction);
+                BlockState state = stateIn(level, pos);
+                if (state == null) continue;
+                if (state.is(Blocks.TNT)) present = true;
+                if (state.is(Blocks.MOVING_PISTON)
+                        && level.getBlockEntity(pos) instanceof PistonMovingBlockEntity piston
+                        && piston.getMovedState().is(Blocks.TNT)) moving = true;
+                if (step <= 12 && !state.isAir()) row.append(direction).append('=').append(state).append(' ');
+            }
+            BlockState centre = stateIn(level, source);
+            if (centre == null) {
+                it.remove();
+                continue;
+            }
+            present |= centre.is(Blocks.TNT);
+            if (centre.is(Blocks.MOVING_PISTON)
+                    && level.getBlockEntity(source) instanceof PistonMovingBlockEntity piston
+                    && piston.getMovedState().is(Blocks.TNT)) moving = true;
+            if (!moving && !present) {
+                OlelandClient.LOGGER.warn("Sandbox: TNT absent at {} after {} ticks, centre={} {}", source, step, centre, row);
+                it.remove();
+                continue;
+            }
+            if (step <= 12 || step == 100) {
+                OlelandClient.LOGGER.info("Sandbox: TNT source {} tick {} moving={} centre={} {}", source, step, moving, centre, row);
+            }
+            if (step >= 100) it.remove();
+            else entry.setValue(step);
+        }
+    }
+
     // Last check before the region's first simulated tick. Consume once, never repair a player edit.
     private void checkChargeFrame(SandboxServer started, Set<Long> released) {
         ServerLevel level = started.sandboxLevel();
@@ -2909,6 +3020,7 @@ public final class SandboxSession {
             pending.remove();
             if (sandboxOwns(pos) || loadedChunk(level, pos.getX() >> 4, pos.getZ() >> 4) == null) continue;
             checked++;
+            if (state.is(Blocks.TNT) && chargeChecks.size() < 4) chargeChecks.put(pos, 0);
             BlockState actual = level.getBlockState(pos);
             if (actual != state && level.setBlock(pos, state, RESTORE_STATE)) {
                 started.generator().noteBlockState(pos, state);
@@ -5249,6 +5361,7 @@ public final class SandboxSession {
         }
         if (started != null && !session.returning && session.inCharge() && !session.takingInFrozen) {
             session.patchTerrainOnServer(started);
+            session.traceChargeSources(started.sandboxLevel());
         }
     }
 

@@ -267,10 +267,23 @@ final class MachineRegions {
         return false;
     }
 
+    private final Map<Long, Integer> cycleEdges = new HashMap<>();
+
+    int rememberCycle(MachineRegions cycle, Map<BlockPos, BlockState> sameObservers) {
+        sameObservers.forEach((pos, state) -> {
+            int delay = cycle.edgeDelay(pos, state);
+            if (delay != 0) cycleEdges.put(pos.asLong(), delay);
+        });
+        return cycleEdges.size();
+    }
+
     int edgeDelay(BlockPos pos, BlockState state) {
         Integer delay = edges.get(pos.asLong());
         if (delay != null) {
             return delay;
+        }
+        if (state.is(Blocks.OBSERVER) && batches.getOrDefault(SectionPos.of(pos).asLong(), 0) < 2) {
+            return cycleEdges.getOrDefault(pos.asLong(), 0);
         }
         // Two full batches with no rising edge rule out a speculative pulse on
         // a dark observer. A powered observer must still turn itself off.
