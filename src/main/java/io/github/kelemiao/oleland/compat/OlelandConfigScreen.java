@@ -19,7 +19,7 @@ public final class OlelandConfigScreen extends Screen {
     @Override
     protected void init() {
         int x = this.width / 2 - 100;
-        int y = this.height / 2 - 96;
+        int y = this.height / 2 - 106;
         this.addRenderableWidget(CycleButton.builder(OlelandConfigScreen::animationLabel, OlelandConfig.animation())
                 .withValues(OlelandConfig.Animation.values())
                 .create(x, y, 200, 20, Component.translatable("oleland.config.animation"),
@@ -42,8 +42,10 @@ public final class OlelandConfigScreen extends Screen {
                 OlelandConfig.sandboxHud(), OlelandConfig::setSandboxHud));
         this.addRenderableWidget(toggle(x, y + 160, "oleland.config.leave_when_hurt",
                 OlelandConfig.leaveWhenHurt(), OlelandConfig::setLeaveWhenHurt));
+        this.addRenderableWidget(toggle(x, y + 180, "oleland.config.force_load_sandbox",
+                OlelandConfig.forceLoadSandbox(), OlelandConfig::setForceLoadSandbox));
         this.addRenderableWidget(Button.builder(Component.translatable("gui.done"), button -> this.onClose())
-                .bounds(x, y + 184, 200, 20)
+                .bounds(x, y + 204, 200, 20)
                 .build());
     }
 
@@ -77,7 +79,7 @@ public final class OlelandConfigScreen extends Screen {
     @Override
     public void render(GuiGraphics graphics, int mouseX, int mouseY, float partialTick) {
         super.render(graphics, mouseX, mouseY, partialTick);
-        graphics.drawCenteredString(this.font, this.title, this.width / 2, this.height / 2 - 112, 0xFFFFFFFF);
+        graphics.drawCenteredString(this.font, this.title, this.width / 2, this.height / 2 - 120, 0xFFFFFFFF);
     }
 
     @Override

@@ -50,6 +50,7 @@
   "oleland.message.flying": "请先落地或关闭飞行再进入沙盒：留在真实世界半空中的本体会一直定格在那里",
   "oleland.config.sync_other_players": "同步其他玩家",
   "oleland.config.sync_real_world_changes": "同步真实世界改动",
+  "oleland.config.force_load_sandbox": "强制全沙盒加载",
   "oleland.config.sync_server_commands": "同步服务器指令",
   "oleland.config.attack_players": "沙盒中可攻击其他玩家",
   "oleland.config.sandbox_hud": "顶部沙盒标识",

@@ -31,12 +31,18 @@ public final class RecentBlockChanges {
     private RecentBlockChanges() {
     }
 
+    // A stale iterator can retain the old table and skip pruning in the next world.
+    static void changeLevel(Level level) {
+        if (level == recordedLevel) return;
+        WHEN.clear();
+        recordedLevel = level;
+        puts = 0;
+        sweep = null;
+    }
+
     /** Called on the client thread before the screen's block changes. */
     public static void record(Level level, BlockPos pos) {
-        if (level != recordedLevel) {
-            WHEN.clear();
-            recordedLevel = level;
-        }
+        if (level != recordedLevel) changeLevel(level);
         long now = level.getGameTime();
         WHEN.put(pos.asLong(), now);
         if (++puts >= PRUNE_EVERY) {

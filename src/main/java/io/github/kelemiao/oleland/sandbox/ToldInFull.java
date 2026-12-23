@@ -399,7 +399,7 @@ final class ToldInFull {
         if (over || chunk == null || lookedThrough.contains(key)) {
             return;
         }
-        untold.putIfAbsent(key, new AtomicInteger(1));
+        if (untold.putIfAbsent(key, new AtomicInteger(1)) == null) untoldChanged++;
         looked(key, lookThrough(chunkX, chunkZ, chunk.sections()));
     }
 
@@ -1045,9 +1045,12 @@ final class ToldInFull {
                 // snapshot had a moment before: so it is kept to be given to the block entity itself
                 // as soon as the chunk is there, see giveToChunksLoadedSince.
                 long chunkKey = ChunkPos.asLong(chunkX, chunkZ);
-                saidWhileTheChunkWasNotThere.computeIfAbsent(chunkKey, key -> new HashMap<>())
-                        .put(pos, new Said(full, baseline == null ? null : baseline.copy()));
-                chunksToGiveTo.add(chunkKey);
+                // A queued chunk drains every reply for it in one pass. Keep exactly one
+                // queue entry even when thousands of containers arrive before generation.
+                saidWhileTheChunkWasNotThere.computeIfAbsent(chunkKey, key -> {
+                    chunksToGiveTo.add(key);
+                    return new HashMap<>();
+                }).put(pos, new Said(full, baseline == null ? null : baseline.copy()));
             }
             return stored;
         }

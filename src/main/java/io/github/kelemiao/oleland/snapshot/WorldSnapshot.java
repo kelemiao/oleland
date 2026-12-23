@@ -189,6 +189,11 @@ public final class WorldSnapshot {
         return maxChunkZ;
     }
 
+    /** Only captured chunks, including disjoint teleport destinations. Never fill the space between them. */
+    public void forEachChunkKey(java.util.function.LongConsumer action) {
+        for (long key : chunks.keySet()) action.accept(key);
+    }
+
     public int chunkCount() {
         return chunks.size();
     }
@@ -227,6 +232,10 @@ public final class WorldSnapshot {
         if (chunk == null) {
             return null;
         }
+        if (chunk.blockEntities() instanceof BlockEntityPages pages) {
+            int index = pages.index(pos);
+            return index < 0 ? null : pages.get(index).tag().copy();
+        }
         for (BlockEntityData saved : chunk.blockEntities()) {
             if (saved.pos().equals(pos)) {
                 return saved.tag().copy();
@@ -253,7 +262,14 @@ public final class WorldSnapshot {
     /** An immutable copy of {@code chunk} with the complete server data of one block entity. */
     public static Chunk withBlockEntity(Chunk chunk, BlockPos pos, CompoundTag tag) {
         BlockEntityData replacement = new BlockEntityData(pos.immutable(), tag.copy());
-        List<BlockEntityData> blockEntities = new ArrayList<>(chunk.blockEntities().size() + 1);
+        List<BlockEntityData> current = chunk.blockEntities();
+        if (current.size() >= 64) {
+            var pages = current instanceof BlockEntityPages indexed ? indexed : new BlockEntityPages(current);
+            int at = pages.index(pos);
+            // Keep the original replace-all behaviour for noncanonical input with duplicate positions.
+            if (at >= 0 && pages.unique()) return new Chunk(chunk.sections(), pages.replace(at, replacement));
+        }
+        List<BlockEntityData> blockEntities = new ArrayList<>(current.size() + 1);
         boolean replaced = false;
         for (BlockEntityData saved : chunk.blockEntities()) {
             if (saved.pos().equals(pos)) {
@@ -485,15 +501,17 @@ public final class WorldSnapshot {
         }
         List<BlockEntityData> blockEntities = chunk.blockEntities();
         if (!blockEntities.isEmpty()) {
-            List<BlockEntityData> kept = new ArrayList<>(blockEntities.size());
-            for (BlockEntityData saved : blockEntities) {
+            List<BlockEntityData> kept = null;
+            for (int i = 0; i < blockEntities.size(); i++) {
+                BlockEntityData saved = blockEntities.get(i);
                 BlockState now = changedStates.get(saved.pos().asLong());
                 if (now != null && !now.hasBlockEntity()) {
-                    continue;
+                    if (kept == null) kept = new ArrayList<>(blockEntities.subList(0, i));
+                } else if (kept != null) {
+                    kept.add(saved);
                 }
-                kept.add(saved);
             }
-            blockEntities = List.copyOf(kept);
+            if (kept != null) blockEntities = List.copyOf(kept);
         }
         return new Chunk(sections, blockEntities);
     }

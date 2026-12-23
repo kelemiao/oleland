@@ -75,6 +75,7 @@ public final class OlelandConfig {
     private static final String OLD_CHAT_SYNC = "sync-server-chat";
     private static final String SYNC_OTHER_PLAYERS = "sync-other-players";
     private static final String SYNC_REAL_WORLD_CHANGES = "sync-real-world-changes";
+    private static final String FORCE_LOAD_SANDBOX = "force-load-sandbox";
     private static final String SYNC_SERVER_COMMANDS = "sync-server-commands";
     private static final String ATTACK_PLAYERS = "attack-players";
     private static final String LEAVE_WHEN_HURT = "leave-when-hurt";
@@ -98,6 +99,8 @@ public final class OlelandConfig {
             # server's command feedback in the sandbox and apply their effects to the sandbox. Commands
             # the real player may not use (administrator commands) are filtered out and stay local.
             sync-server-commands=%s
+            # Keep every captured sandbox chunk loaded and ticking, including teleport destinations.
+            force-load-sandbox=%s
             # Whether hitting another player in the sandbox answers there. Other players have no body of
             # their own in the sandbox's server, so the hit is shown on their picture on the screen.
             attack-players=%s
@@ -118,6 +121,7 @@ public final class OlelandConfig {
     private static volatile boolean syncOtherPlayers;
     private static volatile boolean syncRealWorldChanges;
     private static volatile boolean syncServerCommands;
+    private static volatile boolean forceLoadSandbox;
     private static volatile boolean sandboxHud = true;
     private static volatile boolean attackPlayers = true;
     private static volatile boolean leaveWhenHurt;
@@ -137,6 +141,7 @@ public final class OlelandConfig {
         boolean otherPlayers = false;
         boolean realWorldChanges = false;
         boolean serverCommands = false;
+        boolean forceLoad = false;
         boolean hud = true;
         boolean attack = true;
         boolean leaveHurt = false;
@@ -165,6 +170,7 @@ public final class OlelandConfig {
             otherPlayers = readBoolean(properties, SYNC_OTHER_PLAYERS);
             realWorldChanges = readBoolean(properties, SYNC_REAL_WORLD_CHANGES);
             serverCommands = readBoolean(properties, SYNC_SERVER_COMMANDS);
+            forceLoad = readBoolean(properties, FORCE_LOAD_SANDBOX);
             String hudValue = properties.getProperty(SANDBOX_HUD);
             if (hudValue != null) {
                 hud = !"false".equalsIgnoreCase(hudValue.trim());
@@ -179,7 +185,7 @@ public final class OlelandConfig {
             }
             leaveHurt = readBoolean(properties, LEAVE_WHEN_HURT);
         } else {
-            write(Animation.OFF, true, false, false, false, true, true, ContentSource.WORLD, false);
+            write(Animation.OFF, true, false, false, false, false, true, true, ContentSource.WORLD, false);
         }
         contentSource = content;
         animation = found;
@@ -187,6 +193,7 @@ public final class OlelandConfig {
         syncOtherPlayers = otherPlayers;
         syncRealWorldChanges = realWorldChanges;
         syncServerCommands = serverCommands;
+        forceLoadSandbox = forceLoad;
         sandboxHud = hud;
         attackPlayers = attack;
         leaveWhenHurt = leaveHurt;
@@ -261,6 +268,15 @@ public final class OlelandConfig {
         save();
     }
 
+    public static boolean forceLoadSandbox() {
+        return forceLoadSandbox;
+    }
+
+    public static void setForceLoadSandbox(boolean enabled) {
+        forceLoadSandbox = enabled;
+        save();
+    }
+
     /** Whether the sandbox badge and version are drawn at the top of the screen. */
     public static boolean sandboxHud() {
         return sandboxHud;
@@ -299,11 +315,11 @@ public final class OlelandConfig {
 
     /** Writes every current setting back to the settings file. */
     private static void save() {
-        write(animation, chatSync, syncOtherPlayers, syncRealWorldChanges, syncServerCommands, attackPlayers, sandboxHud, contentSource, leaveWhenHurt);
+        write(animation, chatSync, syncOtherPlayers, syncRealWorldChanges, syncServerCommands, forceLoadSandbox, attackPlayers, sandboxHud, contentSource, leaveWhenHurt);
     }
 
     private static void write(Animation animation, boolean chat, boolean otherPlayers,
-                              boolean realWorldChanges, boolean serverCommands, boolean attack, boolean hud,
+                              boolean realWorldChanges, boolean serverCommands, boolean forceLoad, boolean attack, boolean hud,
                               ContentSource contentSource, boolean leaveHurt) {
         Path path = path();
         try {
@@ -312,7 +328,7 @@ public final class OlelandConfig {
                 Files.createDirectories(parent);
             }
             Files.writeString(path, FILE_TEXT.formatted(animation.id(), chat, otherPlayers,
-                    realWorldChanges, serverCommands, attack, hud, contentSource.id(), leaveHurt), StandardCharsets.UTF_8);
+                    realWorldChanges, serverCommands, forceLoad, attack, hud, contentSource.id(), leaveHurt), StandardCharsets.UTF_8);
         } catch (IOException failure) {
             OlelandClient.LOGGER.warn("Oleland: could not write its settings file {}", path, failure);
         }

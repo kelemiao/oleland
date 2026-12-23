@@ -682,6 +682,7 @@ public final class SandboxSession {
     private int realTerrainChunks;
     private int realTerrainChunksAtTeleport;
     private volatile long teleportSerial;
+    private final SandboxChunkTickets chunkTickets = new SandboxChunkTickets();
     private final TeleportMobs teleportMobs = new TeleportMobs();
     /**
      * When the terrain of the nine chunks round a real teleport's target was all in the snapshot, and
@@ -1620,7 +1621,7 @@ public final class SandboxSession {
         ticksAtTakeOver = ticks;
         undo = new WorldUndo(mc.level, real);
         deferred = new DeferredPackets();
-        entitiesBefore = new IntOpenHashSet();
+        entitiesBefore = new IntOpenHashSet(knownEntities == null ? 16 : knownEntities.size() + 1);
         int highest = Math.max(highestRealId, player.getId());
         for (Entity entity : mc.level.entitiesForRendering()) {
             entitiesBefore.add(entity.getId());
@@ -5008,6 +5009,7 @@ public final class SandboxSession {
     private static void watchTheWeather() {
         ClientLevel level = Minecraft.getInstance().level;
         if (level == null) {
+            RecentBlockChanges.changeLevel(null);
             weatherLevel = null;
             return;
         }
@@ -5016,6 +5018,7 @@ public final class SandboxSession {
         float thunder = levels.oleland$thunderLevel();
         if (level != weatherLevel) {
             // Another world: nothing has been seen moving in it.
+            RecentBlockChanges.changeLevel(level);
             weatherLevel = level;
             screenRainMoved = false;
             screenThunderMoved = false;
@@ -5453,6 +5456,9 @@ public final class SandboxSession {
         REPLAYING_REAL_BLOCK.set(depth + 1);
         try {
             session.flushTakeInWorldState(started);
+            if (session.inCharge()) {
+                session.chunkTickets.update(started.sandboxLevel(), session.snapshot, OlelandConfig.forceLoadSandbox());
+            }
             ToldInFull asking = session.told;
             if (asking != null) {
                 // What the real server said of the block entities of chunks that were not whole yet is

@@ -135,6 +135,8 @@ final class ReleaseTest implements Stage {
     private boolean tweakerooChecked;
     private Entity mediaAgent;
     private volatile Boolean mediaAgentAbsent;
+    private boolean restoreForceLoad;
+    private volatile boolean originTickingWhileAway;
     private volatile boolean mediaChunkUnloaded;
     private volatile boolean mediaChunkReloaded;
     private boolean returningToMedia;
@@ -256,7 +258,17 @@ final class ReleaseTest implements Stage {
                     BlockPos origin = mediaAgent.blockPosition();
                     int id = mediaAgent.getId();
                     boolean away = partTicks == 1;
-                    boolean back = mediaChunkUnloaded && !returningToMedia;
+                    if (away) {
+                        restoreForceLoad = io.github.kelemiao.oleland.OlelandConfig.forceLoadSandbox();
+                        io.github.kelemiao.oleland.OlelandConfig.setForceLoadSandbox(true);
+                    }
+                    if (partTicks == 65) {
+                        io.github.kelemiao.oleland.OlelandConfig.setForceLoadSandbox(false);
+                        run.check("modded-force-load", originTickingWhileAway && !mediaChunkUnloaded,
+                                "origin remained ticking after moving 2048 blocks");
+                    }
+                    boolean probe = partTicks >= 55 && partTicks < 65;
+                    boolean back = partTicks > 65 && mediaChunkUnloaded && !returningToMedia;
                     if (back) returningToMedia = true;
                     local.execute(() -> {
                         ServerLevel level = local.sandboxLevel();
@@ -266,10 +278,15 @@ final class ReleaseTest implements Stage {
                                     origin.getZ() + 0.5, java.util.Set.of(), 0, 0, false);
                         }
                         boolean loaded = level.getChunkSource().getChunkNow(origin.getX() >> 4, origin.getZ() >> 4) != null;
+                        if (probe && local.getPlayerList().getPlayers().getFirst().distanceToSqr(net.minecraft.world.phys.Vec3.atCenterOf(origin)) > 1024 * 1024
+                                && level.isPositionTickingWithEntitiesLoaded(ChunkPos.asLong(origin))) {
+                            originTickingWhileAway = true;
+                        }
                         if (!loaded) mediaChunkUnloaded = true;
                         if (mediaChunkUnloaded && loaded && level.getEntity(id) == null) mediaChunkReloaded = true;
                     });
                     if (partTicks < IN_SANDBOX_TICKS || (!mediaChunkReloaded && partTicks < 400)) break;
+                    io.github.kelemiao.oleland.OlelandConfig.setForceLoadSandbox(restoreForceLoad);
                     run.check("mcedia-return-to-chunk", mediaChunkReloaded && returningToMedia,
                             "original chunk unloaded=" + mediaChunkUnloaded + ", reloaded=" + mediaChunkReloaded);
                 }
@@ -425,6 +442,11 @@ final class ReleaseTest implements Stage {
             run.check("an-entity-that-needs-the-render-thread", false, "mcedia:player_agent could not be made");
             return;
         }
+        // This fixture is a client-only object. A positive auto-ID can also belong to an
+        // unrelated animal that the remote server starts tracking while the test is running.
+        int localId = -1000000;
+        while (mc.level.getEntity(localId) != null) localId--;
+        agent.setId(localId);
         agent.absSnapTo(mc.player.getX() + 2.0, mc.player.getY(), mc.player.getZ(), 0.0F, 0.0F);
         mc.level.addEntity(agent);
         mediaAgent = agent;

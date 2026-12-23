@@ -89,6 +89,7 @@ final class EntityMirrors {
 
     /** How the game writes "no entity" as the owner in a spawn packet. */
     private static final int NO_ENTITY = 0;
+    private static final EquipmentSlot[] EQUIPMENT_SLOTS = EquipmentSlot.values();
 
     private final List<Mirror> mirrors;
     /** Taken down as the sandbox took over: what the real server made between the key and then, see {@link #catchUp}. Put back like the rest on leaving. */
@@ -99,13 +100,13 @@ final class EntityMirrors {
     /** What was made on the sandbox server's thread, by id: only that thread touches it. */
     private final Map<Integer, Entity> made = new HashMap<>();
     /** Those made on the client's thread for the sandbox, by id, before its server puts them in: see {@link #makeSome}. */
-    private final Map<Integer, Entity> prepared = new HashMap<>();
+    private final IntSet prepared = new IntOpenHashSet();
     /** How many of the mirrors have been made, and in what terms; used on the client's thread only, see {@link #makeSome}. */
     private int makingAt;
     private SandboxTerms makingTerms;
     private boolean makingLogged;
     /** The same for those the real server made in the meantime, see {@link #catchUp}. */
-    private final Map<Integer, Entity> preparedLate = new HashMap<>();
+    private final IntSet preparedLate = new IntOpenHashSet();
     /** How many of the late mirrors have been made; used on the client's thread only. */
     private int lateMakingAt;
     /** The registries as the client has them, which are the real server's: what was taken down is said in their terms. */
@@ -190,29 +191,30 @@ final class EntityMirrors {
      */
     CatchUp catchUp(ClientLevel level, Entity player) {
         List<Integer> gone = new ArrayList<>();
-        Map<Integer, Entity> nowOnScreen = new HashMap<>();
+        var nowOnScreen = new it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap<Entity>(mirrors.size());
         for (Entity entity : level.entitiesForRendering()) {
             if (canMirror(entity)) {
                 nowOnScreen.put(entity.getId(), entity);
             }
         }
-        for (int at = 0; at < mirrors.size();) {
+        int kept = 0;
+        for (int at = 0; at < mirrors.size(); at++) {
             Mirror mirror = mirrors.get(at);
             Entity now = nowOnScreen.get(mirror.id());
             if (now == null) {
                 // The id stays among them: whatever the sandbox's server still says of it is of that entity, and counts for nothing.
                 gone.add(mirror.id());
-                mirrors.remove(at);
                 continue;
             }
             try {
-                mirrors.set(at, Mirror.of(now));
+                mirror = Mirror.of(now);
             } catch (RuntimeException failure) {
                 OlelandClient.LOGGER.warn("Sandbox: could not refresh the {} with id {} from the screen",
                         mirror.type(), mirror.id(), failure);
             }
-            at++;
+            mirrors.set(kept++, mirror);
         }
+        mirrors.subList(kept, mirrors.size()).clear();
         for (Entity entity : level.entitiesForRendering()) {
             if (ids.contains(entity.getId()) || !canMirror(entity)) {
                 continue;
@@ -360,12 +362,12 @@ final class EntityMirrors {
         while (makingAt < mirrors.size()) {
             int at = makingAt++;
             Mirror mirror = mirrors.get(at);
-            if (!prepared.containsKey(mirror.id())) {
+            if (!prepared.contains(mirror.id())) {
                 try {
                     Mirror current = mirror.refreshedFromScreen();
                     mirrors.set(at, current);
                     Entity entity = current.makeFromSnapshot(level, makingTerms);
-                    prepared.put(mirror.id(), entity);
+                    prepared.add(mirror.id());
                     made.accept(entity);
                 } catch (RuntimeException failure) {
                     OlelandClient.LOGGER.warn("Sandbox: the sandbox's server has no {} with id {}: {}", mirror.type(), mirror.id(),
@@ -405,12 +407,12 @@ final class EntityMirrors {
         while (lateMakingAt < late.size()) {
             int at = lateMakingAt++;
             Mirror mirror = late.get(at);
-            if (!preparedLate.containsKey(mirror.id())) {
+            if (!preparedLate.contains(mirror.id())) {
                 try {
                     Mirror current = mirror.refreshedFromScreen();
                     late.set(at, current);
                     Entity entity = current.makeFromSnapshot(level, makingTerms);
-                    preparedLate.put(mirror.id(), entity);
+                    preparedLate.add(mirror.id());
                     made.accept(entity);
                 } catch (RuntimeException failure) {
                     OlelandClient.LOGGER.warn("Sandbox: the sandbox's server has no {} with id {}: {}", mirror.type(), mirror.id(),
@@ -426,11 +428,10 @@ final class EntityMirrors {
 
     /** On the sandbox server's thread, once all late mirrors are in its level: their owners, leashes and vehicles. */
     void linkTheLateOnes(Entity sandboxPlayer) {
-        Map<Integer, Entity> known = new HashMap<>(made);
         for (Mirror mirror : late) {
             Entity entity = made.get(mirror.id());
             if (entity != null) {
-                mirror.link(entity, known, sandboxPlayer);
+                mirror.link(entity, made, sandboxPlayer);
             }
         }
     }
@@ -459,11 +460,10 @@ final class EntityMirrors {
 
     /** On the sandbox server's thread, once all are made and in the level: who threw what, what is leashed to what, and what rides what. */
     void linkThemAll(Entity sandboxPlayer) {
-        Map<Integer, Entity> known = new HashMap<>(made);
         for (Mirror mirror : mirrors) {
             Entity entity = made.get(mirror.id());
             if (entity != null) {
-                mirror.link(entity, known, sandboxPlayer);
+                mirror.link(entity, made, sandboxPlayer);
             }
         }
     }
@@ -544,7 +544,9 @@ final class EntityMirrors {
     }
 
     private static <T> SynchedEntityData.DataValue<T> saidIn(SynchedEntityData.DataValue<T> value, SandboxTerms terms) {
-        return new SynchedEntityData.DataValue<>(value.id(), value.serializer(), terms.said(value.value()));
+        T converted = terms.said(value.value());
+        return converted == value.value() ? value
+                : new SynchedEntityData.DataValue<>(value.id(), value.serializer(), converted);
     }
 
     /** Where an entity is put as it stands, without its subclass taking a hand in: what {@code Entity.recreateFromPacket} does. */
@@ -619,10 +621,11 @@ final class EntityMirrors {
                 copy.replaceFrom(entity.getAttributes().getInstance(packed.attribute()));
                 asTheyWere.put(packed.attribute(), copy);
             }
-            Map<EquipmentSlot, ItemStack> worn = new EnumMap<>(EquipmentSlot.class);
-            for (EquipmentSlot slot : EquipmentSlot.values()) {
+            Map<EquipmentSlot, ItemStack> worn = null;
+            for (EquipmentSlot slot : EQUIPMENT_SLOTS) {
                 ItemStack stack = entity.getItemBySlot(slot);
                 if (!stack.isEmpty()) {
+                    if (worn == null) worn = new EnumMap<>(EquipmentSlot.class);
                     worn.put(slot, stack.copy());
                 }
             }
@@ -630,7 +633,7 @@ final class EntityMirrors {
             for (MobEffectInstance effect : entity.getActiveEffects()) {
                 under.add(new MobEffectInstance(effect));
             }
-            return new Living(entity.yBodyRot, Map.copyOf(asTheyWere), worn, List.copyOf(under));
+            return new Living(entity.yBodyRot, Map.copyOf(asTheyWere), worn == null ? Map.of() : worn, List.copyOf(under));
         }
 
         /**
@@ -672,7 +675,7 @@ final class EntityMirrors {
                     instance.replaceFrom(copy);
                 }
             }
-            for (EquipmentSlot slot : EquipmentSlot.values()) {
+            for (EquipmentSlot slot : EQUIPMENT_SLOTS) {
                 ItemStack asItWas = equipment.getOrDefault(slot, ItemStack.EMPTY);
                 if (!ItemStack.matches(entity.getItemBySlot(slot), asItWas)) {
                     entity.setItemSlot(slot, asItWas.copy());
@@ -855,7 +858,7 @@ final class EntityMirrors {
             if (living != null && entity instanceof LivingEntity livingEntity) {
                 livingEntity.removeAllEffects();
                 living.giveTo(livingEntity, terms);
-                for (EquipmentSlot slot : EquipmentSlot.values()) {
+                for (EquipmentSlot slot : EQUIPMENT_SLOTS) {
                     if (!living.equipment().containsKey(slot)) {
                         livingEntity.setItemSlot(slot, ItemStack.EMPTY);
                     }

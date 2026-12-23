@@ -3,6 +3,7 @@ package io.github.kelemiao.oleland.sandbox;
 import io.github.kelemiao.oleland.mixin.session.MoveEntityPacketAccessor;
 import io.github.kelemiao.oleland.mixin.session.RotateHeadPacketAccessor;
 import net.minecraft.core.BlockPos;
+import net.minecraft.world.level.ChunkPos;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket;
 import net.minecraft.network.protocol.game.ClientboundEntityPositionSyncPacket;
@@ -40,21 +41,18 @@ import java.util.function.Consumer;
  * is lost, because a movement that was not the latest no longer says where the entity is. What an entity
  * looks like is merged instead, value by value, since each such packet carries only what changed.
  *
- * <p>Nothing is ever taken out of the order: an entry whose packet has been superseded, or whose entity
- * is gone, only stops counting. That keeps every entry where it was put, which is what makes replacing
- * one a matter of looking it up.
+ * <p>Live entries retain their relative order. Forgotten packets release their payload immediately,
+ * and periodic compaction removes dead slots without changing the order of replay.
  *
  * <p>Used on the client thread only.
  */
 final class DeferredPackets {
     /** One packet and where it came in the order. Its packet changes when a later one takes its place. */
     private static final class Entry {
-        final Object key;
         Packet<?> packet;
         boolean counts = true;
 
-        Entry(Object key, Packet<?> packet) {
-            this.key = key;
+        Entry(Packet<?> packet) {
             this.packet = packet;
         }
     }
@@ -65,8 +63,8 @@ final class DeferredPackets {
     /** What a removal ends, by entity: every kind of packet that says something about one entity. */
     private static final List<String> PER_ENTITY = List.of(
             "move", "sync", "teleport", "head", "data", "equipment", "attributes", "passengers", "link");
-    /** What a chunk that is sent again makes true on its own. */
-    private static final List<String> PER_CHUNK = List.of("light", "block");
+    private final Map<Long, List<Object>> blocksByChunk = new HashMap<>();
+    private int discarded;
 
     private final List<Entry> order = new ArrayList<>();
     private final Map<Object, Entry> latest = new HashMap<>();
@@ -80,13 +78,7 @@ final class DeferredPackets {
 
     /** How many are kept to be handed over, those replaced left out. */
     int size() {
-        int counting = 0;
-        for (Entry entry : order) {
-            if (entry.counts) {
-                counting++;
-            }
-        }
-        return counting;
+        return order.size() - discarded;
     }
 
     /** How many block updates are kept for {@code pos}; for the self-test. */
@@ -114,15 +106,22 @@ final class DeferredPackets {
     }
 
     private void keepOne(Packet<?> packet) {
+        if (discarded >= 1024 && discarded >= order.size() / 3) {
+            order.removeIf(entry -> !entry.counts);
+            discarded = 0;
+        }
         Object key = keyOf(packet);
         if (key == null) {
-            order.add(new Entry(null, packet));
+            order.add(new Entry(packet));
             return;
         }
         Entry before = latest.get(key);
         if (before == null) {
-            Entry entry = new Entry(key, packet);
+            Entry entry = new Entry(packet);
             latest.put(key, entry);
+            if (packet instanceof ClientboundBlockUpdatePacket update) {
+                blocksByChunk.computeIfAbsent(ChunkPos.asLong(update.getPos()), ignored -> new ArrayList<>()).add(key);
+            }
             order.add(entry);
         } else if (packet instanceof ClientboundSetEntityDataPacket data) {
             before.packet = merged((ClientboundSetEntityDataPacket) before.packet, data);
@@ -152,7 +151,7 @@ final class DeferredPackets {
         for (Entry entry : order) {
             if (entry.counts && entry.packet instanceof net.minecraft.network.protocol.game.ClientboundAddEntityPacket added
                     && added.getId() == id) {
-                entry.counts = false;
+                discard(entry);
             }
         }
     }
@@ -175,7 +174,7 @@ final class DeferredPackets {
                 }
             }
             if (left.isEmpty()) {
-                entry.counts = false;
+                discard(entry);
             } else {
                 entry.packet = new ClientboundRemoveEntitiesPacket(left);
             }
@@ -193,29 +192,21 @@ final class DeferredPackets {
 
     /** Forgets what was kept for a chunk the server sent again as a whole. */
     static void forgetChunk(DeferredPackets queue, ClientboundForgetLevelChunkPacket packet) {
-        int chunkX = packet.pos().x;
-        int chunkZ = packet.pos().z;
-        for (Entry entry : queue.order) {
-            if (!entry.counts) {
-                continue;
-            }
-            if (entry.packet instanceof ClientboundBlockUpdatePacket update) {
-                if (inChunk(update.getPos().getX(), update.getPos().getZ(), chunkX, chunkZ)) {
-                    queue.forget(entry.key);
-                }
-            }
-        }
-        queue.forget(List.of("light", chunkX, chunkZ));
+        List<Object> blocks = queue.blocksByChunk.remove(packet.pos().toLong());
+        if (blocks != null) blocks.forEach(queue::forget);
+        queue.forget(List.of("light", packet.pos().x, packet.pos().z));
     }
 
-    private static boolean inChunk(int blockX, int blockZ, int chunkX, int chunkZ) {
-        return (blockX >> 4) == chunkX && (blockZ >> 4) == chunkZ;
+    private void discard(Entry entry) {
+        entry.counts = false;
+        entry.packet = null;
+        discarded++;
     }
 
     private void forget(Object key) {
         Entry entry = latest.remove(key);
         if (entry != null) {
-            entry.counts = false;
+            discard(entry);
         }
     }
 
@@ -231,6 +222,8 @@ final class DeferredPackets {
     void clear() {
         order.clear();
         latest.clear();
+        blocksByChunk.clear();
+        discarded = 0;
     }
 
     /**

@@ -50,6 +50,7 @@
   "oleland.message.flying": "Please land or stop flying before entering the sandbox. A body left hovering in the real world would stay frozen there.",
   "oleland.config.sync_other_players": "Sync other players",
   "oleland.config.sync_real_world_changes": "Sync real world changes",
+  "oleland.config.force_load_sandbox": "Force load entire sandbox",
   "oleland.config.sync_server_commands": "Sync server commands",
   "oleland.config.attack_players": "Attack other players in the sandbox",
   "oleland.config.sandbox_hud": "Sandbox HUD",

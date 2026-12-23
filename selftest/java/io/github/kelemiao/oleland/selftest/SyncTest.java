@@ -111,7 +111,7 @@ final class SyncTest implements Stage {
     private enum Part {
         READY, PLACE_REPEATER, PREPARE_FAR, ENTERING, HOLDING_CATCHUP, HOPPER_UNBLOCK, HOPPER_DELIVERED, ENTRY_POI,
         STABLE_REPEATER, CLOCK_BREAK, WORLD_BLOCK, OTHER_PLAYER, REDSTONE_BUILD, REDSTONE_DROPPED, TIME_CMD,
-        COMMAND_EFFECT, CHAT, SPAWN_LOADER, PRELOAD_VOID, TELEPORT, PROBE_GATE, PATCHED_HOPPER, LOADER_ACTIVE, LOADER_GONE, RELOAD_ORIGIN,
+        COMMAND_EFFECT, CHAT, SPAWN_LOADER, PRELOAD_VOID, TELEPORT, PROBE_GATE, PATCHED_HOPPER, LOADER_ACTIVE, FORCE_ONLY, LOADER_GONE, RELOAD_ORIGIN,
         SWITCH, LEAVING_FOR_DEOP, DEOPPING, FILTER_ENTERING, FILTER_CMD, FILTER_DONE, LEAVING_FINAL, CLEANUP
     }
 
@@ -155,6 +155,9 @@ final class SyncTest implements Stage {
     private volatile int suspendedFuse;
     private volatile int resumedFuse = -1;
     private BlockPos loaderPos;
+    private volatile boolean everyCapturedChunkTicks;
+    private volatile boolean loaderRemoved;
+    private volatile boolean retainedVanillaTicket;
     private volatile boolean oldSuspended;
     private volatile boolean oldUnloaded;
     private int firstLoaderTick = -1;
@@ -258,6 +261,12 @@ final class SyncTest implements Stage {
     public Stage tick(Minecraft mc, SelfTestRun run) {
         partTicks++;
         if (pretend != null) {
+            // A slow teleport can consume the entire 40-tick delay before the comparator
+            // is even loaded. Ensure the test really exercises a pending scheduled tick.
+            if (sentTeleport && probeTicksBeforeTheAnswer < 5 && pretend.asksOf(probeChest) > 0
+                    && pretend.ticks() - pretend.firstAskedTick(probeChest) < 120) {
+                pretend.keepHeldThroughNextTick(probeChest);
+            }
             pretend.answer();
         }
         switch (part) {
@@ -265,6 +274,9 @@ final class SyncTest implements Stage {
                 if (!configChecked) {
                     configChecked = true;
                     configIsOn(run, mc);
+                    run.check("dense-snapshot-and-deferred-replay",
+                            io.github.kelemiao.oleland.sandbox.SnapshotRegression.verify(),
+                            "1025 updates preserve snapshot isolation, order, replacement and chunk eviction");
                 }
                 SandboxSession ready = SandboxSession.parked();
                 if (ready != null && ready.isReady()) {
@@ -959,6 +971,7 @@ final class SyncTest implements Stage {
                 if (heardByReal && shown) {
                     run.check("sandbox-chat-reaches-real-server-and-returns", true,
                             "the real server received and broadcast '" + CHAT_WORD + "', and the sandbox shows it");
+                    run.check("force-load-default-off", !OlelandConfig.forceLoadSandbox(), "legacy config leaves force loading off");
                     loaderPos = mc.player.blockPosition();
                     mc.player.connection.sendCommand("player " + LOADER + " spawn");
                     go(Part.SPAWN_LOADER);
@@ -1006,7 +1019,7 @@ final class SyncTest implements Stage {
                             var local = level.registryAccess().lookupOrThrow(net.minecraft.core.registries.Registries.ENCHANTMENT);
                             idsMatch = remote.size() == local.size() && java.util.stream.IntStream.range(0, remote.size())
                                     .allMatch(i -> remote.get(i).orElseThrow().key().equals(local.get(i).orElseThrow().key()));
-                            level.setChunkForced(targetChunkX * 16, targetChunkZ * 16, true);
+                            level.setChunkForced(targetChunkX, targetChunkZ, true);
                             level.getChunk(targetChunkX, targetChunkZ,
                                     net.minecraft.world.level.chunk.status.ChunkStatus.FULL, true);
                             farVoidPreloaded = true;
@@ -1190,7 +1203,7 @@ final class SyncTest implements Stage {
                     run.check("chunk-waits-to-be-told-in-full-before-it-simulates",
                             stoodStill && probeTicksAfterTheAnswer >= 5 && probeOutputAfterTheAnswer == 15
                                     && session.heldUntilTold() > 0,
-                            "two chunks from the teleport target, where the server kept its answer of a full chest back "
+                            "two chunks from the teleport target, where the server kept its answer of a full chest back for at least "
                                     + PROBE_HELD_TICKS + " ticks from the first question of it, the chunk "
                                     + (probeChunkLoaded ? "was" : "was never") + " loaded in the sandbox: for "
                                     + probeTicksBeforeTheAnswer + " tick(s) the chest was not told and for "
@@ -1274,22 +1287,54 @@ final class SyncTest implements Stage {
                 if (firstLoaderTick > 0 && loaderTicks - firstLoaderTick >= 50) {
                     run.check("carpet-keeps-origin-ticking", true, "old chunk ticking with Carpet only, TNT ticks="
                             + (loaderTicks - firstLoaderTick));
+                    OlelandConfig.setForceLoadSandbox(true);
+                    firstLoaderTick = loaderTicks;
                     mc.player.connection.sendCommand("player " + LOADER + " kill");
-                    go(Part.LOADER_GONE);
+                    go(Part.FORCE_ONLY);
                 } else if (partTicks > 200) {
                     run.check("carpet-keeps-origin-ticking", false, "old chunk TNT ticks=" + loaderTicks);
+                }
+            }
+            case FORCE_ONLY -> {
+                var server = session.server();
+                server.execute(() -> {
+                    var level = server.sandboxLevel();
+                    if (server.getPlayerList().getPlayerByName(LOADER) != null) return;
+                    loaderRemoved = true;
+                    if (level.getEntity(loaderCharge) instanceof PrimedTnt charge) {
+                        loaderTicks = charge.tickCount;
+                        suspendedFuse = charge.getFuse();
+                    }
+                    if (loaderTicks - firstLoaderTick >= 60) {
+                        int[] active = {0};
+                        session.snapshot().forEachChunkKey(key -> {
+                            if (level.isPositionTickingWithEntitiesLoaded(key)) active[0]++;
+                        });
+                        everyCapturedChunkTicks = active[0] == session.snapshot().chunkCount();
+                    }
+                });
+                if (everyCapturedChunkTicks || partTicks > 240) {
+                    OlelandConfig.setForceLoadSandbox(false);
+                    run.check("force-load-whole-sandbox", loaderRemoved && everyCapturedChunkTicks,
+                            "without bot, TNT ticks=" + (loaderTicks - firstLoaderTick)
+                                    + ", captured chunks=" + session.snapshot().chunkCount());
+                    go(Part.LOADER_GONE);
                 }
             }
             case LOADER_GONE -> {
                 var server = session.server();
                 server.execute(() -> {
                     var level = server.sandboxLevel();
+                    retainedVanillaTicket = level.getForceLoadedChunks().contains(ChunkPos.asLong(
+                            (int) Math.floor(farTarget.x) >> 4, (int) Math.floor(farTarget.z) >> 4));
                     oldSuspended = server.getPlayerList().getPlayerByName(LOADER) == null
                             && !level.shouldTickBlocksAt(oldChunkKey) && !level.isPositionTickingWithEntitiesLoaded(oldChunkKey)
                             && level.shouldTickBlocksAt(ChunkPos.asLong(farChest));
                     oldUnloaded = level.getChunkSource().getChunkNow(ChunkPos.getX(oldChunkKey), ChunkPos.getZ(oldChunkKey)) == null;
                 });
                 if ((oldSuspended && oldUnloaded) || partTicks > 220) {
+                    run.check("vanilla-ticket-survives-toggle", retainedVanillaTicket,
+                            "the destination's existing vanilla force-load ticket remains after disabling sandbox tickets");
                     run.check("origin-suspends-after-loader-leaves", oldSuspended && oldUnloaded,
                             "old ticking stopped=" + oldSuspended + ", unloaded=" + oldUnloaded);
                     mc.player.connection.sendCommand("player " + LOADER + " spawn at " + loaderPos.getX()

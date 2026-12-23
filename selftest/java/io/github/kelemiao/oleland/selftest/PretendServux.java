@@ -120,6 +120,10 @@ final class PretendServux {
         heldFor.put(block, ticks);
     }
 
+    void keepHeldThroughNextTick(BlockPos block) {
+        heldUntil.computeIfPresent(block, (key, until) -> Math.max(until, ticks + 2));
+    }
+
     /**
      * Of a block entity nothing was given for, says the least a server says of one that is there:
      * its kind, as the screen has it. A server with Servux answers of every block entity that is on
