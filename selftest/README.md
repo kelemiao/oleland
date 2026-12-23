@@ -24,6 +24,7 @@ Oleland 用全自动自测代替手工试玩。每次运行一个“场景”，
 | `java/.../selftest/TntDupeTest.java` | 场景 `tntdupe`：在真实测试服上搭一台 TNT 复制机并开动，进沙盒后它接着复制；在沙盒里拆掉它，真实服务器上的那台不受影响；第二个沙盒里再复制；最后清场 |
 | `java/.../selftest/PistonClockTest.java` | 场景 `pistonclock`：在玩家头顶架三台永不停歇的活塞钟，进沙盒时切换必然落在某次行程中间，核对沙盒里没有哪台钟丢了方块、三台都接着走、退出后真实服务器上的也照常，最后清场 |
 | `java/.../selftest/CarpetTest.java` | 场景 `carpet`：把 Carpet 当作玩家安装的普通模组，验证它在沙盒服务端原生生效，规则、命令、假人、脚本、tick rate 有效且退出后清理，第二个沙盒从默认状态开始 |
+| `java/.../selftest/CarpetPlusTest.java` | 场景 `carpetplus`：装上 TIS Addition 与 Gugle 的 Carpet Addition 两个附加包，验证附加包命令只在沙盒里应答、规则门控（`commandManipulate` 关→开，客户端命令树跟着刷新）与退出后复位、Carpet 假人独立加载远处区块并在被杀后卸载、`/tick rate 40` 与 `/tick freeze` 只作用于沙盒（冻结状态下退出也正常） |
 | `java/.../selftest/ModdedTest.java` | 场景 `modded`：自己进 NEB + 完整模组测试服，检查进沙盒、带组件装备（含服务器专有附魔与潜影盒内容）跨到沙盒服务端、破坏方块只到沙盒、40 秒真实服务器保活、真实更新保留、退出撤销 |
 | `java/.../selftest/ReleaseTest.java` | 场景 `release`：不用启动器，由 `release/launch.ps1` 在游戏目录副本里启动 |
 | `java/.../selftest/ServerWithoutTags.java` | 把测试服扮成缺标签的服务器（`sandbox`、`soak`、`release` 共用） |
@@ -43,7 +44,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File selftest\run-selftest.ps1
 
 | 参数 | 含义 |
 |---|---|
-| `-Scenario <名称>` | 要跑的场景：`smoke`（默认）、`sandbox`、`soak`、`sync`、`camera`、`carpet`、`heavy`、`export`、`singleplayer`、`litematica`、`dimension`、`tntdupe`、`redstoneclock` 或 `pistonclock` |
+| `-Scenario <名称>` | 要跑的场景：`smoke`（默认）、`sandbox`、`soak`、`sync`、`camera`、`carpet`、`carpetplus`、`heavy`、`export`、`singleplayer`、`litematica`、`dimension`、`tntdupe`、`redstoneclock` 或 `pistonclock` |
 | `-StaySeconds <秒>` | `smoke`：客户端进入世界后停留多久，默认 10 秒 |
 | `-Iterations <次数>` | `sandbox`：打开并关闭沙盒多少轮，默认 20 |
 | `-SoakSeconds <秒>` | `soak`：沙盒开多久，期间测试服照常运转，默认 600 |
@@ -258,6 +259,23 @@ python -I selftest/audit-mixins.py <游戏 jar> <解包后的 Fabric API 类目�
 - `back-in-the-real-world` / `back-at-the-body`：屏幕回到真实维度（overworld），玩家离进沙盒前的位置不到 2 格。
 - `the-sandbox-says-why`：客户端日志里有 `Sandbox: its player has gone to another dimension (minecraft:the_nether), leaving the sandbox`。
 - `the-real-world-is-at-rest`：再过 40 拍，维度与位置都没变。
+
+## `carpetplus` 场景
+
+Carpet 的两系列附加包——TIS Addition（`carpet-tis-addition`）与 Gugle 的 Carpet Addition（`gugle-carpet-addition`）——在开发客户端里也能加载：跑之前把 `carpet-tis-addition-v1.85.2-mc1.21.11.jar` 和 GCA 的 jar 从整合包拷进 `run-selftest/client/mods/`（缺了会在 `addon-rules-live-in-carpets-settings` 上报出来）。Carpet Org Addition 在这个开发环境里启动阶段就崩（`RuleUtils` 静态块读 `CarpetServer.settingsManager` 时为 `null`），AMS Addition 要 fabricloader ≥ 0.19.5 而开发环境是 0.19.3，这两个附加包只在整合包（loader 0.20.1）里实测。
+
+场景验证三件事：附加包的命令只在沙盒里生效；附加包规则只改沙盒的那一份；Carpet 的 `/tick` 与假人区块加载在沙盒里工作、退出后不残留。
+
+- 真实命令树（进沙盒前、第一次退出后、全部结束时）：`addon-commands-absent-from-real-tree` / `addon-commands-gone-from-real-tree` / `addon-commands-gone-from-real-tree-at-end`——`lifetime`、`manipulate`、`raycast`、`bot`、`here`、`whereis` 等 19 个附加包命令根一个都不在。
+- 附加包的规则挂在 Carpet 的 `SettingsManager` 上，初值 `commandLifeTime=true`、`commandManipulate=false`、`commandRaycast=ops`、`commandHere=ops`：`addon-rules-live-in-carpets-settings` / `addon-rules-start-at-defaults`。
+- 沙盒服务端 dispatcher 里 TIS 的 11 个命令根、GCA 的 8 个命令根都在：`tis-commands-on-sandbox` / `gca-commands-on-sandbox`。客户端命令树是「按权限过滤后」的：默认开启的 `lifetime raid refresh raycast here whereis` 在（`enabled-addon-commands-offered-to-client`），被关掉的 `manipulate speedtest` 不在（`ruled-off-addon-commands-hidden-from-client`）。
+- 依次发 `/lifetime`、`/raid list`、`/refresh inventory`、`/here`、`/whereis <玩家>`：每个都有回执（`tis-*-answers` / `gca-*-answers`），其中 `/refresh inventory` 的回执是 `Inventory refreshed`，`/here`、`/whereis` 回的是含坐标的 `xaero-waypoint:Shared Location:…` 文本。
+- 规则门控：`/manipulate server entity_id_counter` 在规则关着时被 Brigadier 的 `requires` 挡成「未知或不完整的命令」（`manipulate-denied-while-rule-off`）；发 `/carpet commandManipulate true` 后规则变成 `true`（`tis-rule-enabled-through-carpet`），客户端命令树在 1 拍内出现 `manipulate`（`STATE CARPETPLUS treeHasManipulateAfterRuleChange=true`），同一条命令回 `Current entity ID counter value: 10001`（`manipulate-works-after-rule`）。
+- 退出后：`tis-rule-reset-after-exit`（规则回到 `false`）、`real-world-tick-rate-untouched`（真实世界 `ClientLevel.tickRateManager` 仍 20、未冻结）。
+- 第二个沙盒从默认状态开始：`second-sandbox-fresh-tick-rate`、`tis-rule-reset-in-second-sandbox`、`client-tree-hides-manipulate-again`。在玩家 400 格外（区块 24 24，快照之外由超平坦生成器补齐）`/player OlelandPlusBot spawn at …`：假人出现在那里、那个区块被假人自己的票加载并参与方块刻（`carpet-bot-loads-its-own-chunk`，`loaded=true, ticking=true`），`/player OlelandPlusBot kill` 后假人消失（`carpet-bot-killed`）、区块随即卸载（`carpet-bot-chunk-unloads-after-kill`）。
+- `/tick rate 40`：沙盒 tickrate 变 40（`sandbox-tick-rate-40`），两秒里沙盒游戏时间推进约 80–90 刻（`tick-rate-40-speeds-sandbox-time`）。`/tick freeze` 后 `isFrozen()` 为真（`sandbox-freezes-by-tick-command`），一秒里游戏时间停在同一刻（`frozen-sandbox-time-stands-still`），冻结状态下仍能请求退出。
+- 冻结状态下退出：`left-frozen-sandbox`、`real-world-not-frozen-after-frozen-leave`（回来的真实世界 tickrate 20、未冻结）、第三个沙盒 `third-sandbox-starts-unfrozen-and-unthrottled` / `third-sandbox-rule-defaults`。
+- 取样注意：`sandboxServer.execute` 的回读有一到几拍延迟，冻结后要等几拍再取基准值（第一版把冻结前读到的旧值当基准，误报「冻结时时间走了 2 刻」）。
 
 ## `tntdupe` 场景
 
