@@ -65,6 +65,93 @@ import java.util.stream.Collectors;
  * server has not got them, what it read stays out of the game's registries, and its data is whole.
  */
 final class ReleaseTest implements Stage {
+    private final it.unimi.dsi.fastutil.longs.LongSet boundary = new it.unimi.dsi.fastutil.longs.LongOpenHashSet();
+
+    private volatile String cushionResult;
+
+    private void tryCushion(SandboxServer local) {
+        var level = local.sandboxLevel();
+        var player = local.getPlayerList().getPlayers().getFirst();
+        var hand = net.minecraft.world.InteractionHand.MAIN_HAND;
+        var held = player.getItemInHand(hand);
+        var base = player.blockPosition().offset(2, 2, 0);
+        var before = level.getBlockState(base);
+        if (!before.isAir()) { cushionResult = "test position occupied"; return; }
+        try {
+            var stack = new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.WHITE_CARPET);
+            if (io.github.kelemiao.oleland.sandbox.ViaCushions.color(stack) != null) {
+                cushionResult = "ordinary carpet matched";
+                return;
+            }
+            var data = new net.minecraft.nbt.CompoundTag();
+            data.putInt("VB|Protocol26_3To26_2|id", 1184);
+            stack.set(net.minecraft.core.component.DataComponents.CUSTOM_DATA,
+                    net.minecraft.world.item.component.CustomData.of(data));
+            player.setItemInHand(hand, stack);
+            level.setBlockAndUpdate(base, net.minecraft.world.level.block.Blocks.STONE.defaultBlockState());
+            var hit = new net.minecraft.world.phys.BlockHitResult(net.minecraft.world.phys.Vec3.atCenterOf(base),
+                    net.minecraft.core.Direction.UP, base, false);
+            var result = stack.useOn(new net.minecraft.world.item.context.UseOnContext(player, hand, hit));
+            var seats = level.getEntitiesOfClass(net.minecraft.world.entity.item.FallingBlockEntity.class,
+                    new net.minecraft.world.phys.AABB(base.above()), io.github.kelemiao.oleland.sandbox.ViaCushions::seat);
+            if (seats.size() != 1) { cushionResult = "placement " + result + " seats " + seats.size(); return; }
+            var seat = seats.getFirst();
+            seat.tick();
+            player.interactOn(seat, hand);
+            boolean sat = player.getVehicle() == seat;
+            if (sat) player.stopRiding();
+            player.attack(seat);
+            var second = ((io.github.kelemiao.oleland.sandbox.ViaCushions.Seat) seat).oleland$item().copy();
+            player.setItemInHand(hand, second);
+            second.useOn(new net.minecraft.world.item.context.UseOnContext(player, hand, hit));
+            var supported = level.getEntitiesOfClass(net.minecraft.world.entity.item.FallingBlockEntity.class,
+                    new net.minecraft.world.phys.AABB(base.above()), io.github.kelemiao.oleland.sandbox.ViaCushions::seat);
+            level.setBlockAndUpdate(base, before);
+            supported.forEach(net.minecraft.world.entity.item.FallingBlockEntity::tick);
+            boolean broke = supported.size() == 1 && supported.getFirst().isRemoved();
+            cushionResult = sat && seat.isRemoved() && broke && seat.getBlockState().is(net.minecraft.world.level.block.Blocks.RED_CARPET)
+                    ? "ok" : "sat=" + sat + " removed=" + seat.isRemoved() + " broke=" + broke + " block=" + seat.getBlockState();
+        } catch (RuntimeException error) {
+            cushionResult = error.toString();
+        } finally {
+            player.setItemInHand(hand, held);
+            level.setBlockAndUpdate(base, before);
+        }
+    }
+
+    private void checkBoundary(Minecraft mc, SelfTestRun run, boolean inside) {
+        try {
+            Object tracker = mc.level.getClass().getMethod("sodium$getTracker").invoke(mc.level);
+            var ready = (it.unimi.dsi.fastutil.longs.LongCollection)
+                    tracker.getClass().getMethod("getReadyChunks").invoke(tracker);
+            var field = tracker.getClass().getDeclaredField("chunkStatus");
+            field.setAccessible(true);
+            var flags = (it.unimi.dsi.fastutil.longs.Long2IntMap) field.get(tracker);
+            if (inside) {
+                var snapshot = SandboxSession.current().snapshot();
+                snapshot.forEachChunkKey(key -> {
+                    if (flags.get(key) != 3) return;
+                    int x = net.minecraft.world.level.ChunkPos.getX(key), z = net.minecraft.world.level.ChunkPos.getZ(key);
+                    boolean edge = false;
+                    for (int dx = -1; dx <= 1; dx++) for (int dz = -1; dz <= 1; dz++) {
+                        int status = flags.get(net.minecraft.world.level.ChunkPos.asLong(x + dx, z + dz));
+                        if (status == 0 && !snapshot.hasChunk(x + dx, z + dz)) edge = true;
+                        else if (status != 3) return;
+                    }
+                    if (edge) boundary.add(key);
+                });
+            }
+            long count = boundary.longStream().filter(ready::contains).count();
+            run.check("sodium-boundary-" + (inside ? "inside" : "returned"),
+                    !boundary.isEmpty() && count == (inside ? boundary.size() : 0),
+                    count + "/" + boundary.size() + " outer chunks ready");
+        } catch (NoSuchMethodException absent) {
+            run.note("Sodium tracker unavailable");
+        } catch (ReflectiveOperationException ex) {
+            throw new IllegalStateException(ex);
+        }
+    }
+
     /** Ticks before the game is asked to connect: mods open screens and reload resources of their own first. */
     private static final int GAME_READY_TICKS = 60;
     /** Ticks the first sandbox may take to be made ready: three seconds after the join it is begun, and the first one is slow. */
@@ -297,6 +384,8 @@ final class ReleaseTest implements Stage {
                 }
                 if (entry == 1 && partTicks == 5) {
                     checkTweakerooRelatedCorners(mc, run);
+                    SandboxServer local = SandboxSession.current().server();
+                    local.execute(() -> tryCushion(local));
                 }
                 if (entry == 1 && LOOK_AT_CHUNKS.contains(partTicks)) {
                     tickingChunks.put(partTicks, countTickingChunks(mc));
@@ -309,6 +398,10 @@ final class ReleaseTest implements Stage {
                 }
                 SandboxServer server = SandboxSession.current().server();
                 String suffix = entry == 1 ? "" : "-again";
+                if (entry == 1) {
+                    checkBoundary(mc, run, true);
+                    run.check("via-cushion", "ok".equals(cushionResult), String.valueOf(cushionResult));
+                }
                 if (entry == 1 && mediaAgent != null) {
                     run.check("mcedia-client-only", Boolean.TRUE.equals(mediaAgentAbsent)
                                     && mc.level.getEntity(mediaAgent.getId()) == mediaAgent,
@@ -380,6 +473,7 @@ final class ReleaseTest implements Stage {
                 if (partTicks < BACK_TICKS) {
                     break;
                 }
+                checkBoundary(mc, run, false);
                 run.check("back-in-the-real-world", mc.level == realLevel && mc.player == realPlayer && mc.getConnection() == realListener
                         && mc.getSingleplayerServer() == null && mc.screen == null && !SandboxManager.isActive(), "level is the real one="
                         + (mc.level == realLevel) + ", player=" + (mc.player == realPlayer) + ", listener=" + (mc.getConnection() == realListener)
