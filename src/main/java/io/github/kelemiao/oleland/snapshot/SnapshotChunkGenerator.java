@@ -48,7 +48,6 @@ import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.chunk.PalettedContainer;
 import net.minecraft.world.level.chunk.PalettedContainerFactory;
-import net.minecraft.world.level.levelgen.FlatLevelSource;
 import net.minecraft.world.level.levelgen.RandomState;
 import net.minecraft.world.level.levelgen.blending.Blender;
 import net.minecraft.world.level.levelgen.flat.FlatLevelGeneratorSettings;
@@ -77,7 +76,7 @@ import java.util.function.Predicate;
  * be placed in it: the snapshot is given to the generator after the world's data is loaded, before the
  * player logs in, see {@link #retarget}.
  */
-public final class SnapshotChunkGenerator extends FlatLevelSource {
+public final class SnapshotChunkGenerator extends SandboxFlatGenerator {
     private static final Predicate<BlockState> HAS_POINT_OF_INTEREST = PoiTypes::hasPoi;
     private static final int BIOME_CELLS = 4;
 

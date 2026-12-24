@@ -55,7 +55,7 @@ import net.minecraft.world.level.dimension.BuiltinDimensionTypes;
 import net.minecraft.world.level.dimension.DimensionType;
 import net.minecraft.world.level.dimension.LevelStem;
 import net.minecraft.world.level.gamerules.GameRules;
-import net.minecraft.world.level.levelgen.FlatLevelSource;
+import io.github.kelemiao.oleland.snapshot.SandboxFlatGenerator;
 import net.minecraft.world.level.levelgen.WorldDimensions;
 import net.minecraft.world.level.levelgen.WorldOptions;
 import net.minecraft.world.level.levelgen.flat.FlatLayerInfo;
@@ -105,6 +105,7 @@ import java.util.function.BooleanSupplier;
  * the data of the world's packs takes longer than a frame, and it is not the client's to wait for.
  */
 public final class SandboxServer extends IntegratedServer {
+    public final ViaBlocks viaBlocks = new ViaBlocks();
     private static final String WORLD_NAME = "Oleland sandbox";
     private static final String DIRECTORY_PREFIX = "sandbox-";
     /**
@@ -521,7 +522,7 @@ public final class SandboxServer extends IntegratedServer {
                     layers = layers.withBiomeAndLayers(List.of(new FlatLayerInfo(1, Blocks.BEDROCK)), Optional.of(HolderSet.direct()), voidBiome);
                 }
                 layers.updateLayers();
-                ChunkGenerator generator = new FlatLevelSource(layers);
+                ChunkGenerator generator = new SandboxFlatGenerator(layers);
                 if (key == sourceStem) {
                     generator = new SnapshotChunkGenerator(layers);
                     pending.generator.set((SnapshotChunkGenerator) generator);

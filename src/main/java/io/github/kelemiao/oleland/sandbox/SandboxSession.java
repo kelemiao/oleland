@@ -4279,6 +4279,7 @@ public final class SandboxSession {
             return;
         }
         long key = pos.asLong();
+        session.server.viaBlocks.changing(level, pos, state);
         // A sandbox edit made while the final takeover refresh is still in flight wins over any
         // real-server state that was queued for the same position earlier in the frozen window.
         session.caughtUpBlocksOnTheWayIn.remove(key);
@@ -5423,6 +5424,7 @@ public final class SandboxSession {
             return;
         }
         SandboxServer started = session.server;
+        if (started != null && started == server) started.viaBlocks.tick();
         if (started == server && session.inCharge() && session.takingInFrozen
                 && session.takingInFreezeDeadlineNanos != 0L
                 && System.nanoTime() > session.takingInFreezeDeadlineNanos) {

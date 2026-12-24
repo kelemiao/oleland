@@ -3,11 +3,9 @@ package io.github.kelemiao.oleland.selftest;
 import io.github.kelemiao.oleland.sandbox.SandboxManager;
 import io.github.kelemiao.oleland.sandbox.SandboxServer;
 import io.github.kelemiao.oleland.sandbox.SandboxSession;
+import io.github.kelemiao.oleland.sandbox.ViaCushions;
 import io.github.kelemiao.oleland.selftest.SelfTestRun.Stage;
 import io.netty.buffer.Unpooled;
-import java.lang.reflect.Field;
-import java.lang.reflect.Method;
-import java.util.Arrays;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.ConnectScreen;
@@ -17,28 +15,46 @@ import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.client.multiplayer.ServerData;
 import net.minecraft.client.multiplayer.resolver.ServerAddress;
 import net.minecraft.client.player.LocalPlayer;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
+import net.minecraft.core.Vec3i;
+import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.network.protocol.game.ServerboundSetStructureBlockPacket;
 import net.minecraft.resources.Identifier;
+import net.minecraft.server.level.ChunkHolder;
+import net.minecraft.server.level.ChunkMap;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.util.ProblemReporter;
+import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntitySpawnReason;
 import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.item.FallingBlockEntity;
+import net.minecraft.world.item.DyeColor;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
+import net.minecraft.world.item.component.CustomData;
+import net.minecraft.world.item.context.UseOnContext;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.Mirror;
 import net.minecraft.world.level.block.Rotation;
+import net.minecraft.world.level.block.SlabBlock;
 import net.minecraft.world.level.block.entity.StructureBlockEntity;
 import net.minecraft.world.level.block.state.properties.StructureMode;
 import net.minecraft.world.level.storage.TagValueInput;
 import net.minecraft.world.level.storage.ValueInput;
-import net.minecraft.server.level.ChunkHolder;
-import net.minecraft.server.level.ChunkMap;
-import net.minecraft.server.level.ServerLevel;
-import net.minecraft.world.level.ChunkPos;
-import net.minecraft.core.BlockPos;
-import net.minecraft.core.Vec3i;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.Vec3;
+
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.util.Arrays;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
@@ -68,32 +84,110 @@ final class ReleaseTest implements Stage {
     private final it.unimi.dsi.fastutil.longs.LongSet boundary = new it.unimi.dsi.fastutil.longs.LongOpenHashSet();
 
     private volatile String cushionResult;
+    private ItemStack viaItem;
+    private final java.util.Map<Integer, DyeColor> viaSeats = new java.util.HashMap<>();
+    private volatile String viaResult;
+    private int proxySeat = -1;
+    private final java.util.List<ItemStack> viaBlocks = new java.util.ArrayList<>();
+    private volatile int viaBlocksPassed;
+
+    private void tryViaBlocks(SandboxServer local) {
+        var level = local.sandboxLevel();
+        var player = local.getPlayerList().getPlayers().getFirst();
+        var hand = InteractionHand.MAIN_HAND;
+        var held = player.getItemInHand(hand);
+        var base = player.blockPosition().offset(-2, 2, 0);
+        var pos = base.above();
+        if (!level.isEmptyBlock(base) || !level.isEmptyBlock(pos)) return;
+        try {
+            level.setBlockAndUpdate(base, Blocks.STONE.defaultBlockState());
+            for (var original : viaBlocks) {
+                var stack = original.copy();
+                player.setItemInHand(hand, stack);
+                var hit = new BlockHitResult(Vec3.atCenterOf(base),
+                        Direction.UP, base, false);
+                stack.useOn(new UseOnContext(player, hand, hit));
+                var state = level.getBlockState(pos);
+                boolean slab = state.getBlock() instanceof SlabBlock;
+                if (slab) {
+                    var slabHit = new BlockHitResult(Vec3.atCenterOf(pos),
+                            Direction.UP, pos, false);
+                    var wood = new ItemStack(Items.WARPED_SLAB);
+                    player.setItemInHand(hand, wood);
+                    wood.useOn(new UseOnContext(player, hand, slabHit));
+                    if (level.getBlockState(pos) != state) continue;
+                    player.setItemInHand(hand, stack);
+                    stack.useOn(new UseOnContext(player, hand, slabHit));
+                    state = level.getBlockState(pos);
+                }
+                var pick = state.getCloneItemStack(level, pos, false);
+                level.removeBlock(pos, false);
+                var drops = Block.getDrops(state, level, pos, null, player,
+                        new ItemStack(Items.DIAMOND_AXE));
+                if (ItemStack.isSameItemSameComponents(original, pick)
+                        && drops.size() == 1 && drops.getFirst().getCount() == (slab ? 2 : 1)
+                        && ItemStack.isSameItemSameComponents(original, drops.getFirst()))
+                    viaBlocksPassed++;
+            }
+        } finally {
+            player.setItemInHand(hand, held);
+            level.removeBlock(pos, false);
+            level.removeBlock(base, false);
+        }
+    }
 
     private void tryCushion(SandboxServer local) {
         var level = local.sandboxLevel();
         var player = local.getPlayerList().getPlayers().getFirst();
-        var hand = net.minecraft.world.InteractionHand.MAIN_HAND;
+        var hand = InteractionHand.MAIN_HAND;
         var held = player.getItemInHand(hand);
         var base = player.blockPosition().offset(2, 2, 0);
         var before = level.getBlockState(base);
         if (!before.isAir()) { cushionResult = "test position occupied"; return; }
         try {
-            var stack = new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.WHITE_CARPET);
-            if (io.github.kelemiao.oleland.sandbox.ViaCushions.color(stack) != null) {
+            var stack = new ItemStack(Items.WHITE_CARPET);
+            if (ViaCushions.color(stack) != null) {
                 cushionResult = "ordinary carpet matched";
                 return;
             }
-            var data = new net.minecraft.nbt.CompoundTag();
+            var data = new CompoundTag();
             data.putInt("VB|Protocol26_3To26_2|id", 1184);
-            stack.set(net.minecraft.core.component.DataComponents.CUSTOM_DATA,
-                    net.minecraft.world.item.component.CustomData.of(data));
+            stack.set(DataComponents.CUSTOM_DATA,
+                    CustomData.of(data));
+            if (viaItem != null) {
+                stack = viaItem.copy();
+                viaResult = "no tracked red seat";
+                if (viaSeats.isEmpty() && proxySeat != -1) {
+                    var proxy = level.getEntity(proxySeat);
+                    if (ViaCushions.seat(proxy)) {
+                        player.interactOn(proxy, hand);
+                        if (player.getVehicle() == proxy) {
+                            player.stopRiding();
+                            var item = ((ViaCushions.Seat) proxy).oleland$item();
+                            if (ViaCushions.color(item) == DyeColor.WHITE)
+                                viaResult = "proxy-white";
+                        }
+                    }
+                }
+                for (var entry : viaSeats.entrySet()) {
+                    if (entry.getValue() != DyeColor.RED) continue;
+                    var original = level.getEntity(entry.getKey());
+                    if (!ViaCushions.seat(original)) continue;
+                    var drop = ((ViaCushions.Seat) original).oleland$item();
+                    boolean same = ItemStack.isSameItemSameComponents(stack, drop);
+                    player.interactOn(original, hand);
+                    boolean satOnOriginal = player.getVehicle() == original;
+                    if (satOnOriginal) player.stopRiding();
+                    viaResult = same && satOnOriginal ? "ok" : "sat=" + satOnOriginal + " same=" + same + " " + drop.getComponentsPatch();
+                }
+            }
             player.setItemInHand(hand, stack);
-            level.setBlockAndUpdate(base, net.minecraft.world.level.block.Blocks.STONE.defaultBlockState());
-            var hit = new net.minecraft.world.phys.BlockHitResult(net.minecraft.world.phys.Vec3.atCenterOf(base),
-                    net.minecraft.core.Direction.UP, base, false);
-            var result = stack.useOn(new net.minecraft.world.item.context.UseOnContext(player, hand, hit));
-            var seats = level.getEntitiesOfClass(net.minecraft.world.entity.item.FallingBlockEntity.class,
-                    new net.minecraft.world.phys.AABB(base.above()), io.github.kelemiao.oleland.sandbox.ViaCushions::seat);
+            level.setBlockAndUpdate(base, Blocks.STONE.defaultBlockState());
+            var hit = new BlockHitResult(Vec3.atCenterOf(base),
+                    Direction.UP, base, false);
+            var result = stack.useOn(new UseOnContext(player, hand, hit));
+            var seats = level.getEntitiesOfClass(FallingBlockEntity.class,
+                    new AABB(base.above()), ViaCushions::seat);
             if (seats.size() != 1) { cushionResult = "placement " + result + " seats " + seats.size(); return; }
             var seat = seats.getFirst();
             seat.tick();
@@ -101,15 +195,15 @@ final class ReleaseTest implements Stage {
             boolean sat = player.getVehicle() == seat;
             if (sat) player.stopRiding();
             player.attack(seat);
-            var second = ((io.github.kelemiao.oleland.sandbox.ViaCushions.Seat) seat).oleland$item().copy();
+            var second = ((ViaCushions.Seat) seat).oleland$item().copy();
             player.setItemInHand(hand, second);
-            second.useOn(new net.minecraft.world.item.context.UseOnContext(player, hand, hit));
-            var supported = level.getEntitiesOfClass(net.minecraft.world.entity.item.FallingBlockEntity.class,
-                    new net.minecraft.world.phys.AABB(base.above()), io.github.kelemiao.oleland.sandbox.ViaCushions::seat);
+            second.useOn(new UseOnContext(player, hand, hit));
+            var supported = level.getEntitiesOfClass(FallingBlockEntity.class,
+                    new AABB(base.above()), ViaCushions::seat);
             level.setBlockAndUpdate(base, before);
-            supported.forEach(net.minecraft.world.entity.item.FallingBlockEntity::tick);
+            supported.forEach(FallingBlockEntity::tick);
             boolean broke = supported.size() == 1 && supported.getFirst().isRemoved();
-            cushionResult = sat && seat.isRemoved() && broke && seat.getBlockState().is(net.minecraft.world.level.block.Blocks.RED_CARPET)
+            cushionResult = sat && seat.isRemoved() && broke && seat.getBlockState().is(Blocks.RED_CARPET)
                     ? "ok" : "sat=" + sat + " removed=" + seat.isRemoved() + " broke=" + broke + " block=" + seat.getBlockState();
         } catch (RuntimeException error) {
             cushionResult = error.toString();
@@ -264,6 +358,24 @@ final class ReleaseTest implements Stage {
                     // The server's tags arrived before the player did, and no sandbox is made for another three seconds.
                     realListener = mc.getConnection();
                     realPlayer = mc.player;
+                    for (int i = 0; i < mc.player.getInventory().getContainerSize(); i++) {
+                        var stack = mc.player.getInventory().getItem(i);
+                        if (io.github.kelemiao.oleland.sandbox.ViaCushions.color(stack) == net.minecraft.world.item.DyeColor.RED)
+                            viaItem = stack.copy();
+                        if ((stack.is(net.minecraft.world.item.Items.WARPED_SLAB) || stack.is(net.minecraft.world.item.Items.WARPED_STAIRS))
+                                && io.github.kelemiao.oleland.sandbox.ViaBlocks.translated(stack)) viaBlocks.add(stack.copy());
+                    }
+                    for (var entity : mc.level.entitiesForRendering()) {
+                        var color = io.github.kelemiao.oleland.sandbox.ViaEntities.color(mc.getConnection().getConnection(), entity.getId());
+                        if (color != null) viaSeats.put(entity.getId(), color);
+                        else if (viaItem != null && entity instanceof net.minecraft.world.entity.item.FallingBlockEntity block
+                                && block.getBlockState().is(net.minecraft.world.level.block.Blocks.WHITE_CARPET)) {
+                            proxySeat = entity.getId();
+                            run.note("proxy white carpet " + proxySeat + " at " + block.position()
+                                    + " noGravity=" + block.isNoGravity() + " named=" + block.hasCustomName()
+                                    + " classified=" + io.github.kelemiao.oleland.sandbox.ViaEntities.capturedColor(mc.level, block));
+                        }
+                    }
                     realLevel = mc.level;
                     checkTweakerooStructureBlocks(mc, run);
                     ServerWithoutTags.make(run, true);
@@ -385,7 +497,10 @@ final class ReleaseTest implements Stage {
                 if (entry == 1 && partTicks == 5) {
                     checkTweakerooRelatedCorners(mc, run);
                     SandboxServer local = SandboxSession.current().server();
-                    local.execute(() -> tryCushion(local));
+                    local.execute(() -> {
+                        if (!viaBlocks.isEmpty()) tryViaBlocks(local);
+                        tryCushion(local);
+                    });
                 }
                 if (entry == 1 && LOOK_AT_CHUNKS.contains(partTicks)) {
                     tickingChunks.put(partTicks, countTickingChunks(mc));
@@ -400,6 +515,11 @@ final class ReleaseTest implements Stage {
                 String suffix = entry == 1 ? "" : "-again";
                 if (entry == 1) {
                     checkBoundary(mc, run, true);
+                    if (!viaBlocks.isEmpty()) run.check("via-block-pick-drops", viaBlocksPassed == viaBlocks.size(),
+                            viaBlocksPassed + "/" + viaBlocks.size());
+                    if (viaItem != null && proxySeat != -1 && viaSeats.isEmpty())
+                        run.check("via-proxy-seat", "proxy-white".equals(viaResult), String.valueOf(viaResult));
+                    else if (viaItem != null) run.check("via-real-seat", "ok".equals(viaResult), String.valueOf(viaResult));
                     run.check("via-cushion", "ok".equals(cushionResult), String.valueOf(cushionResult));
                 }
                 if (entry == 1 && mediaAgent != null) {

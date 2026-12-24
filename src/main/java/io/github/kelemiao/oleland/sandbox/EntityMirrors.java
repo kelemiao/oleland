@@ -741,7 +741,8 @@ final class EntityMirrors {
      */
     private record Mirror(int id, EntityType<?> type, Entity onScreen, ClientboundAddEntityPacket spawn,
                           List<SynchedEntityData.DataValue<?>> data,
-                          Living living, int vehicleId, int leashHolderId, int ownerId, AsItStood stood, Untold untold) {
+                          Living living, int vehicleId, int leashHolderId, int ownerId, AsItStood stood, Untold untold,
+                          net.minecraft.world.item.DyeColor cushion) {
         static Mirror of(Entity entity) {
             ClientboundAddEntityPacket spawn = spawnPacketOf(entity);
             List<SynchedEntityData.DataValue<?>> data = everyValue(entity.getEntityData());
@@ -749,9 +750,12 @@ final class EntityMirrors {
             Entity vehicle = entity.getVehicle();
             Entity holder = entity instanceof Leashable leashed ? leashed.getLeashHolder() : null;
             Entity owner = ownerOf(entity);
+            var cushion = entity instanceof FallingBlockEntity falling && falling.isNoGravity()
+                    && entity.level() instanceof ClientLevel client
+                    ? ViaEntities.capturedColor(client, falling) : null;
             return new Mirror(entity.getId(), entity.getType(), entity, spawn, data, living,
                     vehicle == null ? NO_ENTITY : vehicle.getId(), holder == null ? NO_ENTITY : holder.getId(),
-                    owner == null ? NO_ENTITY : owner.getId(), AsItStood.of(entity), Untold.of(entity));
+                    owner == null ? NO_ENTITY : owner.getId(), AsItStood.of(entity), Untold.of(entity), cushion);
         }
 
         /** What the server sends to spawn one: where and which way, and the number each kind gives a meaning. */
@@ -829,6 +833,7 @@ final class EntityMirrors {
                 living.giveTo((LivingEntity) entity, terms);
             }
             entity.getEntityData().assignValues(saidIn(data, terms));
+            if (cushion != null && entity instanceof FallingBlockEntity block) ViaCushions.restore(block, cushion);
             // An armor stand keeps whether it is invisible to itself as well (ArmorStand.invisible),
             // not only in the flags the screen was told: the first data sync looks at its own field
             // (ArmorStand.updateInvisibilityStatus) and would put it back into view.
@@ -855,6 +860,7 @@ final class EntityMirrors {
         /** On the sandbox server's thread: moves a surviving mirrored entity to the screen's current state. */
         void refresh(Entity entity, SandboxTerms terms) {
             entity.getEntityData().assignValues(saidIn(data, terms));
+            if (cushion != null && entity instanceof FallingBlockEntity block) ViaCushions.restore(block, cushion);
             if (living != null && entity instanceof LivingEntity livingEntity) {
                 livingEntity.removeAllEffects();
                 living.giveTo(livingEntity, terms);

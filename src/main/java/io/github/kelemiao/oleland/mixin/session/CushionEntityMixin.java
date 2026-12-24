@@ -1,7 +1,10 @@
 package io.github.kelemiao.oleland.mixin.session;
 
 import io.github.kelemiao.oleland.sandbox.SandboxServer;
+import io.github.kelemiao.oleland.sandbox.SandboxSession;
 import io.github.kelemiao.oleland.sandbox.ViaCushions;
+import io.github.kelemiao.oleland.sandbox.ViaEntities;
+import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.world.entity.item.FallingBlockEntity;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.block.state.BlockState;
@@ -13,6 +16,7 @@ import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 @Mixin(FallingBlockEntity.class)
 abstract class CushionEntityMixin implements ViaCushions.Seat {
@@ -26,6 +30,15 @@ abstract class CushionEntityMixin implements ViaCushions.Seat {
 
     public ItemStack oleland$item() {
         return oleland$cushion;
+    }
+
+    @Inject(method = "getBlockState", at = @At("RETURN"), cancellable = true)
+    private void oleland$display(CallbackInfoReturnable<BlockState> result) {
+        var block = (FallingBlockEntity) (Object) this;
+        if (!block.isNoGravity() || !(block.level() instanceof ClientLevel level)
+                || !SandboxSession.isSandboxInCharge()) return;
+        var color = ViaEntities.color(level, block.getId());
+        if (color != null) result.setReturnValue(ViaCushions.carpet(color));
     }
 
     @Inject(method = "tick", at = @At("HEAD"), cancellable = true)

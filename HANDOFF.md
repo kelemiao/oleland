@@ -4,9 +4,15 @@
 > 仓库：`C:\IdeaProjects\oleland`  
 > 当前分支：`wip/sync-features`  
 > HEAD：本文件随本轮的最后一个提交一起入库，提交号以 `git log -1` 为准；它之前的提交见“Git”一节。  
-> 当前版本字段：`0.3.56`。从 0.3.39 起，启动日志和沙盒 HUD 从 Fabric 元数据读取同一版本号。
+> 当前版本字段：`0.3.57`。从 0.3.39 起，启动日志和沙盒 HUD 从 Fabric 元数据读取同一版本号。
 
 本文件记录当前进度、用户累计目标、已有证据和交接步骤。开始下一轮工作时先检查源码与 Git 状态，并 `git fetch origin`；不要假定上游没有更新（协作者会直接往 `main` 推功能）。
+
+## 0.3.57 Via 实机联调
+
+- 1.21.11 连接本机 26.3 专服，分别在客户端和服务器安装 ViaFabric 0.4.22 与 ViaBackwards 5.13.2。客户端原始颜色从实体追踪器和元数据读取。服务端转换已丢失坐垫颜色，按 README 的限制白色回退。
+- release 场景在玩家登录后由测试服发放红色坐垫、蓝色羊毛台阶和楼梯，在玩家附近的平坦地面中心放置红色坐垫。检查点为 `via-real-seat` 或 `via-proxy-seat`、`via-block-pick-drops`、`via-cushion`。若没有发放映射物品，仅运行构造物品测试。
+- 沙盒所有维度的结构集为空，跳过结构引用扫描，避免 C2ME 等待维度预热时出现 Requested chunk unavailable during world generation。映射物品位置表仅在本次沙盒内有效。
 
 ## 0.3.56 边界渲染与 Via 坐垫
 
