@@ -480,6 +480,7 @@ public final class SandboxSession {
     private volatile Connection localConnection;
     private volatile ClientPacketListener sandbox;
     private volatile WorldSnapshot snapshot;
+    private ChunkPos entryCenter;
     /** The world as the screen had it at the key: what the sandbox's server is given as it takes the player in. */
     private volatile WorldState worldState;
     /** The world as the screen had it when the sandbox took over: what the screen is put back to on leaving. Used on the client thread only. */
@@ -1248,6 +1249,24 @@ public final class SandboxSession {
         makeTheLateMirrors(started, started.sandboxLevel(), MIRROR_MAKING_NANOS);
     }
 
+    // The remote client keeps receiving terrain while the local server starts.
+    private void captureLateChunks(Minecraft mc, ChunkPos center) {
+        entryCenter = center;
+        if (snapshot == null || OlelandConfig.contentSource() == OlelandConfig.ContentSource.LITEMATICA) return;
+        int radius = Math.max(loadedRadius(mc), mc.options.renderDistance().get() + CHUNKS_KEPT_PAST_VIEW);
+        int before = snapshot.chunkCount();
+        for (int x = center.x - radius; x <= center.x + radius; x++) {
+            for (int z = center.z - radius; z <= center.z + radius; z++) {
+                if (snapshot.hasChunk(x, z)) continue;
+                WorldSnapshot.Chunk added = snapshot.addFromClient(mc.level, x, z);
+                if (added == null) continue;
+                if (told != null) told.coverNewTerrain(added, x, z);
+                terrainPatches.put(ChunkPos.asLong(x, z), added);
+            }
+        }
+        OlelandClient.LOGGER.info("Sandbox: terrain at takeover {} -> {} chunks", before, snapshot.chunkCount());
+    }
+
     /**
      * How far around the player, in chunks, the snapshot reaches: as far as the real server let the client
      * see, and {@link #CHUNKS_KEPT_PAST_VIEW} more. The client keeps chunks that far past what it is shown
@@ -1366,6 +1385,7 @@ public final class SandboxSession {
                 // As every catch-up is: a write of this flush must not pass for an edit of the sandbox's
                 // own and cancel what is still queued for the same place, see sandboxBlockAboutToChange.
                 replayingReal(() -> {
+                    patchTerrainOnServer(started);
                     flushTakeInWorldState(started);
                     if (releaseSimulation) {
                         finishTheStrokesOnTheWire(started, level);
@@ -1617,6 +1637,7 @@ public final class SandboxSession {
         if (chargePhase(mc.level) == ChargePhase.SETTLED) {
             rememberChargeTrains(mc.level);
         }
+        captureLateChunks(mc, player.chunkPosition());
         refreshMovingPistons(mc.level);
         ticksAtTakeOver = ticks;
         undo = new WorldUndo(mc.level, real);
@@ -1675,6 +1696,7 @@ public final class SandboxSession {
 
         long stepCatch = System.nanoTime();
         active = true;
+        SandboxEdges.refresh(mc, snapshot, true);
         ticksSinceTheBodySpoke = 0;
         if (commandsFromTheSandbox != null) {
             // In charge, the commands of the world on the screen are the sandbox's; its own listener read
@@ -5132,6 +5154,7 @@ public final class SandboxSession {
         }
         long exitStarted = System.nanoTime();
         returning = true;
+        SandboxEdges.refresh(mc, snapshot, false);
         discardTakeInRuntimeState();
         endAsking();
         boolean clean = true;
@@ -5150,6 +5173,7 @@ public final class SandboxSession {
                 if (player.isPassenger()) {
                     player.stopRiding();
                 }
+                if (entryCenter != null) mc.level.getChunkSource().updateViewCenter(entryCenter.x, entryCenter.z);
                 undo.restore();
                 EntityMirrors given = mirrors;
                 mirrors = null;
