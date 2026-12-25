@@ -2168,7 +2168,11 @@ public final class SandboxSession {
         if (packet instanceof ClientboundBlockEntityDataPacket blockEntity) {
             undo.chunkAboutToChange(blockEntity.getPos().getX() >> 4, blockEntity.getPos().getZ() >> 4);
         } else if (packet instanceof ClientboundLightUpdatePacket light) {
-            if (!undo.changedAround(light.getX(), light.getZ())) {
+            // A changed edge can light the surrounding void. Applying that packet without
+            // a client chunk creates a light-only neighbour and pollutes the real light cache.
+            var screen = Minecraft.getInstance().level;
+            if (!undo.changedAround(light.getX(), light.getZ()) || screen == null
+                    || screen.getChunkSource().getChunk(light.getX(), light.getZ(), ChunkStatus.FULL, false) == null) {
                 // The light of a chunk where nothing changed: what the sandbox's server worked out on
                 // loading the chunk. The client has the real server's for the same blocks, and outside
                 // the snapshot the sandbox has nothing but void, whose light is not the world's.

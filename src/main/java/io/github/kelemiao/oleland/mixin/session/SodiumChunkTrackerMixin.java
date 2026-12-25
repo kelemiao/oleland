@@ -16,7 +16,9 @@ abstract class SodiumChunkTrackerMixin {
             target = "Lit/unimi/dsi/fastutil/longs/Long2IntOpenHashMap;get(J)I"), require = 0)
     private int oleland$edge(Long2IntOpenHashMap flags, long key, int x, int z) {
         int status = flags.get(key);
-        return status == 0 && SandboxEdges.outside(this, x, z, ChunkPos.getX(key), ChunkPos.getZ(key))
+        // A light update may precede terrain or survive its removal. Sodium keeps bit 2
+        // in that case. Bit 1 means real terrain, which must still wait for its own light.
+        return (status & 1) == 0 && SandboxEdges.outside(this, x, z, ChunkPos.getX(key), ChunkPos.getZ(key))
                 ? 3 : status;
     }
 }

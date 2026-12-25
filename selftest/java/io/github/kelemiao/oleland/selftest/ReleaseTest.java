@@ -213,6 +213,78 @@ final class ReleaseTest implements Stage {
         }
     }
 
+    private BlockPos edgeProbe;
+    private int missingX, missingZ;
+    private boolean addedLight;
+
+    private void probeEdge(Minecraft mc, SelfTestRun run, int tick) {
+        try {
+            Object tracker = mc.level.getClass().getMethod("sodium$getTracker").invoke(mc.level);
+            if (tick == 45) {
+                var copy = SandboxSession.current().snapshot();
+                var origin = mc.player.chunkPosition();
+                int x = origin.x, z = origin.z;
+                while (copy.hasChunk(x + 1, z - 1)) { x++; z--; }
+                missingX = x + 1;
+                missingZ = z - 1;
+                // Keep the floor in the section below. The dispenser is the only geometry in this section.
+                int floor = (mc.player.getBlockY() + 31) & ~15;
+                edgeProbe = new BlockPos(x * 16 + 8, floor + 1, z * 16 + 8);
+                SandboxServer local = SandboxSession.current().server();
+                local.execute(() -> {
+                    var level = local.sandboxLevel();
+                    var player = local.getPlayerList().getPlayers().getFirst();
+                    level.setBlockAndUpdate(edgeProbe.offset(0, -2, -4),
+                            Blocks.STONE.defaultBlockState());
+                    player.teleportTo(level, edgeProbe.getX() + .5, edgeProbe.getY() - 1,
+                            edgeProbe.getZ() - 3.5, java.util.Set.of(), 0, 0, false);
+                });
+            } else if (edgeProbe != null && tick == 85) {
+                SandboxServer local = SandboxSession.current().server();
+                local.execute(() -> local.sandboxLevel().setBlockAndUpdate(edgeProbe,
+                        Blocks.DISPENSER.defaultBlockState()));
+            } else if (edgeProbe != null && tick == 125) {
+                inspectMesh(mc, run, "initial", Blocks.DISPENSER);
+                var field = tracker.getClass().getDeclaredField("chunkStatus");
+                field.setAccessible(true);
+                var flags = (it.unimi.dsi.fastutil.longs.Long2IntMap) field.get(tracker);
+                addedLight = (flags.get(ChunkPos.asLong(missingX, missingZ)) & 2) == 0;
+                if (addedLight) tracker.getClass().getMethod("onChunkStatusAdded", int.class, int.class, int.class)
+                        .invoke(tracker, missingX, missingZ, 2);
+            } else if (edgeProbe != null && tick == 145) {
+                inspectMesh(mc, run, "light-only", Blocks.DISPENSER);
+                SandboxServer local = SandboxSession.current().server();
+                local.execute(() -> local.sandboxLevel().setBlockAndUpdate(edgeProbe, Blocks.GLOWSTONE.defaultBlockState()));
+            } else if (edgeProbe != null && tick == 175) {
+                inspectMesh(mc, run, "relit", Blocks.GLOWSTONE);
+                if (addedLight) tracker.getClass().getMethod("onChunkStatusRemoved", int.class, int.class, int.class)
+                        .invoke(tracker, missingX, missingZ, 2);
+            }
+        } catch (NoSuchMethodException absent) {
+            run.note("Sodium edge probe unavailable");
+        } catch (ReflectiveOperationException ex) {
+            throw new IllegalStateException(ex);
+        }
+    }
+
+    private void inspectMesh(Minecraft mc, SelfTestRun run, String stage, Block expected) throws ReflectiveOperationException {
+        var type = Class.forName("net.caffeinemc.mods.sodium.client.render.SodiumWorldRenderer");
+        var renderer = type.getMethod("instance").invoke(null);
+        var field = type.getDeclaredField("renderSectionManager");
+        field.setAccessible(true);
+        var manager = field.get(renderer);
+        var get = manager.getClass().getDeclaredMethod("getRenderSection", int.class, int.class, int.class);
+        get.setAccessible(true);
+        int x = edgeProbe.getX() >> 4, y = edgeProbe.getY() >> 4, z = edgeProbe.getZ() >> 4;
+        var section = get.invoke(manager, x, y, z);
+        boolean visible = (Boolean) manager.getClass().getMethod("isSectionVisible", int.class, int.class, int.class)
+                .invoke(manager, x, y, z);
+        int flags = section == null ? 0 : (Integer) section.getClass().getMethod("getFlags").invoke(section);
+        var block = mc.level.getBlockState(edgeProbe);
+        run.check("edge-mesh-" + stage, visible && (flags & 1) != 0 && block.is(expected),
+                edgeProbe + " " + block + " visible=" + visible + " flags=" + flags + " section=" + section);
+    }
+
     private void checkBoundary(Minecraft mc, SelfTestRun run, boolean inside) {
         try {
             Object tracker = mc.level.getClass().getMethod("sodium$getTracker").invoke(mc.level);
@@ -229,7 +301,7 @@ final class ReleaseTest implements Stage {
                     boolean edge = false;
                     for (int dx = -1; dx <= 1; dx++) for (int dz = -1; dz <= 1; dz++) {
                         int status = flags.get(net.minecraft.world.level.ChunkPos.asLong(x + dx, z + dz));
-                        if (status == 0 && !snapshot.hasChunk(x + dx, z + dz)) edge = true;
+                        if ((status & 1) == 0 && !snapshot.hasChunk(x + dx, z + dz)) edge = true;
                         else if (status != 3) return;
                     }
                     if (edge) boundary.add(key);
@@ -502,6 +574,8 @@ final class ReleaseTest implements Stage {
                         tryCushion(local);
                     });
                 }
+                if (entry == 1 && (partTicks == 45 || partTicks == 85 || partTicks == 125 || partTicks == 145 || partTicks == 175))
+                    probeEdge(mc, run, partTicks);
                 if (entry == 1 && LOOK_AT_CHUNKS.contains(partTicks)) {
                     tickingChunks.put(partTicks, countTickingChunks(mc));
                 }
