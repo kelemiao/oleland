@@ -1,0 +1,266 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Oleland · 沙盒工具与设置预览</title>
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:dark;--ink:#edf5f5;--sub:#9baeb6;--base:#10181e;--box:#18232b;--line:#2b3b45;--sea:#65ebd2;--warn:#ffbd72}
+body{margin:0;background:radial-gradient(ellipse at top,#203539,transparent 72%),#0a1016;color:var(--ink);font:14px/1.55 "Segoe UI","Microsoft YaHei",sans-serif;min-height:100vh;display:grid;grid-template-columns:minmax(0,1fr);align-content:center}
+main{width:min(1100px,96%);margin:22px auto;background:var(--base);border:1px solid #364952;box-shadow:0 22px 60px #02080d70}
+header,footer,.flex,nav,.row,.bar{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+header,footer,.bar{justify-content:space-between}
+header{padding:0 24px;height:70px;border-bottom:1px solid var(--line)}
+footer{padding:14px 24px;border-top:1px solid var(--line);color:var(--sub);font-size:12px}
+button,select{font:inherit;color:inherit;border:1px solid var(--line);background:#21313b;padding:8px 14px;border-radius:4px;cursor:pointer}
+button:hover:enabled,select:hover{background:#324852;color:white}
+button:disabled{opacity:.4;cursor:default}
+:focus-visible{outline:2px solid var(--sea);outline-offset:2px}
+button.primary{background:var(--sea);color:#0b2826;font-weight:bold}
+button.primary:hover:enabled{background:#a1ffe9;color:#0b2826}
+nav{height:100%;gap:2px}
+nav button{height:100%;padding:0 22px;border:0;border-bottom:3px solid transparent;background:none;border-radius:0;color:var(--sub);font-weight:600}
+nav button[aria-pressed=true]{color:var(--sea);border-color:currentColor;background:linear-gradient(transparent,#65ebd20c)}
+.brand{font:bold 19px Consolas,monospace;letter-spacing:2px}
+small,aside,p{font-size:13px;color:var(--sub)}
+p,h1,h2{margin:0}
+h1{font-size:21px}h2{font-size:15px}
+em{font-style:normal;color:var(--sea)}
+b,code,kbd{font-family:Consolas,monospace;font-weight:normal}
+kbd{padding:2px 6px;border:1px solid #43555e;border-radius:3px;color:#d6e4ed}
+section{padding:22px 24px}
+[hidden]{display:none!important}
+.panel{border:1px solid var(--line);background:var(--box);border-radius:6px;overflow:hidden}
+#settings{display:grid;grid-template-columns:200px 1fr;min-height:560px;gap:26px}
+#groups{border-right:1px solid var(--line);padding-right:18px}
+#groups button{display:block;width:100%;text-align:left;margin-bottom:6px;border:0;background:none;color:var(--sub);padding:12px}
+#groups button[aria-pressed=true]{background:#203d40;color:var(--sea);box-shadow:inset 3px 0 var(--sea)}
+#groups b{margin-right:14px;font-size:12px}
+#groups h1{margin:6px 10px 22px}
+#list{margin:14px 0 20px}
+.row{padding:18px 20px;justify-content:space-between;flex-wrap:nowrap}
+.row+.row{border-top:1px solid var(--line)}
+.row p{margin-top:4px}
+[role=switch]{min-width:46px;width:46px;padding:3px;background:#34434c;border:0}
+[role=switch]::after{display:block;content:"";width:18px;height:18px;background:#acbac1;border-radius:2px}
+[role=switch][aria-checked=true]{background:#285b55}
+[role=switch][aria-checked=true]::after{background:var(--sea);margin-left:auto}
+[id=options]>.bar{min-height:48px}
+.warn{color:var(--warn)}
+#tools>.bar{margin-bottom:16px}
+#tools .flex{gap:8px}
+#counter{font-size:18px;color:var(--sea);padding-right:8px}
+#top{display:grid;grid-template-columns:1.48fr 1fr;gap:14px;margin-bottom:14px}
+#diagram{position:relative;background-color:#131e26;background-image:linear-gradient(#26343d60 1px,transparent 1px),linear-gradient(90deg,#26343d60 1px,transparent 1px);background-size:22px 22px}
+#diagram svg{display:block;width:100%;height:244px}
+#diagram span{position:absolute;top:12px;left:16px;color:var(--sub);font-size:12px}
+#machine [role=button]{cursor:pointer}
+#machine [role=button]:hover{filter:brightness(1.35)}
+#inspect{padding:16px 18px}
+#inspect h1{margin:7px 0 4px}
+#detail{min-height:47px;margin:5px 0 9px}
+#line{border-top:1px solid var(--line);padding-top:10px}
+select{max-width:100%;padding:7px 9px}
+#trace .bar{padding:12px 16px}
+#trace .bar button{font-size:12px;padding:5px 10px}
+#scope{width:100%;display:block;cursor:crosshair;touch-action:pan-y}
+#track{overflow-x:auto}
+#legend{display:flex;gap:12px;font-size:12px}
+#legend i{width:20px;border-top:2px dashed #93a7b1;display:inline-block;vertical-align:middle;margin:0 6px}
+#summary{padding:10px 16px;border-top:1px solid var(--line);font-size:13px;display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px}
+#notice{font-size:13px}
+@media(max-width:800px){
+body{align-content:start}main{margin:6px auto}header{height:auto;padding:8px 14px}nav{order:3;width:100%;height:42px}nav button{flex:1}
+section{padding:14px}#top,#settings{grid-template-columns:1fr;gap:10px}#groups{border:none;padding:0;display:flex;flex-wrap:wrap}#groups h1,#groups b{display:none}#groups button{width:auto;padding:8px 10px}
+#diagram svg{height:auto}#scope{min-width:690px}.row{padding:13px;flex-wrap:wrap}
+#settings{min-height:0}#inspect{padding:12px}#detail{min-height:0}footer{padding:12px}
+}
+</style>
+<main>
+<header>
+<div class="brand flex"><svg width="32" height="34" viewBox="0 0 32 34" aria-hidden="true"><path fill="#85f8df" d="M1 9 16 1 31 9 16 17ZM16 6 10 9 16 12 22 9Z" fill-rule="evenodd"/><path fill="#3da895" d="M1 12 15 19V33L1 26V21L10 25V22L1 17Z"/><path fill="#63dac8" d="M31 12 17 19V33L31 26V21L22 25V22L31 17Z"/></svg>OLELAND</div>
+<nav><button id="lab">沙盒工具</button><button id="cfg">设置</button></nav>
+<small>1.21.11　·　交互原型</small>
+</header>
+<section id="tools">
+<div class="bar">
+<div class="flex"><h1>红石调试</h1><small>　示例电路 / 20 GT/s</small></div>
+<div class="flex"><b id="counter"></b><button id="reset">复位</button><button id="play" class="primary">继续</button><button id="one">+1 刻</button><button id="ten">+10 刻</button></div>
+</div>
+<div id="top">
+<div id="diagram" class="panel"><span>探针视图　/　选择元件查看信号</span><svg id="machine" viewBox="0 0 580 244" aria-label="示意电路"></svg></div>
+<div id="inspect" class="panel">
+<div class="bar"><small id="probe"></small><b id="coords"></b></div>
+<div class="bar"><h1 id="target"></h1><em id="value"></em></div>
+<p id="detail"></p>
+<div id="line" class="bar"><label for="trigger">暂停条件</label><select id="trigger"><option>首次偏离参考</option><option>比较器输出下降</option><option>活塞开始伸出</option><option>不设断点</option></select></div>
+<div id="notice" role="status"></div>
+</div>
+</div>
+<div id="trace" class="panel">
+<div class="bar"><h2>逐刻记录　<small>点击波形查看该刻</small></h2><div class="flex"><span id="legend"><em>━ 示例</em><span><i></i>参考</span></span><button id="compare">隐藏参考</button><button id="first" class="warn">定位首个偏差</button></div></div>
+<div id="track"><svg id="scope" viewBox="0 0 1032 202" aria-label="多路输出时序图"></svg></div>
+<div id="summary"><span id="diff"></span><small>GT = 游戏刻　·　点击左侧名称切换探针</small></div>
+</div>
+</section>
+<section id="settings" hidden>
+<div id="groups"><h1>设置</h1></div>
+<div id="options"><div class="bar"><h1 id="category"></h1><button id="restore">还原本组默认值</button></div><div id="list" class="panel"></div><p id="hint"></p></div>
+</section>
+<footer><span id="keys"><kbd>Space</kbd> 暂停 / 继续　 <kbd>←</kbd> <kbd>→</kbd> 查看相邻刻　 <kbd>↑</kbd> <kbd>↓</kbd> 切换探针</span><span>离线示例 · 不连接游戏，不写入存档</span></footer>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+const groups=[
+['沙盒与显示','可在游戏内使用 /oleland 打开设置。',[
+['内容来源','投影模式需要启用 Litematica 放置。',['真实世界快照','Litematica 投影']],
+['切换动画','界潮沿场景深度传播水波，无音效。',['界潮','关闭','时停动画','GTA 动画','天堂制造']],
+['顶部沙盒标识','显示「沙盒中」和模组版本。',true]]],
+['服务器同步','实验前请核对聊天和指令的发送位置。',[
+['服务器消息同步','普通聊天会通过本体发往原服，也会收到原服消息。',true,true],
+['同步服务器指令','有权限的指令可能直接改变原服。',false,true],
+['同步其他玩家','在沙盒中显示原服玩家的动作和装备。',false],
+['同步真实世界改动','接收部分原服方块变化，保留本地实验改动。',false],
+['沙盒中可攻击其他玩家','只在本地显示击打反馈。',true]]],
+['加载与保护','长距离传送前，建议先评估机器需要的加载范围。',[
+['强制全沙盒加载','保持所有已捕获区块参与模拟，会增加内存和每刻开销。',false,true],
+['受伤时自动离开沙盒','关闭时，本体受伤会显示提醒。',false]]]];
+let settings=groups.map(g=>g[2].map(x=>Array.isArray(x[2])?0:x[2])),group=0;
+function showGroup(n){
+ group=n;let [title,hint,rows]=groups[n];
+ $('category').textContent=title;$('hint').textContent=hint;
+ document.querySelectorAll('#groups button').forEach((b,i)=>b.setAttribute('aria-pressed',i===n));
+ $('list').replaceChildren();
+ rows.forEach(([name,desc,opts,warn],i)=>{
+  let row=document.createElement('div');row.className='row';
+  row.innerHTML='<div><h2>'+name+'</h2><p class="'+(warn?'warn':'')+'">'+desc+'</p></div>';
+  let pick=Array.isArray(opts),el=document.createElement(pick?'select':'button');
+  el.setAttribute('aria-label',name);
+  if(pick){opts.forEach(o=>el.add(new Option(o)));el.selectedIndex=settings[n][i];el.onchange=()=>settings[n][i]=el.selectedIndex}
+  else{el.setAttribute('role','switch');el.setAttribute('aria-checked',settings[n][i]);el.onclick=()=>el.setAttribute('aria-checked',settings[n][i]=!settings[n][i])}
+  row.append(el);$('list').append(row);
+ });
+}
+groups.forEach(([name],i)=>{let b=document.createElement('button');b.innerHTML='<b>0'+(i+1)+'</b>'+name;b.onclick=()=>showGroup(i);$('groups').append(b)});
+$('restore').onclick=()=>{settings[group]=groups[group][2].map(x=>Array.isArray(x[2])?0:x[2]);showGroup(group)};
+showGroup(0);
+const labels=['比较器','中继器','红石火把','活塞'],palette=['#68ead0','#83c5ff','#fac574','#c9a2ff'];
+const length=48,origin=128,pitch=18.5;
+let tick=8,focus=0,timer=null,ref=true;
+const expected=(i,t)=>i<2?15:0;
+const actual=(i,t)=>{let d=t-[12,14,16,17][i];return d>=0&&d<4?15-expected(i,t):expected(i,t)};
+const mismatch=t=>labels.some((_,i)=>actual(i,t)!==expected(i,t));
+const first=Array.from({length},(_,i)=>i).find(mismatch);
+function machine(){
+ let art='';
+ function cube(x,y,w,h,top,left,right){
+  let a=w/2,b=w/4;
+  art+='<g transform="translate('+x+' '+y+')" stroke="#101920" stroke-width="1.2"><path d="M0 '+(-b)+'L'+a+' 0 0 '+b+' '+(-a)+' 0Z" fill="'+top+'"/><path d="M'+(-a)+' 0L0 '+b+'v'+h+'l'+(-a)+' '+(-b)+'Z" fill="'+left+'"/><path d="M'+a+' 0L0 '+b+'v'+h+'l'+a+' '+(-b)+'Z" fill="'+right+'"/></g>'
+ }
+ for(let i=0;i<4;i++){
+  let hot=actual(i,tick)>0,x=83+i*138,y=134;
+  art+='<g role="button" aria-label="'+labels[i]+'" transform="translate('+x+' '+y+')">';
+  if(i<3)art+='<path d="M36 10H98" stroke="#45525b" stroke-width="2"/><path d="M65 5l6 5-6 5" fill="none" stroke="#a6b9c1" stroke-width="2"/>';
+  if(focus===i)art+='<path d="M-63 18L0 -14 63 18 0 50Z" fill="#65ebd21a" stroke="'+palette[i]+'" stroke-width="2"/>';
+  cube(0,0,104,16,'#94a6ad','#53636e','#394853');
+  function torch(x,y,h){
+   cube(x,y-h,11,h,'#edc490','#b77e58','#795037');
+   cube(x,y-h-3,18,12,hot?'#ffecd0':'#ad6165',hot?'#ff675e':'#743a41',hot?'#dc3948':'#542c36');
+  }
+  if(i<2){
+   cube(0,-7,79,8,'#e7e6de','#b4b5b5','#919da3');
+   art+='<path d="M-28 -4L25 -4" stroke="'+(hot?'#f8544c':'#8f4146')+'" stroke-width="4"/>';
+   if(i===0){torch(-14,-8,22);torch(0,0,21);torch(17,-5,14)}
+   else{torch(-15,-7,20);torch(14,-4,20)}
+  }else if(i===2)torch(0,0,39);
+  else{
+   cube(0,-35,80,36,'#c9c6b9','#75808a','#505c68');
+   if(hot)cube(0,-61,22,30,'#e0bb7d','#c29150','#846039');
+   let cap=hot?-69:-43;
+   cube(0,cap,80,11,'#cfa869','#a27646','#795238');
+   cube(0,cap-2,66,3,'#98cc77','#77aa63','#53864c');
+  }
+  art+='<text text-anchor="middle" y="74" fill="'+palette[i]+'" font-size="14">'+labels[i]+'　'+(i===3?(hot?'伸出':'收回'):actual(i,tick))+'</text></g>';
+ }
+ $('machine').innerHTML=art;
+ [...$('machine').children].forEach((el,i)=>el.onclick=()=>{focus=i;draw()})
+}
+function graph(){
+ let x=t=>origin+t*pitch,svg='';
+ for(let t=0;t<length;t+=4){
+  svg+='<path d="M'+x(t)+' 24V200" stroke="#31414b"/><text x="'+x(t)+'" y="16" font-size="12" font-family="Consolas" fill="#98acb8">'+t+'</text>';
+ }
+ for(let i=0;i<4;i++){
+  let y=54+i*44,color=palette[i];
+  if(i===focus)svg+='<rect y="'+(y-28)+'" width="1032" height="42" fill="'+color+'" opacity=".055"/>';
+  svg+='<text x="16" y="'+(y-4)+'" fill="'+color+'" font-size="14">'+labels[i]+'</text><text x="110" y="'+(y-4)+'" text-anchor="end" fill="#edf5f5" font-family="Consolas">'+actual(i,tick)+'</text>';
+  let path='M'+origin+' '+(y-actual(i,0)*1.35);
+  for(let t=0;t<length;t++){
+   if(actual(i,t)!==expected(i,t))svg+='<rect x="'+x(t)+'" y="'+(y-25)+'" width="'+pitch+'" height="32" fill="#ffa460" opacity=".12"/>';
+   path+='V'+(y-actual(i,t)*1.35)+'H'+x(t+1);
+  }
+  svg+='<path d="'+path+'" fill="none" stroke="'+color+'" stroke-width="2.2"/>';
+  if(ref)svg+='<path d="M'+origin+' '+(y-expected(i,0)*1.35-3)+'H'+x(length)+'" stroke="#97acb9" stroke-dasharray="5 4" fill="none"/>';
+ }
+ let at=x(tick)+pitch/2;
+ svg+='<path d="M'+at+' 22V199" stroke="white" stroke-width="1.3"/><rect x="'+(at-16)+'" width="32" height="21" rx="3" fill="white"/><text x="'+at+'" y="15" fill="#111e25" font-size="13" text-anchor="middle">'+tick+'</text>';
+ $('scope').innerHTML=svg;
+}
+function draw(){
+ machine();graph();
+ let v=actual(focus,tick);
+ $('counter').textContent='GT '+String(tick).padStart(2,'0');
+ $('play').textContent=timer?'暂停':tick===length-1?'重播':'继续';
+ $('one').disabled=$('ten').disabled=!!timer||tick===length-1;
+ $('probe').textContent='探针 0'+(focus+1);
+ $('coords').textContent='X '+(128+focus)+'   Y 64   Z −32';
+ $('target').textContent=labels[focus];
+ $('value').textContent=focus===3?(v?'伸出':'收回'):'输出 '+v;
+ $('value').style.color=palette[focus];
+ let phrases=['示例输入在第 12 刻掉电，第 16 刻恢复。','设置为 1 红石刻延迟，输出比输入晚 2 游戏刻。','输入掉电 2 游戏刻后亮起，点亮期间输出 15。','示例中用高电平表示伸出状态，低电平表示收回。'];
+ $('detail').textContent=phrases[focus];
+ $('notice').className=timer?'':'warn';
+ $('notice').textContent=timer?'正在播放记录':(stopAt(tick)?'已暂停 · 命中断点':tick===length-1?'记录结束':'已暂停 · 查看记录');
+ $('diff').className=mismatch(tick)?'warn':'';
+ let affected=labels.filter((_,i)=>actual(i,tick)!==expected(i,tick));
+ $('diff').textContent=affected.length?'偏离参考 · '+affected.join('、'):'当前刻与参考一致';
+}
+function stopAt(t){
+ switch($('trigger').selectedIndex){case 0:return t===first;case 1:return actual(0,t)<actual(0,t-1);case 2:return actual(3,t)>actual(3,t-1);default:return false}
+}
+function seek(t){clearInterval(timer);timer=null;tick=Math.min(length-1,Math.max(0,t));draw()}
+function advance(n){
+ for(let i=0;i<n;i++){tick++;if(tick>=length-1||stopAt(tick)){seek(tick);return}}
+ draw()
+}
+$('trigger').onchange=draw;
+$('play').onclick=()=>{
+ if(timer)return seek(tick);
+ if(tick===length-1)tick=0;
+ timer=setInterval(()=>advance(1),50);draw()
+};
+$('one').onclick=()=>advance(1);$('ten').onclick=()=>advance(10);
+$('reset').onclick=()=>seek(0);
+$('compare').onclick=()=>{ref=!ref;$('compare').textContent=ref?'隐藏参考':'显示参考';$('legend').lastElementChild.hidden=!ref;draw()};
+$('first').onclick=()=>{focus=0;seek(first)};
+$('scope').onclick=e=>{
+ let pt=new DOMPoint(e.clientX,e.clientY).matrixTransform($('scope').getScreenCTM().inverse());
+ if(pt.y>=26)focus=Math.min(3,Math.floor((pt.y-26)/44));
+ seek(pt.x<origin?tick:Math.floor((pt.x-origin)/pitch));
+};
+let homeKeys=$('keys').innerHTML;
+function view(lab){
+ seek(tick);$('tools').hidden=!lab;$('settings').hidden=lab;
+ $('cfg').setAttribute('aria-pressed',!lab);$('lab').setAttribute('aria-pressed',lab);
+ $('keys').innerHTML=lab?homeKeys:'仅预览设置效果 · 刷新后还原默认值';
+}
+$('lab').onclick=()=>view(true);$('cfg').onclick=()=>view(false);
+document.addEventListener('keydown',e=>{
+ if($('tools').hidden||e.target.matches('select')||e.altKey||e.ctrlKey)return;
+ if(e.code==='Space'&&(!e.target.matches('button')||e.target.matches('#play'))){e.preventDefault();$('play').click()}
+ if(['ArrowUp','ArrowDown'].includes(e.code)){e.preventDefault();focus=(focus+(e.code==='ArrowUp'?3:1))%4;draw()}
+ if(['ArrowLeft','ArrowRight'].includes(e.code)){e.preventDefault();seek(tick+(e.code==='ArrowLeft'?-1:1))}
+});
+view(true);
+</script>
+</html>
