@@ -393,6 +393,22 @@ final class ReleaseTest implements Stage {
     private volatile boolean mediaChunkUnloaded;
     private volatile boolean mediaChunkReloaded;
     private boolean returningToMedia;
+    private boolean returnedStanding;
+    private boolean ironBefore;
+    private boolean stoneBefore;
+    private volatile boolean inheritedStone;
+    private volatile boolean awardedIron;
+    private volatile boolean remoteDiamond;
+
+    private boolean completed(String id) {
+        var view = realListener.getAdvancements();
+        var holder = view.get(net.minecraft.resources.Identifier.withDefaultNamespace("story/" + id));
+        if (holder == null) return false;
+        var progress = ((io.github.kelemiao.oleland.mixin.session.ClientAdvancementsAccessor) view)
+                .oleland$progress().get(holder);
+        return progress != null && progress.isDone();
+    }
+
 
     ReleaseTest(SelfTestProperties properties) {
         this.host = properties.host();
@@ -509,6 +525,8 @@ final class ReleaseTest implements Stage {
                 JoinWorld.requireInWorld(mc, run);
                 String suffix = entry == 1 ? "" : "-again";
                 if (partTicks == 1) {
+                    ironBefore = completed("smelt_iron");
+                    stoneBefore = completed("mine_stone");
                     boolean asked = SandboxManager.enter();
                     run.check("sandbox-asked-for" + suffix, asked || SandboxManager.isEntryWaiting(),
                             "asked for " + (asked ? "" : "and waiting for the body to stand; ") + "the failure noted: " + SandboxSession.lastFailure());
@@ -524,6 +542,22 @@ final class ReleaseTest implements Stage {
                 }
             }
             case IN_SANDBOX -> {
+                if (entry == 1 && partTicks == 3) {
+                    realListener.sendCommand("advancement grant @s only minecraft:story/smelt_iron");
+                }
+                if (entry == 1 && partTicks == Math.min(80, stayTicks - 2)) {
+                    var server = SandboxSession.current().server();
+                    server.execute(() -> {
+                        var player = server.getPlayerList().getPlayers().getFirst();
+                        var ledger = player.getAdvancements();
+                        var manager = server.getAdvancements();
+                        var stone = manager.get(net.minecraft.resources.Identifier.withDefaultNamespace("story/mine_stone"));
+                        var iron = manager.get(net.minecraft.resources.Identifier.withDefaultNamespace("story/smelt_iron"));
+                        inheritedStone = ledger.getOrStartProgress(stone).isDone();
+                        awardedIron = ledger.getOrStartProgress(iron).isDone();
+                        remoteDiamond = ledger.getOrStartProgress(manager.get(Identifier.withDefaultNamespace("story/mine_diamond"))).isDone();
+                    });
+                }
                 if (entry == 2 && mediaAgent != null) {
                     SandboxServer local = SandboxSession.current().server();
                     BlockPos origin = mediaAgent.blockPosition();
@@ -582,12 +616,21 @@ final class ReleaseTest implements Stage {
                 if (entry == 1 && partTicks >= LOOK_FOR_TWO_FROM_TICKS && sandboxServersRunning() > 1) {
                     twoBeside = true;
                 }
+                if (partTicks == (entry == 1 ? stayTicks : IN_SANDBOX_TICKS) - 3) {
+                    // Exercise the shared player's rotation delta cache before returning.
+                    mc.player.setYRot(mc.player.getYRot() + 123.0f);
+                }
                 if (partTicks < (entry == 1 ? stayTicks : IN_SANDBOX_TICKS)) {
                     break;
                 }
                 SandboxServer server = SandboxSession.current().server();
                 String suffix = entry == 1 ? "" : "-again";
                 if (entry == 1) {
+                    run.check("advancement-inherited", !stoneBefore || (inheritedStone && completed("mine_stone")),
+                            "stone before=" + stoneBefore + ", server=" + inheritedStone + ", client=" + completed("mine_stone"));
+                    run.check("advancement-local", awardedIron && completed("smelt_iron"),
+                            "iron before=" + ironBefore + ", server=" + awardedIron + ", client=" + completed("smelt_iron")
+                                    + ", remote diamond=" + completed("mine_diamond") + ", local ledger diamond=" + remoteDiamond);
                     checkBoundary(mc, run, true);
                     if (!viaBlocks.isEmpty()) run.check("via-block-pick-drops", viaBlocksPassed == viaBlocks.size(),
                             viaBlocksPassed + "/" + viaBlocks.size());
@@ -631,6 +674,7 @@ final class ReleaseTest implements Stage {
                                 + (next == null ? "?" : next.server() == null ? "not started: it waits for this one to end" : "started beside it"));
                     }
                 }
+                returnedStanding = SandboxSession.current().body().onGround();
                 SandboxManager.requestReturn();
                 part = Part.LEAVING;
                 partTicks = 0;
@@ -638,6 +682,17 @@ final class ReleaseTest implements Stage {
             case LEAVING -> {
                 JoinWorld.requireInWorld(mc, run);
                 if (!SandboxManager.isActive()) {
+                    run.check("advancement-restored-" + entry, completed("smelt_iron") == ironBefore,
+                            "iron after=" + completed("smelt_iron") + ", remote diamond=" + completed("mine_diamond"));
+                    var sent = (io.github.kelemiao.oleland.mixin.session.LocalPlayerInputAccessor) mc.player;
+                    double distance = mc.player.distanceToSqr(sent.oleland$getXLast(), sent.oleland$getYLast(), sent.oleland$getZLast());
+                    float yawDiff = net.minecraft.util.Mth.wrapDegrees(mc.player.getYRot() - sent.oleland$getYRotLast());
+                    run.check("returned-movement-baseline-" + entry, distance < 0.01 && Math.abs(yawDiff) < 0.01f,
+                            "last reported position delta squared=" + distance + ", yaw delta=" + yawDiff);
+                    if (returnedStanding) {
+                        run.check("returned-ground-contact-" + entry, mc.player.onGround() && sent.oleland$getLastOnGround(),
+                                "standing=" + mc.player.onGround() + ", sent=" + sent.oleland$getLastOnGround());
+                    }
                     part = entry == 1 ? Part.WAIT_FOR_NEXT : Part.BACK;
                     partTicks = 0;
                 } else if (partTicks > LEAVE_WAIT_TICKS) {

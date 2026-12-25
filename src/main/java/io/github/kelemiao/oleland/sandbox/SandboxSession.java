@@ -140,6 +140,10 @@ import net.minecraft.network.protocol.game.ClientboundSystemChatPacket;
 import net.minecraft.network.protocol.game.ClientboundTakeItemEntityPacket;
 import net.minecraft.network.protocol.game.ClientboundTeleportEntityPacket;
 import net.minecraft.network.protocol.game.ClientboundUpdateAttributesPacket;
+import net.minecraft.network.protocol.game.ClientboundUpdateAdvancementsPacket;
+import net.minecraft.network.protocol.game.ClientboundSelectAdvancementsTabPacket;
+import net.minecraft.client.multiplayer.ClientAdvancements;
+import net.minecraft.advancements.AdvancementProgress;
 import net.minecraft.network.protocol.game.ClientboundUpdateMobEffectPacket;
 import net.minecraft.network.protocol.common.ServerboundKeepAlivePacket;
 import net.minecraft.network.protocol.common.ServerboundPongPacket;
@@ -479,6 +483,11 @@ public final class SandboxSession {
     private volatile SandboxServer server;
     private volatile Connection localConnection;
     private volatile ClientPacketListener sandbox;
+    private volatile Map<net.minecraft.resources.Identifier, AdvancementProgress> inheritedAdvancements = Map.of();
+
+    public ClientAdvancements advancementView(ClientPacketListener listener) {
+        return listener == real && inCharge() && sandbox != null ? sandbox.getAdvancements() : null;
+    }
     private volatile WorldSnapshot snapshot;
     private ChunkPos entryCenter;
     /** The world as the screen had it at the key: what the sandbox's server is given as it takes the player in. */
@@ -786,6 +795,31 @@ public final class SandboxSession {
     private WorldUndo undo;
     private PlayerState playerState;
     private volatile Stance body;
+    // LocalPlayer is shared. Its sendPosition delta encoder must resume the real
+    // connection's last report, even if the sandbox moved thousands of blocks.
+    private record MoveBaseline(double x, double y, double z, float yaw, float pitch,
+                                boolean ground, boolean collision, int reminder) {
+        static MoveBaseline capture(LocalPlayerInputAccessor input) {
+            return new MoveBaseline(input.oleland$getXLast(), input.oleland$getYLast(), input.oleland$getZLast(),
+                    input.oleland$getYRotLast(), input.oleland$getXRotLast(), input.oleland$getLastOnGround(),
+                    input.oleland$getLastHorizontalCollision(), input.oleland$getPositionReminder());
+        }
+
+        void restore(LocalPlayerInputAccessor input) {
+            input.oleland$setXLast(x);
+            input.oleland$setYLast(y);
+            input.oleland$setZLast(z);
+            input.oleland$setYRotLast(yaw);
+            input.oleland$setXRotLast(pitch);
+            input.oleland$setLastOnGround(ground);
+            input.oleland$setLastHorizontalCollision(collision);
+            input.oleland$setPositionReminder(reminder);
+            input.oleland$lastInput(Input.EMPTY);
+            input.oleland$wasSprinting(false);
+        }
+    }
+    private MoveBaseline realMoveBaseline;
+    private double restingVelocityY;
     /** The body's motion on the real server while the sandbox is in charge; {@code null} once it is at rest, see {@link #letTheBodyGoOn}. */
     private volatile BodyMotion bodyMotion;
     /** When the player was last told the body in the real world was hurt, knocked back or killed. */
@@ -1095,9 +1129,18 @@ public final class SandboxSession {
         // The body stays where it is on the real server, so nothing that is in progress may continue.
         // This is the real server's last word of the body, and goes before anything is kept.
         leaveTheBody(mc, player);
+        realMoveBaseline = MoveBaseline.capture((LocalPlayerInputAccessor) player);
         body = Stance.of(player);
         // In mid-air the body goes on with the fall, the jump or the glide it was in, see {@link #letTheBodyGoOn}.
         bodyMotion = BodyMotion.of(player, body);
+        // Vanilla keeps a small downward velocity while standing. Zeroing it
+        // makes the next collision step report one spurious airborne tick.
+        double vy = player.getDeltaMovement().y;
+        if (body.onGround() && vy < 0 && vy >= -0.1 && !player.isPassenger()
+                && !player.getAbilities().flying && !player.isInWater() && !player.isInLava()) {
+            restingVelocityY = vy;
+        }
+        inheritedAdvancements = SandboxAdvancements.snapshot(real.getAdvancements());
         loadout = PlayerLoadout.of(player);
         // Which way the rain goes: as it last moved on the screen. If it never did in this world, it is
         // all the way up or down, and the client's word of whether it rains says which. Of thunder there
@@ -1313,6 +1356,8 @@ public final class SandboxSession {
             return;
         }
         long tookInAt = System.nanoTime();
+        SandboxAdvancements.inherit(started, player, inheritedAdvancements);
+        inheritedAdvancements = Map.of();
         taken.applyTo(player);
         long appliedLoadout = System.nanoTime();
         WorldState world = worldState;
@@ -1695,6 +1740,7 @@ public final class SandboxSession {
         }
 
         long stepCatch = System.nanoTime();
+        SandboxAdvancements.open(real.getAdvancements(), sandbox.getAdvancements());
         active = true;
         SandboxEdges.refresh(mc, snapshot, true);
         ticksSinceTheBodySpoke = 0;
@@ -2227,6 +2273,14 @@ public final class SandboxSession {
                 }
             }
         }
+        if (packet instanceof ClientboundUpdateAdvancementsPacket update) {
+            if (inCharge() && !update.shouldReset()) SandboxAdvancements.update(sandbox.getAdvancements(), update, false);
+            return;
+        }
+        if (packet instanceof ClientboundSelectAdvancementsTabPacket tab) {
+            if (inCharge()) sandbox.handleSelectAdvancementsTab(tab);
+            return;
+        }
         PacketRoutes.Handling handling = PacketRoutes.of(packet.getClass());
         if (handling == PacketRoutes.Handling.DROP || handling == null) {
             if (handling == null) {
@@ -2352,6 +2406,23 @@ public final class SandboxSession {
                 forcedExit = show;
                 SandboxManager.requestReturn();
             }
+            return;
+        }
+        if (packet instanceof ClientboundUpdateAdvancementsPacket update) {
+            showReal(show);
+            SandboxAdvancements.update(sandbox.getAdvancements(), update, true);
+            SandboxServer localServer = server;
+            if (localServer != null && !update.getProgress().isEmpty()) {
+                var changes = SandboxAdvancements.copyChanges(update);
+                localServer.execute(() -> {
+                    var host = localServer.getPlayerList().getPlayer(sandboxHost);
+                    if (inCharge() && host != null) SandboxAdvancements.inherit(localServer, host, changes);
+                });
+            }
+            return;
+        }
+        if (packet instanceof ClientboundSelectAdvancementsTabPacket) {
+            showReal(show);
             return;
         }
         if (OlelandConfig.syncOtherPlayers() && showARealPlayersAction(packet, show)) {
@@ -3767,6 +3838,7 @@ public final class SandboxSession {
             return;
         }
         bodyMotion = null;
+        restingVelocityY = 0;
         ticksSinceTheBodySpoke = 0;
         body = new Stance(old.entityId(), pos.x, pos.y, pos.z, yRot, xRot, yRot, yRot, false, false);
         realTraffic++;
@@ -4699,8 +4771,8 @@ public final class SandboxSession {
         }
         if (returned && movesToTrace > 0) {
             movesToTrace--;
-            OlelandClient.LOGGER.info("Sandbox: return move position={} rotation={} ground={} yaw={} pitch={}",
-                    move.hasPosition(), move.hasRotation(), move.isOnGround(), yaw, pitch);
+            OlelandClient.LOGGER.info("Sandbox: return move position={} rotation={} ground={} yaw={} pitch={} xyz={},{},{}",
+                    move.hasPosition(), move.hasRotation(), move.isOnGround(), yaw, pitch, x, y, z);
         }
         return false;
     }
@@ -4804,6 +4876,10 @@ public final class SandboxSession {
             // Both servers can expose Carpet. Never spawn or remove a sandbox loader on
             // the remote server just because its command tree accepts the same command.
             String text = words.startsWith("/") ? words.substring(1) : words;
+            // Even operators must be able to experiment without editing real progress.
+            if (text.matches("(?s)(?:(?:minecraft:)?execute\\s+.*?\\brun\\s+)?(?:minecraft:)?advancement(?:\\s+.*)?")) {
+                return false;
+            }
             if (text.startsWith("player ") && sandbox != null
                     && sandbox.getCommands().getRoot().getChild("player") != null
                     && net.fabricmc.loader.api.FabricLoader.getInstance().isModLoaded("carpet")) {
@@ -5212,7 +5288,15 @@ public final class SandboxSession {
                 player.setYBodyRot(body.yBodyRot());
                 player.yBodyRotO = body.yBodyRot();
                 player.setOnGround(body.onGround());
-                player.setDeltaMovement(Vec3.ZERO);
+                player.horizontalCollision = body.horizontalCollision();
+                // Idle updates and mapped teleports both report the entire stance.
+                // Restore before replay so fresh corrections from the real server win.
+                MoveBaseline baseline = idleMovesSentToTheRealServer == 0 && mappedRealTeleports == 0
+                        ? realMoveBaseline
+                        : new MoveBaseline(body.x(), body.y(), body.z(), body.yRot(), body.xRot(),
+                                body.onGround(), body.horizontalCollision(), ticksSinceTheBodySpoke);
+                baseline.restore((LocalPlayerInputAccessor) player);
+                player.setDeltaMovement(0, body.onGround() ? restingVelocityY : 0, 0);
             }, "put the player and the world back");
             restored = System.nanoTime();
             // From here on what the client sends goes to the real server again, and its commands are

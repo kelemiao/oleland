@@ -20,6 +20,8 @@
     "session.ClientConfigurationListenerMixin",
     "session.ClientLevelAccessor",
     "session.ClientLoginListenerMixin",
+    "session.ClientAdvancementsAccessor",
+    "session.PlayerAdvancementsAccessor",
     "session.ClientPacketListenerAccessor",
     "session.ClientPacketListenerMixin",
     "session.ClientPlayNetworkAddonMixin",

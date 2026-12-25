@@ -6,6 +6,8 @@ import io.github.kelemiao.oleland.sandbox.SandboxSession;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.components.ChatComponent;
 import net.minecraft.client.multiplayer.ClientPacketListener;
+import net.minecraft.client.multiplayer.ClientAdvancements;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 import net.minecraft.client.multiplayer.CommonListenerCookie;
 import net.minecraft.network.Connection;
 import net.minecraft.network.PacketListener;
@@ -27,6 +29,15 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  */
 @Mixin(ClientPacketListener.class)
 public abstract class ClientPacketListenerMixin {
+    @Inject(method = "getAdvancements", at = @At("HEAD"), cancellable = true)
+    private void oleland$advancementView(CallbackInfoReturnable<ClientAdvancements> cir) {
+        SandboxSession session = SandboxSession.current();
+        if (session != null) {
+            ClientAdvancements view = session.advancementView((ClientPacketListener) (Object) this);
+            if (view != null) cir.setReturnValue(view);
+        }
+    }
+
     @Inject(method = "handleLogin", at = @At("HEAD"), cancellable = true)
     private void oleland$keepTheWorld(ClientboundLoginPacket packet, CallbackInfo ci) {
         SandboxSession session = SandboxSession.owning(((SandboxSession.ConnectionOwner) this).oleland$connection());
