@@ -32,27 +32,43 @@ void main() {
     float recoil = sin(38.0*dt)*exp(-max(dt,0.0)*11.0)*step(0.0,dt);
     float zoom = envelope*(.022*impulse - .012*pull + .013*recoil);
 
-    // A continuous film in front of the camera. Do not differentiate the block depth:
-    // otherwise each silhouette would split the film and leave a second, stationary edge.
+    // The pressure front expands through the world, not across the window.
+    // Compress distance so the first few blocks and the horizon both get time.
     float v = clamp(Speed/3.6,0.0,1.0);
-    float sweep = (Travel-.46)*1.32;
     float drift = dir*t;
-    float y = p.y + .033*sin(5.6*p.x - 5.0*drift);
-    float bow = .19*sin(3.7*y + 2.4*drift) + .052*sin(9.8*y - 6.2*drift + 1.4)
-              + .015*sin(19.0*y + 4.1*p.x + 7.0*drift);
-    float d = dir*(sweep - axis.x - bow);
-    float width = .148 + .039*v + .019*sin(6.5*y-4.2*drift);
-    float u = d/width;
+    vec2 view = axis * 2.0 * RayScale;
+    float depth = texture(DepthSampler,texCoord).r;
+    float z = abs(DepthB)/max(abs(2.0*depth-1.0+DepthA),.00001);
+    float distanceToEye = z * length(vec3(view,1.0));
+    float sky = smoothstep(.99995,.999999,depth);
+    float radius = length(view);
+    float shore = .935 - .25*min(1.6,radius) + .045*view.y;
+    float arrival = .042 + .178*log2(1.0+.56*min(distanceToEye,75.0));
+    arrival = mix(arrival,shore,max(sky,smoothstep(36.0,110.0,distanceToEye)));
+    float fold = sin(7.1*p.y + 3.0*drift)*cos(6.0*p.x-1.7*drift);
+    float crossWave = sin(13.0*p.y-5.1*drift+2.4*sin(6.8*p.x+2.0*drift));
+    float phase = dir*(Travel - arrival - .022*fold - .009*crossWave);
+    float width = .080 + .028*v;
+    float u = phase/width;
     float swell = bell(u);
-    float trough = bell((u-1.37)/.81);
-    float tail = bell((u-2.12)/1.35);
-    float ripple = sin(6.4*u + 3.2*y - 5.1*t + .56*sin(12.0*y + 6.0*t));
-    float crossWave = sin(11.0*y + 4.7*p.x + 6.8*drift);
-    float height = (.018 + .005*v) * (swell - .29*trough + .058*tail*ripple)
-                 * (1.0 + .16*crossWave + .035*sin(20.0*y - 9.0*t));
+    float trough = bell((u-1.30)/.85);
+    float tail = bell((u-2.05)/1.42);
 
-    // Surface gradient in square pixels, Snell refraction at an air/water interface.
+    // The projected water surface stays continuous across depth discontinuities.
+    // Its rim runs from the periphery to the vanishing point on entry, reversing on exit.
+    vec2 q = p + vec2(.026*sin(8.0*p.y-3.0*drift),.028*cos(7.0*p.x+4.0*drift));
+    float rho = sqrt(dot(q,q)+.0036);
+    float screenArrival = .14 + .82*exp(-2.18*rho) + .036*fold;
+    float water = dir*(Travel-screenArrival)/(.146+.035*v);
+    float ripple = sin(5.9*water+2.0*crossWave-4.3*t);
+    float height = (.016+.004*v)*(bell(water)-.27*bell((water-1.38)/.87)
+                 + .048*bell((water-2.1)/1.4)*ripple)*(1.0+.12*crossWave);
     vec2 slope = vec2(dFdx(height),dFdy(height))*size.y;
+    // Local refraction follows each surface's own arrival. Avoid taking derivatives
+    // across walls and large depth jumps, which would produce bright seams.
+    vec2 radial = q / rho;
+    slope = slope*(.55+.38*swell) + radial*dir*(.10*u*swell-.039*trough);
+    slope *= inversesqrt(1.0 + 14.0*dot(slope,slope));
     vec3 normal = normalize(vec3(-slope,1.0));
     vec3 ray = normalize(vec3(axis*RayScale*.7,-1.0));
     vec3 wet = refract(ray,normal, .7519);
@@ -65,28 +81,27 @@ void main() {
     uv = clamp(uv,pixel*.5,1.0-pixel*.5);
     vec3 src = texture(InSampler,uv).rgb;
 
-    // Read depth at the refracted position. Distance delays the soft lighting in the
-    // world while the silhouettes themselves ride the same surface as the background.
-    float depth = texture(DepthSampler,uv).r;
-    float z = abs(DepthB)/max(abs(2.0*depth-1.0+DepthA),.00001);
-    float range = z*length(vec3((uv*2.0-1.0)*RayScale,1.0));
-    float sky = smoothstep(.99995,.999999,depth);
-    float lag = .085*log2(1.0+.26*min(range,64.0));
-    float wash = bell((d - dir*(lag-.095))/.237);
-    float reflectedSky = bell((sweep + .86*axis.x + .55*y)/.365);
-    float light = mix(wash,reflectedSky,sky);
-    float surface = clamp(.68*swell + .35*trough + .21*tail,0.0,1.0);
-    float tilt = dot(normal.xy,vec2(.55*dir,.83));
-    float glint = smoothstep(.042,.19,tilt+.045*crossWave*surface);
-    float focus = smoothstep(.045,.24,length(slope)) * (.6+.4*crossWave);
-    vec3 tint = mix(vec3(.28,.87,1.0),vec3(1.0,.38,.23),Returning);
-    vec3 pearl = mix(vec3(.92,.995,1.0),vec3(1.0,.84,.67),Returning);
+    // Soft light travels along the refracted floor, walls and ceiling together.
+    float sampleDepth = texture(DepthSampler,uv).r;
+    float sampleZ = abs(DepthB)/max(abs(2.0*sampleDepth-1.0+DepthA),.00001);
+    float range = sampleZ*length(vec3((uv*2.0-1.0)*RayScale,1.0));
+    float farMix = max(smoothstep(.99995,.999999,sampleDepth),smoothstep(36.0,110.0,range));
+    float across = mix(.042+.178*log2(1.0+.56*min(range,75.0)),shore,farMix);
+    float d = dir*(Travel-across-.022*fold-.009*crossWave);
+    float wash = bell(d/(.062+.022*v+.084*farMix));
+    float light = wash*(.86+.14*crossWave);
+    float surface = .58*bell((d-.062)/.135) + .18*tail;
+    float tilt = dot(normal.xy,vec2(.28*dir,.96));
+    float glint = smoothstep(.032,.17,tilt+.029*crossWave*surface);
+    float focus = smoothstep(.045,.20,length(slope)) * (.6+.4*crossWave);
+    vec3 tint = mix(vec3(.18,.84,1.0),vec3(1.0,.22,.12),Returning);
+    vec3 pearl = mix(vec3(.91,.99,1.0),vec3(1.0,.81,.63),Returning);
     float lum = dot(src,vec3(.2126,.7152,.0722));
-    vec3 color = src*(1.0-.14*pull-.10*trough-.065*surface);
-    color = mix(color,tint*(.13+lum),surface*mix(.13,.23,Returning));
-    color += src*(.27*light+.13*impulse+.105*focus);
-    color += tint*light*(.043+.15*sky+.06*lum);
-    color += pearl*(.25*glint+.076*focus)*(.45+.85*lum);
+    vec3 color = src*(1.0-.18*pull-.105*trough-.08*surface-.07*bell((d+.087)/.062));
+    color = mix(color,tint*(.11+lum),surface*mix(.32,.55,Returning));
+    color += src*(.34*light+.14*impulse+.11*focus);
+    color += tint*light*(.14+.095*farMix+.09*lum);
+    color += pearl*(.24*glint+.076*focus+.12*wash)*(.45+.85*lum);
     vec3 hot = max(color-.82,vec3(0));
     color = min(color,vec3(.82)) + .18*(1.0-exp(-hot/.18));
     fragColor = vec4(mix(src,color,envelope),1.0);
