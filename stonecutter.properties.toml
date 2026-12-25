@@ -2,7 +2,7 @@
 mod.id = "oleland"
 mod.name = "Oleland"
 mod.group = "io.github.kelemiao.oleland"
-mod.version = "0.3.59"
+mod.version = "0.3.60"
 
 deps.fabric_loader = "0.19.3"
 deps.modmenu = "17.0.0"

@@ -82,6 +82,30 @@ public final class SurgeEffect {
         POOL.clear();
     }
 
+    // Monotone Hermite segments. Slopes are in wave units per normalized second,
+    // shared across the knots so the front never visibly stops between phases.
+    private static float arc(float t, float a, float b, float from, float to, float v0, float v1) {
+        float x = (t - a) / (b - a);
+        float y = 1f - x;
+        return from + (to - from) * x * x * (3f - 2f * x)
+                + (b - a) * x * y * (y * v0 - x * v1);
+    }
+
+    static float travel(float t, boolean exit) {
+        if (exit) {
+            if (t < .36f) return arc(t, 0, .36f, 1.17f, .73f, 0, -1.04f);
+            if (t < .59f) return arc(t, .36f, .59f, .73f, .28f, -1.04f, -3.55f);
+            if (t < .83f) return arc(t, .59f, .83f, .28f, -.14f, -3.55f, 0);
+            return -.14f;
+        }
+        if (t < .09f) return arc(t, 0, .09f, -.14f, -.075f, 0, 1.6f);
+        if (t < .215f) return arc(t, .09f, .215f, -.075f, .32f, 1.6f, 2.05f);
+        if (t < .37f) return arc(t, .215f, .37f, .32f, .48f, 2.05f, .77f);
+        if (t < .565f) return arc(t, .37f, .565f, .48f, .91f, .77f, 1.75f);
+        if (t < .81f) return arc(t, .565f, .81f, .91f, 1.19f, 1.75f, 0);
+        return 1.19f;
+    }
+
     public static void render(Minecraft mc, Matrix4f projection) {
         if (world == null) return;
         if (mc.level == null || mc.level != world.get() || OlelandConfig.animation() != OlelandConfig.Animation.SURGE) {
@@ -104,11 +128,13 @@ public final class SurgeEffect {
                 return;
             }
             try (MemoryStack stack = MemoryStack.stackPush()) {
+                float front = travel(progress, returning);
+                float speed = Math.abs(front - travel(Math.max(0, progress - .01f), returning)) * 100;
                 var bytes = Std140Builder.onStack(stack, BYTES)
                         .putVec2(1f / projection.m00(), 1f / projection.m11())
                         .putFloat(projection.m22()).putFloat(projection.m32())
                         .putFloat(progress).putFloat(returning ? 1f : 0f)
-                        .putFloat(0f).putFloat(0f).get();
+                        .putFloat(front).putFloat(speed).get();
                 RenderSystem.getDevice().createCommandEncoder().writeToBuffer(params.slice(), bytes);
             }
             bound.process(mc.getMainRenderTarget(), POOL);
