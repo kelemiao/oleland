@@ -30,7 +30,7 @@ void main() {
     float impulse = bell(dt / (dt < 0.0 ? .025 : .086));
     float pull = bell((dt+.059)/.052);
     float recoil = sin(38.0*dt)*exp(-max(dt,0.0)*11.0)*step(0.0,dt);
-    float zoom = envelope*(.022*impulse - .012*pull + .013*recoil);
+    float zoom = envelope*(.019*impulse - .010*pull + .010*recoil);
 
     // The pressure front expands through the world, not across the window.
     // Compress distance so the first few blocks and the horizon both get time.
@@ -76,7 +76,7 @@ void main() {
     vec2 deflect = wet.xy/(-wet.z) - resting.xy/(-resting.z);
     vec2 margin = min(texCoord,1.0-texCoord);
     vec2 guard = smoothstep(vec2(0),vec2(.085),margin);
-    vec2 bend = deflect * (.72+.14*v) * envelope / aspect;
+    vec2 bend = deflect * (.64+.12*v) * envelope / aspect;
     vec2 uv = texCoord + guard * (bend - axis*zoom);
     uv = clamp(uv,pixel*.5,1.0-pixel*.5);
     vec3 src = texture(InSampler,uv).rgb;
@@ -88,8 +88,8 @@ void main() {
     float farMix = max(smoothstep(.99995,.999999,sampleDepth),smoothstep(36.0,110.0,range));
     float across = mix(.042+.178*log2(1.0+.56*min(range,75.0)),shore,farMix);
     float d = dir*(Travel-across-.022*fold-.009*crossWave);
-    float wash = bell(d/(.062+.022*v+.084*farMix));
-    float light = wash*(.86+.14*crossWave);
+    float wash = bell(d/(.070+.023*v+.084*farMix));
+    float light = wash*(.73+.11*crossWave);
     float surface = .58*bell((d-.062)/.135) + .18*tail;
     float tilt = dot(normal.xy,vec2(.28*dir,.96));
     float glint = smoothstep(.032,.17,tilt+.029*crossWave*surface);
@@ -97,11 +97,11 @@ void main() {
     vec3 tint = mix(vec3(.18,.84,1.0),vec3(1.0,.22,.12),Returning);
     vec3 pearl = mix(vec3(.91,.99,1.0),vec3(1.0,.81,.63),Returning);
     float lum = dot(src,vec3(.2126,.7152,.0722));
-    vec3 color = src*(1.0-.18*pull-.105*trough-.08*surface-.07*bell((d+.087)/.062));
+    vec3 color = src*(1.0-.145*pull-.087*trough-.08*surface-.07*bell((d+.087)/.062));
     color = mix(color,tint*(.11+lum),surface*mix(.32,.55,Returning));
-    color += src*(.34*light+.14*impulse+.11*focus);
+    color += src*(.34*light+.115*impulse+.09*focus);
     color += tint*light*(.14+.095*farMix+.09*lum);
-    color += pearl*(.24*glint+.076*focus+.12*wash)*(.45+.85*lum);
+    color += pearl*(.185*glint+.062*focus+.094*wash)*(.45+.85*lum);
     vec3 hot = max(color-.82,vec3(0));
     color = min(color,vec3(.82)) + .18*(1.0-exp(-hot/.18));
     fragColor = vec4(mix(src,color,envelope),1.0);
