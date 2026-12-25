@@ -85,7 +85,7 @@ public final class OlelandConfig {
             # Oleland settings.
             # The animation played when the sandbox takes over and when it gives the player back:
             # off, surge (depth wave), timestop (JOJO time stop), gta (GrandTeleport-style camera flight) or
-            # heaven (Made in Heaven: the sky's time spins fast, days and nights going by). Off by default.
+            # heaven (Made in Heaven: the sky's time spins fast, days and nights going by). Surge by default.
             animation=%s
             # Whether the real server's chat still comes to the screen in the sandbox and what is
             # typed goes to the real server; commands still run in the sandbox. On by default.
@@ -116,7 +116,8 @@ public final class OlelandConfig {
             leave-when-hurt=%s
             """;
 
-    private static volatile Animation animation = Animation.OFF;
+    private static final Animation DEFAULT_ANIMATION = Animation.SURGE;
+    private static volatile Animation animation = DEFAULT_ANIMATION;
     private static volatile ContentSource contentSource = ContentSource.WORLD;
     private static volatile boolean chatSync = true;
     private static volatile boolean syncOtherPlayers;
@@ -137,7 +138,7 @@ public final class OlelandConfig {
     /** Reads the settings file, writing the defaults first if it is missing. Call once at startup. */
     public static void load() {
         Path path = path();
-        Animation found = Animation.OFF;
+        Animation found = DEFAULT_ANIMATION;
         boolean chat = true;
         boolean otherPlayers = false;
         boolean realWorldChanges = false;
@@ -158,8 +159,8 @@ public final class OlelandConfig {
             String value = properties.getProperty(ANIMATION);
             if (value != null) {
                 found = Animation.parse(value);
-            } else if (Boolean.parseBoolean(properties.getProperty(OLD_TIME_STOP_ANIMATION, "false").trim())) {
-                found = Animation.TIMESTOP;
+            } else if (properties.containsKey(OLD_TIME_STOP_ANIMATION)) {
+                found = readBoolean(properties, OLD_TIME_STOP_ANIMATION) ? Animation.TIMESTOP : Animation.OFF;
             }
             String chatValue = properties.getProperty(CHAT_SYNC);
             if (chatValue == null) {
@@ -186,7 +187,7 @@ public final class OlelandConfig {
             }
             leaveHurt = readBoolean(properties, LEAVE_WHEN_HURT);
         } else {
-            write(Animation.OFF, true, false, false, false, false, true, true, ContentSource.WORLD, false);
+            write(found, true, false, false, false, false, true, true, ContentSource.WORLD, false);
         }
         contentSource = content;
         animation = found;

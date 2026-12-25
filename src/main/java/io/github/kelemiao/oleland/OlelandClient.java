@@ -9,7 +9,6 @@ import io.github.kelemiao.oleland.heaven.HeavenAnimation;
 import io.github.kelemiao.oleland.sandbox.SandboxManager;
 import io.github.kelemiao.oleland.sandbox.SandboxServer;
 import io.github.kelemiao.oleland.sandbox.SandboxSession;
-import io.github.kelemiao.oleland.surge.SurgeEffect;
 import io.github.kelemiao.oleland.timestop.TimeStopEffect;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandManager;
@@ -53,7 +52,6 @@ public final class OlelandClient implements ClientModInitializer {
     public void onInitializeClient() {
         LOGGER.info("Oleland {} for Minecraft {} initialising", VERSION, MINECRAFT_VERSION);
         OlelandConfig.load();
-        SurgeEffect.registerSounds();
         // 时停音效（Ripples-of-the-Past 的 THE WORLD 音效与 DIO 台词）：assets/oleland/sounds/*.ogg
         for (Map.Entry<Identifier, SoundEvent> sound : TimeStopEffect.SOUNDS.entrySet()) {
             Registry.register(BuiltInRegistries.SOUND_EVENT, sound.getKey(), sound.getValue());

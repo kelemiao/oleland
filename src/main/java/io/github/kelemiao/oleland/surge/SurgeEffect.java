@@ -12,11 +12,7 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.LevelTargetBundle;
 import net.minecraft.client.renderer.PostChain;
-import net.minecraft.client.resources.sounds.SimpleSoundInstance;
-import net.minecraft.core.Registry;
-import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.Identifier;
-import net.minecraft.sounds.SoundEvent;
 import org.joml.Matrix4f;
 import org.lwjgl.system.MemoryStack;
 
@@ -25,7 +21,6 @@ import java.lang.ref.WeakReference;
 /** A camera-relative pressure front. No changes to the camera, simulation or player input. */
 public final class SurgeEffect {
     private static final Identifier CHAIN = Identifier.fromNamespaceAndPath("oleland", "surge");
-    private static final SoundEvent IN = sound("surge_in"), OUT = sound("surge_out");
     private static final int BYTES = 32;
     private static final CrossFrameResourcePool POOL = new CrossFrameResourcePool(2);
     private static WeakReference<ClientLevel> world;
@@ -34,15 +29,6 @@ public final class SurgeEffect {
     private static boolean returning;
     private static long start;
     private static boolean warned;
-
-    private static SoundEvent sound(String name) {
-        return SoundEvent.createVariableRangeEvent(Identifier.fromNamespaceAndPath("oleland", name));
-    }
-
-    public static void registerSounds() {
-        Registry.register(BuiltInRegistries.SOUND_EVENT, IN.location(), IN);
-        Registry.register(BuiltInRegistries.SOUND_EVENT, OUT.location(), OUT);
-    }
 
     public static void begin(boolean exit) {
         Minecraft mc = Minecraft.getInstance();
@@ -120,7 +106,6 @@ public final class SurgeEffect {
             long now = System.nanoTime();
             if (start == 0) {
                 start = now;
-                mc.getSoundManager().play(SimpleSoundInstance.forUI(returning ? OUT : IN, 1f, .68f));
             }
             float progress = (now - start) / (returning ? 940_000_000f : 1_120_000_000f);
             if (progress >= 1) {

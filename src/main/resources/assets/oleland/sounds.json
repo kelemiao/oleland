@@ -1,6 +1,4 @@
 {
-  "surge_in": {"subtitle": "oleland.subtitle.surge_in", "sounds": ["oleland:surge_in"]},
-  "surge_out": {"subtitle": "oleland.subtitle.surge_out", "sounds": ["oleland:surge_out"]},
   "the_world_time_stop": {
     "subtitle": "oleland.subtitle.the_world",
     "sounds": [
