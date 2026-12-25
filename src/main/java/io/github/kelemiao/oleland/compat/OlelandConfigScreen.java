@@ -59,6 +59,7 @@ public final class OlelandConfigScreen extends Screen {
     private static Component animationLabel(OlelandConfig.Animation animation) {
         return Component.translatable(switch (animation) {
             case OFF -> "oleland.config.animation.off";
+            case SURGE -> "oleland.config.animation.surge";
             case TIMESTOP -> "oleland.config.animation.timestop";
             case GTA -> "oleland.config.animation.gta";
             case HEAVEN -> "oleland.config.animation.heaven";

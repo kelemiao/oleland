@@ -5,6 +5,7 @@ import io.github.kelemiao.oleland.OlelandConfig;
 import io.github.kelemiao.oleland.compat.OlelandExitScreen;
 import io.github.kelemiao.oleland.gta.GtaAnimation;
 import io.github.kelemiao.oleland.heaven.HeavenAnimation;
+import io.github.kelemiao.oleland.surge.SurgeEffect;
 import io.github.kelemiao.oleland.timestop.TimeStopEffect;
 import net.minecraft.client.Minecraft;
 import net.minecraft.network.chat.Component;
@@ -117,7 +118,9 @@ public final class SandboxManager {
             HeavenAnimation.begin(true);
             return true;
         }
-        if (animation == OlelandConfig.Animation.TIMESTOP) {
+        if (animation == OlelandConfig.Animation.SURGE) {
+            SurgeEffect.warm(mc);
+        } else if (animation == OlelandConfig.Animation.TIMESTOP) {
             // 现在就把时停后处理链预热好，接管触发时第一帧不再现场编译着色器。
             TimeStopEffect.warm(mc);
         } else if (animation.cameraFlight()) {
@@ -191,7 +194,9 @@ public final class SandboxManager {
                 state = State.ACTIVE;
                 // 沙盒接管、场景被“冻结”的这一刻：仿 JOJO 时停表现；GTA 动画到这一刻才开始往下落。
                 OlelandConfig.Animation animation = OlelandConfig.animation();
-                if (animation == OlelandConfig.Animation.TIMESTOP) {
+                if (animation == OlelandConfig.Animation.SURGE) {
+                    SurgeEffect.begin(false);
+                } else if (animation == OlelandConfig.Animation.TIMESTOP) {
                     TimeStopEffect.trigger();
                 } else if (animation.cameraFlight()) {
                     GtaAnimation.noteInCharge();
@@ -278,6 +283,8 @@ public final class SandboxManager {
                 }
                 GtaAnimation.stop();
                 entryFailed();
+            } else if (OlelandConfig.animation() == OlelandConfig.Animation.SURGE) {
+                SurgeEffect.begin(true);
             } else if (OlelandConfig.animation() == OlelandConfig.Animation.TIMESTOP) {
                 // 回到真实世界、时间重新流动：时停回落表现（音效 + 后处理 + 黑边）。
                 TimeStopEffect.triggerExit();

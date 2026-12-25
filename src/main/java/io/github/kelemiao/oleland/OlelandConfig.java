@@ -20,6 +20,7 @@ public final class OlelandConfig {
     /** 进入沙盒与离开沙盒时播放的动画。 */
     public enum Animation {
         OFF,
+        SURGE,
         TIMESTOP,
         GTA,
         HEAVEN;
@@ -83,7 +84,7 @@ public final class OlelandConfig {
     private static final String FILE_TEXT = """
             # Oleland settings.
             # The animation played when the sandbox takes over and when it gives the player back:
-            # off, timestop (JOJO time stop), gta (GrandTeleport-style camera flight) or
+            # off, surge (depth wave), timestop (JOJO time stop), gta (GrandTeleport-style camera flight) or
             # heaven (Made in Heaven: the sky's time spins fast, days and nights going by). Off by default.
             animation=%s
             # Whether the real server's chat still comes to the screen in the sandbox and what is
