@@ -9,6 +9,7 @@
       "inputs": [
         {
           "sampler_name": "In",
+          "bilinear": true,
           "target": "minecraft:main"
         },
         {

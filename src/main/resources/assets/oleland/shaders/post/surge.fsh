@@ -17,81 +17,77 @@ layout(std140) uniform SurgeConfig {
 
 float bell(float x) { return exp2(-x*x); }
 
-// Relative depth keeps a stone outline equally crisp at different view distances.
-float silhouette(vec2 sampleAt, float centerDepth, float scale) {
-    float other = texture(DepthSampler, clamp(sampleAt, vec2(.0001), vec2(.9999))).r;
-    return smoothstep(.09, .44, abs(other - centerDepth) * scale);
-}
-
 void main() {
-    vec2 uv = texCoord;
-    vec2 ray = (uv * 2.0 - 1.0) * RayScale;
+    vec2 size = vec2(textureSize(InSampler,0));
+    vec2 pixel = 1.0 / size;
+    vec2 aspect = vec2(size.x / size.y, 1.0);
+    vec2 axis = texCoord - .5;
+    vec2 p = axis * aspect;
     float t = Time;
-    float back = Returning;
-    float envelope = smoothstep(0.0, .064, t) * (1.0 - smoothstep(.64, 1.0, t));
-    float hit = mix(.128, .59, back);
-    float dt = t - hit;
-    float impact = bell(dt / (dt < 0.0 ? .019 : .067));
-    float pull = bell((dt+.055)/.043);
-    float recoil = sin(46.0*dt) * exp(-max(dt,0.0)*12.0) * step(0.0,dt);
-    vec2 axis = uv - .5;
-    float zoom = envelope * (.037*impact - .022*pull + .021*recoil);
-    vec2 base = uv - axis * zoom + vec2(.0024,.0031)*recoil*envelope;
-    vec2 halfPixel = .5 / vec2(textureSize(InSampler,0));
-    base = clamp(base,halfPixel,1.0-halfPixel);
+    float dir = 1.0 - 2.0*Returning;
+    float envelope = smoothstep(0.0,.09,t) * (1.0-smoothstep(.68,1.0,t));
+    float dt = t - mix(.128,.59,Returning);
+    float impulse = bell(dt / (dt < 0.0 ? .025 : .086));
+    float pull = bell((dt+.059)/.052);
+    float recoil = sin(38.0*dt)*exp(-max(dt,0.0)*11.0)*step(0.0,dt);
+    float zoom = envelope*(.022*impulse - .012*pull + .013*recoil);
 
-    // An oblique sheet cutting through the depth field. Its intersection bends round
-    // silhouettes rather than continuing as a straight stripe across their faces.
-    float depth = texture(DepthSampler, base).r;
-    float z = abs(DepthB) / max(abs(2.0*depth - 1.0 + DepthA), .00001);
-    float distanceToEye = z * sqrt(1.0 + dot(ray,ray));
-    float r = length(ray);
-    float range = log2(1.0 + .42*distanceToEye);
-    float farField = smoothstep(9.0, 44.0, distanceToEye);
-    float lateral = .55*axis.x + .19*axis.y + .18*dot(axis,axis);
-    float arrival = .185 + .146*range + lateral*(1.0-.81*farField);
-    arrival += .018*sin(ray.x*4.1 + ray.y*2.3);
-    // The reflection on the sky crosses the horizon from the opposite side.
-    float sky = smoothstep(.99995, .999999, depth);
-    float skyArrival = .38 - .54*axis.x - .29*axis.y + .23*axis.x*axis.x;
-    arrival = mix(min(arrival, 1.03), skyArrival, sky);
-    float phase = (Travel - arrival) * (1.0-2.0*back);
-    float edge = smoothstep(.002,.045,fwidth(arrival));
-    vec2 tap = max(2.0*halfPixel, .0032*halfPixel/halfPixel.y);
-    float scale = 2.0 / max(abs(2.0*depth-1.0+DepthA), .0001);
-    float outline = silhouette(base + vec2(tap.x,0),depth,scale)
-                  + silhouette(base - vec2(tap.x,0),depth,scale)
-                  + silhouette(base + vec2(0,tap.y),depth,scale)
-                  + silhouette(base - vec2(0,tap.y),depth,scale);
-    float glint = min(1.0, .72*outline + .55*edge) * bell((phase-.022)/.123);
-    float velocity = min(1.0,Speed/3.5);
-    float width = .013 + .021*velocity + .011*sky;
-    float front = bell(phase/width);
-    float glow = bell(phase/(.073+.055*velocity+.065*sky));
-    float wake = bell((phase-.095)/.205);
-    float rim = bell((phase-.072)/.018);
-    float bend = (.015*front - .009*rim + .006*glow) * envelope;
-    vec2 sampleUV = base + (axis+vec2(.32,-.075))*bend*(1.0-2.0*back);
-    vec2 spread = axis*envelope*(.005*glow + .002*impact);
-    vec3 src = texture(InSampler,clamp(sampleUV,halfPixel,1.0-halfPixel)).rgb;
-    src.r = texture(InSampler,clamp(sampleUV+spread,halfPixel,1.0-halfPixel)).r;
-    src.b = texture(InSampler,clamp(sampleUV-spread,halfPixel,1.0-halfPixel)).b;
+    // A continuous film in front of the camera. Do not differentiate the block depth:
+    // otherwise each silhouette would split the film and leave a second, stationary edge.
+    float v = clamp(Speed/3.6,0.0,1.0);
+    float sweep = (Travel-.46)*1.32;
+    float drift = dir*t;
+    float y = p.y + .033*sin(5.6*p.x - 5.0*drift);
+    float bow = .19*sin(3.7*y + 2.4*drift) + .052*sin(9.8*y - 6.2*drift + 1.4)
+              + .015*sin(19.0*y + 4.1*p.x + 7.0*drift);
+    float d = dir*(sweep - axis.x - bow);
+    float width = .148 + .039*v + .019*sin(6.5*y-4.2*drift);
+    float u = d/width;
+    float swell = bell(u);
+    float trough = bell((u-1.37)/.81);
+    float tail = bell((u-2.12)/1.35);
+    float ripple = sin(6.4*u + 3.2*y - 5.1*t + .56*sin(12.0*y + 6.0*t));
+    float crossWave = sin(11.0*y + 4.7*p.x + 6.8*drift);
+    float height = (.018 + .005*v) * (swell - .29*trough + .058*tail*ripple)
+                 * (1.0 + .16*crossWave + .035*sin(20.0*y - 9.0*t));
 
-    // Let the material show through the coloured wake. The thin hot core leads a soft shoulder.
-    vec3 hue = mix(vec3(.23,.88,1.0),vec3(1.0,.13,.054),back);
-    vec3 white = mix(vec3(1.0,.997,.95),vec3(1.0,.78,.56),back);
-    float luma = dot(src,vec3(.2126,.7152,.0722));
-    float shade = (.035 + .24*pull + .12*min(1.0,r*r)*(.55+impact))*(1.0-smoothstep(.49,.83,t));
-    vec3 color = src * (1.0 - shade);
-    color = mix(color, hue*(.07+1.04*luma), wake*mix(.13,.54,back));
-    float shine = glow*(.17+.31*sky) + .13*rim + .09*impact;
-    color += hue*shine*(.55+.75*luma);
-    color += white*((.62-.51*sky)*front + .085*impact)*(.67+.61*luma);
-    color += mix(white,hue,.18) * glint * (.57 + .19*glow);
-    color *= 1.0 - .16*bell((phase+.049)/.026)*(1.0-sky);
-    color += src * (.39*glow + .19*impact);
-    // Soft roll-off keeps the texture in the brightest part of the travelling crest.
-    vec3 hot = max(color-.78,vec3(0));
-    color = min(color,vec3(.78)) + .22*(1.0-exp(-hot/.22));
+    // Surface gradient in square pixels, Snell refraction at an air/water interface.
+    vec2 slope = vec2(dFdx(height),dFdy(height))*size.y;
+    vec3 normal = normalize(vec3(-slope,1.0));
+    vec3 ray = normalize(vec3(axis*RayScale*.7,-1.0));
+    vec3 wet = refract(ray,normal, .7519);
+    vec3 resting = refract(ray,vec3(0,0,1), .7519);
+    vec2 deflect = wet.xy/(-wet.z) - resting.xy/(-resting.z);
+    vec2 margin = min(texCoord,1.0-texCoord);
+    vec2 guard = smoothstep(vec2(0),vec2(.085),margin);
+    vec2 bend = deflect * (.72+.14*v) * envelope / aspect;
+    vec2 uv = texCoord + guard * (bend - axis*zoom);
+    uv = clamp(uv,pixel*.5,1.0-pixel*.5);
+    vec3 src = texture(InSampler,uv).rgb;
+
+    // Read depth at the refracted position. Distance delays the soft lighting in the
+    // world while the silhouettes themselves ride the same surface as the background.
+    float depth = texture(DepthSampler,uv).r;
+    float z = abs(DepthB)/max(abs(2.0*depth-1.0+DepthA),.00001);
+    float range = z*length(vec3((uv*2.0-1.0)*RayScale,1.0));
+    float sky = smoothstep(.99995,.999999,depth);
+    float lag = .085*log2(1.0+.26*min(range,64.0));
+    float wash = bell((d - dir*(lag-.095))/.237);
+    float reflectedSky = bell((sweep + .86*axis.x + .55*y)/.365);
+    float light = mix(wash,reflectedSky,sky);
+    float surface = clamp(.68*swell + .35*trough + .21*tail,0.0,1.0);
+    float tilt = dot(normal.xy,vec2(.55*dir,.83));
+    float glint = smoothstep(.042,.19,tilt+.045*crossWave*surface);
+    float focus = smoothstep(.045,.24,length(slope)) * (.6+.4*crossWave);
+    vec3 tint = mix(vec3(.28,.87,1.0),vec3(1.0,.38,.23),Returning);
+    vec3 pearl = mix(vec3(.92,.995,1.0),vec3(1.0,.84,.67),Returning);
+    float lum = dot(src,vec3(.2126,.7152,.0722));
+    vec3 color = src*(1.0-.14*pull-.10*trough-.065*surface);
+    color = mix(color,tint*(.13+lum),surface*mix(.13,.23,Returning));
+    color += src*(.27*light+.13*impulse+.105*focus);
+    color += tint*light*(.043+.15*sky+.06*lum);
+    color += pearl*(.25*glint+.076*focus)*(.45+.85*lum);
+    vec3 hot = max(color-.82,vec3(0));
+    color = min(color,vec3(.82)) + .18*(1.0-exp(-hot/.18));
     fragColor = vec4(mix(src,color,envelope),1.0);
 }
