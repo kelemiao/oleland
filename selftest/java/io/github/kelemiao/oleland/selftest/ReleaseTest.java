@@ -349,6 +349,7 @@ final class ReleaseTest implements Stage {
         WAIT_FOR_READY,
         ENTERING,
         IN_SANDBOX,
+        REMOTE_DIMENSION,
         LEAVING,
         /** Once, after the first is left: the next one is made ready, beside the first or only after it. */
         WAIT_FOR_NEXT,
@@ -541,7 +542,27 @@ final class ReleaseTest implements Stage {
                     partTicks = 0;
                 }
             }
+            case REMOTE_DIMENSION -> {
+                if (mc.level != null && mc.player != null && !SandboxManager.isActive()
+                        && mc.level.dimension().equals(net.minecraft.world.level.Level.NETHER)
+                        && mc.level.hasChunk(-176, -201) && mc.screen == null
+                        && Math.abs(mc.player.getX() + 2803.5) < 0.1 && Math.abs(mc.player.getZ() + 3204.5) < 0.1) {
+                    run.check("remote-dimension-arrived", mc.getConnection() == realListener
+                            && realListener.getConnection().isConnected(), "Nether terrain and position ready in " + partTicks + " ticks");
+                    return null;
+                }
+                if (partTicks >= 180) {
+                    run.check("remote-dimension-arrived", false, "level=" + mc.level + ", player=" + mc.player + ", screen=" + mc.screen);
+                }
+            }
             case IN_SANDBOX -> {
+                // Opt-in local fixture. Its console changes dimension after seeing the marker.
+                if (entry == 2 && Boolean.getBoolean("oleland.test.remoteDimension")) {
+                    run.note("ready for remote dimension change");
+                    part = Part.REMOTE_DIMENSION;
+                    partTicks = 0;
+                    break;
+                }
                 if (entry == 1 && partTicks == 3) {
                     realListener.sendCommand("advancement grant @s only minecraft:story/smelt_iron");
                 }

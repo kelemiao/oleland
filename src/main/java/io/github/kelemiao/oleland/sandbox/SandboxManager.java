@@ -173,6 +173,14 @@ public final class SandboxManager {
             returnRequested = true;
         }
 
+        if (session != null && session.replacingWorld()) {
+            returnRequested = false;
+            exitFlight = false;
+            GtaAnimation.stop();
+            performReturn(session);
+            return;
+        }
+
         if (state == State.SPINNING) {
             // 天堂制造：天空加速的那段里什么都不做，播完才去开沙盒；这中间下了线就作罢。
             Minecraft mc = Minecraft.getInstance();
@@ -261,6 +269,7 @@ public final class SandboxManager {
         // Why the entry came to nothing, if it did; leaving may put its own failure in its place.
         Throwable entryFailure = SandboxSession.lastFailure();
         boolean inCharge = session.inCharge();
+        boolean replacingWorld = session.replacingWorld();
         state = State.RETURNING;
         try {
             session.returnToRemote();
@@ -283,6 +292,9 @@ public final class SandboxManager {
                 }
                 GtaAnimation.stop();
                 entryFailed();
+            } else if (replacingWorld) {
+                // Vanilla owns the new dimension and its loading screen.
+                return;
             } else if (OlelandConfig.animation() == OlelandConfig.Animation.SURGE) {
                 SurgeEffect.begin(true);
             } else if (OlelandConfig.animation() == OlelandConfig.Animation.TIMESTOP) {

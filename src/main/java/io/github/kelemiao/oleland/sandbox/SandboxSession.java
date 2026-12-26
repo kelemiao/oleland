@@ -749,8 +749,13 @@ public final class SandboxSession {
     private volatile boolean serverCrashed;
     private volatile DisconnectionDetails remoteFailure;
     private volatile Screen remoteDisconnectScreen;
-    /** What the real server asks for that replaces the world, to be done once the player is back. */
-    private volatile Runnable forcedExit;
+    // A respawn starts a new world stream. Never coalesce its packets with old-world
+    // updates or let the sandbox acknowledge a destination it cannot display.
+    private final Deque<Early> nextWorld = new ArrayDeque<>();
+
+    boolean replacingWorld() {
+        return !nextWorld.isEmpty();
+    }
     /** The real server's request to have the client move to another server: followed once the player is back. */
     private volatile Runnable keptTransfer;
     /** How long the steps of the entry took on the client's thread; for the log. */
@@ -2350,6 +2355,10 @@ public final class SandboxSession {
 
     /** A packet of the real server. {@code show} hands it to the client as vanilla would. */
     private void fromReal(Packet<?> packet, Runnable show) {
+        if (replacingWorld()) {
+            nextWorld.addLast(new Early(packet, show));
+            return;
+        }
         if (inCharge() && ticks - ticksAtTakeOver <= MachineRegions.OBSERVATION_TICKS && machines.waiting()) {
             if (packet instanceof ClientboundSectionBlocksUpdatePacket section) {
                 machines.beginFrame(ticks - ticksAtTakeOver);
@@ -2400,12 +2409,9 @@ public final class SandboxSession {
         if (packet instanceof ClientboundRespawnPacket || packet instanceof ClientboundStartConfigurationPacket
                 || packet instanceof ClientboundLoginPacket) {
             // The real server replaces the world, or its data. That is for once the player is back.
-            if (forcedExit == null) {
-                OlelandClient.LOGGER.info("Real server: {} while the sandbox is in charge; it is left first",
-                        packet.getClass().getSimpleName());
-                forcedExit = show;
-                SandboxManager.requestReturn();
-            }
+            OlelandClient.LOGGER.info("Sandbox: leaving before real world change {}", packet.type());
+            nextWorld.addLast(new Early(packet, show));
+            SandboxManager.requestReturn();
             return;
         }
         if (packet instanceof ClientboundUpdateAdvancementsPacket update) {
@@ -5356,10 +5362,7 @@ public final class SandboxSession {
                     "set the clock to the real server's");
         }
         deferred.clear();
-        // Outside the tick in which the sandbox was left, and after everything else the server sent:
-        // both do away with the world or the connection it belongs to.
-        Runnable after = forcedExit != null ? forcedExit : keptTransfer;
-        forcedExit = null;
+        Runnable after = keptTransfer;
         keptTransfer = null;
         undo.reportIfIncomplete();
         LocalPlayer restoredPlayer = mc.player;
@@ -5397,8 +5400,17 @@ public final class SandboxSession {
             // The world is back, but the server's data may not be as the server knows it. Joining again puts it right.
             notifyLocal(Component.translatable("oleland.message.server_data_not_restored"));
         }
-        if (after != null) {
-            // Outside the tick in which the sandbox was left.
+        if (replacingWorld()) {
+            // Already on the client thread. Finish this batch before vanilla reads any
+            // more packets. Its respawn handler installs the destination level first.
+            OlelandClient.LOGGER.info("Sandbox: handing {} world-change packets to vanilla in order", nextWorld.size());
+            while (!nextWorld.isEmpty() && realConnection.isConnected() && mc.getConnection() == real) {
+                Early entry = nextWorld.removeFirst();
+                noteId(entry.packet());
+                entry.show().run();
+            }
+            nextWorld.clear();
+        } else if (after != null) {
             mc.execute(after);
         }
     }
@@ -5464,6 +5476,7 @@ public final class SandboxSession {
         watchTheWeather();
         Servux.tick();
         SandboxSession session = current;
+        if (session != null && session.replacingWorld()) return;
         if (session != null && !session.returning) {
             session.ticks++;
             session.advance();

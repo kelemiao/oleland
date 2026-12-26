@@ -83,6 +83,8 @@
 
 ## 当前进度
 
+**0.3.66** 修复原服跨维度传送时提前处理目标坐标和区块的问题。跨维度时自动退出沙盒，由原版加载目标世界，到达后可以重新进入沙盒。同维度传送仍可在开启服务器指令同步后跟随。
+
 **0.3.65** 增加原服进度继承和沙盒进度隔离，并调整退出时的移动与落地状态。原服未下发的进度条件仍可能缺失。测试服已验证进度隔离，早前原服以「非法玩家移动」断开的具体原因仍待现场复测。
 
 **下一阶段只做 1.21.11 基线，核心目标是自主沙盒内核。** 交付顺序如下。
@@ -110,4 +112,4 @@ Linux 或 macOS 使用 `./gradlew`。产物位于 `build/libs/<模组版本>/`�
 
 ## 许可与致谢
 
-Oleland 使用 [MIT 许可](LICENSE)。当前 0.3.65 的沙盒内核移植自 [Simulatica](https://github.com/hotpad100c/simulatica) 的 New Horizon 分支，沿用进程内本地服务端、内存连接和会话隔离设计。详见[第三方声明](THIRD_PARTY_NOTICES.md)。
+Oleland 使用 [MIT 许可](LICENSE)。当前 0.3.66 的沙盒内核移植自 [Simulatica](https://github.com/hotpad100c/simulatica) 的 New Horizon 分支，沿用进程内本地服务端、内存连接和会话隔离设计。详见[第三方声明](THIRD_PARTY_NOTICES.md)。
