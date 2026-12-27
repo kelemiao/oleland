@@ -179,3 +179,57 @@ tasks {
     }
 
 }
+
+// The sandbox server is a separate Fabric target. Its classpath never includes a client jar,
+// the UI engine, the client mixins, or any self-test entrypoint.
+if (sc.current.version == "1.21.11") {
+    val bridgeVersion = sc.properties["mod.version"]
+    val gameClasspath = sourceSets.main.get().compileClasspath
+    val compiler = javaToolchains.compilerFor { languageVersion.set(JavaLanguageVersion.of(21)) }
+    val protocolSources = rootProject.fileTree("src/main/java/io/github/kelemiao/oleland/kernel/execution") {
+        include("ClockBridge.java", "ChunkBatch.java", "ChunkSnapshot.java", "TickCommand.java")
+    }
+    val serverClasses = tasks.register<JavaCompile>("compileFabricBridge") {
+        javaCompiler.set(compiler)
+        options.encoding = "UTF-8"
+        options.release.set(21)
+        source(rootProject.file("bridge/src/main/java"), protocolSources)
+        classpath = gameClasspath
+        destinationDirectory.set(layout.buildDirectory.dir("classes/bridge"))
+    }
+    val fixtureClasses = tasks.register<JavaCompile>("compileBridgeFixture") {
+        javaCompiler.set(compiler)
+        options.encoding = "UTF-8"
+        options.release.set(21)
+        source(rootProject.file("bridge/src/fixture/java"))
+        classpath = gameClasspath + files(serverClasses.flatMap { it.destinationDirectory })
+        destinationDirectory.set(layout.buildDirectory.dir("classes/bridgeFixture"))
+    }
+    fun bridgeJar(task: String, baseName: String, source: String, classes: TaskProvider<JavaCompile>) {
+        val namedJar = tasks.register<Jar>("${task}Dev") {
+            archiveBaseName.set(baseName)
+            archiveClassifier.set("dev")
+            destinationDirectory.set(layout.buildDirectory.dir("bridge"))
+            from(classes.flatMap { it.destinationDirectory })
+            from(rootProject.file("bridge/src/$source/resources")) {
+                filesMatching("fabric.mod.json") { expand(mapOf("version" to bridgeVersion)) }
+            }
+        }
+        tasks.register<net.fabricmc.loom.task.RemapJarTask>(task) {
+            group = "build"
+            inputFile.set(namedJar.flatMap { it.archiveFile })
+            archiveBaseName.set(baseName)
+            archiveClassifier.set("")
+            addNestedDependencies.set(false)
+            classpath.from(gameClasspath)
+            if (source == "fixture") {
+                classpath.from(serverClasses.flatMap { it.destinationDirectory })
+                destinationDirectory.set(layout.buildDirectory.dir("bridge-test"))
+            } else {
+                destinationDirectory.set(rootProject.layout.buildDirectory.dir("libs/$bridgeVersion/bridge"))
+            }
+        }
+    }
+    bridgeJar("fabricBridge", "oleland-fabric-bridge", "main", serverClasses)
+    bridgeJar("bridgeFixture", "oleland-bridge-fixture", "fixture", fixtureClasses)
+}

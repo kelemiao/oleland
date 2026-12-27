@@ -92,28 +92,24 @@ $template = 'run-selftest/server-combined054'
 
 脚本只复制启动程序、依赖、配置、模组和已有许可记录。在 `build/kernel-tests/dedicated-<随机值>` 生成独立的本地回环测试服，保留日志和数据供检查。不会复制源世界，不会自动接受 EULA。默认根据英文控制台输出识别版本与就绪，验证冻结、1 / 10 / 100 刻后世界时间、调速、恢复与退出。若模组改变了命令或输出，应先核查日志。
 
-对带 Fabric API 的同版测试服还可运行桥接测试。先单独构建自测包。脚本从映射后的自测包中提取时钟协议和独立服务端入口，生成只放进临时测试服的桥接模组。客户端正式包和自测包都不要直接装到服务端。
+对带 Fabric API 的 1.21.11 测试服可以单独构建服务端桥接与测试夹具。两者分别映射，自测脚本直接使用产物，不再从客户端 JAR 提取类。正式桥接只包含服务端入口、控制协议与原版区块读写。只有在 Oleland 创建的独立 JVM 提供回环连接凭据时才启用。测试夹具只可放入临时测试服。
 
 ```powershell
-./gradlew.bat :1.21.11:build '-Poleland.selftest=release'
-$probe = 'versions/1.21.11/build/libs/oleland-0.3.78+1.21.11.jar'
-./selftest/kernel/dedicated.ps1 -Template $template -Java $java -BridgeFrom $probe
+./gradlew.bat :1.21.11:fabricBridge :1.21.11:bridgeFixture
+$bridge = 'build/libs/0.3.79/bridge/oleland-fabric-bridge-0.3.79+1.21.11.jar'
+$fixture = 'versions/1.21.11/build/bridge-test/oleland-bridge-fixture-0.3.79+1.21.11.jar'
+./selftest/kernel/dedicated.ps1 -Template $template -Java $java -BridgeJar $bridge
+./selftest/kernel/dedicated.ps1 -Template $template -Java $java -BridgeJar $bridge -FixtureJar $fixture -SnapshotTest
 ```
 
-桥接测试使用回环套接字和每次启动新生成的凭据。服务端在模拟线程读取时间、冻结与速率，返回实际状态。只测试时钟，不导入玩家或世界。完成后不带自测参数重新构建正式包。
-
-继续使用上面的临时服务端模板和映射后的自测包验证区块恢复。普通时钟测试不包含放置方块的夹具。
-
-```powershell
-./selftest/kernel/dedicated.ps1 -Template $template -Java $java -BridgeFrom $probe -SnapshotTest
-```
+第一轮只有桥接，不生成测试机器。服务端在模拟线程读回时间、冻结状态与速度。第二轮单区块实验额外装入测试夹具。
 
 脚本创建三个相互独立的测试目录，顺序运行源世界与两个恢复世界。只有源世界放置测试方块。检查库存、状态、计划刻、拒绝错误输入、冻结读取和迟到请求。记录每个世界的实际输出，分别比对源世界两次采样以后的十个游戏刻。每次运行的证据在脚本输出的 `probe.log`。
 
-使用同一自测包运行跨区文件实验。
+使用同一桥接包与测试夹具运行跨区文件实验。
 
 ```powershell
-./selftest/kernel/dedicated.ps1 -Template $template -Java $java -BridgeFrom $probe -GroupTest
+./selftest/kernel/dedicated.ps1 -Template $template -Java $java -BridgeJar $bridge -FixtureJar $fixture -GroupTest
 ```
 
 四个独立服务端进程依次启动。第一个运行跨区块的侦测器和灯，另外三个分别从第 2 / 4 / 7 刻恢复，核对后续各十个游戏刻。若部分区块缺失，整批读取必须返回空。保存的日志中 `TRACE` 是运行时读数，`VERIFIED` 是加载后重新序列化的结果。
@@ -142,7 +138,7 @@ try {
 
 ```powershell
 ./gradlew.bat :1.21.11:build '-Poleland.selftest=release'
-$testJar = (Resolve-Path 'versions/1.21.11/build/libs/oleland-0.3.78+1.21.11.jar').Path
+$testJar = (Resolve-Path 'versions/1.21.11/build/libs/oleland-0.3.79+1.21.11.jar').Path
 ./selftest/release/launch.ps1 -Scenario realservux -Dest $copy -ServerProperties $properties -Jar $testJar -Run 1 -Xmx 5G
 ```
 

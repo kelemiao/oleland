@@ -1,4 +1,4 @@
-package io.github.kelemiao.oleland.selftest;
+package io.github.kelemiao.oleland.bridge;
 
 import io.github.kelemiao.oleland.kernel.execution.ChunkSnapshot;
 import io.github.kelemiao.oleland.kernel.execution.ChunkBatch;

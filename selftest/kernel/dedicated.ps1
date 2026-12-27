@@ -1,6 +1,6 @@
 # Run only with a trusted, already installed 1.21.11 vanilla or Fabric test server.
 param([Parameter(Mandatory=$true)][string]$Template, [string]$Java = (Get-Command java.exe).Source,
-      [string]$BridgeFrom, [switch]$SnapshotTest, [switch]$GroupTest)
+      [string]$BridgeJar, [string]$FixtureJar, [switch]$SnapshotTest, [switch]$GroupTest)
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')).Path
 $kernel = Join-Path $root 'src/main/java/io/github/kelemiao/oleland/kernel'
@@ -22,49 +22,20 @@ try { $port = $socket.LocalEndpoint.Port } finally { $socket.Stop() }
   'simulation-distance=3','max-players=1','online-mode=true') |
     Set-Content -LiteralPath (Join-Path $server 'server.properties') -Encoding Ascii
 if ($GroupTest) { $SnapshotTest = $true }
-if ($SnapshotTest -and !$BridgeFrom) { throw 'Snapshot test requires -BridgeFrom' }
+if ($SnapshotTest -and (!$BridgeJar -or !$FixtureJar)) { throw 'Snapshot test requires -BridgeJar and -FixtureJar' }
 $fixture = 'DedicatedBackendTest'
-if ($BridgeFrom) {
+if ($BridgeJar) {
     $fixture = if ($SnapshotTest) { 'SnapshotProcessTest' } else { 'FabricProcessTest' }
-    $serverEntries = @('io.github.kelemiao.oleland.selftest.FabricClockProbe')
-    if ($SnapshotTest) {
-        $entry = 'io.github.kelemiao.oleland.selftest.FabricSnapshotFixture'
-        if ($GroupTest) { $entry += '$Adjacent' }
-        $serverEntries = @($entry) + $serverEntries
-    }
-    # Repackage the remapped test entrypoint without any client hooks, mixins or access wideners.
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
-    $inputJar = [IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $BridgeFrom).Path)
     $mods = Join-Path $server 'mods'
     New-Item -ItemType Directory -Path $mods -Force | Out-Null
-    $jar = [IO.Compression.ZipFile]::Open((Join-Path $mods 'oleland-test-clock.jar'), [IO.Compression.ZipArchiveMode]::Create)
-    try {
-        $pattern = '^io/github/kelemiao/oleland/(selftest/Fabric(ClockProbe|ChunkIO|SnapshotFixture)|kernel/execution/(ClockBridge|TickCommand|ChunkSnapshot|ChunkBatch))(\$[\w]+)?\.class$'
-        if (!$inputJar.GetEntry('io/github/kelemiao/oleland/selftest/FabricClockProbe.class')) {
-            throw 'Use the remapped -Poleland.selftest=release build'
-        }
-        foreach ($entry in $inputJar.Entries) {
-            if (!$SnapshotTest -and $entry.FullName.Contains('FabricSnapshotFixture')) { continue }
-            if ($entry.FullName -cnotmatch $pattern) { continue }
-            $sourceStream = $entry.Open()
-            $targetStream = $jar.CreateEntry($entry.FullName).Open()
-            try { $sourceStream.CopyTo($targetStream) }
-            finally { $sourceStream.Dispose(); $targetStream.Dispose() }
-        }
-        $metadata = @{
-            schemaVersion=1; id='oleland_test_clock'; version='1.0.0'; environment='server'
-            entrypoints=@{server=$serverEntries}
-            depends=@{minecraft='1.21.11';'fabric-api'='*';java='>=21'}
-        } | ConvertTo-Json -Depth 5 -Compress
-        $writer = [IO.StreamWriter]::new($jar.CreateEntry('fabric.mod.json').Open(), [Text.UTF8Encoding]::new($false))
-        try { $writer.Write($metadata) } finally { $writer.Dispose() }
-    } finally {
-        $jar.Dispose()
-        $inputJar.Dispose()
+    Copy-Item -LiteralPath $BridgeJar -Destination (Join-Path $mods 'oleland-fabric-bridge.jar')
+    if ($SnapshotTest) {
+        Copy-Item -LiteralPath $FixtureJar -Destination (Join-Path $mods 'oleland-bridge-fixture.jar')
+        if ($GroupTest) { New-Item -ItemType File -Path (Join-Path $server 'oleland-adjacent.fixture') | Out-Null }
     }
 }
 if ($SnapshotTest) {
-    # Two clean siblings use the same runtime. Only the in-memory snapshot crosses between worlds.
+    # Clean siblings use the same runtime. Only the in-memory snapshot crosses between worlds.
     $targets = @('target','powered')
     if ($GroupTest) { $targets += 'delayed' }
     foreach ($dest in $targets) { Copy-Item -LiteralPath $server -Destination (Join-Path $work $dest) -Recurse }

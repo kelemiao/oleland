@@ -1,4 +1,4 @@
-package io.github.kelemiao.oleland.selftest;
+package io.github.kelemiao.oleland.bridge;
 
 import io.github.kelemiao.oleland.kernel.execution.ClockBridge;
 import net.fabricmc.api.DedicatedServerModInitializer;
@@ -23,30 +23,30 @@ import net.minecraft.world.ticks.TickPriority;
 
 /** Opt-in fixture in a disposable installation. Only the source is populated. */
 public final class FabricSnapshotFixture implements DedicatedServerModInitializer {
-    public static final class Adjacent implements DedicatedServerModInitializer {
-        @Override public void onInitializeServer() { register(true); }
+    @Override public void onInitializeServer() {
+        register(java.nio.file.Files.isRegularFile(java.nio.file.Path.of("oleland-adjacent.fixture")));
     }
-
-    @Override public void onInitializeServer() { register(false); }
 
     private static void register(boolean grouped) {
         if (System.getenv(ClockBridge.ENV) == null) return;
+        var pos = new ChunkPos(grouped ? -33 : -35, 42);
+        var adjacent = new ChunkPos(-32, 42);
+        ServerLifecycleEvents.SERVER_STARTING.register(server -> {
+            if (FabricBridge.awaited.isEmpty())
+                FabricBridge.awaited = grouped ? java.util.List.of(pos, adjacent) : java.util.List.of(pos);
+        });
         ServerLifecycleEvents.SERVER_STARTED.register(server -> {
             var level = server.overworld();
-            var pos = new ChunkPos(grouped ? -33 : -35, 42);
-            var adjacent = new ChunkPos(-32, 42);
-            if (!FabricClockProbe.restoring)
-                FabricClockProbe.awaited = grouped ? java.util.List.of(pos, adjacent) : java.util.List.of(pos);
             var chest = pos.getBlockAt(4, -58, 3);
             var observer = pos.getBlockAt(grouped ? 15 : 9, -58, 8);
             var lamp = observer.east();
             var water = pos.getBlockAt(6, -57, 11);
             server.tickRateManager().setFrozen(true);
-            for (var required : FabricClockProbe.awaited) {
+            for (var required : FabricBridge.awaited) {
                 level.setChunkForced(required.x, required.z, true);
                 level.getChunk(required.x, required.z);
             }
-            if (!FabricClockProbe.restoring) {
+            if (!FabricBridge.restoring) {
                 level.setBlock(chest, Blocks.CHEST.defaultBlockState().setValue(ChestBlock.FACING, Direction.WEST), Block.UPDATE_CLIENTS);
                 ((ChestBlockEntity) level.getBlockEntity(chest)).setItem(7, new ItemStack(Items.REDSTONE, 37));
                 if (grouped) level.setBlock(lamp, Blocks.REDSTONE_LAMP.defaultBlockState(), Block.UPDATE_CLIENTS);
@@ -64,7 +64,7 @@ public final class FabricSnapshotFixture implements DedicatedServerModInitialize
                     || (grouped && !level.getBlockState(lamp).is(Blocks.REDSTONE_LAMP))
                     || !level.getFluidState(water).is(Fluids.WATER))
                 throw new AssertionError("lost blocks or inventory");
-            System.out.println("FIXTURE verified inventory, facing, water and observer, restored=" + FabricClockProbe.restoring);
+            System.out.println("FIXTURE verified inventory, facing, water and observer, restored=" + FabricBridge.restoring);
             long base = level.getGameTime();
             long[] previous = {base};
             ServerTickEvents.END_SERVER_TICK.register(tick -> {

@@ -1,4 +1,4 @@
-package io.github.kelemiao.oleland.selftest;
+package io.github.kelemiao.oleland.bridge;
 
 import io.github.kelemiao.oleland.kernel.execution.ClockBridge;
 import io.github.kelemiao.oleland.kernel.execution.TickCommand;
@@ -11,8 +11,8 @@ import net.minecraft.server.MinecraftServer;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
-/** Only packaged into the disposable dedicated test installation. */
-public final class FabricClockProbe implements DedicatedServerModInitializer {
+/** Dormant outside the dedicated child launched with an Oleland bridge ticket. */
+public final class FabricBridge implements DedicatedServerModInitializer {
     private ClockBridge.Peer peer;
     private List<net.minecraft.nbt.CompoundTag> imported = List.of();
     static boolean restoring;
