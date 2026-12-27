@@ -82,6 +82,33 @@ python -I selftest/audit-mixins.py <游戏 jar> <解包后的 Fabric API 类目�
 
 前者检查会话转换、服务启动互斥、准备与排队取消、启动时重复取消、执行器拒绝任务、异常退出、桥接协议与能力约束。后者检查不同线程和嵌套回调的连接归属、清理条件、机器成组放行、Servux 就绪索引、唤醒队列次序和并发去重。
 
+安装检查测试使用无可执行代码的模拟包。总会测试缺少许可文件与未接受许可的情况。仅当本地 `run-selftest/server/eula.txt` 已有许可记录时，才额外测试安装内容变化、复制边界和单次启动限制。
+
+### 用发行客户端包检查本地安装
+
+只使用已核实来源的独立测试模板。模板中需已有 `server.jar`、用户自行接受的 `eula.txt`。Fabric 还需要预先安装好 1.21.11 依赖、Fabric API，且不能预装桥接或实验夹具。检查模板中的 `config`、`mods`、`libraries`、`versions`、`.fabric` 目录，确保可以将其完整复制到测试目录。命令在仓库根目录运行。
+
+```powershell
+./gradlew.bat :1.21.11:buildAndCollect :1.21.11:fabricBridge
+$java = (Get-Command java.exe).Source
+$client = 'build/libs/0.3.80/oleland-0.3.80+1.21.11.jar'
+$main = 'io.github.kelemiao.oleland.kernel.execution.ServerDiagnostics'
+$bridge = 'build/libs/0.3.80/bridge/oleland-fabric-bridge-0.3.80+1.21.11.jar'
+$template = 'run-selftest/server-combined054'
+& $java -cp $client $main inspect fabric $template 1536 $bridge
+```
+
+逐项核对输出的文件和来源。认可后，使用同一个 Java 执行以下命令并手动输入末行 `sha256=` 后的总摘要。不要自动从检查结果批准新摘要。Vanilla 的两个命令均使用 `vanilla`、对应模板、堆上限和 `'-'` 作为四个安装参数。
+
+```powershell
+$approved = Read-Host 'Approved SHA-256'
+& $java -cp $client $main probe fabric $template 1536 $bridge $approved 'build/kernel-tests/probes'
+```
+
+核对 `PASS process exited cleanly` 和退出码。只有 Fabric 会验证单步。每次生成新的 `work=` 目录，保留测试世界与日志供复查。请勿将这些目录上传。只使用可信程序，独立 JVM 拥有当前用户的系统权限。
+
+### 运行控制台与快照测试
+
 另有独立进程诊断。只传入自己信任、已安装依赖、已有 EULA 接受记录的 1.21.11 原版或 Fabric 测试服目录。目录内入口须为 `server.jar`。示例目录属于本机测试夹具，不随仓库分发。
 
 ```powershell
@@ -96,8 +123,8 @@ $template = 'run-selftest/server-combined054'
 
 ```powershell
 ./gradlew.bat :1.21.11:fabricBridge :1.21.11:bridgeFixture
-$bridge = 'build/libs/0.3.79/bridge/oleland-fabric-bridge-0.3.79+1.21.11.jar'
-$fixture = 'versions/1.21.11/build/bridge-test/oleland-bridge-fixture-0.3.79+1.21.11.jar'
+$bridge = 'build/libs/0.3.80/bridge/oleland-fabric-bridge-0.3.80+1.21.11.jar'
+$fixture = 'versions/1.21.11/build/bridge-test/oleland-bridge-fixture-0.3.80+1.21.11.jar'
 ./selftest/kernel/dedicated.ps1 -Template $template -Java $java -BridgeJar $bridge
 ./selftest/kernel/dedicated.ps1 -Template $template -Java $java -BridgeJar $bridge -FixtureJar $fixture -SnapshotTest
 ```
@@ -138,7 +165,7 @@ try {
 
 ```powershell
 ./gradlew.bat :1.21.11:build '-Poleland.selftest=release'
-$testJar = (Resolve-Path 'versions/1.21.11/build/libs/oleland-0.3.79+1.21.11.jar').Path
+$testJar = (Resolve-Path 'versions/1.21.11/build/libs/oleland-0.3.80+1.21.11.jar').Path
 ./selftest/release/launch.ps1 -Scenario realservux -Dest $copy -ServerProperties $properties -Jar $testJar -Run 1 -Xmx 5G
 ```
 

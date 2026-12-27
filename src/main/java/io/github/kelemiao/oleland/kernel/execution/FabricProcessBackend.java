@@ -39,7 +39,17 @@ public final class FabricProcessBackend implements ExecutionBackend<FabricProces
     }
 
     private FabricProcessBackend(Path java, Path directory, Consumer<String> log, boolean snapshots, ChunkBatch initial) {
-        process = new DedicatedBackend(java, directory, log);
+        this(new DedicatedBackend(java, directory, log), snapshots, initial);
+    }
+
+    public FabricProcessBackend(ServerInstallation.Stage stage, Consumer<String> log, ChunkBatch initial) {
+        this(new DedicatedBackend(stage, log), true, initial);
+        if (stage.profile().kind() != ServerInstallation.Kind.FABRIC)
+            throw new IllegalArgumentException("Expected a Fabric installation");
+    }
+
+    private FabricProcessBackend(DedicatedBackend process, boolean snapshots, ChunkBatch initial) {
+        this.process = process;
         this.snapshots = snapshots;
         this.initial = initial;
     }

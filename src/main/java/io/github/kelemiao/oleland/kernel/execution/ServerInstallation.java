@@ -1,0 +1,258 @@
+package io.github.kelemiao.oleland.kernel.execution;
+
+import java.io.*;
+import java.net.*;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
+import java.security.*;
+import java.util.*;
+import java.util.zip.ZipFile;
+
+/**
+ * Inventory and stage an explicitly trusted local template. The inventory is not a signature
+ * or a sandbox. Inspecting it never launches a program, creates a world, or accepts a licence.
+ */
+public final class ServerInstallation {
+    public static final String GAME = "1.21.11";
+    private static final String BRIDGE = "mods/oleland-fabric-bridge.jar";
+    private static final String BRIDGE_CLASS = "io/github/kelemiao/oleland/bridge/FabricBridge.class";
+    private static final String FIXTURE_CLASS = "io/github/kelemiao/oleland/bridge/FabricSnapshotFixture.class";
+    private static final int MAX_FILES = 20000;
+    private static final long MAX_BYTES = 8L << 30;
+    private static final List<String> BASE = List.of("server.jar", "eula.txt");
+    private static final List<String> FABRIC = List.of("libraries", "versions", ".fabric", "mods", "config");
+
+    public enum Kind { VANILLA, FABRIC }
+
+    public record Summary(Kind kind, String game, String loader, Path executable, int heapMiB,
+                          int fileCount, long bytes, String digest) {}
+
+    private record Entry(Path source, long size, String digest) {}
+    private final Summary summary;
+    private final Path template, bridge;
+    private final String javaDigest;
+    private final SortedMap<String, Entry> files;
+
+    private ServerInstallation(Summary summary, Path template, Path bridge, String javaDigest, SortedMap<String, Entry> files) {
+        this.javaDigest = javaDigest;
+        this.summary = summary;
+        this.template = template;
+        this.bridge = bridge;
+        this.files = Collections.unmodifiableSortedMap(files);
+    }
+
+    public Summary summary() { return summary; }
+
+    public Map<String, String> fileDigests() {
+        var result = new TreeMap<String, String>();
+        files.forEach((name, entry) -> result.put(name, entry.digest()));
+        return Collections.unmodifiableMap(result);
+    }
+
+    private static MessageDigest sha256() {
+        try { return MessageDigest.getInstance("SHA-256"); }
+        catch (NoSuchAlgorithmException impossible) { throw new AssertionError(impossible); }
+    }
+
+    private static String digest(Path path) throws IOException {
+        var hash = sha256();
+        try (var in = new DigestInputStream(Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS), hash)) {
+            in.transferTo(OutputStream.nullOutputStream());
+        }
+        return HexFormat.of().formatHex(hash.digest());
+    }
+
+    private static String metadata(ZipFile jar, String name) throws IOException {
+        var entry = jar.getEntry(name);
+        if (entry == null || entry.getSize() < 0 || entry.getSize() > 65536)
+            throw new IOException("Missing or unsupported " + name);
+        try (var stream = jar.getInputStream(entry)) {
+            var bytes = stream.readNBytes(65537);
+            if (bytes.length != entry.getSize()) throw new IOException("Incomplete " + name);
+            return new String(bytes, StandardCharsets.UTF_8);
+        }
+    }
+
+    private static String version(Kind kind, Path launcher) throws IOException {
+        try (var jar = new ZipFile(launcher.toFile())) {
+            if (kind == Kind.VANILLA) {
+                String[] fields = metadata(jar, "META-INF/versions.list").strip().split("\\t");
+                if (fields.length != 3 || !GAME.equals(fields[1]) || jar.getEntry("META-INF/versions/" + fields[2]) == null)
+                    throw new IOException("Expected vanilla " + GAME + " bundler");
+                return "vanilla";
+            }
+            Properties properties = new Properties();
+            properties.load(new StringReader(metadata(jar, "install.properties")));
+            String loader = properties.getProperty("fabric-loader-version", "");
+            if (!GAME.equals(properties.getProperty("game-version")) || !loader.matches("[0-9]+[.][0-9]+[.][0-9]+"))
+                throw new IOException("Expected installed Fabric server for " + GAME);
+            return loader;
+        }
+    }
+
+    private static void regular(Path path) throws IOException {
+        if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS) || Files.isSymbolicLink(path))
+            throw new IOException("Expected a regular file: " + path.getFileName());
+    }
+
+    private static void tree(SortedMap<String, Path> paths, Path base, Path root) throws IOException {
+        if (!Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS)) throw new IOException("Unsupported directory " + root);
+        try (var walk = Files.walk(root)) {
+            for (var iterator = walk.iterator(); iterator.hasNext();) {
+                var path = iterator.next();
+                if (Files.isSymbolicLink(path) || !path.toRealPath().startsWith(base))
+                    throw new IOException("Linked installation entry");
+                if (Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) continue;
+                regular(path);
+                String name = base.relativize(path).toString().replace(File.separatorChar, '/');
+                // A staged tree also contains the generated server.properties.
+                if (paths.putIfAbsent(name, path) != null || paths.size() > MAX_FILES + 1)
+                    throw new IOException("Invalid installation layout");
+            }
+        } catch (UncheckedIOException failure) {
+            throw failure.getCause();
+        }
+    }
+
+    public static ServerInstallation inspect(Kind kind, Path executable, Path template, Path bridge, int heapMiB)
+            throws IOException {
+        Objects.requireNonNull(kind);
+        if (heapMiB < 512 || heapMiB > 16384) throw new IllegalArgumentException("Heap must be 512..16384 MiB");
+        Path java = executable.toRealPath();
+        Path root = template.toRealPath();
+        regular(java);
+        if (!Files.isExecutable(java)) throw new IOException("Java executable unavailable");
+        var input = new TreeMap<String, Path>();
+        for (String name : BASE) {
+            regular(root.resolve(name));
+            input.put(name, root.resolve(name));
+        }
+        var eula = new Properties();
+        try (var stream = Files.newInputStream(input.get("eula.txt"))) { eula.load(stream); }
+        if (!"true".equals(eula.getProperty("eula"))) throw new IOException("Missing prior EULA acceptance");
+        String loader = version(kind, input.get("server.jar"));
+        if (kind == Kind.FABRIC) {
+            if (bridge == null) throw new IOException("Explicit Fabric bridge required");
+            bridge = bridge.toAbsolutePath().normalize();
+            regular(bridge);
+            try (var jar = new ZipFile(bridge.toFile())) {
+                if (jar.getEntry(BRIDGE_CLASS) == null || jar.getEntry(FIXTURE_CLASS) != null)
+                    throw new IOException("Expected the dedicated Oleland bridge");
+            }
+            for (String name : FABRIC) {
+                Path path = root.resolve(name);
+                if (Files.exists(path, LinkOption.NOFOLLOW_LINKS)) tree(input, root, path);
+            }
+            if (!input.containsKey(".fabric/server/" + GAME + "-server.jar")
+                    || !input.containsKey(".fabric/server/fabric-loader-server-" + loader + "-minecraft-" + GAME + ".jar"))
+                throw new IOException("Expected a preinstalled offline Fabric runtime");
+            for (var entry : input.entrySet()) {
+                String name = entry.getKey();
+                if (name.equalsIgnoreCase(BRIDGE)) throw new IOException("Bridge path already occupied");
+                if (!name.startsWith("mods/") || !name.toLowerCase(Locale.ROOT).endsWith(".jar")) continue;
+                try (var jar = new ZipFile(entry.getValue().toFile())) {
+                    if (jar.getEntry(BRIDGE_CLASS) != null || jar.getEntry(FIXTURE_CLASS) != null)
+                        throw new IOException("Remove existing bridge or test fixture from template mods");
+                }
+            }
+            input.put(BRIDGE, bridge);
+        } else if (bridge != null) throw new IOException("Unexpected bridge for vanilla");
+        if (input.size() > MAX_FILES) throw new IOException("Too many installation files");
+        long size = 0;
+        var files = new TreeMap<String, Entry>();
+        String javaDigest = digest(java);
+        var identity = sha256();
+        try (var out = new DataOutputStream(new DigestOutputStream(OutputStream.nullOutputStream(), identity))) {
+            out.writeUTF(kind.name());
+            out.writeUTF(GAME);
+            out.writeUTF(loader);
+            out.writeUTF(java.toString());
+            out.writeUTF(javaDigest);
+            out.writeInt(heapMiB);
+            for (var file : input.entrySet()) {
+                long length = Files.size(file.getValue());
+                if (length > MAX_BYTES - size) throw new IOException("Installation too large");
+                size += length;
+                var entry = new Entry(file.getValue(), length, digest(file.getValue()));
+                files.put(file.getKey(), entry);
+                out.writeUTF(file.getKey());
+                out.writeLong(length);
+                out.writeUTF(entry.digest());
+            }
+        }
+        var summary = new Summary(kind, GAME, loader, java, heapMiB, files.size(), size, HexFormat.of().formatHex(identity.digest()));
+        return new ServerInstallation(summary, root, bridge, javaDigest, files);
+    }
+
+    /** The reviewed digest must come from the approved configuration, not from an automatic refresh. */
+    public Stage stage(Path pool, String approvedDigest) throws IOException {
+        if (!summary.digest().equals(approvedDigest)) throw new IOException("Installation has not been approved");
+        if (pool.toAbsolutePath().normalize().startsWith(template)) throw new IOException("Cannot stage inside a template");
+        var current = inspect(summary.kind(), summary.executable(), template, bridge, summary.heapMiB());
+        if (!summary.equals(current.summary)) throw new IOException("Installation changed after review");
+        Path destination = Files.createDirectories(pool).toRealPath();
+        if (destination.startsWith(template)) throw new IOException("Cannot stage inside a template");
+        var root = Files.createTempDirectory(destination, "oleland-");
+        for (var file : files.entrySet()) {
+            Path path = root.resolve(file.getKey()).normalize();
+            if (!path.startsWith(root)) throw new IOException("Invalid installation path");
+            Files.createDirectories(path.getParent());
+            Files.copy(file.getValue().source(), path, LinkOption.NOFOLLOW_LINKS);
+            regular(path);
+        }
+        int port;
+        try (var listener = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+            port = listener.getLocalPort();
+        }
+        var settings = root.resolve("server.properties");
+        Files.writeString(settings, """
+                server-ip=127.0.0.1
+                server-port=%d
+                level-name=world
+                level-type=minecraft:flat
+                generator-settings={"biome":"minecraft:plains","layers":[{"height":1,"block":"minecraft:bedrock"},{"height":3,"block":"minecraft:dirt"}]}
+                enable-rcon=false
+                enable-query=false
+                management-server-enabled=false
+                view-distance=3
+                simulation-distance=3
+                max-players=1
+                online-mode=true
+                """.formatted(port), StandardOpenOption.CREATE_NEW);
+        return new Stage(root, port, digest(settings));
+    }
+
+    /** Opaque per-run handle. Never point a launch at the original template. */
+    public final class Stage {
+        private final Path root;
+        private final int port;
+        private final String settings;
+        private boolean claimed;
+
+        private Stage(Path root, int port, String settings) {
+            this.root = root;
+            this.port = port;
+            this.settings = settings;
+        }
+
+        public Summary profile() { return summary; }
+        public int port() { return port; }
+        public Path directory() { return root; }
+
+        synchronized void claimForLaunch() throws IOException {
+            if (claimed) throw new IOException("Staged installation already used");
+            claimed = true;
+            if (!javaDigest.equals(digest(summary.executable()))) throw new IOException("Java changed before launch");
+            var found = new TreeMap<String, Path>();
+            tree(found, root, root);
+            Path config = found.remove("server.properties");
+            if (config == null || !settings.equals(digest(config)) || !files.keySet().equals(found.keySet()))
+                throw new IOException("Staged file list or launch settings changed");
+            for (var file : found.entrySet()) {
+                var pinned = files.get(file.getKey());
+                if (Files.size(file.getValue()) != pinned.size() || !pinned.digest().equals(digest(file.getValue())))
+                    throw new IOException("Staged file changed: " + file.getKey());
+            }
+        }
+    }
+}

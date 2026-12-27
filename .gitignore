@@ -31,6 +31,7 @@ run/
 # self-test working files (test server world, dev client run directory, logs)
 
 run-selftest/
+/logs/
 
 # java
 

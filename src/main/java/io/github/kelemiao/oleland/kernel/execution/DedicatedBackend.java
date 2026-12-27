@@ -8,6 +8,7 @@ import java.nio.file.LinkOption;
 import java.util.Objects;
 import java.util.Properties;
 import java.util.Set;
+import java.util.Locale;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.TimeUnit;
@@ -24,8 +25,18 @@ public final class DedicatedBackend implements ExecutionBackend<DedicatedBackend
             Set.of(Capability.GLOBAL_CLOCK));
     private final Path java, directory;
     private final Consumer<String> log;
+    private final ServerInstallation.Stage stage;
 
     public DedicatedBackend(Path java, Path directory, Consumer<String> log) {
+        this(java, directory, log, null);
+    }
+
+    public DedicatedBackend(ServerInstallation.Stage stage, Consumer<String> log) {
+        this(stage.profile().executable(), stage.directory(), log, stage);
+    }
+
+    private DedicatedBackend(Path java, Path directory, Consumer<String> log, ServerInstallation.Stage stage) {
+        this.stage = stage;
         this.java = java.toAbsolutePath().normalize();
         this.directory = directory.toAbsolutePath().normalize();
         this.log = Objects.requireNonNull(log);
@@ -62,10 +73,17 @@ public final class DedicatedBackend implements ExecutionBackend<DedicatedBackend
     ConsoleHost launch(String ticket) throws IOException {
         // Preparation may run early and wait behind another host. Recheck the installation at launch.
         prepare();
-        ProcessBuilder builder = new ProcessBuilder(java.toString(), "-Xms256M", "-Xmx2G",
+        if (stage != null) stage.claimForLaunch();
+        int heap = stage == null ? 2048 : stage.profile().heapMiB();
+        ProcessBuilder builder = new ProcessBuilder(java.toString(), "-Xms256M", "-Xmx" + heap + "M",
                 "-Dfile.encoding=UTF-8", "-Dstdout.encoding=UTF-8", "-Dstderr.encoding=UTF-8",
                 "-jar", "server.jar", "nogui")
                 .directory(directory.toFile()).redirectErrorStream(true);
+        if (stage != null) {
+            // Do not forward launcher tokens, JVM injection variables or proxy credentials.
+            var allowed = Set.of("SYSTEMROOT", "WINDIR", "OS", "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL", "TZ");
+            builder.environment().keySet().removeIf(key -> !allowed.contains(key.toUpperCase(Locale.ROOT)));
+        }
         if (ticket == null) builder.environment().remove(ClockBridge.ENV);
         else builder.environment().put(ClockBridge.ENV, ticket);
         Process process = builder.start();

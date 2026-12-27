@@ -4,7 +4,8 @@ $output = Join-Path $PSScriptRoot ([guid]::NewGuid().ToString('N'))
 $classes = New-Item -Path $output -ItemType Directory
 try {
     $files = (Get-ChildItem -LiteralPath "$kernel/execution" -Filter '*.java').FullName
-    javac --release 21 -encoding UTF-8 -d $output "$kernel/ServerLane.java" "$kernel/SessionLifecycle.java" "$PSScriptRoot/KernelTest.java" "$PSScriptRoot/BackendTest.java" "$PSScriptRoot/ClockBridgeTest.java" @files
+    $tests = 'KernelTest', 'BackendTest', 'ClockBridgeTest', 'InstallationTest' | ForEach-Object { Join-Path $PSScriptRoot "$_.java" }
+    javac --release 21 -encoding UTF-8 -d $output "$kernel/ServerLane.java" "$kernel/SessionLifecycle.java" @tests @files
     if ($LASTEXITCODE -ne 0) { throw 'Kernel test compilation failed' }
     java -cp $output KernelTest
     if ($LASTEXITCODE -ne 0) { throw 'Kernel test failed' }
@@ -12,6 +13,13 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Backend test failed' }
     java -cp $output io.github.kelemiao.oleland.kernel.execution.ClockBridgeTest
     if ($LASTEXITCODE -ne 0) { throw 'Clock bridge test failed' }
+    $eula = Join-Path $PSScriptRoot '../../run-selftest/server/eula.txt'
+    $inputs = @()
+    if ((Test-Path -LiteralPath $eula) -and (Select-String -LiteralPath $eula -Pattern '^eula=true$' -Quiet)) {
+        $inputs += $eula
+    }
+    java -cp $output io.github.kelemiao.oleland.kernel.execution.InstallationTest @inputs
+    if ($LASTEXITCODE -ne 0) { throw 'Installation test failed' }
 } finally {
     if ($classes.Parent.FullName -eq (Resolve-Path -LiteralPath $PSScriptRoot).Path -and $classes.FullName -eq $output) {
         Remove-Item -LiteralPath $classes.FullName -Recurse -Force
