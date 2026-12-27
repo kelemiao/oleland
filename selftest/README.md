@@ -23,7 +23,7 @@ Oleland 用全自动自测代替手工试玩。每次运行一个“场景”，
 | `java/.../selftest/LitematicaTest.java` | 场景 `litematica`：写一个 3x3 石台的小 `.litematic` 并让 Litematica 读进来、摆到脚下，把内容来源设成 Litematica 投影，核对沙盒里就是投影里的石头 |
 | `java/.../selftest/DimensionTest.java` | 场景 `dimension`：进沙盒后在沙盒里发换维度的命令，核对沙盒自行结束、回到真实世界的维度与身体原位，并留下原因日志 |
 | `java/.../selftest/TntDupeTest.java` | 场景 `tntdupe`：在真实测试服上搭一台 TNT 复制机并开动，进沙盒后它接着复制；在沙盒里拆掉它，真实服务器上的那台不受影响；第二个沙盒里再复制；最后清场 |
-| `java/.../selftest/PistonClockTest.java` | 场景 `pistonclock`：在玩家头顶架三台永不停歇的活塞钟，进沙盒时切换必然落在某次行程中间，核对沙盒里没有哪台钟丢了方块、三台都接着走、退出后真实服务器上的也照常，最后清场 |
+| `java/.../selftest/PistonClockTest.java` | 场景 `pistonclock`：在玩家头顶架三台永不停歇的活塞钟，错开接管时刻，检查每次服务端读数都能找到恰好一个红石块，三台钟在沙盒和返回后的原服均继续运转，最后清场 |
 | `java/.../selftest/CarpetTest.java` | 场景 `carpet`：把 Carpet 当作玩家安装的普通模组，验证它在沙盒服务端原生生效，规则、命令、假人、脚本、tick rate 有效且退出后清理，第二个沙盒从默认状态开始 |
 | `java/.../selftest/CarpetPlusTest.java` | 场景 `carpetplus`：装上 TIS Addition 与 Gugle 的 Carpet Addition 两个附加包，验证附加包命令只在沙盒里应答、规则门控（`commandManipulate` 关→开，客户端命令树跟着刷新）与退出后复位、Carpet 假人独立加载远处区块并在被杀后卸载、`/tick rate 40` 与 `/tick freeze` 只作用于沙盒（冻结状态下退出也正常） |
 | `java/.../selftest/ModdedTest.java` | 场景 `modded`：自己进 NEB + 完整模组测试服，检查进沙盒、带组件装备（含服务器专有附魔与潜影盒内容）跨到沙盒服务端、破坏方块只到沙盒、40 秒真实服务器保活、真实更新保留、退出撤销 |
@@ -80,7 +80,23 @@ python -I selftest/audit-mixins.py <游戏 jar> <解包后的 Fabric API 类目�
 ./selftest/kernel/machines.ps1
 ```
 
-前者检查会话转换、服务启动互斥、准备与排队取消、启动时重复取消、执行器拒绝任务、异常退出、桥接协议与能力约束。后者检查不同线程和嵌套回调的连接归属、清理条件、机器成组放行、Servux 就绪索引、唤醒队列次序和并发去重。
+前者检查会话转换、服务启动互斥、准备与排队取消、启动时重复取消、执行器拒绝任务、异常退出、桥接协议与能力约束。后者检查不同线程和嵌套回调的连接归属、清理条件、机器成组放行、Servux 就绪索引、唤醒队列次序和并发去重。活塞检查覆盖六个方向的伸出与回缩、负载丢失、进度不同、方向冲突、落地状态不一致和特殊方块。
+
+### 连续活塞接管
+
+```powershell
+./selftest/run-selftest.ps1 -Scenario pistonclock -Iterations 24 -TimeoutSeconds 480
+$results = Get-Content build/selftest/result.txt
+$ms = @($results | ForEach-Object {
+    if ($_ -match 'the change came [0-9]+ ticks \(([0-9]+) ms\)') { [int]$Matches[1] }
+} | Sort-Object)
+if ($results[0] -ne 'PASS' -or $ms.Count -ne 24) { throw 'incomplete run' }
+($ms[11] + $ms[12]) / 2
+```
+
+统计从按键到观察到沙盒接管的毫秒数，包含首轮。另看客户端日志的 `confirmed … recent piston strokes` 与 `takeover after`，分别用于确认提前交接和统计等待刻数。服务端只将已落下的红石块和移动实体中实际携带的红石块计入负载。活塞头不计入。若只看到活塞头，缺失检测应失败。
+
+### 安装检查与独立进程
 
 安装检查测试使用无可执行代码的模拟包。总会测试缺少许可文件与未接受许可的情况。仅当本地 `run-selftest/server/eula.txt` 已有许可记录时，才额外测试安装内容变化、复制边界和单次启动限制。
 
@@ -91,9 +107,9 @@ python -I selftest/audit-mixins.py <游戏 jar> <解包后的 Fabric API 类目�
 ```powershell
 ./gradlew.bat :1.21.11:buildAndCollect :1.21.11:fabricBridge
 $java = (Get-Command java.exe).Source
-$client = 'build/libs/0.3.82/oleland-0.3.82+1.21.11.jar'
+$client = 'build/libs/0.3.83/oleland-0.3.83+1.21.11.jar'
 $main = 'io.github.kelemiao.oleland.kernel.execution.ServerDiagnostics'
-$bridge = 'build/libs/0.3.82/bridge/oleland-fabric-bridge-0.3.82+1.21.11.jar'
+$bridge = 'build/libs/0.3.83/bridge/oleland-fabric-bridge-0.3.83+1.21.11.jar'
 $template = 'run-selftest/server-combined054'
 & $java -cp $client $main inspect fabric $template 1536 $bridge
 ```
@@ -137,8 +153,8 @@ $template = 'run-selftest/server-combined054'
 
 ```powershell
 ./gradlew.bat :1.21.11:fabricBridge :1.21.11:bridgeFixture
-$bridge = 'build/libs/0.3.82/bridge/oleland-fabric-bridge-0.3.82+1.21.11.jar'
-$fixture = 'versions/1.21.11/build/bridge-test/oleland-bridge-fixture-0.3.82+1.21.11.jar'
+$bridge = 'build/libs/0.3.83/bridge/oleland-fabric-bridge-0.3.83+1.21.11.jar'
+$fixture = 'versions/1.21.11/build/bridge-test/oleland-bridge-fixture-0.3.83+1.21.11.jar'
 ./selftest/kernel/dedicated.ps1 -Template $template -Java $java -BridgeJar $bridge
 ./selftest/kernel/dedicated.ps1 -Template $template -Java $java -BridgeJar $bridge -FixtureJar $fixture -SnapshotTest
 ```
@@ -179,7 +195,7 @@ try {
 
 ```powershell
 ./gradlew.bat :1.21.11:build '-Poleland.selftest=release'
-$testJar = (Resolve-Path 'versions/1.21.11/build/libs/oleland-0.3.82+1.21.11.jar').Path
+$testJar = (Resolve-Path 'versions/1.21.11/build/libs/oleland-0.3.83+1.21.11.jar').Path
 ./selftest/release/launch.ps1 -Scenario realservux -Dest $copy -ServerProperties $properties -Jar $testJar -Run 1 -Xmx 5G
 ```
 

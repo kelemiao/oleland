@@ -4,6 +4,7 @@ import io.github.kelemiao.oleland.OlelandClient;
 import io.github.kelemiao.oleland.OlelandConfig;
 import io.github.kelemiao.oleland.compat.OlelandHurtScreen;
 import io.github.kelemiao.oleland.kernel.ConnectionScope;
+import io.github.kelemiao.oleland.kernel.PistonHandoff;
 import io.github.kelemiao.oleland.kernel.execution.BackendRun;
 import io.github.kelemiao.oleland.kernel.execution.ExecutionBackend;
 import io.github.kelemiao.oleland.mixin.session.ClientPacketListenerAccessor;
@@ -571,13 +572,12 @@ public final class SandboxSession {
     private long lastBlockPacketNanos;
     /**
      * One piston stroke the real server has begun, as far as its first packets tell it: what blocks
-     * leave which places, each for the place next to it. {@code drawing} is a piston drawing back
-     * with what it pulls, else a push. The packets that land the blocks come two ticks after these;
+     * leave which places, each for the place next to it. The packets that land the blocks come two ticks after these;
      * a change made in between leaves the stroke to be finished from this, see
      * {@link #finishTheStrokesOnTheWire}. Written on the client's thread as packets are folded; read
      * on the sandbox server's thread by the last takeover step, which the client's thread hands to it.
      */
-    private record Stroke(BlockPos piston, Direction facing, boolean drawing, long began,
+    private record Stroke(BlockPos piston, Direction facing, boolean extending, long began, boolean singlePath,
                           List<Map.Entry<BlockPos, BlockState>> moves) {
     }
     /** The last stroke each piston began since the way in started, by the piston's position. */
@@ -2895,7 +2895,9 @@ public final class SandboxSession {
             if (isPulledOrPushed(first)) {
                 moves.add(Map.entry(pos.relative(facing).immutable(), first));
             }
-            return new Stroke(pos.immutable(), facing, true, ticks, moves);
+            boolean clear = before.setValue(PistonBaseBlock.EXTENDED, true) == after
+                    && taken.getBlockState(pos.relative(facing, 2)).is(Blocks.AIR);
+            return new Stroke(pos.immutable(), facing, true, ticks, clear, moves);
         }
         if (after.isAir() && !before.isAir()) {
             for (Direction facing : Direction.values()) {
@@ -2903,11 +2905,11 @@ public final class SandboxSession {
                 BlockState piston = taken.getBlockState(head);
                 BlockState behind = taken.getBlockState(head.relative(facing.getOpposite()));
                 if (isExtended(piston, facing)) {
-                    return new Stroke(head.immutable(), facing, false, ticks, new ArrayList<>());
+                    return new Stroke(head.immutable(), facing, false, ticks, false, new ArrayList<>());
                 }
                 if (isExtended(behind, facing) && behind.is(Blocks.STICKY_PISTON)
                         && piston.is(Blocks.PISTON_HEAD) && isPulledOrPushed(before)) {
-                    return new Stroke(head.relative(facing.getOpposite()).immutable(), facing, false, ticks,
+                    return new Stroke(head.relative(facing.getOpposite()).immutable(), facing, false, ticks, true,
                             new ArrayList<>(List.of(Map.entry(pos.immutable(), before))));
                 }
             }
@@ -2965,7 +2967,7 @@ public final class SandboxSession {
                 }
                 return;
             }
-            if (!theWireIsQuietForTheChange(wordHeardAtTick)) {
+            if (!theWireIsQuietForTheChange(mc.level, wordHeardAtTick)) {
                 return;
             }
         }
@@ -3204,20 +3206,44 @@ public final class SandboxSession {
     }
 
     /**
-     * Whether the change may be made now. Not while a piston stroke is half told on the wire, unless
-     * that is waited out ({@link #STROKE_WAIT_TICKS}): then the stroke is finished in the sandbox from
+     * Keep the stroke wait unless the entire motion or its landing is visible, or
+     * the timer runs out ({@link #STROKE_WAIT_TICKS}): then the stroke is finished in the sandbox from
      * what its first packets said of it, see {@link #finishTheStrokesOnTheWire}. And not inside a burst
      * of the real server's block packets ({@link #QUIET_NANOS} after the last of them), unless that is
      * waited out too. On the client's thread.
      *
      * @param askedAtTick the tick after which waiting began: the word's, or the late entities'
      */
-    private boolean theWireIsQuietForTheChange(long askedAtTick) {
+    private boolean theWireIsQuietForTheChange(ClientLevel level, long askedAtTick) {
         long waited = ticks - askedAtTick;
-        if (waited < STROKE_WAIT_TICKS && ticks < strokeOnTheWireUntilTick) {
-            return false;
+        if (waited >= STROKE_WAIT_TICKS + QUIET_WAIT_TICKS) return true;
+        if (System.nanoTime() - lastBlockPacketNanos < QUIET_NANOS) return false;
+        if (waited >= STROKE_WAIT_TICKS || ticks >= strokeOnTheWireUntilTick) return true;
+
+        // Nearby vanilla events can already supply both moving block entities.
+        // Check every recent stroke on the same frame refreshMovingPistons will capture.
+        WorldSnapshot taken = snapshot;
+        if (taken == null || level == null || level != levelAtSnapshot
+                || OlelandConfig.contentSource() == OlelandConfig.ContentSource.LITEMATICA
+                || strokesOnTheWire.size() > 64) return false;
+        int confirmed = 0;
+        for (Stroke stroke : strokesOnTheWire.values()) {
+            if (stroke.began() + STROKE_ON_THE_WIRE_TICKS <= ticks) continue;
+            BlockPos base = stroke.piston();
+            BlockPos far = base.relative(stroke.facing(), 2);
+            if (!stroke.singlePath() || !availableForStroke(level, taken, base) || !availableForStroke(level, taken, far)
+                    || !PistonHandoff.complete(base, stroke.facing(), stroke.extending(), stroke.moves(),
+                            taken::getBlockState, level)) return false;
+            confirmed++;
         }
-        return waited >= STROKE_WAIT_TICKS + QUIET_WAIT_TICKS || System.nanoTime() - lastBlockPacketNanos >= QUIET_NANOS;
+        if (confirmed == 0) return false;
+        OlelandClient.LOGGER.info("Sandbox: confirmed {} recent piston strokes before timeout", confirmed);
+        return true;
+    }
+
+    private static boolean availableForStroke(ClientLevel level, WorldSnapshot taken, BlockPos pos) {
+        int x = pos.getX() >> 4, z = pos.getZ() >> 4;
+        return taken.hasChunk(x, z) && level.getChunkSource().getChunkNow(x, z) != null;
     }
 
     private void catchUpBlockEntity(BlockPos pos, BlockEntityType<?> type, CompoundTag tag) {
@@ -3560,13 +3586,13 @@ public final class SandboxSession {
             if (atHead == null) {
                 continue;
             }
-            if (stroke.drawing() && atHead.is(Blocks.PISTON_HEAD)) {
+            if (stroke.extending() && atHead.is(Blocks.PISTON_HEAD)) {
                 continue;
             }
             // What the stroke moves, from the piston outwards: a block noted as it left, else one still
             // standing there whose packet had not come when the way in closed.
             List<Map.Entry<BlockPos, BlockState>> moves = new ArrayList<>();
-            for (int along = stroke.drawing() ? 1 : 2; along <= 12; along++) {
+            for (int along = stroke.extending() ? 1 : 2; along <= 12; along++) {
                 BlockPos at = pistonAt.relative(facing, along);
                 BlockState noted = null;
                 for (Map.Entry<BlockPos, BlockState> move : stroke.moves()) {
@@ -3583,11 +3609,11 @@ public final class SandboxSession {
                     break;
                 }
             }
-            Direction to = stroke.drawing() ? facing : facing.getOpposite();
+            Direction to = stroke.extending() ? facing : facing.getOpposite();
             for (int i = moves.size() - 1; i >= 0; i--) {
                 putDown(started, level, moves.get(i).getKey().relative(to), moves.get(i).getValue());
             }
-            if (stroke.drawing()) {
+            if (stroke.extending()) {
                 putDown(started, level, head, Blocks.PISTON_HEAD.defaultBlockState().setValue(PistonHeadBlock.FACING, facing)
                         .setValue(PistonHeadBlock.TYPE, piston.is(Blocks.STICKY_PISTON) ? PistonType.STICKY : PistonType.DEFAULT));
             } else {
@@ -3597,7 +3623,7 @@ public final class SandboxSession {
                 putDown(started, level, pistonAt, piston.setValue(PistonBaseBlock.EXTENDED, false));
             }
             OlelandClient.LOGGER.info("Sandbox: the {} the piston at {} had begun is finished in the sandbox, {} block(s) moved",
-                    stroke.drawing() ? "push" : "pull", pistonAt, moves.size());
+                    stroke.extending() ? "push" : "pull", pistonAt, moves.size());
         }
         strokesOnTheWire.clear();
     }

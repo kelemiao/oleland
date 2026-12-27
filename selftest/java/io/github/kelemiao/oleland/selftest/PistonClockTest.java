@@ -27,18 +27,10 @@ import java.util.concurrent.ConcurrentLinkedDeque;
  * stroke every four or six ticks, and the three clocks are started three ticks apart, so a stroke
  * begins every two or three ticks altogether: the sandbox never finds them all at rest.
  *
- * <p>A piston stroke is told by the real server in packets over three ticks, and what the piston moves
- * is in none of them. With strokes that close together the sandbox finds no moment between two of
- * them to take charge in, and after its bounded wait (see {@code STROKE_WAIT_TICKS} in {@code
- * SandboxSession}) it takes charge in the middle of one, every time. Read as it came, the sandbox had
- * the place the block left empty and no block: the wire stayed off and the clock stood still. So the
- * sandbox finishes a stroke that was half told from what its first packets said of it, see {@code
- * finishTheStrokesOnTheWire} there. Two more things were found with these clocks. The piston block
- * events the frozen sandbox queued while real state was written next to its pistons ran once it was
- * let go: a piston already drawn in drew back once more and took its block away. And for a block the
- * sandbox put down itself nothing told the neighbours, so the wire next to it stayed off. Now not one
- * reading of the sandbox's server finds a clock without its block, and all three go on there and,
- * after leaving, on the real server.
+ * <p>The real server does not send a moving payload as an ordinary block update. A nearby
+ * piston event can give the client a complete pair of moving block entities before the
+ * landing packets arrive. Check that taking over in flight neither loses nor duplicates
+ * the redstone block, including when a moving piston head is present without a payload.
  *
  * <p>{@code tntdupe} has the same stroke cut in the middle for a machine 100 blocks up, which stands
  * still between its strokes: there the change waits for the stroke and takes charge between two.
@@ -46,14 +38,6 @@ import java.util.concurrent.ConcurrentLinkedDeque;
 final class PistonClockTest implements Stage {
     /** One block of a layout, relative to its clock's piston. */
     private record Placed(int x, int y, int z, String state) {
-    }
-
-    /** What one clock holds at one reading: where its block is, and whether a stroke is under way in its two places. */
-    private record Clock(boolean rest, boolean far, boolean moving) {
-        /** The block is there, landed or on its way: a reading without it is the block lost. */
-        boolean blockSomewhere() {
-            return rest || far || moving;
-        }
     }
 
     /** The clocks stand this many blocks over the player's feet: well within the 64 blocks their block events reach. */
@@ -126,8 +110,8 @@ final class PistonClockTest implements Stage {
     private final boolean[] serverSawRest = new boolean[CLOCKS];
     private final boolean[] serverSawFar = new boolean[CLOCKS];
     private volatile int serverMovingSeen;
-    /** How many readings of the sandbox's server found a clock with neither its block nor a stroke in its two places. */
     private volatile int serverLostReadings;
+    private volatile int serverDuplicateReadings;
     private volatile int serverReadings;
     /** Whether a reading of the sandbox's server is out; one a tick at most. */
     private volatile boolean serverRead;
@@ -293,13 +277,19 @@ final class PistonClockTest implements Stage {
                     }
                     return this;
                 }
-                readSandbox(session);
+                // The server publishes a whole sample by clearing this volatile flag.
+                // Queue the next read only after reporting the previous one.
+                if (serverRead) {
+                    if (partTicks > ACTION_TICKS) run.check("clock-sample-returned", false, "timed out reading clocks");
+                    return this;
+                }
                 if (!counting) {
                     counting = true;
                     run.note("the change came " + ticksToTakeOver + " ticks (" + millisToTakeOver + " ms) after the key, with "
                             + screenMovingAtTakeOver + " moving pistons on the screen; the sandbox's server had " + serverMovingAtTakeOver
                             + " at its first reading; once unfrozen: " + describe(mc) + "; the sandbox's server, its first readings: "
                             + String.join(" | ", firstReadings));
+                    readSandbox(session);
                     return this;
                 }
                 look(mc);
@@ -307,12 +297,16 @@ final class PistonClockTest implements Stage {
                     run.check("clocks-run-in-the-sandbox", true, "on the sandbox's server every block was seen at both its places " + partTicks
                             + " ticks after the change; " + describe(mc));
                     run.check("blocks-not-lost-at-takeover", serverLostReadings == 0, serverLostReadings + " of " + serverReadings
-                            + " readings of the sandbox's server found a clock with neither its block nor a stroke in its two places");
+                            + " readings had a missing redstone block");
+                    run.check("no-duplicate-piston-payload", serverDuplicateReadings == 0,
+                            serverDuplicateReadings + " of " + serverReadings + " readings had a duplicate redstone block");
                     run.check("moving-pistons-tick-in-the-sandbox", serverMovingSeen > 0,
                             "a moving piston's block entity was seen " + serverMovingSeen + " times in the clocks on the sandbox's server");
                     SandboxManager.requestReturn();
                     go(Part.LEAVING);
-                } else if (partTicks > RUN_WAIT_TICKS) {
+                } else if (partTicks <= RUN_WAIT_TICKS) {
+                    readSandbox(session);
+                } else {
                     run.check("clocks-run-in-the-sandbox", false, partTicks + " ticks after the change the sandbox's server had seen, at rest and far per clock, "
                             + seen(serverSawRest, serverSawFar) + ", readings with a clock without its block " + serverLostReadings + " of " + serverReadings
                             + "; " + describe(mc) + "; the sandbox's server, a tick a line, its first and last ticks: " + quoted(serverTrace));
@@ -364,6 +358,7 @@ final class PistonClockTest implements Stage {
         counting = false;
         serverMovingSeen = 0;
         serverLostReadings = 0;
+        serverDuplicateReadings = 0;
         serverReadings = 0;
         serverMovingAtTakeOver = -1;
         serverTrace.clear();
@@ -452,21 +447,22 @@ final class PistonClockTest implements Stage {
             try {
                 ServerLevel level = server.sandboxLevel();
                 int moving = 0;
-                int lost = 0;
+                int lost = 0, duplicates = 0;
                 StringBuilder line = new StringBuilder(level.getGameTime() % 1000 + ":");
                 for (int i = 0; i < CLOCKS; i++) {
                     boolean restThere = level.getBlockState(restsAt.get(i)).is(Blocks.REDSTONE_BLOCK);
                     boolean farThere = level.getBlockState(farsAt.get(i)).is(Blocks.REDSTONE_BLOCK);
-                    boolean stroke = level.getBlockEntity(restsAt.get(i)) instanceof PistonMovingBlockEntity
-                            || level.getBlockEntity(farsAt.get(i)) instanceof PistonMovingBlockEntity;
+                    int payloads = (restThere ? 1 : 0) + (farThere ? 1 : 0);
                     for (BlockPos at : BlockPos.betweenClosed(pistonsAt.get(i), pistonsAt.get(i).east(2))) {
-                        moving += level.getBlockEntity(at) instanceof PistonMovingBlockEntity ? 1 : 0;
+                        if (level.getBlockEntity(at) instanceof PistonMovingBlockEntity piston) {
+                            moving++;
+                            if (!piston.isSourcePiston() && piston.getMovedState().is(Blocks.REDSTONE_BLOCK)) payloads++;
+                        }
                     }
+                    if (payloads == 0) lost++;
+                    if (payloads > 1) duplicates++;
                     serverSawRest[i] |= restThere;
                     serverSawFar[i] |= farThere;
-                    if (!new Clock(restThere, farThere, stroke).blockSomewhere()) {
-                        lost++;
-                    }
                     line.append(' ').append(out(level, pistonsAt.get(i)) ? "P+" : "P-").append(code(level, restsAt.get(i))).append(code(level, farsAt.get(i)))
                             .append('/').append(power(level.getBlockState(sensorsAt.get(i))));
                 }
@@ -485,6 +481,7 @@ final class PistonClockTest implements Stage {
                 serverMovingSeen += moving;
                 serverReadings++;
                 serverLostReadings += lost > 0 ? 1 : 0;
+                serverDuplicateReadings += duplicates > 0 ? 1 : 0;
                 serverTrace.addLast(line.append(" m").append(moving).toString());
                 while (serverTrace.size() > TRACE_TICKS) {
                     serverTrace.pollFirst();

@@ -236,6 +236,7 @@ public final class MachineKernelTest {
     public static void main(String[] args) throws Exception {
         net.minecraft.SharedConstants.tryDetectVersion();
         net.minecraft.server.Bootstrap.bootStrap();
+        PistonHandoffTest.run();
         connections();
         activation();
         readiness();

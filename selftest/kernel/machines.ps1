@@ -14,7 +14,7 @@ $prior = $env:CLASSPATH
 Push-Location -LiteralPath $work
 try {
     $env:CLASSPATH = "$work;$($mapped.FullName);" + (Get-Content -LiteralPath $dependencies -Raw).Trim()
-    javac --release 21 -encoding UTF-8 -d $work "$kernel/ConnectionScope.java" "$kernel/ChunkReadiness.java" "$kernel/MachineActivation.java" "$kernel/MachineWakeQueue.java" "$PSScriptRoot/MachineKernelTest.java"
+    javac --release 21 -encoding UTF-8 -d $work "$kernel/ConnectionScope.java" "$kernel/ChunkReadiness.java" "$kernel/MachineActivation.java" "$kernel/MachineWakeQueue.java" "$kernel/PistonHandoff.java" "$PSScriptRoot/PistonHandoffTest.java" "$PSScriptRoot/MachineKernelTest.java"
     if ($LASTEXITCODE -ne 0) { throw 'Machine kernel test compilation failed' }
     java MachineKernelTest
     if ($LASTEXITCODE -ne 0) { throw 'Machine kernel test failed' }
