@@ -18,6 +18,7 @@ public final class FabricBridge implements DedicatedServerModInitializer {
     static boolean restoring;
     static List<ChunkPos> awaited = List.of();
     private long deadline;
+    static boolean rejected;
 
     @Override public void onInitializeServer() {
         String ticket = System.getenv(ClockBridge.ENV);
@@ -39,10 +40,11 @@ public final class FabricBridge implements DedicatedServerModInitializer {
                     imported = FabricChunkIO.install(server, peer.initial());
                 }
             } catch (Exception failure) {
-                reject(failure);
+                reject(server, ClockBridge.Rejection.INSTALL, failure);
             }
         });
         ServerLifecycleEvents.SERVER_STARTED.register(server -> {
+            if (rejected) return;
             try {
                 if (!"127.0.0.1".equals(server.getLocalIp())) throw new IllegalStateException("Non-local server");
                 if (awaited.isEmpty()) {
@@ -53,7 +55,7 @@ public final class FabricBridge implements DedicatedServerModInitializer {
                 for (var pos : awaited) server.overworld().setChunkForced(pos.x, pos.z, true);
                 deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
             } catch (Exception failure) {
-                reject(failure);
+                reject(server, ClockBridge.Rejection.WORLD_START, failure);
             }
         });
         ServerTickEvents.END_SERVER_TICK.register(server -> {
@@ -63,7 +65,8 @@ public final class FabricBridge implements DedicatedServerModInitializer {
             for (var pos : awaited) {
                 if (!world.getChunkSource().isPositionTicking(pos.toLong())
                         || !world.areEntitiesActuallyLoadedAndTicking(pos)) {
-                    if (System.nanoTime() >= deadline) reject(new IllegalStateException("Chunk never became tickable " + pos));
+                    if (System.nanoTime() >= deadline) reject(server, ClockBridge.Rejection.TICKING_TIMEOUT,
+                            new IllegalStateException("Chunk never became tickable " + pos));
                     return;
                 }
             }
@@ -73,7 +76,7 @@ public final class FabricBridge implements DedicatedServerModInitializer {
                 imported = List.of();
                 startClock(server);
             } catch (Exception failure) {
-                reject(failure);
+                reject(server, ClockBridge.Rejection.VERIFY, failure);
             }
         });
         ServerLifecycleEvents.SERVER_STOPPING.register(server -> {
@@ -95,12 +98,21 @@ public final class FabricBridge implements DedicatedServerModInitializer {
         });
     }
 
-    private void reject(Exception failure) {
+    private void reject(MinecraftServer server, ClockBridge.Rejection stage, Exception failure) {
+        rejected = true;
+        deadline = 0;
+        imported = List.of();
         if (peer != null) {
-            try (var socket = peer) { socket.acknowledge(false); }
+            try (var socket = peer) { socket.reject(stage); }
             catch (Exception cleanup) { failure.addSuppressed(cleanup); }
         }
-        throw new IllegalStateException("Bridge startup rejected", failure);
+        // Throwing from SERVER_STARTING makes vanilla save an uninitialised overworld.
+        // Let init finish in the disposable directory, with no clock or game loop.
+        server.halt(false);
+        var log = com.mojang.logging.LogUtils.getLogger();
+        if (peer == null && failure instanceof java.net.ConnectException)
+            log.info("Bridge controller unavailable, stopping");
+        else log.warn("Bridge startup rejected during " + stage, failure);
     }
 
     private static ClockBridge.State onServer(MinecraftServer server, TickCommand command) {

@@ -21,6 +21,30 @@ public final class ClockBridge {
 
     public record State(boolean accepted, long gameTime, boolean frozen, boolean stepping, float rate) {}
 
+    /** Version 1 reserves 1 for success. Older peers report 0 for every rejection. */
+    public enum Rejection {
+        UNSPECIFIED(0), INSTALL(2), WORLD_START(3), TICKING_TIMEOUT(4), VERIFY(5);
+
+        private final int code;
+        Rejection(int code) { this.code = code; }
+
+        private static Rejection decode(int status) throws IOException {
+            for (var reason : values()) if (reason.code == status) return reason;
+            throw new IOException("Invalid bridge startup status " + status);
+        }
+    }
+
+    public static final class StartupRejected extends IOException {
+        private final Rejection reason;
+
+        private StartupRejected(Rejection reason) {
+            super("Dedicated server rejected snapshot: " + reason);
+            this.reason = reason;
+        }
+
+        public Rejection reason() { return reason; }
+    }
+
     @FunctionalInterface public interface Handler {
         /** A null command requests an observation without changing the world. */
         State handle(TickCommand command) throws Exception;
@@ -133,7 +157,7 @@ public final class ClockBridge {
         out.flush();
         require(in.readLong() == session && in.readLong() == 0);
         int status = in.readUnsignedByte();
-        if (status != 1) throw new IOException("Dedicated server rejected snapshot at stage " + status);
+        if (status != 1) throw new StartupRejected(Rejection.decode(status));
     }
 
     ChunkSnapshot capture(DataInputStream in, DataOutputStream out, int x, int z) throws IOException {
@@ -183,7 +207,7 @@ public final class ClockBridge {
         private final ClockBridge bridge;
         private final boolean chunks;
         private ChunkBatch initial;
-        private boolean booted;
+        private boolean replied, booted;
 
         private Peer(ClockBridge bridge, Socket socket) throws IOException {
             this.socket = socket;
@@ -212,12 +236,22 @@ public final class ClockBridge {
         }
 
         public void acknowledge(boolean success) throws IOException {
-            require(!booted);
-            booted = true;
+            finishBootstrap(success ? 1 : Rejection.UNSPECIFIED.code);
+        }
+
+        /** Keep exception text, file names and private mod information in the child's log. */
+        public void reject(Rejection reason) throws IOException {
+            finishBootstrap(reason.code);
+        }
+
+        private void finishBootstrap(int status) throws IOException {
+            require(!replied);
+            replied = true;
+            booted = status == 1;
             initial = null;
             if (!chunks) return;
             header();
-            out.writeByte(success ? 1 : 0);
+            out.writeByte(status);
             out.flush();
         }
 

@@ -36,6 +36,7 @@ public final class FabricSnapshotFixture implements DedicatedServerModInitialize
                 FabricBridge.awaited = grouped ? java.util.List.of(pos, adjacent) : java.util.List.of(pos);
         });
         ServerLifecycleEvents.SERVER_STARTED.register(server -> {
+            if (FabricBridge.rejected) return;
             var level = server.overworld();
             var chest = pos.getBlockAt(4, -58, 3);
             var observer = pos.getBlockAt(grouped ? 15 : 9, -58, 8);

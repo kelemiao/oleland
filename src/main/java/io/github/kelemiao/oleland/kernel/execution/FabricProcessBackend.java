@@ -84,6 +84,8 @@ public final class FabricProcessBackend implements ExecutionBackend<FabricProces
     }
 
     public static final class Link implements Host {
+        public enum Phase { CONNECT, HANDSHAKE, BOOTSTRAP, CLOCK, ACTIVE }
+
         @FunctionalInterface private interface Operation<T> {
             T exchange(DataInputStream in, DataOutputStream out) throws IOException;
         }
@@ -96,10 +98,11 @@ public final class FabricProcessBackend implements ExecutionBackend<FabricProces
         private ChunkBatch initial;
         private final ArrayBlockingQueue<Request<?>> requests = new ArrayBlockingQueue<>(32);
         private final DedicatedBackend.ConsoleHost child;
+        private final CompletionStage<?> exit;
         private final ServerSocket listener;
         private final ClockBridge protocol;
         private volatile Socket socket;
-        private volatile boolean ready;
+        private volatile Phase phase = Phase.CONNECT;
         private volatile boolean stopping;
         private volatile Throwable failure;
 
@@ -110,6 +113,12 @@ public final class FabricProcessBackend implements ExecutionBackend<FabricProces
             this.child = child;
             this.listener = listener;
             this.protocol = protocol;
+            // Record unexpected exit before BackendRun can call dispose and turn it into cancellation.
+            exit = child.termination().whenComplete((result, error) -> {
+                if (error != null) stop(error);
+                else if (result instanceof Process process)
+                    stop(new IOException("Fabric process exited with code " + process.exitValue() + " during " + phase));
+            });
         }
 
         private void start() {
@@ -122,17 +131,20 @@ public final class FabricProcessBackend implements ExecutionBackend<FabricProces
                 socket = accepted;
                 listener.close();
                 if (stopping) return;
+                phase = Phase.HANDSHAKE;
                 accepted.setTcpNoDelay(true);
                 accepted.setSoTimeout(8000);
                 var in = new DataInputStream(accepted.getInputStream());
                 var out = new DataOutputStream(new BufferedOutputStream(accepted.getOutputStream()));
                 protocol.accept(in, out);
+                phase = Phase.BOOTSTRAP;
                 accepted.setSoTimeout(120000);
                 protocol.bootstrap(in, out, initial);
                 initial = null;
+                phase = Phase.CLOCK;
                 if (!protocol.exchange(in, out, null).accepted()) throw new IOException("World clock unavailable");
                 accepted.setSoTimeout(8000);
-                ready = true;
+                phase = Phase.ACTIVE;
                 while (!stopping) {
                     current = requests.poll(1, TimeUnit.SECONDS);
                     if (stopping) break;
@@ -142,7 +154,7 @@ public final class FabricProcessBackend implements ExecutionBackend<FabricProces
                     current = null;
                 }
             } catch (Exception error) {
-                if (!stopping) failure = error;
+                stop(error);
                 if (error instanceof InterruptedException) Thread.currentThread().interrupt();
             } finally {
                 initial = null;
@@ -155,12 +167,16 @@ public final class FabricProcessBackend implements ExecutionBackend<FabricProces
         }
 
         public Throwable failure() { return failure; }
-        @Override public boolean readyForLogin() { return ready && !stopping; }
-        @Override public CompletionStage<?> termination() { return child.termination(); }
+        public Phase phase() { return phase; }
+        @Override public boolean readyForLogin() { return phase == Phase.ACTIVE && !stopping; }
+        @Override public CompletionStage<?> termination() { return exit; }
 
-        @Override public void requestStop() {
+        @Override public void requestStop() { stop(null); }
+
+        private void stop(Throwable cause) {
             synchronized (this) {
                 if (stopping) return;
+                failure = cause;
                 stopping = true;
             }
             child.requestStop();

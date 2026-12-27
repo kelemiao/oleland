@@ -122,7 +122,30 @@ public final class ClockBridgeTest {
     private static DataInputStream input(byte[] bytes) {
         return new DataInputStream(new ByteArrayInputStream(bytes));
     }
+    private static void startupReplies() throws IOException {
+        var protocol = ClockBridge.fresh(true);
+        long session = Long.parseLong(protocol.ticket(12345).split(":")[1]);
+        var out = new DataOutputStream(OutputStream.nullOutputStream());
+        String[] reasons = {"UNSPECIFIED", "OK", "INSTALL", "WORLD_START", "TICKING_TIMEOUT", "VERIFY"};
+        for (int status = 0; status < reasons.length; status++) {
+            var reply = java.nio.ByteBuffer.allocate(17).putLong(session).putLong(0).put((byte) status).array();
+            try {
+                protocol.bootstrap(input(reply), out, null);
+                if (status != 1) throw new AssertionError("Accepted startup rejection");
+            } catch (ClockBridge.StartupRejected failure) {
+                if (!failure.reason().name().equals(reasons[status])) throw new AssertionError(failure);
+            }
+        }
+        var unknown = java.nio.ByteBuffer.allocate(17).putLong(session).putLong(0).put((byte) 255).array();
+        rejects(() -> protocol.bootstrap(input(unknown), out, null));
+        rejects(() -> protocol.bootstrap(input(Arrays.copyOf(unknown, 16)), out, null));
+        var stale = java.nio.ByteBuffer.allocate(17).putLong(session + 1).putLong(0).put((byte) 1).array();
+        rejects(() -> protocol.bootstrap(input(stale), out, null));
+        System.out.println("PASS bridge startup stages, legacy rejection, malformed and stale replies");
+    }
+
     public static void main(String[] args) throws Exception {
+        startupReplies();
         batchFrames();
         snapshotExtension();
         var clock = ClockBridge.fresh();

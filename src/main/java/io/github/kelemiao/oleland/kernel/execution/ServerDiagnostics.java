@@ -54,7 +54,7 @@ public final class ServerDiagnostics {
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(135);
             while (!host.readyForLogin()) {
                 if (host instanceof FabricProcessBackend.Link link && link.failure() != null)
-                    throw new IOException("Bridge startup failed", link.failure());
+                    throw new IOException("Bridge startup failed during " + link.phase(), link.failure());
                 if (run.isRetired() || System.nanoTime() >= deadline) throw new IOException("Process never became ready");
                 Thread.sleep(50);
             }

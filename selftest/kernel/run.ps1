@@ -4,7 +4,8 @@ $output = Join-Path $PSScriptRoot ([guid]::NewGuid().ToString('N'))
 $classes = New-Item -Path $output -ItemType Directory
 try {
     $files = (Get-ChildItem -LiteralPath "$kernel/execution" -Filter '*.java').FullName
-    $tests = 'KernelTest', 'BackendTest', 'ClockBridgeTest', 'InstallationTest' | ForEach-Object { Join-Path $PSScriptRoot "$_.java" }
+    $tests = 'KernelTest', 'BackendTest', 'ClockBridgeTest', 'InstallationTest', 'ProcessFailureTest' |
+        ForEach-Object { Join-Path $PSScriptRoot "$_.java" }
     javac --release 21 -encoding UTF-8 -d $output "$kernel/ServerLane.java" "$kernel/SessionLifecycle.java" @tests @files
     if ($LASTEXITCODE -ne 0) { throw 'Kernel test compilation failed' }
     java -cp $output KernelTest
@@ -20,6 +21,10 @@ try {
     }
     java -cp $output io.github.kelemiao.oleland.kernel.execution.InstallationTest @inputs
     if ($LASTEXITCODE -ne 0) { throw 'Installation test failed' }
+    if ($inputs.Count) {
+        java -cp $output io.github.kelemiao.oleland.kernel.execution.ProcessFailureTest @inputs
+        if ($LASTEXITCODE -ne 0) { throw 'Process failure test failed' }
+    }
 } finally {
     if ($classes.Parent.FullName -eq (Resolve-Path -LiteralPath $PSScriptRoot).Path -and $classes.FullName -eq $output) {
         Remove-Item -LiteralPath $classes.FullName -Recurse -Force
