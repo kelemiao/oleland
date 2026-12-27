@@ -101,6 +101,7 @@ final class PistonClockTest implements Stage {
     }
 
     private final SelfTestProperties properties;
+    private final int round;
     private Part part = Part.CLEARING;
     private int partTicks;
     private int laid;
@@ -146,6 +147,20 @@ final class PistonClockTest implements Stage {
 
     PistonClockTest(SelfTestProperties properties) {
         this.properties = properties;
+        this.round = 1;
+    }
+
+    /** Keep the same live clocks, with a fresh set of readers for each sandbox. */
+    private PistonClockTest(PistonClockTest previous) {
+        properties = previous.properties;
+        round = previous.round + 1;
+        corner = previous.corner;
+        pistons.addAll(previous.pistons);
+        rests.addAll(previous.rests);
+        fars.addAll(previous.fars);
+        sensors.addAll(previous.sensors);
+        beginCounting();
+        go(Part.REAL_RUN);
     }
 
     @Override
@@ -237,7 +252,9 @@ final class PistonClockTest implements Stage {
             case REAL_RUN -> {
                 look(mc);
                 screenTrace.addLast(partTicks + ":" + clockOnScreen(mc, 0) + " " + clockOnScreen(mc, 1) + " " + clockOnScreen(mc, 2));
-                if (allSeen(sawRest, sawFar)) {
+                // Do not always cut at the earliest matching position on a periodic machine.
+                if (allSeen(sawRest, sawFar) && partTicks >= (round == 1 ? 0 : 10 + round % 14)) {
+                    run.note("piston clock handoff " + round + " of " + properties.iterations());
                     run.check("clocks-run-on-the-real-server", true, "every block was seen at both its places " + partTicks
                             + " ticks after the last was set down; " + describe(mc));
                     run.note("the first clock on the real server, a tick a line from its start: " + String.join(" | ", screenTrace));
@@ -315,6 +332,7 @@ final class PistonClockTest implements Stage {
                 if (allSeen(sawRest, sawFar)) {
                     run.check("clocks-go-on-on-the-real-server", true, "after leaving, every block was seen at both its places " + partTicks
                             + " ticks later; " + describe(mc));
+                    if (round < properties.iterations()) return new PistonClockTest(this);
                     go(Part.CLEANING);
                 } else if (partTicks > RUN_WAIT_TICKS) {
                     run.check("clocks-go-on-on-the-real-server", false, partTicks + " ticks after leaving, seen at rest and far per clock: "

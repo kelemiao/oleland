@@ -26,7 +26,7 @@ three piston clocks over the player's head that never stand still and checks tha
 not lost as the sandbox takes charge in the middle of a stroke, and that they go on in the sandbox.
 
 .PARAMETER Iterations
-"sandbox": how often the sandbox is opened and closed. 20 by default.
+How often the sandbox is opened and closed. Default 20 for "sandbox" and 1 for "pistonclock".
 
 .PARAMETER SoakSeconds
 "soak": how long the sandbox stays open while the test server goes on talking, changing blocks and
@@ -100,6 +100,7 @@ param(
 
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
+if ($Scenario -eq 'pistonclock' -and !$PSBoundParameters.ContainsKey('Iterations')) { $Iterations = 1 }
 
 # The scenarios that exist so far. Later milestones extend this table.
 $implementedScenarios = @('smoke', 'sandbox', 'soak', 'sync', 'camera', 'carpet', 'carpetplus', 'heavy', 'export', 'singleplayer', 'litematica', 'dimension', 'tntdupe', 'redstoneclock', 'pistonclock', 'ui')

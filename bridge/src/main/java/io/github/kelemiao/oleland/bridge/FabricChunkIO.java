@@ -16,6 +16,7 @@ import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.LevelHeightAccessor;
 import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.piston.PistonMovingBlockEntity;
 import net.minecraft.world.level.chunk.PalettedContainerFactory;
 import net.minecraft.world.level.chunk.storage.*;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
@@ -35,8 +36,20 @@ final class FabricChunkIO {
         var level = server.overworld();
         var chunk = level.getChunkSource().getChunkNow(x, z);
         if (chunk == null) return null;
+        if (chunk == null) return null;
         // Vanilla serializes pending ticks relative to the level clock, including their priority.
-        return SerializableChunkData.copyOf(level, chunk).write();
+        var tag = SerializableChunkData.copyOf(level, chunk).write();
+        // A normal piston save records progressO (the previous tick). A frozen handoff needs
+        // the current endpoint, read on the same simulation thread as the chunk itself.
+        for (var value : tag.getListOrEmpty("block_entities")) {
+            var saved = (CompoundTag) value;
+            if (!"minecraft:piston".equals(saved.getStringOr("id", ""))) continue;
+            var pos = position(saved);
+            if (!(chunk.getBlockEntities().get(pos) instanceof PistonMovingBlockEntity moving) || moving.isRemoved())
+                return null;
+            saved.putFloat("progress", moving.getProgress(1.0F));
+        }
+        return tag;
     }
 
     static ChunkSnapshot encode(int x, int z, CompoundTag tag) throws IOException {
@@ -56,8 +69,12 @@ final class FabricChunkIO {
         return tag;
     }
 
+    private static BlockPos position(CompoundTag tag) {
+        return new BlockPos(tag.getInt("x").orElseThrow(), tag.getInt("y").orElseThrow(), tag.getInt("z").orElseThrow());
+    }
+
     private static BlockPos position(CompoundTag tag, ChunkPos owner, LevelHeightAccessor height) throws IOException {
-        var pos = new BlockPos(tag.getInt("x").orElseThrow(), tag.getInt("y").orElseThrow(), tag.getInt("z").orElseThrow());
+        var pos = position(tag);
         check(new ChunkPos(pos).equals(owner) && !height.isOutsideBuildHeight(pos.getY()), "position outside chunk");
         return pos;
     }
@@ -119,6 +136,10 @@ final class FabricChunkIO {
                 check(saved != null, "missing block entity at " + pos);
                 var entity = BlockEntity.loadStatic(pos, state, saved, access);
                 check(entity != null && entity.getType().isValid(state), "invalid block entity at " + pos);
+                if (entity instanceof PistonMovingBlockEntity) {
+                    float progress = saved.getFloat("progress").orElseThrow();
+                    check(progress >= 0 && progress <= 1, "invalid piston progress at " + pos);
+                }
                 var original = saved.copy();
                 original.remove("keepPacked");
                 check(original.equals(entity.saveWithFullMetadata(access)), "lossy block entity at " + pos);
@@ -192,7 +213,9 @@ final class FabricChunkIO {
         var actual = capture(server, x, z);
         check(actual != null, "imported chunk was not loaded");
         check(palettes(expected).equals(palettes(actual)), "terrain or biomes changed on load");
-        for (String key : List.of("block_entities", "block_ticks", "fluid_ticks")) {
+        // The native block entity map has no stable iteration order. Keep tick ordering significant.
+        check(blockEntities(expected).equals(blockEntities(actual)), "load changed block_entities");
+        for (String key : List.of("block_ticks", "fluid_ticks")) {
             var before = expected.getList(key).orElseThrow();
             var after = actual.getList(key).orElseThrow();
             check(before.equals(after), "load changed " + key);
@@ -201,6 +224,15 @@ final class FabricChunkIO {
                 + " block entities=" + actual.getListOrEmpty("block_entities").size()
                 + " block ticks=" + actual.getListOrEmpty("block_ticks").size()
                 + " fluid ticks=" + actual.getListOrEmpty("fluid_ticks").size());
+    }
+
+    private static Map<BlockPos, CompoundTag> blockEntities(CompoundTag nbt) throws IOException {
+        var entries = new HashMap<BlockPos, CompoundTag>();
+        for (var value : nbt.getList("block_entities").orElseThrow()) {
+            var saved = (CompoundTag) value;
+            check(entries.put(position(saved), saved) == null, "duplicate block entity on reload");
+        }
+        return entries;
     }
 
     private static Map<Byte, List<CompoundTag>> palettes(CompoundTag nbt) {

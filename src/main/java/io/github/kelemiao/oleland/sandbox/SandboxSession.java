@@ -5569,12 +5569,20 @@ public final class SandboxSession {
                                 || !(level.getBlockEntity(pos) instanceof PistonMovingBlockEntity piston)
                                 || !session.machines.matchesPayload(pos, piston.getMovedState())) return;
                         var motion = (PistonMovingBlockEntityAccessor) piston;
-                        if (batch == 1 && motion.oleland$progress() >= 1.0F) {
+                        if (batch == 1 && motion.oleland$progress() >= 1.0F && !piston.isRemoved()) {
                             BlockState landed = piston.getMovedState();
-                            if (level.setBlock(pos, landed, RESTORE_STATE)) {
-                                started.generator().noteBlockState(pos, landed);
-                                started.generator().noteNeighbours(pos, level);
+                            if (session.chargeFrame.isEmpty() && !landed.is(Blocks.TNT)) {
+                                // At progress 1 the native ticker only finishes the stroke. A silent
+                                // restore here strands adjacent dust at its pre-landing power.
+                                if (!chunksBesideLoaded(level, pos.getX() >> 4, pos.getZ() >> 4)) return;
+                                PistonMovingBlockEntity.tick(level, pos, state, piston);
+                                landed = level.getBlockState(pos);
+                            } else if (!level.setBlock(pos, landed, RESTORE_STATE)) {
+                                // Charge frames already include the effects of this stroke.
+                                return;
                             }
+                            started.generator().noteBlockState(pos, landed);
+                            started.generator().noteNeighbours(pos, level);
                         } else if (batch == 2 && motion.oleland$progress() == 0.5F) {
                             motion.oleland$setProgress(1.0F);
                         }

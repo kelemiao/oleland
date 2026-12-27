@@ -49,7 +49,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File selftest\run-selftest.ps1
 |---|---|
 | `-Scenario <名称>` | 要跑的场景：`smoke`（默认）、`sandbox`、`soak`、`sync`、`camera`、`carpet`、`carpetplus`、`heavy`、`export`、`singleplayer`、`litematica`、`ui`、`dimension`、`tntdupe`、`redstoneclock` 或 `pistonclock` |
 | `-StaySeconds <秒>` | `smoke`：客户端进入世界后停留多久，默认 10 秒 |
-| `-Iterations <次数>` | `sandbox`：打开并关闭沙盒多少轮，默认 20 |
+| `-Iterations <次数>` | `sandbox` 默认 20 轮，`pistonclock` 默认 1 轮。多轮活塞测试复用三台运行中的钟，错开接管时刻 |
 | `-SoakSeconds <秒>` | `soak`：沙盒开多久，期间测试服照常运转，默认 600 |
 | `-ViewDistance <区块数>` | 测试服让玩家看多远，2 到 32，默认 6；模拟距离取它和 6 里小的那个。调大它（例如 16）量的是全量快照在“看得很远”的服务器上的开销。测试客户端自己的渲染距离是 16，所以看得到那么多 |
 | `-TimeoutSeconds <秒>` | 启动客户端后最多等多久，默认 900 秒 |
@@ -91,9 +91,9 @@ python -I selftest/audit-mixins.py <游戏 jar> <解包后的 Fabric API 类目�
 ```powershell
 ./gradlew.bat :1.21.11:buildAndCollect :1.21.11:fabricBridge
 $java = (Get-Command java.exe).Source
-$client = 'build/libs/0.3.81/oleland-0.3.81+1.21.11.jar'
+$client = 'build/libs/0.3.82/oleland-0.3.82+1.21.11.jar'
 $main = 'io.github.kelemiao.oleland.kernel.execution.ServerDiagnostics'
-$bridge = 'build/libs/0.3.81/bridge/oleland-fabric-bridge-0.3.81+1.21.11.jar'
+$bridge = 'build/libs/0.3.82/bridge/oleland-fabric-bridge-0.3.82+1.21.11.jar'
 $template = 'run-selftest/server-combined054'
 & $java -cp $client $main inspect fabric $template 1536 $bridge
 ```
@@ -137,8 +137,8 @@ $template = 'run-selftest/server-combined054'
 
 ```powershell
 ./gradlew.bat :1.21.11:fabricBridge :1.21.11:bridgeFixture
-$bridge = 'build/libs/0.3.81/bridge/oleland-fabric-bridge-0.3.81+1.21.11.jar'
-$fixture = 'versions/1.21.11/build/bridge-test/oleland-bridge-fixture-0.3.81+1.21.11.jar'
+$bridge = 'build/libs/0.3.82/bridge/oleland-fabric-bridge-0.3.82+1.21.11.jar'
+$fixture = 'versions/1.21.11/build/bridge-test/oleland-bridge-fixture-0.3.82+1.21.11.jar'
 ./selftest/kernel/dedicated.ps1 -Template $template -Java $java -BridgeJar $bridge
 ./selftest/kernel/dedicated.ps1 -Template $template -Java $java -BridgeJar $bridge -FixtureJar $fixture -SnapshotTest
 ```
@@ -153,7 +153,7 @@ $fixture = 'versions/1.21.11/build/bridge-test/oleland-bridge-fixture-0.3.81+1.2
 ./selftest/kernel/dedicated.ps1 -Template $template -Java $java -BridgeJar $bridge -FixtureJar $fixture -GroupTest
 ```
 
-四个独立服务端进程依次启动。第一个运行跨区块的侦测器和灯，另外三个分别从第 2 / 4 / 7 刻恢复，核对后续各十个游戏刻。若部分区块缺失，整批读取必须返回空。保存的日志中 `TRACE` 是运行时读数，`VERIFIED` 是加载后重新序列化的结果。
+六个独立服务端进程依次启动。源服以固定种子关闭结构生成，运行跨区文件的活塞、侦测器、灯、漏斗和水流。五个恢复服分别从第 2、3、4、5、7 刻恢复。先核对放行前的活塞方向、进度、负载、漏斗与箱子的物品数和冷却，再与源服逐刻比对后续十个游戏刻。额外检查进度非法、缺少部分区块和运行中读取。日志中的 `TRACE` 是运行时读数，`RESTORED` 是第一次步进前的机器读数，`VERIFIED` 是加载后重新序列化核对的结果。
 
 分别执行下面两轮，检查原版模式从未挂载测试入口，以及启用后只在沙盒运行时产生配对回调。测试入口只在自测构建里登记。两轮之间保留各自的 `build/selftest/result.txt`。
 
@@ -179,7 +179,7 @@ try {
 
 ```powershell
 ./gradlew.bat :1.21.11:build '-Poleland.selftest=release'
-$testJar = (Resolve-Path 'versions/1.21.11/build/libs/oleland-0.3.81+1.21.11.jar').Path
+$testJar = (Resolve-Path 'versions/1.21.11/build/libs/oleland-0.3.82+1.21.11.jar').Path
 ./selftest/release/launch.ps1 -Scenario realservux -Dest $copy -ServerProperties $properties -Jar $testJar -Run 1 -Xmx 5G
 ```
 

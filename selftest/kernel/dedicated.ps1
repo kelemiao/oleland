@@ -19,7 +19,7 @@ try { $port = $socket.LocalEndpoint.Port } finally { $socket.Stop() }
 @('server-ip=127.0.0.1',"server-port=$port",'level-name=world','level-type=minecraft\:flat',
   'generator-settings={"biome":"minecraft:plains","layers":[{"height":1,"block":"minecraft:bedrock"},{"height":3,"block":"minecraft:dirt"}]}',
   'enable-rcon=false','enable-query=false','management-server-enabled=false','view-distance=3',
-  'simulation-distance=3','max-players=1','online-mode=true') |
+  'simulation-distance=3','max-players=1','online-mode=true','level-seed=195421','generate-structures=false') |
     Set-Content -LiteralPath (Join-Path $server 'server.properties') -Encoding Ascii
 if ($GroupTest) { $SnapshotTest = $true }
 if ($SnapshotTest -and (!$BridgeJar -or !$FixtureJar)) { throw 'Snapshot test requires -BridgeJar and -FixtureJar' }
@@ -37,7 +37,7 @@ if ($BridgeJar) {
 if ($SnapshotTest) {
     # Clean siblings use the same runtime. Only the in-memory snapshot crosses between worlds.
     $targets = @('target','powered')
-    if ($GroupTest) { $targets += 'delayed' }
+    if ($GroupTest) { $targets += 'extending','retracting','delayed' }
     foreach ($dest in $targets) { Copy-Item -LiteralPath $server -Destination (Join-Path $work $dest) -Recurse }
 }
 $files = (Get-ChildItem -LiteralPath "$kernel/execution" -Filter '*.java').FullName
