@@ -1,6 +1,6 @@
 # Run only with a trusted, already installed 1.21.11 vanilla or Fabric test server.
 param([Parameter(Mandatory=$true)][string]$Template, [string]$Java = (Get-Command java.exe).Source,
-      [string]$BridgeFrom, [switch]$SnapshotTest)
+      [string]$BridgeFrom, [switch]$SnapshotTest, [switch]$GroupTest)
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')).Path
 $kernel = Join-Path $root 'src/main/java/io/github/kelemiao/oleland/kernel'
@@ -21,12 +21,17 @@ try { $port = $socket.LocalEndpoint.Port } finally { $socket.Stop() }
   'enable-rcon=false','enable-query=false','management-server-enabled=false','view-distance=3',
   'simulation-distance=3','max-players=1','online-mode=true') |
     Set-Content -LiteralPath (Join-Path $server 'server.properties') -Encoding Ascii
+if ($GroupTest) { $SnapshotTest = $true }
 if ($SnapshotTest -and !$BridgeFrom) { throw 'Snapshot test requires -BridgeFrom' }
 $fixture = 'DedicatedBackendTest'
 if ($BridgeFrom) {
     $fixture = if ($SnapshotTest) { 'SnapshotProcessTest' } else { 'FabricProcessTest' }
     $serverEntries = @('io.github.kelemiao.oleland.selftest.FabricClockProbe')
-    if ($SnapshotTest) { $serverEntries = @('io.github.kelemiao.oleland.selftest.FabricSnapshotFixture') + $serverEntries }
+    if ($SnapshotTest) {
+        $entry = 'io.github.kelemiao.oleland.selftest.FabricSnapshotFixture'
+        if ($GroupTest) { $entry += '$Adjacent' }
+        $serverEntries = @($entry) + $serverEntries
+    }
     # Repackage the remapped test entrypoint without any client hooks, mixins or access wideners.
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $inputJar = [IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $BridgeFrom).Path)
@@ -34,7 +39,7 @@ if ($BridgeFrom) {
     New-Item -ItemType Directory -Path $mods -Force | Out-Null
     $jar = [IO.Compression.ZipFile]::Open((Join-Path $mods 'oleland-test-clock.jar'), [IO.Compression.ZipArchiveMode]::Create)
     try {
-        $pattern = '^io/github/kelemiao/oleland/(selftest/Fabric(ClockProbe|ChunkIO|SnapshotFixture)|kernel/execution/(ClockBridge|TickCommand|ChunkSnapshot))(\$[\w]+)?\.class$'
+        $pattern = '^io/github/kelemiao/oleland/(selftest/Fabric(ClockProbe|ChunkIO|SnapshotFixture)|kernel/execution/(ClockBridge|TickCommand|ChunkSnapshot|ChunkBatch))(\$[\w]+)?\.class$'
         if (!$inputJar.GetEntry('io/github/kelemiao/oleland/selftest/FabricClockProbe.class')) {
             throw 'Use the remapped -Poleland.selftest=release build'
         }
@@ -60,10 +65,13 @@ if ($BridgeFrom) {
 }
 if ($SnapshotTest) {
     # Two clean siblings use the same runtime. Only the in-memory snapshot crosses between worlds.
-    foreach ($dest in 'target','powered') { Copy-Item -LiteralPath $server -Destination (Join-Path $work $dest) -Recurse }
+    $targets = @('target','powered')
+    if ($GroupTest) { $targets += 'delayed' }
+    foreach ($dest in $targets) { Copy-Item -LiteralPath $server -Destination (Join-Path $work $dest) -Recurse }
 }
 $files = (Get-ChildItem -LiteralPath "$kernel/execution" -Filter '*.java').FullName
 javac --release 21 -encoding UTF-8 -d $work "$kernel/ServerLane.java" @files "$PSScriptRoot/$fixture.java"
 if ($LASTEXITCODE) { throw 'Backend test compilation failed' }
-& $Java -cp $work $fixture $Java $server | Tee-Object -FilePath (Join-Path $work 'probe.log')
+$variant = if ($GroupTest) { 'group' } else { 'single' }
+& $Java -cp $work $fixture $Java $server $variant | Tee-Object -FilePath (Join-Path $work 'probe.log')
 if ($LASTEXITCODE) { throw 'Dedicated backend test failed' }

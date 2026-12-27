@@ -3,6 +3,8 @@ package io.github.kelemiao.oleland.kernel.execution;
 import java.io.*;
 import java.net.*;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -17,7 +19,7 @@ public final class FabricProcessBackend implements ExecutionBackend<FabricProces
             Scheduling.SINGLE, Set.of(Capability.GLOBAL_CLOCK, Capability.CHUNK_SNAPSHOT));
     private final DedicatedBackend process;
     private final boolean snapshots;
-    private ChunkSnapshot initial;
+    private ChunkBatch initial;
     private ServerSocket listener;
     private ClockBridge protocol;
     private Link link;
@@ -28,10 +30,15 @@ public final class FabricProcessBackend implements ExecutionBackend<FabricProces
 
     /** Snapshot mode is explicit and cannot fall back to a clock-only server. */
     public static FabricProcessBackend snapshots(Path java, Path directory, Consumer<String> log, ChunkSnapshot initial) {
-        return new FabricProcessBackend(java, directory, log, true, initial);
+        return new FabricProcessBackend(java, directory, log, true,
+                initial == null ? null : new ChunkBatch(List.of(initial)));
     }
 
-    private FabricProcessBackend(Path java, Path directory, Consumer<String> log, boolean snapshots, ChunkSnapshot initial) {
+    public static FabricProcessBackend restore(Path java, Path directory, Consumer<String> log, ChunkBatch batch) {
+        return new FabricProcessBackend(java, directory, log, true, Objects.requireNonNull(batch));
+    }
+
+    private FabricProcessBackend(Path java, Path directory, Consumer<String> log, boolean snapshots, ChunkBatch initial) {
         process = new DedicatedBackend(java, directory, log);
         this.snapshots = snapshots;
         this.initial = initial;
@@ -41,7 +48,7 @@ public final class FabricProcessBackend implements ExecutionBackend<FabricProces
 
     @Override public void prepare() throws IOException {
         process.prepare();
-        protocol = ClockBridge.fresh(snapshots);
+        protocol = ClockBridge.fresh(snapshots, initial != null && initial.frames().size() > 1);
         listener = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"));
         listener.setSoTimeout(120000);
     }
@@ -76,7 +83,7 @@ public final class FabricProcessBackend implements ExecutionBackend<FabricProces
             }
         }
         private final boolean snapshots;
-        private ChunkSnapshot initial;
+        private ChunkBatch initial;
         private final ArrayBlockingQueue<Request<?>> requests = new ArrayBlockingQueue<>(32);
         private final DedicatedBackend.ConsoleHost child;
         private final ServerSocket listener;
@@ -87,7 +94,7 @@ public final class FabricProcessBackend implements ExecutionBackend<FabricProces
         private volatile Throwable failure;
 
         private Link(DedicatedBackend.ConsoleHost child, ServerSocket listener, ClockBridge protocol,
-                     boolean snapshots, ChunkSnapshot initial) {
+                     boolean snapshots, ChunkBatch initial) {
             this.snapshots = snapshots;
             this.initial = initial;
             this.child = child;
@@ -173,6 +180,29 @@ public final class FabricProcessBackend implements ExecutionBackend<FabricProces
         public CompletionStage<ClockBridge.State> readClock() { return request(clock(null)); }
         public CompletionStage<ClockBridge.State> apply(TickCommand command) {
             return request(clock(Objects.requireNonNull(command)));
+        }
+
+        /**
+         * One ordered request owns the pump until every frozen frame arrives. A resume/step cannot
+         * interleave. On a miss or a change of world time, publish no partial result.
+         */
+        public CompletionStage<Optional<ChunkBatch>> captureGroup(List<ChunkBatch.Position> requested) {
+            if (!snapshots) throw new UnsupportedOperationException("Snapshot support was not requested");
+            var positions = ChunkBatch.validateRequest(requested);
+            return request((in, out) -> {
+                var result = new ArrayList<ChunkSnapshot>(positions.size());
+                int remaining = ChunkBatch.MAX_BYTES;
+                for (var position : positions) {
+                    if (stopping) throw new EOFException("Snapshot cancelled");
+                    var frame = protocol.capture(in, out, position.x(), position.z());
+                    if (frame == null || (!result.isEmpty() && result.getFirst().gameTime() != frame.gameTime()))
+                        return Optional.empty();
+                    remaining -= frame.size();
+                    if (remaining < 0) throw new IOException("Chunk group exceeds transfer budget");
+                    result.add(frame);
+                }
+                return Optional.of(new ChunkBatch(result));
+            });
         }
 
         /** Empty means not frozen or unavailable. Do not treat missing data as an air chunk. */

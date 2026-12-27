@@ -2,6 +2,9 @@ package io.github.kelemiao.oleland.kernel.execution;
 
 import java.io.*;
 import java.util.Base64;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
 
 /** Independent v1 fixtures. Do not use the wire encoder to generate the expected header or replies. */
 public final class ClockBridgeTest {
@@ -76,7 +79,51 @@ public final class ClockBridgeTest {
         System.out.println("PASS snapshot negotiation, scope, coordinates, length limit, truncation and immutability");
     }
 
+    private static void batchFrames() throws IOException {
+        var a = new ChunkSnapshot(-33, 42, 37, new byte[]{10, 20});
+        var b = new ChunkSnapshot(-32, 42, 37, new byte[]{5});
+        var c = new ChunkSnapshot(-32, 42, 38, new byte[]{5});
+        var group = new ChunkBatch(List.of(a, b));
+        for (var invalid : List.of(List.of(a, a), List.of(a, c), List.<ChunkSnapshot>of(), Collections.nCopies(65, a))) {
+            try {
+                new ChunkBatch(invalid);
+                throw new AssertionError("accepted invalid batch");
+            } catch (IllegalArgumentException expected) { }
+        }
+        var bytes = new ByteArrayOutputStream();
+        group.write(new DataOutputStream(bytes));
+        var received = ChunkBatch.read(input(bytes.toByteArray()));
+        if (received.frames().getFirst().x() != -33 || received.frames().getLast().x() != -32
+                || received.gameTime() != 37 || received.size() != 3) throw new AssertionError("batch order");
+        for (int limit : new int[]{0, 2, 4, Integer.MAX_VALUE}) {
+            byte[] frame = bytes.toByteArray();
+            java.nio.ByteBuffer.wrap(frame).putInt(4, limit);
+            rejects(() -> ChunkBatch.read(input(frame)));
+        }
+        for (int count : new int[]{-1, 0, 1, 3, 65}) {
+            byte[] frame = bytes.toByteArray();
+            java.nio.ByteBuffer.wrap(frame).putInt(0, count);
+            rejects(() -> ChunkBatch.read(input(frame)));
+        }
+        for (int i = 0; i < bytes.size(); i++) {
+            byte[] partial = Arrays.copyOf(bytes.toByteArray(), i);
+            rejects(() -> ChunkBatch.read(input(partial)));
+        }
+        var peer = ClockBridge.fresh(true, true);
+        var parts = peer.ticket(1).split(":");
+        var session = Long.parseLong(parts[1]);
+        byte[] secret = Base64.getUrlDecoder().decode(parts[2]);
+        var discard = new DataOutputStream(OutputStream.nullOutputStream());
+        rejects(() -> peer.accept(hello(session, secret, 1, 3), discard));
+        peer.accept(hello(session, secret, 1, 7), discard);
+        System.out.println("PASS group size, missing frames, mixed times, duplicate positions, order and capability");
+    }
+
+    private static DataInputStream input(byte[] bytes) {
+        return new DataInputStream(new ByteArrayInputStream(bytes));
+    }
     public static void main(String[] args) throws Exception {
+        batchFrames();
         snapshotExtension();
         var clock = ClockBridge.fresh();
         String[] ticket = clock.ticket(12345).split(":");

@@ -42,11 +42,13 @@ public final class ChunkSnapshot {
         out.write(nbt);
     }
 
-    static ChunkSnapshot read(DataInput in) throws IOException {
+    static ChunkSnapshot read(DataInput in) throws IOException { return read(in, MAX_BYTES); }
+
+    static ChunkSnapshot read(DataInput in, int budget) throws IOException {
         int x = in.readInt(), z = in.readInt();
         long time = in.readLong();
         int size = in.readInt();
-        if (!valid(x, z) || time < 0 || size < 1 || size > MAX_BYTES) throw new IOException("Invalid chunk header");
+        if (!valid(x, z) || time < 0 || size < 1 || size > MAX_BYTES || size > budget) throw new IOException("Invalid chunk header");
         byte[] nbt = new byte[size];
         in.readFully(nbt);
         return new ChunkSnapshot(x, z, time, nbt, false);

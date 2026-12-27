@@ -8,14 +8,15 @@ import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.minecraft.world.level.ChunkPos;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.server.MinecraftServer;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 /** Only packaged into the disposable dedicated test installation. */
 public final class FabricClockProbe implements DedicatedServerModInitializer {
     private ClockBridge.Peer peer;
-    private net.minecraft.nbt.CompoundTag imported;
+    private List<net.minecraft.nbt.CompoundTag> imported = List.of();
     static boolean restoring;
-    static ChunkPos awaited;
+    static List<ChunkPos> awaited = List.of();
     private long deadline;
 
     @Override public void onInitializeServer() {
@@ -34,7 +35,7 @@ public final class FabricClockProbe implements DedicatedServerModInitializer {
                 peer = ClockBridge.connect(ticket);
                 restoring = peer.initial() != null;
                 if (restoring) {
-                    awaited = new ChunkPos(peer.initial().x(), peer.initial().z());
+                    awaited = peer.initial().frames().stream().map(f -> new ChunkPos(f.x(), f.z())).toList();
                     imported = FabricChunkIO.install(server, peer.initial());
                 }
             } catch (Exception failure) {
@@ -44,12 +45,12 @@ public final class FabricClockProbe implements DedicatedServerModInitializer {
         ServerLifecycleEvents.SERVER_STARTED.register(server -> {
             try {
                 if (!"127.0.0.1".equals(server.getLocalIp())) throw new IllegalStateException("Non-local server");
-                if (awaited == null) {
+                if (awaited.isEmpty()) {
                     startClock(server);
                     return;
                 }
                 server.tickRateManager().setFrozen(true);
-                server.overworld().setChunkForced(awaited.x, awaited.z, true);
+                for (var pos : awaited) server.overworld().setChunkForced(pos.x, pos.z, true);
                 deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
             } catch (Exception failure) {
                 reject(failure);
@@ -59,23 +60,25 @@ public final class FabricClockProbe implements DedicatedServerModInitializer {
             if (deadline == 0) return;
             var world = server.overworld();
             // FULL alone is too early. The original engine rebases saved delays in startTickingChunk.
-            if (!world.getChunkSource().isPositionTicking(awaited.toLong())
-                    || !world.areEntitiesActuallyLoadedAndTicking(awaited)) {
-                if (System.nanoTime() >= deadline) reject(new IllegalStateException("Chunk never became tickable"));
-                return;
+            for (var pos : awaited) {
+                if (!world.getChunkSource().isPositionTicking(pos.toLong())
+                        || !world.areEntitiesActuallyLoadedAndTicking(pos)) {
+                    if (System.nanoTime() >= deadline) reject(new IllegalStateException("Chunk never became tickable " + pos));
+                    return;
+                }
             }
             deadline = 0;
             try {
-                if (imported != null) FabricChunkIO.verify(server, imported);
-                imported = null;
+                for (var expected : imported) FabricChunkIO.verify(server, expected);
+                imported = List.of();
                 startClock(server);
             } catch (Exception failure) {
                 reject(failure);
             }
         });
         ServerLifecycleEvents.SERVER_STOPPING.register(server -> {
-            if (awaited != null && server.overworld() != null)
-                server.overworld().setChunkForced(awaited.x, awaited.z, false);
+            if (server.overworld() != null) for (var pos : awaited)
+                server.overworld().setChunkForced(pos.x, pos.z, false);
         });
     }
 

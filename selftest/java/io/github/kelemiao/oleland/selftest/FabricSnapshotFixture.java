@@ -16,37 +16,52 @@ import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.ChestBlock;
 import net.minecraft.world.level.block.ObserverBlock;
+import net.minecraft.world.level.block.RedstoneLampBlock;
 import net.minecraft.world.level.block.entity.ChestBlockEntity;
 import net.minecraft.world.level.material.Fluids;
 import net.minecraft.world.ticks.TickPriority;
 
 /** Opt-in fixture in a disposable installation. Only the source is populated. */
 public final class FabricSnapshotFixture implements DedicatedServerModInitializer {
-    @Override public void onInitializeServer() {
+    public static final class Adjacent implements DedicatedServerModInitializer {
+        @Override public void onInitializeServer() { register(true); }
+    }
+
+    @Override public void onInitializeServer() { register(false); }
+
+    private static void register(boolean grouped) {
         if (System.getenv(ClockBridge.ENV) == null) return;
         ServerLifecycleEvents.SERVER_STARTED.register(server -> {
             var level = server.overworld();
-            var pos = new ChunkPos(-35, 42);
-            FabricClockProbe.awaited = pos;
+            var pos = new ChunkPos(grouped ? -33 : -35, 42);
+            var adjacent = new ChunkPos(-32, 42);
+            if (!FabricClockProbe.restoring)
+                FabricClockProbe.awaited = grouped ? java.util.List.of(pos, adjacent) : java.util.List.of(pos);
             var chest = pos.getBlockAt(4, -58, 3);
-            var observer = pos.getBlockAt(9, -58, 8);
+            var observer = pos.getBlockAt(grouped ? 15 : 9, -58, 8);
+            var lamp = observer.east();
             var water = pos.getBlockAt(6, -57, 11);
             server.tickRateManager().setFrozen(true);
-            level.setChunkForced(pos.x, pos.z, true);
-            level.getChunk(pos.x, pos.z);
+            for (var required : FabricClockProbe.awaited) {
+                level.setChunkForced(required.x, required.z, true);
+                level.getChunk(required.x, required.z);
+            }
             if (!FabricClockProbe.restoring) {
                 level.setBlock(chest, Blocks.CHEST.defaultBlockState().setValue(ChestBlock.FACING, Direction.WEST), Block.UPDATE_CLIENTS);
                 ((ChestBlockEntity) level.getBlockEntity(chest)).setItem(7, new ItemStack(Items.REDSTONE, 37));
-                level.setBlock(observer, Blocks.OBSERVER.defaultBlockState(), Block.UPDATE_CLIENTS);
+                if (grouped) level.setBlock(lamp, Blocks.REDSTONE_LAMP.defaultBlockState(), Block.UPDATE_CLIENTS);
+                level.setBlock(observer, Blocks.OBSERVER.defaultBlockState().setValue(ObserverBlock.FACING, Direction.WEST),
+                        Block.UPDATE_CLIENTS);
                 level.scheduleTick(observer, Blocks.OBSERVER, 4, TickPriority.HIGH);
                 level.setBlock(water, Blocks.WATER.defaultBlockState(), Block.UPDATE_CLIENTS);
                 level.scheduleTick(water, Fluids.WATER, 5);
-                rejectBadImports(server);
+                if (!grouped) rejectBadImports(server);
             }
             if (!(level.getBlockEntity(chest) instanceof ChestBlockEntity box)
                     || box.getItem(7).getCount() != 37 || !box.getItem(7).is(Items.REDSTONE)
                     || level.getBlockState(chest).getValue(ChestBlock.FACING) != Direction.WEST
                     || !level.getBlockState(observer).is(Blocks.OBSERVER)
+                    || (grouped && !level.getBlockState(lamp).is(Blocks.REDSTONE_LAMP))
                     || !level.getFluidState(water).is(Fluids.WATER))
                 throw new AssertionError("lost blocks or inventory");
             System.out.println("FIXTURE verified inventory, facing, water and observer, restored=" + FabricClockProbe.restoring);
@@ -58,6 +73,7 @@ public final class FabricSnapshotFixture implements DedicatedServerModInitialize
                 previous[0] = now;
                 System.out.println("TRACE " + (now - base)
                         + " powered=" + level.getBlockState(observer).getValue(ObserverBlock.POWERED)
+                        + (grouped ? " lamp=" + level.getBlockState(lamp).getValue(RedstoneLampBlock.LIT) : "")
                         + " waterBelow=" + !level.getFluidState(water.below()).isEmpty());
             });
         });

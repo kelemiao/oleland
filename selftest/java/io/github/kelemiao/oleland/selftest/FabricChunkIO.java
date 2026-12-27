@@ -1,6 +1,7 @@
 package io.github.kelemiao.oleland.selftest;
 
 import io.github.kelemiao.oleland.kernel.execution.ChunkSnapshot;
+import io.github.kelemiao.oleland.kernel.execution.ChunkBatch;
 import java.io.*;
 import java.nio.file.*;
 import java.util.*;
@@ -149,24 +150,39 @@ final class FabricChunkIO {
     }
 
     /** Called during SERVER_STARTING, with no live world or region storage. */
-    static CompoundTag install(MinecraftServer server, ChunkSnapshot initial) throws IOException {
-        var tag = validateInput(server, initial);
-        var pos = new ChunkPos(initial.x(), initial.z());
+    static List<CompoundTag> install(MinecraftServer server, ChunkBatch batch) throws IOException {
         var root = server.getWorldPath(LevelResource.ROOT).toAbsolutePath().normalize();
         var region = root.resolve("region");
         // Main has already created the fresh level.dat. Region storage must still be absent.
         check(root.equals(Path.of("world").toAbsolutePath().normalize()) && !Files.isSymbolicLink(root)
                 && !Files.exists(region, LinkOption.NOFOLLOW_LINKS), "world already in use");
-        Files.createDirectory(region);
-        var path = region.resolve("r." + pos.getRegionX() + "." + pos.getRegionZ() + ".mca");
+        var tags = new ArrayList<CompoundTag>(batch.frames().size());
+        for (var frame : batch.frames()) tags.add(validateInput(server, frame));
+        // A partial write remains in the disposable staging directory and is never opened by Minecraft.
+        var staging = Files.createTempDirectory(root, ".oleland-chunks-");
         var info = new RegionStorageInfo("oleland-test", Level.OVERWORLD, "chunk");
-        try (var file = new RegionFile(info, path, region, true)) {
-            try (var output = file.getChunkDataOutputStream(pos)) { NbtIo.write(tag, output); }
-            try (var input = file.getChunkDataInputStream(pos)) {
-                check(input != null && tag.equals(NbtIo.read(input)), "region readback");
+        var files = new LinkedHashMap<Path, List<Integer>>();
+        for (int i = 0; i < batch.frames().size(); i++) {
+            var frame = batch.frames().get(i);
+            var pos = new ChunkPos(frame.x(), frame.z());
+            var path = staging.resolve("r." + pos.getRegionX() + "." + pos.getRegionZ() + ".mca");
+            files.computeIfAbsent(path, ignored -> new ArrayList<>()).add(i);
+        }
+        for (var group : files.entrySet()) {
+            try (var file = new RegionFile(info, group.getKey(), staging, true)) {
+                for (int index : group.getValue()) {
+                    var frame = batch.frames().get(index);
+                    var tag = tags.get(index);
+                    var pos = new ChunkPos(frame.x(), frame.z());
+                    try (var output = file.getChunkDataOutputStream(pos)) { NbtIo.write(tag, output); }
+                    try (var input = file.getChunkDataInputStream(pos)) {
+                        check(input != null && tag.equals(NbtIo.read(input)), "region readback");
+                    }
+                }
             }
         }
-        return tag;
+        Files.move(staging, region);
+        return tags;
     }
 
     /** Verify reloaded native data, not only bytes or the successful creation of the file. */

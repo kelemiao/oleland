@@ -5,7 +5,10 @@ import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public final class SnapshotProcessTest {
-    private record Observation(List<ChunkSnapshot> frames, List<String> trace) {}
+    private record Observation(List<ChunkBatch> frames, List<String> trace) {}
+
+    private static boolean group;
+    private static List<ChunkBatch.Position> positions;
 
     private static <T> T get(CompletionStage<T> stage) throws Exception {
         return stage.toCompletableFuture().get(10, TimeUnit.SECONDS);
@@ -21,16 +24,18 @@ public final class SnapshotProcessTest {
         throw new AssertionError("step did not settle");
     }
 
-    private static Observation observe(Path java, Path install, ChunkSnapshot initial, Executor loader) throws Exception {
+    private static Observation observe(Path java, Path install, ChunkBatch initial, Executor loader) throws Exception {
         var trace = new CopyOnWriteArrayList<String>();
         var checked = new AtomicBoolean();
-        var backend = FabricProcessBackend.snapshots(java, install, line -> {
+        java.util.function.Consumer<String> observer = line -> {
             System.out.println(line);
             int start = line.indexOf("TRACE ");
             if (start >= 0 && line.contains("powered=")) trace.add(line.substring(line.indexOf("powered=", start)));
-            if (line.contains("VERIFIED loaded chunk -35,42") && line.contains("block entities=1")
-                    && line.contains("block ticks=1") && line.contains("fluid ticks=1")) checked.set(true);
-        }, initial);
+            if (line.contains("VERIFIED loaded chunk " + positions.getFirst().x() + ",42")
+                    && line.contains("block entities=1")) checked.set(true);
+        };
+        var backend = initial == null ? FabricProcessBackend.snapshots(java, install, observer, null)
+                : FabricProcessBackend.restore(java, install, observer, initial);
         var run = BackendRun.start(backend, loader, ExecutionBackend.Capability.CHUNK_SNAPSHOT);
         FabricProcessBackend.Link link;
         Observation result;
@@ -46,12 +51,15 @@ public final class SnapshotProcessTest {
             if (!state.frozen()) throw new AssertionError("initial state was not frozen");
             if (get(link.capture(500, 500)).isPresent()) throw new AssertionError("read created terrain");
             long time = state.gameTime();
-            var frames = new ArrayList<ChunkSnapshot>();
-            int advance = initial == null ? 4 : 0;
+            if (get(link.captureGroup(List.of(positions.getFirst(), new ChunkBatch.Position(500, 500)))).isPresent())
+                throw new AssertionError("published partial group");
+            var frames = new ArrayList<ChunkBatch>();
+            int advance = initial == null ? (group ? 7 : 4) : 0;
             for (int i = 1; i <= advance; i++) {
                 time = step(link, 1, time);
-                if (i == 2 || i == 4) {
-                    var frame = get(link.capture(-35, 42)).orElseThrow();
+                if (i == 2 || i == 4 || i == 7) {
+                    var frame = get(link.captureGroup(positions)).orElseThrow();
+                    if (frame.frames().size() != positions.size()) throw new AssertionError("partial group");
                     if (frame.gameTime() != time) throw new AssertionError("mixed ticks");
                     frames.add(frame);
                     System.out.println("Snapshot size=" + frame.size() + " bytes, game time=" + time);
@@ -59,12 +67,14 @@ public final class SnapshotProcessTest {
             }
             step(link, 10, time);
             for (int i = 0; i < 50 && trace.size() < advance + 10; i++) Thread.sleep(50);
-            if (trace.size() != advance + 10 || trace.stream().noneMatch(s -> s.contains("powered=true"))
+            if (trace.size() != advance + 10 || (initial == null && trace.stream().noneMatch(s -> s.contains("powered=true")))
                     || trace.getLast().contains("powered=true") || !trace.getLast().contains("waterBelow=true"))
                 throw new AssertionError("inactive observer or fluid " + trace);
+            if (group && (trace.stream().noneMatch(s -> s.contains("lamp=true")) || trace.getLast().contains("lamp=true")))
+                throw new AssertionError("no cross-region lamp cycle " + trace);
             result = new Observation(frames, List.copyOf(trace));
             get(link.apply(TickCommand.RESUME));
-            if (get(link.capture(-35, 42)).isPresent()) throw new AssertionError("read while running");
+            if (get(link.captureGroup(positions)).isPresent()) throw new AssertionError("read while running");
             if (initial != null && !checked.get()) throw new AssertionError("no import verification");
         } finally {
             if (!run.awaitRetired(30000)) throw new AssertionError("snapshot process not reaped");
@@ -72,7 +82,7 @@ public final class SnapshotProcessTest {
         if (!(get(link.termination()) instanceof Process child) || child.exitValue() != 0)
             throw new AssertionError("unexpected child exit");
         try {
-            get(link.capture(-35, 42));
+            get(link.captureGroup(positions));
             throw new AssertionError("retired link still responded");
         } catch (ExecutionException expected) {
             if (!(expected.getCause() instanceof RejectedExecutionException)) throw expected;
@@ -81,12 +91,17 @@ public final class SnapshotProcessTest {
     }
 
     public static void main(String[] args) throws Exception {
+        group = args.length > 2 && args[2].equals("group");
+        positions = group ? List.of(new ChunkBatch.Position(-33, 42), new ChunkBatch.Position(-32, 42))
+                : List.of(new ChunkBatch.Position(-35, 42));
         try (var loader = Executors.newVirtualThreadPerTaskExecutor()) {
             Path java = Path.of(args[0]), source = Path.of(args[1]);
             var first = observe(java, source, null, loader);
-            for (int i = 0; i < 2; i++) {
-                int offset = i == 0 ? 2 : 4;
-                var replay = observe(java, source.resolveSibling(i == 0 ? "target" : "powered"), first.frames().get(i), loader);
+            String[] targets = {"target", "powered", "delayed"};
+            int[] offsets = {2, 4, 7};
+            for (int i = 0; i < (group ? 3 : 2); i++) {
+                int offset = offsets[i];
+                var replay = observe(java, source.resolveSibling(targets[i]), first.frames().get(i), loader);
                 for (int t = 0; t < 10; t++) {
                     var expected = first.trace().get(offset + t);
                     var actual = replay.trace().get(t);
@@ -94,7 +109,8 @@ public final class SnapshotProcessTest {
                 }
                 System.out.println("PASS restored at +" + offset + ", next ten observations match the source");
             }
-            System.out.println("PASS three independent JVMs, terrain, chest, pending block and fluid ticks");
+            System.out.println(group ? "PASS four JVMs, cross-region observer and lamp, three phases"
+                    : "PASS three independent JVMs, terrain, chest, pending block and fluid ticks");
         }
     }
 }

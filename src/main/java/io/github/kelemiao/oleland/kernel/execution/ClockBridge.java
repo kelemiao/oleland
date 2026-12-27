@@ -16,6 +16,7 @@ public final class ClockBridge {
     private static final int VERSION = 1;
     private static final int CLOCK = 1;
     private static final int SNAPSHOT = 2;
+    private static final int BATCH = 4;
     private static final int SECRET_BYTES = 32;
 
     public record State(boolean accepted, long gameTime, boolean frozen, boolean stepping, float rate) {}
@@ -28,9 +29,12 @@ public final class ClockBridge {
     private final long session;
     private final byte[] secret;
     private final boolean chunks;
+    private final boolean batch;
     private long sequence;
 
-    private ClockBridge(long session, byte[] secret, boolean chunks) {
+    private ClockBridge(long session, byte[] secret, boolean chunks, boolean batch) {
+        if (batch && !chunks) throw new IllegalArgumentException("Missing snapshot support");
+        this.batch = batch;
         this.chunks = chunks;
         this.session = session;
         this.secret = secret;
@@ -38,11 +42,13 @@ public final class ClockBridge {
 
     static ClockBridge fresh() { return fresh(false); }
 
-    static ClockBridge fresh(boolean chunks) {
+    static ClockBridge fresh(boolean chunks) { return fresh(chunks, false); }
+
+    static ClockBridge fresh(boolean chunks, boolean batch) {
         SecureRandom random = new SecureRandom();
         byte[] secret = new byte[SECRET_BYTES];
         random.nextBytes(secret);
-        return new ClockBridge(random.nextLong(), secret, chunks);
+        return new ClockBridge(random.nextLong(), secret, chunks, batch);
     }
 
     String ticket(int port) {
@@ -58,7 +64,7 @@ public final class ClockBridge {
         out.writeInt(VERSION);
         out.writeLong(session);
         out.write(secret);
-        out.writeInt(chunks ? CLOCK | SNAPSHOT : CLOCK);
+        out.writeInt(CLOCK | SNAPSHOT | BATCH);
         out.flush();
     }
 
@@ -67,7 +73,7 @@ public final class ClockBridge {
         byte[] received = new byte[SECRET_BYTES];
         in.readFully(received);
         require(MessageDigest.isEqual(secret, received));
-        int required = chunks ? CLOCK | SNAPSHOT : CLOCK;
+        int required = CLOCK | (chunks ? SNAPSHOT : 0) | (batch ? BATCH : 0);
         int common = in.readInt() & required;
         require(common == required);
         out.writeInt(common);
@@ -112,12 +118,18 @@ public final class ClockBridge {
         return result;
     }
 
-    void bootstrap(DataInputStream in, DataOutputStream out, ChunkSnapshot initial) throws IOException {
+    void bootstrap(DataInputStream in, DataOutputStream out, ChunkBatch initial) throws IOException {
         if (!chunks) return;
         out.writeLong(session);
         out.writeLong(0);
         out.writeBoolean(initial != null);
-        if (initial != null) initial.write(out);
+        if (initial != null) {
+            if (batch) initial.write(out);
+            else {
+                require(initial.frames().size() == 1);
+                initial.frames().getFirst().write(out);
+            }
+        }
         out.flush();
         require(in.readLong() == session && in.readLong() == 0);
         int status = in.readUnsignedByte();
@@ -150,7 +162,7 @@ public final class ClockBridge {
     public static Peer connect(String ticket) throws IOException {
         String[] parts = ticket.split(":", -1);
         require(parts.length == 3);
-        ClockBridge bridge = new ClockBridge(Long.parseLong(parts[1]), Base64.getUrlDecoder().decode(parts[2]), true);
+        ClockBridge bridge = new ClockBridge(Long.parseLong(parts[1]), Base64.getUrlDecoder().decode(parts[2]), true, true);
         require(bridge.secret.length == SECRET_BYTES);
         var socket = new Socket();
         try {
@@ -170,7 +182,7 @@ public final class ClockBridge {
         private final DataOutputStream out;
         private final ClockBridge bridge;
         private final boolean chunks;
-        private ChunkSnapshot initial;
+        private ChunkBatch initial;
         private boolean booted;
 
         private Peer(ClockBridge bridge, Socket socket) throws IOException {
@@ -180,15 +192,19 @@ public final class ClockBridge {
             out = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream()));
             bridge.hello(out);
             int capabilities = in.readInt();
-            require(capabilities == CLOCK || capabilities == (CLOCK | SNAPSHOT));
+            require(capabilities == CLOCK || capabilities == (CLOCK | SNAPSHOT)
+                    || capabilities == (CLOCK | SNAPSHOT | BATCH));
             chunks = (capabilities & SNAPSHOT) != 0;
             if (chunks) {
                 require(in.readLong() == bridge.session && in.readLong() == 0);
-                if (in.readBoolean()) initial = ChunkSnapshot.read(in);
+                if (in.readBoolean()) {
+                    initial = (capabilities & BATCH) != 0 ? ChunkBatch.read(in)
+                            : new ChunkBatch(java.util.List.of(ChunkSnapshot.read(in)));
+                }
             }
         }
 
-        public ChunkSnapshot initial() { return initial; }
+        public ChunkBatch initial() { return initial; }
 
         private void header() throws IOException {
             out.writeLong(bridge.session);

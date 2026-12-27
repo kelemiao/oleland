@@ -96,7 +96,7 @@ $template = 'run-selftest/server-combined054'
 
 ```powershell
 ./gradlew.bat :1.21.11:build '-Poleland.selftest=release'
-$probe = 'versions/1.21.11/build/libs/oleland-0.3.77+1.21.11.jar'
+$probe = 'versions/1.21.11/build/libs/oleland-0.3.78+1.21.11.jar'
 ./selftest/kernel/dedicated.ps1 -Template $template -Java $java -BridgeFrom $probe
 ```
 
@@ -109,6 +109,14 @@ $probe = 'versions/1.21.11/build/libs/oleland-0.3.77+1.21.11.jar'
 ```
 
 脚本创建三个相互独立的测试目录，顺序运行源世界与两个恢复世界。只有源世界放置测试方块。检查库存、状态、计划刻、拒绝错误输入、冻结读取和迟到请求。记录每个世界的实际输出，分别比对源世界两次采样以后的十个游戏刻。每次运行的证据在脚本输出的 `probe.log`。
+
+使用同一自测包运行跨区文件实验。
+
+```powershell
+./selftest/kernel/dedicated.ps1 -Template $template -Java $java -BridgeFrom $probe -GroupTest
+```
+
+四个独立服务端进程依次启动。第一个运行跨区块的侦测器和灯，另外三个分别从第 2 / 4 / 7 刻恢复，核对后续各十个游戏刻。若部分区块缺失，整批读取必须返回空。保存的日志中 `TRACE` 是运行时读数，`VERIFIED` 是加载后重新序列化的结果。
 
 分别执行下面两轮，检查原版模式从未挂载测试入口，以及启用后只在沙盒运行时产生配对回调。测试入口只在自测构建里登记。两轮之间保留各自的 `build/selftest/result.txt`。
 
@@ -134,7 +142,7 @@ try {
 
 ```powershell
 ./gradlew.bat :1.21.11:build '-Poleland.selftest=release'
-$testJar = (Resolve-Path 'versions/1.21.11/build/libs/oleland-0.3.77+1.21.11.jar').Path
+$testJar = (Resolve-Path 'versions/1.21.11/build/libs/oleland-0.3.78+1.21.11.jar').Path
 ./selftest/release/launch.ps1 -Scenario realservux -Dest $copy -ServerProperties $properties -Jar $testJar -Run 1 -Xmx 5G
 ```
 
