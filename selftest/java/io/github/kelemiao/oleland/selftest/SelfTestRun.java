@@ -93,12 +93,13 @@ final class SelfTestRun {
             case "camera" -> JoinWorld.forGold(properties, new CameraTest());
             case "carpet" -> JoinWorld.forGold(properties, new CarpetTest());
             case "carpetplus" -> JoinWorld.forGold(properties, new CarpetPlusTest());
-            case "release" -> new ReleaseTest(properties);
+            case "release", "realservux" -> new ReleaseTest(properties);
             case "disconnect" -> new DisconnectTest();
             case "chat" -> new ChatTest();
             case "heavy" -> new HeavyTest();
             case "modded" -> new ModdedTest();
             case "export" -> JoinWorld.forGold(properties, new ExportTest());
+            case "ui" -> JoinWorld.forGold(properties, new FieldUiTest());
             case "singleplayer" -> new SingleplayerTest();
             case "litematica" -> JoinWorld.forGold(properties, new LitematicaTest());
             case "dimension" -> JoinWorld.forGold(properties, new DimensionTest());

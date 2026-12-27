@@ -10,4 +10,10 @@ public interface MinecraftServerAccessor {
     /** Whether the server thread is to go on ticking. */
     @Accessor("running")
     void oleland$running(boolean running);
+
+    @Accessor("nextTickTimeNanos")
+    void oleland$nextTick(long nanos);
+
+    @Accessor("delayedTasksMaxNextTickTimeNanos")
+    void oleland$delayedDeadline(long nanos);
 }

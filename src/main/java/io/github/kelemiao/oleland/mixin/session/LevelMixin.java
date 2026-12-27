@@ -30,6 +30,16 @@ public abstract class LevelMixin {
         SandboxSession.sandboxBlockAboutToChange((Level) (Object) this, pos, state);
     }
 
+    @Inject(method = "setBlock(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;II)Z", at = @At("RETURN"))
+    private void oleland$observeChange(BlockPos pos, BlockState state, int flags, int maxUpdateDepth,
+            CallbackInfoReturnable<Boolean> cir) {
+        if (cir.getReturnValueZ() && (Object) this instanceof net.minecraft.server.level.ServerLevel level
+                && level.getServer() instanceof io.github.kelemiao.oleland.sandbox.SandboxServer server) {
+            SandboxSession session = SandboxSession.ofServer(server);
+            if (session != null && server.isSameThread()) session.signals.change(level, pos);
+        }
+    }
+
     /**
      * While the sandbox is taking over, its pending block-entity tickers stay where they were when
      * the snapshot was taken. Chunk loading and player tracking still proceed normally.

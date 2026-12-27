@@ -1,8 +1,10 @@
 package io.github.kelemiao.oleland.mixin.session;
 
+import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import io.github.kelemiao.oleland.sandbox.SandboxServer;
+import io.github.kelemiao.oleland.sandbox.SandboxSession;
 import net.minecraft.CrashReport;
 import net.minecraft.ReportType;
 import net.minecraft.server.MinecraftServer;
@@ -23,6 +25,16 @@ import java.util.stream.Stream;
  */
 @Mixin(MinecraftServer.class)
 public abstract class MinecraftServerMixin {
+    @ModifyExpressionValue(method = "runServer", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/server/ServerTickRateManager;nanosecondsPerTick()J"))
+    private long oleland$entryInterval(long normal) {
+        if ((Object) this instanceof SandboxServer local
+                && SandboxSession.preparingEntry(local)) {
+            return Math.min(normal, 10_000_000L);
+        }
+        return normal;
+    }
+
     @WrapOperation(method = "runServer", at = @At(value = "INVOKE",
             target = "Lnet/minecraft/CrashReport;saveToFile(Ljava/nio/file/Path;Lnet/minecraft/ReportType;)Z"))
     private boolean oleland$noCrashReportOfASandbox(CrashReport report, Path path, ReportType type, Operation<Boolean> original) {
@@ -48,5 +60,14 @@ public abstract class MinecraftServerMixin {
             return false;
         }
         return stream.anyMatch(predicate);
+    }
+
+    // Release only the idle wait. Task draining, shutdown hooks and storage close still run.
+    @org.spongepowered.asm.mixin.injection.ModifyArg(method = "waitUntilNextTick", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/server/MinecraftServer;managedBlock(Ljava/util/function/BooleanSupplier;)V"), index = 0)
+    private java.util.function.BooleanSupplier oleland$untilStop(java.util.function.BooleanSupplier done) {
+        if ((Object) this instanceof SandboxServer local)
+            return () -> !local.isRunning() || done.getAsBoolean();
+        return done;
     }
 }

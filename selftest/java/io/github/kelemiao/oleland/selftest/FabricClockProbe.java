@@ -1,0 +1,126 @@
+package io.github.kelemiao.oleland.selftest;
+
+import io.github.kelemiao.oleland.kernel.execution.ClockBridge;
+import io.github.kelemiao.oleland.kernel.execution.TickCommand;
+import net.fabricmc.api.DedicatedServerModInitializer;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
+import net.minecraft.world.level.ChunkPos;
+import net.fabricmc.loader.api.FabricLoader;
+import net.minecraft.server.MinecraftServer;
+import java.util.concurrent.TimeUnit;
+
+/** Only packaged into the disposable dedicated test installation. */
+public final class FabricClockProbe implements DedicatedServerModInitializer {
+    private ClockBridge.Peer peer;
+    private net.minecraft.nbt.CompoundTag imported;
+    static boolean restoring;
+    static ChunkPos awaited;
+    private long deadline;
+
+    @Override public void onInitializeServer() {
+        String ticket = System.getenv(ClockBridge.ENV);
+        if (ticket == null) return;
+        String version = FabricLoader.getInstance().getModContainer("minecraft").orElseThrow()
+                .getMetadata().getVersion().getFriendlyString();
+        if (!version.equals("1.21.11")) throw new IllegalStateException("Mismatched test server version");
+        ServerLifecycleEvents.SERVER_STARTING.register(server -> {
+            // SERVER_STARTING precedes DedicatedServer.initServer, which fills in getLocalIp().
+            if (!(server instanceof net.minecraft.server.dedicated.DedicatedServer dedicated)
+                    || !"127.0.0.1".equals(dedicated.getProperties().serverIp)
+                    || !"world".equals(dedicated.getProperties().levelName))
+                throw new IllegalStateException("Expected disposable loopback server");
+            try {
+                peer = ClockBridge.connect(ticket);
+                restoring = peer.initial() != null;
+                if (restoring) {
+                    awaited = new ChunkPos(peer.initial().x(), peer.initial().z());
+                    imported = FabricChunkIO.install(server, peer.initial());
+                }
+            } catch (Exception failure) {
+                reject(failure);
+            }
+        });
+        ServerLifecycleEvents.SERVER_STARTED.register(server -> {
+            try {
+                if (!"127.0.0.1".equals(server.getLocalIp())) throw new IllegalStateException("Non-local server");
+                if (awaited == null) {
+                    startClock(server);
+                    return;
+                }
+                server.tickRateManager().setFrozen(true);
+                server.overworld().setChunkForced(awaited.x, awaited.z, true);
+                deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+            } catch (Exception failure) {
+                reject(failure);
+            }
+        });
+        ServerTickEvents.END_SERVER_TICK.register(server -> {
+            if (deadline == 0) return;
+            var world = server.overworld();
+            // FULL alone is too early. The original engine rebases saved delays in startTickingChunk.
+            if (!world.getChunkSource().isPositionTicking(awaited.toLong())
+                    || !world.areEntitiesActuallyLoadedAndTicking(awaited)) {
+                if (System.nanoTime() >= deadline) reject(new IllegalStateException("Chunk never became tickable"));
+                return;
+            }
+            deadline = 0;
+            try {
+                if (imported != null) FabricChunkIO.verify(server, imported);
+                imported = null;
+                startClock(server);
+            } catch (Exception failure) {
+                reject(failure);
+            }
+        });
+        ServerLifecycleEvents.SERVER_STOPPING.register(server -> {
+            if (awaited != null && server.overworld() != null)
+                server.overworld().setChunkForced(awaited.x, awaited.z, false);
+        });
+    }
+
+    private void startClock(MinecraftServer server) throws java.io.IOException {
+        peer.acknowledge(true);
+        Thread.ofVirtual().name("Oleland test bridge").start(() -> {
+            try (var socket = peer) {
+                socket.serve(command -> server.submit(() -> onServer(server, command)).get(5, TimeUnit.SECONDS),
+                        (x, z) -> FabricChunkIO.encode(x, z, server.submit(() ->
+                                FabricChunkIO.capture(server, x, z)).get(5, TimeUnit.SECONDS)));
+            } catch (Exception closed) {
+                if (server.isRunning()) server.halt(false);
+            }
+        });
+    }
+
+    private void reject(Exception failure) {
+        if (peer != null) {
+            try (var socket = peer) { socket.acknowledge(false); }
+            catch (Exception cleanup) { failure.addSuppressed(cleanup); }
+        }
+        throw new IllegalStateException("Bridge startup rejected", failure);
+    }
+
+    private static ClockBridge.State onServer(MinecraftServer server, TickCommand command) {
+        if (!server.isSameThread()) throw new IllegalStateException("Not the simulation thread");
+        var clock = server.tickRateManager();
+        boolean accepted = true;
+        if (command != null) {
+            switch (command.kind()) {
+                case PAUSE, RESUME -> {
+                    clock.stopStepping();
+                    clock.setFrozen(command.kind() == TickCommand.Kind.PAUSE);
+                }
+                case STEP -> {
+                    if (clock.isSteppingForward()) accepted = false;
+                    else {
+                        clock.setFrozen(true);
+                        accepted = clock.stepGameIfPaused(command.value());
+                    }
+                }
+                case RATE -> clock.setTickRate(command.value());
+            }
+        }
+        return new ClockBridge.State(accepted, server.overworld().getGameTime(),
+                clock.isFrozen(), clock.isSteppingForward(), clock.tickrate());
+    }
+}

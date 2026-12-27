@@ -10,7 +10,12 @@ import io.github.kelemiao.oleland.sandbox.SandboxManager;
 import io.github.kelemiao.oleland.sandbox.SandboxServer;
 import io.github.kelemiao.oleland.sandbox.SandboxSession;
 import io.github.kelemiao.oleland.timestop.TimeStopEffect;
+import io.github.kelemiao.oleland.ui.FieldType;
+import io.github.kelemiao.oleland.ui.ToolScreen;
+import io.github.kelemiao.oleland.ui.SignalScreen;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLifecycleEvents;
 import net.fabricmc.api.ClientModInitializer;
+import io.github.kelemiao.oleland.kernel.ServerLogicHost;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandManager;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
@@ -48,10 +53,13 @@ public final class OlelandClient implements ClientModInitializer {
     private static KeyMapping toggleSandbox;
     /** Whether the key was down at the end of the tick before: a key held down goes on being struck, and is one press. */
     private static boolean keyWasDown;
+    private static boolean entryWarmPending = true;
     @Override
     public void onInitializeClient() {
         LOGGER.info("Oleland {} for Minecraft {} initialising", VERSION, MINECRAFT_VERSION);
         OlelandConfig.load();
+        FieldType.prepare();
+        ClientLifecycleEvents.CLIENT_STOPPING.register(client -> FieldType.release());
         // 时停音效（Ripples-of-the-Past 的 THE WORLD 音效与 DIO 台词）：assets/oleland/sounds/*.ogg
         for (Map.Entry<Identifier, SoundEvent> sound : TimeStopEffect.SOUNDS.entrySet()) {
             Registry.register(BuiltInRegistries.SOUND_EVENT, sound.getKey(), sound.getValue());
@@ -68,8 +76,22 @@ public final class OlelandClient implements ClientModInitializer {
         KeyMapping.Category category = KeyMapping.Category.register(Identifier.fromNamespaceAndPath(MOD_ID, "main"));
         toggleSandbox = KeyBindingHelper.registerKeyBinding(new KeyMapping(
                 "key.oleland.enter_sandbox", InputConstants.Type.KEYSYM, InputConstants.UNKNOWN.getValue(), category));
+        KeyMapping tools=KeyBindingHelper.registerKeyBinding(new KeyMapping(
+                "key.oleland.tools",InputConstants.Type.KEYSYM,InputConstants.UNKNOWN.getValue(),category));
+        KeyMapping probe=KeyBindingHelper.registerKeyBinding(new KeyMapping(
+                "key.oleland.probe",InputConstants.Type.KEYSYM,InputConstants.UNKNOWN.getValue(),category));
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
+            // CLIENT_STARTED precedes the asynchronous initial resource reload. Compiling a
+            // post chain there can cache a missing shader and trigger Minecraft's recovery UI.
+            if (entryWarmPending && client.getOverlay() == null
+                    && (client.level != null || client.screen instanceof net.minecraft.client.gui.screens.TitleScreen)) {
+                entryWarmPending = false;
+                SandboxManager.warmEntry(client);
+            }
+            FieldType.tick();
             handleKeyPress();
+            while(tools.consumeClick())if(client.screen==null)openTools(false);
+            while(probe.consumeClick())if(client.screen==null)SignalScreen.bindTarget(client);
             tick();
         });
         // /oleland 打开设置界面（README「操作方式」）。
@@ -79,18 +101,48 @@ public final class OlelandClient implements ClientModInitializer {
                             Minecraft.getInstance().execute(OlelandClient::openSettings);
                             return 1;
                         })
+                        .then(ClientCommandManager.literal("kernel").executes(context -> {
+                            var session = SandboxSession.current();
+                            var backend = session == null ? SandboxServer.PROFILE : session.backendProfile();
+                            String report = "Oleland / " + backend.id() + " " + backend.deployment()
+                                    + " " + backend.scheduling() + " / logic=" + ServerLogicHost.selected()
+                                    + " / " + SandboxManager.state();
+                            if (session != null) {
+                                var info = session.kernelStatus();
+                                var sync = info.synchronization();
+                                report += "   chunks=" + info.chunks() + "   held=" + info.heldMachineChunks()
+                                        + "   wake=" + info.queuedWakeups() + "   frozen=" + info.frozen()
+                                        + "   Servux=" + (info.servux() ? "waiting " + sync.waiting()
+                                        + ", unanswered " + sync.unanswered() : "off");
+                            }
+                            context.getSource().sendFeedback(Component.literal(report));
+                            return 1;
+                        }))
+                        .then(ClientCommandManager.literal("ui").executes(context -> openTools(true)))
+                        .then(ClientCommandManager.literal("tools").executes(context -> openTools(false)))
+                        .then(ClientCommandManager.literal("probe").executes(context -> {
+                            SignalScreen.bindTarget(Minecraft.getInstance());
+                            return 1;
+                        }))
                         .then(ClientCommandManager.literal("export")
                                 .then(ClientCommandManager.literal("changes")
                                         .executes(context -> exportFromCommand(false)))
                                 .then(ClientCommandManager.literal("all")
                                         .executes(context -> exportFromCommand(true))))));
         // The sandbox's server says at the end of its tick when it has the player settled, see SandboxSession.
+        ServerLogicHost.register();
         ServerTickEvents.START_SERVER_TICK.register(SandboxSession::serverStartingTick);
         ServerTickEvents.END_SERVER_TICK.register(SandboxSession::serverTicked);
         ServerChunkEvents.CHUNK_LOAD.register(SandboxSession::chunkLoaded);
     }
 
-    /** 打开 Oleland 的设置界面；出了什么岔子只记日志。 */
+    private static int openTools(boolean title) {
+        Minecraft mc = Minecraft.getInstance();
+        mc.execute(() -> mc.setScreen(new ToolScreen(null,title)));
+        return 1;
+    }
+
+    /** 打开 Oleland 的设置界面。 */
     public static void openSettings() {
         Minecraft mc = Minecraft.getInstance();
         if (mc == null) {

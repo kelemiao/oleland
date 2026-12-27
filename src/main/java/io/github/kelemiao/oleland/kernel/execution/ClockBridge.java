@@ -1,0 +1,236 @@
+package io.github.kelemiao.oleland.kernel.execution;
+
+import java.io.*;
+import java.net.*;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
+import java.util.Base64;
+
+/**
+ * Version 1. A clock-only peer uses fixed frames. The negotiated chunk extension bounds NBT separately.
+ * No player data, paths, arbitrary commands, object streams or registrations travel on this socket.
+ */
+public final class ClockBridge {
+    public static final String ENV = "OLELAND_TEST_CLOCK_V1";
+    private static final int MAGIC = 0x4f4c434b;
+    private static final int VERSION = 1;
+    private static final int CLOCK = 1;
+    private static final int SNAPSHOT = 2;
+    private static final int SECRET_BYTES = 32;
+
+    public record State(boolean accepted, long gameTime, boolean frozen, boolean stepping, float rate) {}
+
+    @FunctionalInterface public interface Handler {
+        /** A null command requests an observation without changing the world. */
+        State handle(TickCommand command) throws Exception;
+    }
+
+    private final long session;
+    private final byte[] secret;
+    private final boolean chunks;
+    private long sequence;
+
+    private ClockBridge(long session, byte[] secret, boolean chunks) {
+        this.chunks = chunks;
+        this.session = session;
+        this.secret = secret;
+    }
+
+    static ClockBridge fresh() { return fresh(false); }
+
+    static ClockBridge fresh(boolean chunks) {
+        SecureRandom random = new SecureRandom();
+        byte[] secret = new byte[SECRET_BYTES];
+        random.nextBytes(secret);
+        return new ClockBridge(random.nextLong(), secret, chunks);
+    }
+
+    String ticket(int port) {
+        return port + ":" + session + ":" + Base64.getUrlEncoder().encodeToString(secret);
+    }
+
+    private static void require(boolean valid) throws IOException {
+        if (!valid) throw new IOException("Clock bridge handshake or message mismatch");
+    }
+
+    private void hello(DataOutputStream out) throws IOException {
+        out.writeInt(MAGIC);
+        out.writeInt(VERSION);
+        out.writeLong(session);
+        out.write(secret);
+        out.writeInt(chunks ? CLOCK | SNAPSHOT : CLOCK);
+        out.flush();
+    }
+
+    void accept(DataInputStream in, DataOutputStream out) throws IOException {
+        require(in.readInt() == MAGIC && in.readInt() == VERSION && in.readLong() == session);
+        byte[] received = new byte[SECRET_BYTES];
+        in.readFully(received);
+        require(MessageDigest.isEqual(secret, received));
+        int required = chunks ? CLOCK | SNAPSHOT : CLOCK;
+        int common = in.readInt() & required;
+        require(common == required);
+        out.writeInt(common);
+        out.flush();
+    }
+
+    private static int opcode(TickCommand command) {
+        if (command == null) return 0;
+        return switch (command.kind()) {
+            case PAUSE -> 1;
+            case RESUME -> 2;
+            case STEP -> 3;
+            case RATE -> 4;
+        };
+    }
+
+    private static TickCommand decode(int code, int value) throws IOException {
+        if (code == 0 && value == 0) return null;
+        var kind = switch (code) {
+            case 1 -> TickCommand.Kind.PAUSE;
+            case 2 -> TickCommand.Kind.RESUME;
+            case 3 -> TickCommand.Kind.STEP;
+            case 4 -> TickCommand.Kind.RATE;
+            default -> throw new IOException("Unknown clock operation");
+        };
+        try {
+            return new TickCommand(kind, value);
+        } catch (IllegalArgumentException invalid) {
+            throw new IOException("Invalid clock parameter", invalid);
+        }
+    }
+
+    State exchange(DataInputStream in, DataOutputStream out, TickCommand command) throws IOException {
+        out.writeLong(session);
+        out.writeLong(++sequence);
+        out.writeByte(opcode(command));
+        out.writeInt(command == null ? 0 : command.value());
+        out.flush();
+        require(in.readLong() == session && in.readLong() == sequence);
+        State result = new State(in.readBoolean(), in.readLong(), in.readBoolean(), in.readBoolean(), in.readFloat());
+        require(Float.isFinite(result.rate()) && result.rate() > 0);
+        return result;
+    }
+
+    void bootstrap(DataInputStream in, DataOutputStream out, ChunkSnapshot initial) throws IOException {
+        if (!chunks) return;
+        out.writeLong(session);
+        out.writeLong(0);
+        out.writeBoolean(initial != null);
+        if (initial != null) initial.write(out);
+        out.flush();
+        require(in.readLong() == session && in.readLong() == 0);
+        int status = in.readUnsignedByte();
+        if (status != 1) throw new IOException("Dedicated server rejected snapshot at stage " + status);
+    }
+
+    ChunkSnapshot capture(DataInputStream in, DataOutputStream out, int x, int z) throws IOException {
+        require(chunks && ChunkSnapshot.valid(x, z));
+        out.writeLong(session);
+        out.writeLong(++sequence);
+        out.writeByte(5);
+        out.writeInt(x);
+        out.writeInt(z);
+        out.flush();
+        require(in.readLong() == session && in.readLong() == sequence);
+        int code = in.readUnsignedByte();
+        if (code == 0) return null;
+        require(code == 1);
+        var frame = ChunkSnapshot.read(in);
+        require(frame.x() == x && frame.z() == z);
+        return frame;
+    }
+
+    @FunctionalInterface public interface Reader {
+        /** Unloaded chunks and running worlds are unavailable. Never generate terrain for a read. */
+        ChunkSnapshot capture(int x, int z) throws Exception;
+    }
+
+    /** The one bootstrap frame is consumed before the server starts loading its world. */
+    public static Peer connect(String ticket) throws IOException {
+        String[] parts = ticket.split(":", -1);
+        require(parts.length == 3);
+        ClockBridge bridge = new ClockBridge(Long.parseLong(parts[1]), Base64.getUrlDecoder().decode(parts[2]), true);
+        require(bridge.secret.length == SECRET_BYTES);
+        var socket = new Socket();
+        try {
+            socket.connect(new InetSocketAddress("127.0.0.1", Integer.parseInt(parts[0])), 5000);
+            socket.setSoTimeout(10000);
+            socket.setTcpNoDelay(true);
+            return new Peer(bridge, socket);
+        } catch (IOException | RuntimeException failure) {
+            socket.close();
+            throw failure;
+        }
+    }
+
+    public static final class Peer implements AutoCloseable {
+        private final Socket socket;
+        private final DataInputStream in;
+        private final DataOutputStream out;
+        private final ClockBridge bridge;
+        private final boolean chunks;
+        private ChunkSnapshot initial;
+        private boolean booted;
+
+        private Peer(ClockBridge bridge, Socket socket) throws IOException {
+            this.socket = socket;
+            this.bridge = bridge;
+            in = new DataInputStream(socket.getInputStream());
+            out = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream()));
+            bridge.hello(out);
+            int capabilities = in.readInt();
+            require(capabilities == CLOCK || capabilities == (CLOCK | SNAPSHOT));
+            chunks = (capabilities & SNAPSHOT) != 0;
+            if (chunks) {
+                require(in.readLong() == bridge.session && in.readLong() == 0);
+                if (in.readBoolean()) initial = ChunkSnapshot.read(in);
+            }
+        }
+
+        public ChunkSnapshot initial() { return initial; }
+
+        private void header() throws IOException {
+            out.writeLong(bridge.session);
+            out.writeLong(bridge.sequence);
+        }
+
+        public void acknowledge(boolean success) throws IOException {
+            require(!booted);
+            booted = true;
+            initial = null;
+            if (!chunks) return;
+            header();
+            out.writeByte(success ? 1 : 0);
+            out.flush();
+        }
+
+        public void serve(Handler handler, Reader reader) throws Exception {
+            require(booted);
+            while (true) {
+                require(in.readLong() == bridge.session && in.readLong() == ++bridge.sequence);
+                int opcode = in.readUnsignedByte();
+                int value = in.readInt();
+                if (opcode == 5) {
+                    int z = in.readInt();
+                    require(chunks && ChunkSnapshot.valid(value, z));
+                    var snapshot = reader.capture(value, z);
+                    header();
+                    out.writeBoolean(snapshot != null);
+                    if (snapshot != null) snapshot.write(out);
+                } else {
+                    State reply = handler.handle(decode(opcode, value));
+                    header();
+                    out.writeBoolean(reply.accepted());
+                    out.writeLong(reply.gameTime());
+                    out.writeBoolean(reply.frozen());
+                    out.writeBoolean(reply.stepping());
+                    out.writeFloat(reply.rate());
+                }
+                out.flush();
+            }
+        }
+
+        @Override public void close() throws IOException { socket.close(); }
+    }
+}

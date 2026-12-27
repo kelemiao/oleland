@@ -50,6 +50,10 @@ public final class SurgeEffect {
         PostChain chain = mc.getShaderManager().getPostChain(CHAIN, LevelTargetBundle.MAIN_TARGETS);
         if (chain == null) return false;
         if (chain == bound && params != null) return true;
+        // Loading a chain alone leaves program linking until the first visible frame.
+        for (var pass : ((PostChainAccessor) chain).oleland$getPasses()) {
+            RenderSystem.getDevice().precompilePipeline(((PostPassAccessor) pass).oleland$pipeline());
+        }
         for (var pass : ((PostChainAccessor) chain).oleland$getPasses()) {
             var uniforms = ((PostPassAccessor) pass).oleland$getCustomUniforms();
             if (!uniforms.containsKey("SurgeConfig")) continue;

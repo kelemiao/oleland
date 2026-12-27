@@ -43,11 +43,12 @@ public final class LitematicExport {
     private LitematicExport() {
     }
 
-    /**
-     * @param whole {@code true} for the whole snapshot area, {@code false} for only what changed
-     * @return the file written, or {@code null} when nothing changed
-     */
-    public static Path write(SandboxSession session, boolean whole, BlockPos centre) throws IOException {
+    public record Preview(Box requested, Box actual) {
+        public boolean clipped() { return !requested.equals(actual); }
+    }
+
+    /** Compute on the sandbox server thread. The preview and writer use identical inclusive bounds. */
+    public static Preview preview(SandboxSession session, boolean whole, BlockPos centre) throws IOException {
         SandboxServer server = session.server();
         if (server == null) {
             throw new IOException("The sandbox's server is not running");
@@ -62,11 +63,14 @@ public final class LitematicExport {
         if (box == null) {
             return null;
         }
-        if (box.volume() > MAX_VOLUME) {
-            box = cutDown(box, centre);
-        }
+        return new Preview(box, box.volume() > MAX_VOLUME ? cutDown(box, centre) : box);
+    }
 
-        CompoundTag root = build(level, box);
+    /** Returns null when no block state changed. Recheck at write time as simulation may still run. */
+    public static Path write(SandboxSession session, boolean whole, BlockPos centre) throws IOException {
+        Preview range = preview(session, whole, centre);
+        if (range == null) return null;
+        CompoundTag root = build(session.server().sandboxLevel(), range.actual());
 
         Path dir = FabricLoader.getInstance().getGameDir().resolve("schematics");
         Files.createDirectories(dir);
@@ -90,20 +94,20 @@ public final class LitematicExport {
         return file;
     }
 
-    private record Box(int minX, int minY, int minZ, int maxX, int maxY, int maxZ) {
-        int sizeX() {
+    public record Box(int minX, int minY, int minZ, int maxX, int maxY, int maxZ) {
+        public int sizeX() {
             return maxX - minX + 1;
         }
 
-        int sizeY() {
+        public int sizeY() {
             return maxY - minY + 1;
         }
 
-        int sizeZ() {
+        public int sizeZ() {
             return maxZ - minZ + 1;
         }
 
-        long volume() {
+        public long volume() {
             return (long) sizeX() * sizeY() * sizeZ();
         }
     }
@@ -159,11 +163,10 @@ public final class LitematicExport {
     /** Cuts the box down around {@code centre} so that no more than {@link #MAX_VOLUME} blocks are in it. */
     private static Box cutDown(Box box, BlockPos centre) {
         int side = (int) Math.sqrt((double) MAX_VOLUME / box.sizeY());
-        int half = Math.max(0, side / 2);
-        int cx = clamp(centre.getX(), box.minX() + half, box.maxX() - half);
-        int cz = clamp(centre.getZ(), box.minZ() + half, box.maxZ() - half);
-        return new Box(Math.max(box.minX(), cx - half), box.minY(), Math.max(box.minZ(), cz - half),
-                Math.min(box.maxX(), cx + half), box.maxY(), Math.min(box.maxZ(), cz + half));
+        int sx = Math.min(side, box.sizeX()), sz = Math.min(side, box.sizeZ());
+        int x = clamp(centre.getX() - sx / 2, box.minX(), box.maxX() - sx + 1);
+        int z = clamp(centre.getZ() - sz / 2, box.minZ(), box.maxZ() - sz + 1);
+        return new Box(x, box.minY(), z, x + sx - 1, box.maxY(), z + sz - 1);
     }
 
     private static int clamp(int value, int min, int max) {

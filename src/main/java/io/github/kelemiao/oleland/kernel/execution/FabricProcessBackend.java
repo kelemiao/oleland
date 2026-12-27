@@ -1,0 +1,185 @@
+package io.github.kelemiao.oleland.kernel.execution;
+
+import java.io.*;
+import java.net.*;
+import java.nio.file.Path;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.*;
+import java.util.function.Consumer;
+
+/** Independent Fabric diagnostic. Only a round trip to the simulation thread makes the host ready. */
+public final class FabricProcessBackend implements ExecutionBackend<FabricProcessBackend.Link> {
+    private static final Profile PROFILE = new Profile("fabric-bridge-probe", Deployment.PROCESS,
+            Scheduling.SINGLE, Set.of(Capability.GLOBAL_CLOCK));
+    private static final Profile SNAPSHOTS = new Profile("fabric-snapshot-probe", Deployment.PROCESS,
+            Scheduling.SINGLE, Set.of(Capability.GLOBAL_CLOCK, Capability.CHUNK_SNAPSHOT));
+    private final DedicatedBackend process;
+    private final boolean snapshots;
+    private ChunkSnapshot initial;
+    private ServerSocket listener;
+    private ClockBridge protocol;
+    private Link link;
+
+    public FabricProcessBackend(Path java, Path directory, Consumer<String> log) {
+        this(java, directory, log, false, null);
+    }
+
+    /** Snapshot mode is explicit and cannot fall back to a clock-only server. */
+    public static FabricProcessBackend snapshots(Path java, Path directory, Consumer<String> log, ChunkSnapshot initial) {
+        return new FabricProcessBackend(java, directory, log, true, initial);
+    }
+
+    private FabricProcessBackend(Path java, Path directory, Consumer<String> log, boolean snapshots, ChunkSnapshot initial) {
+        process = new DedicatedBackend(java, directory, log);
+        this.snapshots = snapshots;
+        this.initial = initial;
+    }
+
+    @Override public Profile profile() { return snapshots ? SNAPSHOTS : PROFILE; }
+
+    @Override public void prepare() throws IOException {
+        process.prepare();
+        protocol = ClockBridge.fresh(snapshots);
+        listener = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"));
+        listener.setSoTimeout(120000);
+    }
+
+    @Override public Link launch() throws IOException {
+        var child = process.launch(protocol.ticket(listener.getLocalPort()));
+        try {
+            link = new Link(child, listener, protocol, snapshots, initial);
+            initial = null;
+            link.start();
+            return link;
+        } catch (RuntimeException | Error failure) {
+            child.requestStop();
+            child.termination().toCompletableFuture().join();
+            throw failure;
+        }
+    }
+
+    @Override public void dispose() throws IOException {
+        if (link != null) link.requestStop();
+        if (listener != null) listener.close();
+        process.dispose();
+    }
+
+    public static final class Link implements Host {
+        @FunctionalInterface private interface Operation<T> {
+            T exchange(DataInputStream in, DataOutputStream out) throws IOException;
+        }
+        private record Request<T>(Operation<T> operation, CompletableFuture<T> reply) {
+            void execute(DataInputStream in, DataOutputStream out) throws IOException {
+                reply.complete(operation.exchange(in, out));
+            }
+        }
+        private final boolean snapshots;
+        private ChunkSnapshot initial;
+        private final ArrayBlockingQueue<Request<?>> requests = new ArrayBlockingQueue<>(32);
+        private final DedicatedBackend.ConsoleHost child;
+        private final ServerSocket listener;
+        private final ClockBridge protocol;
+        private volatile Socket socket;
+        private volatile boolean ready;
+        private volatile boolean stopping;
+        private volatile Throwable failure;
+
+        private Link(DedicatedBackend.ConsoleHost child, ServerSocket listener, ClockBridge protocol,
+                     boolean snapshots, ChunkSnapshot initial) {
+            this.snapshots = snapshots;
+            this.initial = initial;
+            this.child = child;
+            this.listener = listener;
+            this.protocol = protocol;
+        }
+
+        private void start() {
+            Thread.ofVirtual().name("Oleland Fabric clock").inheritInheritableThreadLocals(false).start(this::pump);
+        }
+
+        private void pump() {
+            Request<?> current = null;
+            try (Socket accepted = listener.accept()) {
+                socket = accepted;
+                listener.close();
+                if (stopping) return;
+                accepted.setTcpNoDelay(true);
+                accepted.setSoTimeout(8000);
+                var in = new DataInputStream(accepted.getInputStream());
+                var out = new DataOutputStream(new BufferedOutputStream(accepted.getOutputStream()));
+                protocol.accept(in, out);
+                accepted.setSoTimeout(120000);
+                protocol.bootstrap(in, out, initial);
+                initial = null;
+                if (!protocol.exchange(in, out, null).accepted()) throw new IOException("World clock unavailable");
+                accepted.setSoTimeout(8000);
+                ready = true;
+                while (!stopping) {
+                    current = requests.poll(1, TimeUnit.SECONDS);
+                    if (stopping) break;
+                    // Idle reads are heartbeats. No world mutation is retried after a lost reply.
+                    if (current == null) protocol.exchange(in, out, null);
+                    else current.execute(in, out);
+                    current = null;
+                }
+            } catch (Exception error) {
+                if (!stopping) failure = error;
+                if (error instanceof InterruptedException) Thread.currentThread().interrupt();
+            } finally {
+                initial = null;
+                requestStop();
+                Throwable reason = failure == null ? new CancellationException("Clock closed") : failure;
+                if (current != null) current.reply().completeExceptionally(reason);
+                for (Request<?> pending; (pending = requests.poll()) != null; )
+                    pending.reply().completeExceptionally(reason);
+            }
+        }
+
+        public Throwable failure() { return failure; }
+        @Override public boolean readyForLogin() { return ready && !stopping; }
+        @Override public CompletionStage<?> termination() { return child.termination(); }
+
+        @Override public void requestStop() {
+            synchronized (this) {
+                if (stopping) return;
+                stopping = true;
+            }
+            child.requestStop();
+            try { listener.close(); } catch (IOException ignored) {}
+            Socket active = socket;
+            if (active != null) try { active.close(); } catch (IOException ignored) {}
+        }
+
+        private synchronized boolean enqueue(Request<?> request) {
+            return readyForLogin() && requests.offer(request);
+        }
+
+        private Operation<ClockBridge.State> clock(TickCommand command) {
+            return (in, out) -> protocol.exchange(in, out, command);
+        }
+
+        @Override public boolean control(TickCommand command) {
+            return enqueue(new Request<>(clock(Objects.requireNonNull(command)), new CompletableFuture<>()));
+        }
+
+        private <T> CompletionStage<T> request(Operation<T> operation) {
+            var pending = new Request<>(operation, new CompletableFuture<>());
+            if (!enqueue(pending)) pending.reply().completeExceptionally(new RejectedExecutionException("Bridge busy or closed"));
+            return pending.reply().minimalCompletionStage();
+        }
+
+        public CompletionStage<ClockBridge.State> readClock() { return request(clock(null)); }
+        public CompletionStage<ClockBridge.State> apply(TickCommand command) {
+            return request(clock(Objects.requireNonNull(command)));
+        }
+
+        /** Empty means not frozen or unavailable. Do not treat missing data as an air chunk. */
+        public CompletionStage<Optional<ChunkSnapshot>> capture(int x, int z) {
+            if (!snapshots) throw new UnsupportedOperationException("Snapshot support was not requested");
+            if (!ChunkSnapshot.valid(x, z)) throw new IllegalArgumentException("Chunk outside world bounds");
+            return request((in, out) -> Optional.ofNullable(protocol.capture(in, out, x, z)));
+        }
+    }
+}

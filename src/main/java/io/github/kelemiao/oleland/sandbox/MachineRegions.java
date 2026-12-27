@@ -16,7 +16,7 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.world.level.material.Fluids;
 
-import java.util.ArrayDeque;
+import io.github.kelemiao.oleland.kernel.MachineActivation;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -28,11 +28,8 @@ import java.util.concurrent.ConcurrentHashMap;
 
 /** Connected footprints of moving machinery at the handoff. Only the server releases them. */
 final class MachineRegions {
-    private final List<Set<Long>> groups = new ArrayList<>();
-    private final Set<Long> footprint;
-    private volatile Set<Long> held;
-    // One overworld lava tick. Packet batches are estimates and must fit in the delay mask.
-    static final int OBSERVATION_TICKS = 30;
+    private final MachineActivation activation;
+    static final int OBSERVATION_TICKS = MachineActivation.STONE_WINDOW;
     private int latestBatch;
     private long lastPacketFrame = -1;
     private long packetFrame;
@@ -46,8 +43,6 @@ final class MachineRegions {
         packetFrame = elapsed;
         observedTicks = elapsed + 1;
     }
-    private final Set<Long> formingStone = ConcurrentHashMap.newKeySet();
-    private int waitingTicks;
     private final Map<BlockPos, Set<Integer>> stone = new ConcurrentHashMap<>();
     private final Map<Long, Integer> batches = new ConcurrentHashMap<>();
     private final Map<BlockPos, BlockState> payloads = new HashMap<>();
@@ -69,55 +64,20 @@ final class MachineRegions {
     }
 
     MachineRegions(Set<Long> chunks) {
-        footprint = Set.copyOf(chunks);
-        held = footprint;
-        Set<Long> remaining = new HashSet<>(chunks);
-        var queue = new ArrayDeque<Long>();
-        while (!remaining.isEmpty()) {
-            long first = remaining.iterator().next();
-            remaining.remove(first);
-            queue.add(first);
-            Set<Long> group = new HashSet<>();
-            while (!queue.isEmpty()) {
-                long key = queue.remove();
-                group.add(key);
-                for (int dx = -1; dx <= 1; dx++) {
-                    for (int dz = -1; dz <= 1; dz++) {
-                        long next = ChunkPos.asLong(ChunkPos.getX(key) + dx, ChunkPos.getZ(key) + dz);
-                        if (remaining.remove(next)) {
-                            queue.add(next);
-                        }
-                    }
-                }
-            }
-            groups.add(group);
-        }
+        activation = new MachineActivation(chunks);
     }
 
     boolean covers(BlockPos pos) {
-        return !footprint.isEmpty() && footprint.contains(ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4));
+        return activation.contains(ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4));
     }
 
-    // Only called on the client before activation, before releaseReady can mutate groups.
     Set<Long> dependenciesNear(int x, int z) {
-        Set<Long> required = new HashSet<>();
-        for (Set<Long> group : groups) {
-            if (group.stream().noneMatch(k -> Math.abs(ChunkPos.getX(k) - x) <= 1
-                    && Math.abs(ChunkPos.getZ(k) - z) <= 1)) continue;
-            for (long key : group) {
-                for (int dx = -1; dx <= 1; dx++) {
-                    for (int dz = -1; dz <= 1; dz++) {
-                        required.add(ChunkPos.asLong(ChunkPos.getX(key) + dx, ChunkPos.getZ(key) + dz));
-                    }
-                }
-            }
-        }
-        return required;
+        return activation.dependencies(ChunkPos.asLong(x, z));
     }
 
-    boolean waiting() {
-        return !held.isEmpty();
-    }
+    int heldChunks() { return activation.heldCount(); }
+
+    boolean waiting() { return heldChunks() != 0; }
 
     /** Client thread. A busy section broadcasts one batch per server tick. Only use the
      * timing of the first observer or repeater transition during the wait, never replay their states. */
@@ -178,7 +138,7 @@ final class MachineRegions {
             signals.put(pos.immutable(), state);
         }
         if (batch <= OBSERVATION_TICKS && state.is(Blocks.COBBLESTONE) && covers(pos)) {
-            formingStone.add(ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4));
+            activation.stoneFormed(ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4));
             stone.computeIfAbsent(pos.immutable(), k -> ConcurrentHashMap.newKeySet()).add(batch);
         }
         if (batch > 8) return;
@@ -423,39 +383,10 @@ final class MachineRegions {
         });
     }
 
-    boolean holds(long key) {
-        return !held.isEmpty() && held.contains(key);
-    }
+    boolean holds(long key) { return activation.holds(key); }
 
     Set<Long> releaseReady(ToldInFull asking) {
-        if (groups.isEmpty()) {
-            return Set.of();
-        }
-        // Servux may finish before the lava cycle. A partial sample leaves some
-        // sources without a first tick, permanently reducing the running machine.
-        // Count sandbox ticks so a stalled network cannot hold a machine forever.
-        waitingTicks++;
-        Set<Long> released = new HashSet<>();
-        groups.removeIf(group -> {
-            for (long key : group) {
-                // Capture the first transition of a pending four-delay repeater,
-                // even on worlds where there are no Servux questions to wait for.
-                if (waitingTicks <= 8 || (waitingTicks <= OBSERVATION_TICKS && formingStone.contains(key))) return false;
-                if (asking != null && !asking.toldRound(ChunkPos.getX(key), ChunkPos.getZ(key))) {
-                    return false;
-                }
-            }
-            io.github.kelemiao.oleland.OlelandClient.LOGGER.info(
-                    "Sandbox: releasing {} machine chunks after {} server ticks, Servux present={}, stone window={}",
-                    group.size(), waitingTicks, asking != null, group.stream().anyMatch(formingStone::contains));
-            released.addAll(group);
-            return true;
-        });
-        if (!released.isEmpty()) {
-            Set<Long> rest = new HashSet<>(held);
-            rest.removeAll(released);
-            held = Set.copyOf(rest);
-        }
-        return released;
+        if (!waiting()) return Set.of();
+        return activation.advance(key -> asking == null || asking.toldRound(ChunkPos.getX(key), ChunkPos.getZ(key)));
     }
 }

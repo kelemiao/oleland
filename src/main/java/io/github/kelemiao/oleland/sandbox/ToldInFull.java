@@ -1,6 +1,7 @@
 package io.github.kelemiao.oleland.sandbox;
 
 import io.github.kelemiao.oleland.OlelandClient;
+import io.github.kelemiao.oleland.kernel.ChunkReadiness;
 import io.github.kelemiao.oleland.mixin.session.LevelChunkAccessor;
 import io.github.kelemiao.oleland.snapshot.WorldSnapshot;
 import io.netty.buffer.Unpooled;
@@ -212,17 +213,7 @@ final class ToldInFull {
     private volatile boolean deaf;
     /** Block positions whose question is not given yet and not given up on. */
     private final Set<Long> outstandingBlocks = ConcurrentHashMap.newKeySet();
-    /**
-     * The chunks not told in full, with how many of their questions are not given yet; a chunk that is
-     * not looked through yet stands in it with one. Changed on either thread, read on the sandbox server's.
-     */
-    private final ConcurrentHashMap<Long, AtomicInteger> untold = new ConcurrentHashMap<>();
-    /** Counts every change to {@link #untold}: the sandbox server's thread forgets what it decided when it changes. */
-    private volatile long untoldChanged;
-    private int decidedAt = -1;
-    private long decidedChange = -1L;
-    private long decidedKey = Long.MIN_VALUE;
-    private boolean decidedTold;
+    private final ChunkReadiness readiness = new ChunkReadiness();
     /** How many times the sandbox's server was kept from simulating in a chunk not told in full. */
     private final AtomicInteger held = new AtomicInteger();
     private final AtomicBoolean nearSaid = new AtomicBoolean();
@@ -267,7 +258,7 @@ final class ToldInFull {
                         ChunkPos where = new ChunkPos(centreX + dx, centreZ + dz);
                         toLookThrough.add(where);
                         // Not told in full until it has been looked through.
-                        untold.putIfAbsent(where.toLong(), new AtomicInteger(1));
+                        readiness.beginScan(where.toLong());
                     }
                 }
             }
@@ -399,8 +390,8 @@ final class ToldInFull {
         if (over || chunk == null || lookedThrough.contains(key)) {
             return;
         }
-        if (untold.putIfAbsent(key, new AtomicInteger(1)) == null) untoldChanged++;
-        looked(key, lookThrough(chunkX, chunkZ, chunk.sections()));
+        readiness.beginScan(key);
+        readiness.scanned(key, lookThrough(chunkX, chunkZ, chunk.sections()));
     }
 
     /**
@@ -451,15 +442,13 @@ final class ToldInFull {
         while (!toLookThrough.isEmpty() && System.nanoTime() < until) {
             ChunkPos where = toLookThrough.poll();
             LevelChunk chunk = screen.getChunkSource().getChunk(where.x, where.z, ChunkStatus.FULL, false);
-            looked(where.toLong(), chunk == null || chunk.isEmpty() ? 0 : lookThrough(where.x, where.z, chunk.getSections()));
+            readiness.scanned(where.toLong(), chunk == null || chunk.isEmpty() ? 0 : lookThrough(where.x, where.z, chunk.getSections()));
         }
     }
 
     /**
      * Asks of every block entity in these sections: how many were found that were not asked of before,
-     * or {@code -1} when the chunk was looked through already. The chunk stands in {@link #untold}
-     * with one for not being looked through; one comes for each block entity found, and {@link #looked}
-     * takes the one away.
+     * or {@code -1} when the chunk was looked through already.
      */
     private int lookThrough(int chunkX, int chunkZ, LevelChunkSection[] sections) {
         long key = ChunkPos.asLong(chunkX, chunkZ);
@@ -500,18 +489,6 @@ final class ToldInFull {
         }
         inOrder(questions);
         return found;
-    }
-
-    /**
-     * The chunk has just been looked through and {@code found} block entities of it are asked of:
-     * the one it stood in {@link #untold} with is taken, and one is put for each of them.
-     */
-    private void looked(long chunkKey, int found) {
-        if (found < 0) {
-            return;
-        }
-        untold.computeIfPresent(chunkKey, (key, left) -> left.addAndGet(found - 1) <= 0 ? null : left);
-        untoldChanged++;
     }
 
     /** Sends the next question: of an entity every fourth time while any are left, else of the nearest chunk's next block entity. */
@@ -700,8 +677,7 @@ final class ToldInFull {
         sentOfBlocks.clear();
         sentOfEntities.clear();
         sentOrder.clear();
-        untold.clear();
-        untoldChanged++;
+        readiness.clear();
     }
 
     /**
@@ -709,8 +685,7 @@ final class ToldInFull {
      * told in full once nothing of it is left to wait for. Either thread.
      */
     private void given(long chunkKey, int count) {
-        untold.computeIfPresent(chunkKey, (key, left) -> left.addAndGet(-count) <= 0 ? null : left);
-        untoldChanged++;
+        readiness.completed(chunkKey, count);
         if (nearToldNanos == 0L && toldRound(centreX, centreZ) && nearSaid.compareAndSet(false, true)) {
             nearToldNanos = System.nanoTime();
             OlelandClient.LOGGER.info("Sandbox: the nine chunks round the player are told in full {} ms after {}; "
@@ -722,45 +697,19 @@ final class ToldInFull {
 
     /** Whether the chunk alone is told in full. Either thread. */
     boolean told(long chunkKey) {
-        return over || deaf || !untold.containsKey(chunkKey);
+        return over || deaf || readiness.ready(chunkKey);
     }
 
     /** Whether the chunk and its eight neighbours are told in full: what a block entity, a scheduled tick or a block event there may run. */
     boolean toldRound(int chunkX, int chunkZ) {
-        for (int dx = -1; dx <= 1; dx++) {
-            for (int dz = -1; dz <= 1; dz++) {
-                if (!told(ChunkPos.asLong(chunkX + dx, chunkZ + dz))) {
-                    return false;
-                }
-            }
-        }
-        return true;
+        return over || deaf || readiness.readyAround(ChunkPos.asLong(chunkX, chunkZ));
     }
 
-    /**
-     * Whether the sandbox's server may let {@code chunkKey} simulate now: it is, and its eight
-     * neighbours are, told in full. Decided once per server tick per chunk, for it is asked of every
-     * block entity and every scheduled tick. On the sandbox server's thread.
-     */
+    /** On the sandbox server's thread. Count each rejected simulation check. */
     boolean toldAround(ServerLevel level, long chunkKey) {
-        if (over || deaf || untold.isEmpty()) {
-            return true;
-        }
-        int tick = level.getServer().getTickCount();
-        if (decidedAt != tick || decidedChange != untoldChanged) {
-            decidedAt = tick;
-            decidedChange = untoldChanged;
-            decidedKey = Long.MIN_VALUE;
-        }
-        if (chunkKey == decidedKey) {
-            return decidedTold;
-        }
-        decidedTold = toldRound(ChunkPos.getX(chunkKey), ChunkPos.getZ(chunkKey));
-        decidedKey = chunkKey;
-        if (!decidedTold) {
-            held.incrementAndGet();
-        }
-        return decidedTold;
+        if (over || deaf || readiness.readyAround(chunkKey)) return true;
+        held.incrementAndGet();
+        return false;
     }
 
     /**

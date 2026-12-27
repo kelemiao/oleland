@@ -1,6 +1,7 @@
 package io.github.kelemiao.oleland.mixin.session;
 
 import io.github.kelemiao.oleland.compat.OlelandExitScreen;
+import io.github.kelemiao.oleland.ui.ToolScreen;
 import io.github.kelemiao.oleland.sandbox.SandboxManager;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.components.Button;
@@ -31,8 +32,12 @@ public abstract class PauseScreenMixin extends Screen {
             return;
         }
         Minecraft mc = Minecraft.getInstance();
+        int y = this.height - 24;
+        this.addRenderableWidget(Button.builder(Component.translatable("key.oleland.tools"),
+                        button -> mc.setScreen(new ToolScreen(mc.screen,false)))
+                .bounds(this.width / 2 - 100, y, 98, 20).build());
         this.addRenderableWidget(Button.builder(Component.translatable("oleland.pause.leave"),
                         button -> mc.setScreen(new OlelandExitScreen(mc.screen)))
-                .bounds(this.width / 2 - 100, this.height - 30, 200, 20).build());
+                .bounds(this.width / 2 + 2, y, 98, 20).build());
     }
 }

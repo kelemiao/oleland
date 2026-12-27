@@ -1,0 +1,199 @@
+package io.github.kelemiao.oleland.selftest;
+
+import io.github.kelemiao.oleland.kernel.execution.ChunkSnapshot;
+import java.io.*;
+import java.nio.file.*;
+import java.util.*;
+import net.minecraft.SharedConstants;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.nbt.*;
+import net.minecraft.resources.Identifier;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.LevelHeightAccessor;
+import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.chunk.PalettedContainerFactory;
+import net.minecraft.world.level.chunk.storage.*;
+import net.minecraft.world.level.chunk.status.ChunkStatus;
+import net.minecraft.world.level.dimension.BuiltinDimensionTypes;
+import net.minecraft.world.level.storage.LevelResource;
+
+/** A single full overworld chunk. Only used in the diagnostic server mod. Never replace a live chunk. */
+final class FabricChunkIO {
+    private static void check(boolean ok, String key) throws IOException {
+        if (!ok) throw new IOException("Snapshot mismatch: " + key);
+    }
+
+    static CompoundTag capture(MinecraftServer server, int x, int z) {
+        if (!server.isSameThread()) throw new IllegalStateException("Snapshot outside server thread");
+        var clock = server.tickRateManager();
+        if (!clock.isFrozen() || clock.isSteppingForward()) return null;
+        var level = server.overworld();
+        var chunk = level.getChunkSource().getChunkNow(x, z);
+        if (chunk == null) return null;
+        // Vanilla serializes pending ticks relative to the level clock, including their priority.
+        return SerializableChunkData.copyOf(level, chunk).write();
+    }
+
+    static ChunkSnapshot encode(int x, int z, CompoundTag tag) throws IOException {
+        if (tag == null) return null;
+        var bytes = new ByteArrayOutputStream();
+        NbtIo.write(tag, new DataOutputStream(bytes));
+        return new ChunkSnapshot(x, z, tag.getLong("LastUpdate").orElseThrow(), bytes.toByteArray());
+    }
+
+    private static CompoundTag decode(ChunkSnapshot snapshot) throws IOException {
+        var input = new DataInputStream(new ByteArrayInputStream(snapshot.nbt()));
+        var tag = NbtIo.read(input, NbtAccounter.create(16L * 1024 * 1024));
+        check(input.read() == -1, "trailing bytes");
+        check(tag.getIntOr("DataVersion", -1) == SharedConstants.getCurrentVersion().dataVersion().version(), "DataVersion");
+        check(tag.getInt("xPos").orElseThrow() == snapshot.x() && tag.getInt("zPos").orElseThrow() == snapshot.z()
+                && tag.getLong("LastUpdate").orElseThrow() == snapshot.gameTime(), "envelope");
+        return tag;
+    }
+
+    private static BlockPos position(CompoundTag tag, ChunkPos owner, LevelHeightAccessor height) throws IOException {
+        var pos = new BlockPos(tag.getInt("x").orElseThrow(), tag.getInt("y").orElseThrow(), tag.getInt("z").orElseThrow());
+        check(new ChunkPos(pos).equals(owner) && !height.isOutsideBuildHeight(pos.getY()), "position outside chunk");
+        return pos;
+    }
+
+    private static void validate(MinecraftServer server, CompoundTag tag) throws IOException {
+        var access = server.registryAccess();
+        var type = access.lookupOrThrow(Registries.DIMENSION_TYPE).getValueOrThrow(BuiltinDimensionTypes.OVERWORLD);
+        var height = LevelHeightAccessor.create(type.minY(), type.height());
+        var factory = PalettedContainerFactory.create(access);
+        var biomes = access.lookupOrThrow(Registries.BIOME);
+        check(tag.getInt("yPos").orElseThrow() == height.getMinSectionY(), "dimension height");
+        var sections = new HashSet<Integer>();
+        for (Tag value : tag.getList("sections").orElseThrow()) {
+            var section = (CompoundTag) value;
+            int y = section.getByte("Y").orElseThrow();
+            check(sections.add(y) && y >= height.getMinSectionY() - 1 && y <= height.getMaxSectionY() + 1, "section Y");
+            if (y < height.getMinSectionY() || y > height.getMaxSectionY()) {
+                check(!section.contains("block_states") && !section.contains("biomes"), "data in light-only section");
+                continue;
+            }
+            var states = section.getCompound("block_states").orElseThrow();
+            for (Tag entry : states.getList("palette").orElseThrow()) {
+                var state = (CompoundTag) entry;
+                var id = Identifier.parse(state.getString("Name").orElseThrow());
+                check(BuiltInRegistries.BLOCK.containsKey(id), "unknown block " + id);
+                var block = BuiltInRegistries.BLOCK.getValue(id);
+                var properties = state.getCompoundOrEmpty("Properties");
+                check(block.getStateDefinition().getProperties().size() == properties.size(), "block properties " + id);
+                for (var property : block.getStateDefinition().getProperties())
+                    check(property.getValue(properties.getString(property.getName()).orElseThrow()).isPresent(), "property " + id);
+            }
+            var palette = section.getCompound("biomes").orElseThrow();
+            for (Tag entry : palette.getList("palette").orElseThrow())
+                check(biomes.containsKey(Identifier.parse(entry.asString().orElseThrow())), "unknown biome");
+            // Vanilla's normal save loader can recover partial palettes. Imports must reject them.
+            factory.blockStatesContainerCodec().parse(NbtOps.INSTANCE, states).getOrThrow();
+            factory.biomeContainerCodec().parse(NbtOps.INSTANCE, palette).getOrThrow();
+        }
+        for (int y = height.getMinSectionY(); y <= height.getMaxSectionY(); y++)
+            check(sections.contains(y), "missing section " + y);
+        var data = SerializableChunkData.parse(height, factory, tag);
+        check(data != null && data.chunkStatus() == ChunkStatus.FULL && data.entities().isEmpty(), "expected full terrain only");
+        var entities = new HashMap<BlockPos, CompoundTag>();
+        for (var entity : data.blockEntities()) {
+            var pos = position(entity, data.chunkPos(), height);
+            check(entities.put(pos, entity) == null, "duplicate block entity");
+            check(BuiltInRegistries.BLOCK_ENTITY_TYPE.containsKey(Identifier.parse(entity.getString("id").orElseThrow())),
+                    "unknown block entity");
+        }
+        for (var section : data.sectionData()) {
+            var contents = section.chunkSection();
+            if (contents == null || contents.hasOnlyAir()) continue;
+            for (int i = 0; i < 4096; i++) {
+                int x = i & 15, z = (i >> 4) & 15, y = i >> 8;
+                var state = contents.getBlockState(x, y, z);
+                if (!state.hasBlockEntity()) continue;
+                var pos = data.chunkPos().getBlockAt(x, (section.y() << 4) + y, z);
+                var saved = entities.remove(pos);
+                check(saved != null, "missing block entity at " + pos);
+                var entity = BlockEntity.loadStatic(pos, state, saved, access);
+                check(entity != null && entity.getType().isValid(state), "invalid block entity at " + pos);
+                var original = saved.copy();
+                original.remove("keepPacked");
+                check(original.equals(entity.saveWithFullMetadata(access)), "lossy block entity at " + pos);
+            }
+        }
+        check(entities.isEmpty(), "orphan block entity");
+        for (String key : List.of("block_ticks", "fluid_ticks")) {
+            var ticks = tag.getList(key).orElseThrow();
+            boolean blocks = key.equals("block_ticks");
+            int count = blocks ? data.packedTicks().blocks().size() : data.packedTicks().fluids().size();
+            check(ticks.size() == count, "unreadable " + key);
+            var unique = new HashSet<String>();
+            for (Tag item : ticks) {
+                var tick = (CompoundTag) item;
+                var pos = position(tick, data.chunkPos(), height);
+                var id = Identifier.parse(tick.getString("i").orElseThrow());
+                check(blocks ? BuiltInRegistries.BLOCK.containsKey(id) : BuiltInRegistries.FLUID.containsKey(id), "unknown tick type");
+                int priority = tick.getInt("p").orElseThrow();
+                check(priority >= -3 && priority <= 3 && tick.getInt("t").isPresent(), "tick metadata");
+                check(unique.add(id + "/" + pos.asLong()), "duplicate scheduled tick");
+            }
+        }
+    }
+
+    static CompoundTag validateInput(MinecraftServer server, ChunkSnapshot initial) throws IOException {
+        var tag = decode(initial);
+        validate(server, tag);
+        return tag;
+    }
+
+    /** Called during SERVER_STARTING, with no live world or region storage. */
+    static CompoundTag install(MinecraftServer server, ChunkSnapshot initial) throws IOException {
+        var tag = validateInput(server, initial);
+        var pos = new ChunkPos(initial.x(), initial.z());
+        var root = server.getWorldPath(LevelResource.ROOT).toAbsolutePath().normalize();
+        var region = root.resolve("region");
+        // Main has already created the fresh level.dat. Region storage must still be absent.
+        check(root.equals(Path.of("world").toAbsolutePath().normalize()) && !Files.isSymbolicLink(root)
+                && !Files.exists(region, LinkOption.NOFOLLOW_LINKS), "world already in use");
+        Files.createDirectory(region);
+        var path = region.resolve("r." + pos.getRegionX() + "." + pos.getRegionZ() + ".mca");
+        var info = new RegionStorageInfo("oleland-test", Level.OVERWORLD, "chunk");
+        try (var file = new RegionFile(info, path, region, true)) {
+            try (var output = file.getChunkDataOutputStream(pos)) { NbtIo.write(tag, output); }
+            try (var input = file.getChunkDataInputStream(pos)) {
+                check(input != null && tag.equals(NbtIo.read(input)), "region readback");
+            }
+        }
+        return tag;
+    }
+
+    /** Verify reloaded native data, not only bytes or the successful creation of the file. */
+    static void verify(MinecraftServer server, CompoundTag expected) throws IOException {
+        int x = expected.getInt("xPos").orElseThrow(), z = expected.getInt("zPos").orElseThrow();
+        check(server.overworld().getChunkSource().isPositionTicking(new ChunkPos(x,z).toLong()), "chunk not ticking");
+        var actual = capture(server, x, z);
+        check(actual != null, "imported chunk was not loaded");
+        check(palettes(expected).equals(palettes(actual)), "terrain or biomes changed on load");
+        for (String key : List.of("block_entities", "block_ticks", "fluid_ticks")) {
+            var before = expected.getList(key).orElseThrow();
+            var after = actual.getList(key).orElseThrow();
+            check(before.equals(after), "load changed " + key);
+        }
+        System.out.println("VERIFIED loaded chunk " + x + "," + z + " sections=" + palettes(actual).size()
+                + " block entities=" + actual.getListOrEmpty("block_entities").size()
+                + " block ticks=" + actual.getListOrEmpty("block_ticks").size()
+                + " fluid ticks=" + actual.getListOrEmpty("fluid_ticks").size());
+    }
+
+    private static Map<Byte, List<CompoundTag>> palettes(CompoundTag nbt) {
+        var result = new HashMap<Byte, List<CompoundTag>>();
+        for (Tag part : nbt.getListOrEmpty("sections")) {
+            var section = (CompoundTag) part;
+            if (section.contains("block_states")) result.put(section.getByte("Y").orElseThrow(),
+                    List.of(section.getCompoundOrEmpty("block_states"), section.getCompoundOrEmpty("biomes")));
+        }
+        return result;
+    }
+}

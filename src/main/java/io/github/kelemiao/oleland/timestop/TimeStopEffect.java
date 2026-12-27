@@ -208,6 +208,10 @@ public final class TimeStopEffect {
         if (chain == boundChain && uniformBuffer != null) {
             return true;
         }
+        // Loading a chain alone leaves program linking until the first visible frame.
+        for (var pass : ((PostChainAccessor) chain).oleland$getPasses()) {
+            RenderSystem.getDevice().precompilePipeline(((PostPassAccessor) pass).oleland$pipeline());
+        }
         boundChain = chain;
         uniformBuffer = null;
         List<PostPass> passes = ((PostChainAccessor) chain).oleland$getPasses();

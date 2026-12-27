@@ -23,7 +23,9 @@ param(
     [string]$Xmx = '2G',
     [int]$TimeoutSeconds = 480,
     [switch]$NoProxy,
-    [string]$JvmArgsFile = ''
+    [string]$JvmArgsFile = '',
+    [ValidateSet('release', 'realservux')][string]$Scenario = 'release',
+    [string]$ServerProperties = ''
 )
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
@@ -44,7 +46,7 @@ New-Item -ItemType Directory -Force -Path $mods, (Join-Path $Dest 'results') | O
 Get-ChildItem -LiteralPath $mods -Filter 'oleland-*.jar' | ForEach-Object { Remove-Item -LiteralPath $_.FullName }
 Copy-Item -LiteralPath $Jar -Destination $mods
 
-$properties = Join-Path $repo 'run-selftest\server\server.properties'
+$properties = if ($ServerProperties) { $ServerProperties } else { Join-Path $repo 'run-selftest\server\server.properties' }
 if (-not (Test-Path -LiteralPath $properties)) { throw "no $properties : run selftest\run-selftest.ps1 -ServerOnly once; it writes the file" }
 $port = [int]((Select-String -LiteralPath $properties -Pattern '^server-port=(\d+)').Matches[0].Groups[1].Value)
 # Only a listener counts: the other end of an earlier connection may still be in TIME_WAIT on this port.
@@ -55,7 +57,7 @@ $result = Join-Path $Dest ("results\result-{0}.txt" -f $Run)
 $status = Join-Path $Dest ("results\status-{0}.txt" -f $Run)
 $argFile = Join-Path $Dest ("results\jvm-args-{0}.txt" -f $Run)
 foreach ($stale in @($result, $status)) { if (Test-Path -LiteralPath $stale) { Remove-Item -LiteralPath $stale } }
-@("scenario=release", "port=$port", "result=$result", "status=$status", "timeoutSeconds=$TimeoutSeconds") |
+@("scenario=$Scenario", "port=$port", "result=$result", "status=$status", "timeoutSeconds=$TimeoutSeconds") |
     Set-Content -LiteralPath (Join-Path $game 'oleland-selftest.properties') -Encoding Ascii
 
 function Full([string]$path) { return ($path -replace '\\', '/') }
@@ -92,7 +94,7 @@ $latest = Join-Path $game 'logs\latest.log'
 if (Test-Path -LiteralPath $latest) { Remove-Item -LiteralPath $latest }
 $out = Join-Path $Dest ("results\stdout-{0}.log" -f $Run)
 $err = Join-Path $Dest ("results\stderr-{0}.log" -f $Run)
-$client = Start-Process -FilePath $Java -ArgumentList ('@"' + $argFile + '"') -WorkingDirectory $game -RedirectStandardOutput $out -RedirectStandardError $err -PassThru
+$client = Start-Process -WindowStyle Hidden -FilePath $Java -ArgumentList ('@"' + $argFile + '"') -WorkingDirectory $game -RedirectStandardOutput $out -RedirectStandardError $err -PassThru
 "client started: id $($client.Id), $Java, port $port, xmx $Xmx, result $result"
 $sw = [Diagnostics.Stopwatch]::StartNew()
 function Says([string]$pattern) {

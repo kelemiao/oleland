@@ -3,6 +3,7 @@ package io.github.kelemiao.oleland.selftest;
 import io.github.kelemiao.oleland.sandbox.SandboxManager;
 import io.github.kelemiao.oleland.sandbox.SandboxSession;
 import io.github.kelemiao.oleland.selftest.SelfTestRun.Stage;
+import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.worldselection.WorldOpenFlows;
 import net.minecraft.core.BlockPos;
@@ -20,6 +21,9 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Comparator;
+import java.util.OptionalDouble;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
 /**
@@ -76,6 +80,7 @@ final class SingleplayerTest implements Stage {
                     boolean removed = deleteTree(save);
                     run.note("before making the world: " + (removed ? "an old " + save + " was removed"
                             : "nothing at " + save));
+                    if (FabricLoader.getInstance().isModLoaded("carpet-tis-addition")) checkTisSampler(run);
                     startFreshWorld(mc);
                     go(Part.LOADING);
                 } else if (ticks > WAIT_TICKS) {
@@ -165,6 +170,36 @@ final class SingleplayerTest implements Stage {
             }
         }
         return this;
+    }
+
+    // Exercise the transformed third-party class without changing the live logger or its rules.
+    private static void checkTisSampler(SelfTestRun run) {
+        try {
+            var type = Class.forName("carpettisaddition.logging.loggers.entityIdCounter.EntityIdCounterSampler");
+            var sampler = type.getConstructor().newInstance();
+            var record = type.getMethod("recordForOneTick", int.class);
+            var rate = type.getMethod("getRatePerGt");
+            Runnable writer = () -> {
+                try {
+                    for (int i = 0; i < 50_000; i++) {
+                        record.invoke(sampler, 42);
+                        if ((i & 31) == 0) rate.invoke(sampler);
+                    }
+                } catch (ReflectiveOperationException e) {
+                    throw new AssertionError(e);
+                }
+            };
+            var threads = Thread.ofPlatform().daemon().factory();
+            CompletableFuture.allOf(CompletableFuture.runAsync(writer, task -> threads.newThread(task).start()),
+                    CompletableFuture.runAsync(writer, task -> threads.newThread(task).start())).get(5, TimeUnit.SECONDS);
+            int size = Class.forName("carpettisaddition.CarpetTISAdditionSettings")
+                    .getField("entityIdCounterLoggerSamplingDuration").getInt(null);
+            for (int i = 1; i <= size; i++) record.invoke(sampler, 42 + i);
+            var actual = (OptionalDouble) rate.invoke(sampler);
+            run.check("tis-sampler", actual.orElse(-1) == 1, "100000 concurrent writes, then +1/tick: " + actual);
+        } catch (Exception e) {
+            run.check("tis-sampler", false, e.toString());
+        }
     }
 
     private void go(Part next) {

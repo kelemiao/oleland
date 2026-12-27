@@ -114,6 +114,14 @@ public final class OlelandConfig {
             # killed. Off by default: a noticeable warning is shown instead, with a way to leave and
             # a button to turn this on.
             leave-when-hurt=%s
+            # Visual preferences. Positions are top left/centre/right, then bottom left/centre/right.
+            hud-style=classic
+            hud-position=%d
+            hud-size=%d
+            ui-scale=%d
+            ui-matrix=%s
+            ui-directions=%s
+            ui-reduce-motion=%s
             """;
 
     private static final Animation DEFAULT_ANIMATION = Animation.SURGE;
@@ -127,6 +135,8 @@ public final class OlelandConfig {
     private static volatile boolean sandboxHud = true;
     private static volatile boolean attackPlayers = true;
     private static volatile boolean leaveWhenHurt;
+    private static int hudPosition = 0, hudSize = 1, uiScale = 100;
+    private static boolean matrix, directions, reduceMotion;
 
     private OlelandConfig() {
     }
@@ -186,6 +196,14 @@ public final class OlelandConfig {
                 content = ContentSource.parse(contentValue);
             }
             leaveHurt = readBoolean(properties, LEAVE_WHEN_HURT);
+            hudPosition = number(properties, "hud-position", 0, 0, 5);
+            // 0.3.67/68 wrote the top-centre default even if the user never opened HUD fitting.
+            if (!properties.containsKey("hud-style") && hudPosition == 1) hudPosition = 0;
+            hudSize = number(properties, "hud-size", 1, 0, 2);
+            uiScale = number(properties, "ui-scale", 100, 80, 150);
+            matrix = readBoolean(properties, "ui-matrix");
+            directions = readBoolean(properties, "ui-directions");
+            reduceMotion = readBoolean(properties, "ui-reduce-motion");
         } else {
             write(found, true, false, false, false, false, true, true, ContentSource.WORLD, false);
         }
@@ -199,6 +217,30 @@ public final class OlelandConfig {
         sandboxHud = hud;
         attackPlayers = attack;
         leaveWhenHurt = leaveHurt;
+    }
+
+    private static int number(Properties settings, String key, int fallback, int min, int max) {
+        try {
+            return Math.clamp(Integer.parseInt(settings.getProperty(key, "").trim()), min, max);
+        } catch (NumberFormatException ignored) {
+            return fallback;
+        }
+    }
+
+    public static int hudPosition() { return hudPosition; }
+    public static int hudSize() { return hudSize; }
+    public static int uiScale() { return uiScale; }
+    public static boolean matrix() { return matrix; }
+    public static boolean directions() { return directions; }
+    public static boolean reduceMotion() { return reduceMotion; }
+    public static void setScale(int value) { uiScale = Math.clamp(value, 80, 150); save(); }
+    public static void setMatrix(boolean value) { matrix = value; save(); }
+    public static void setDirections(boolean value) { directions = value; save(); }
+    public static void setReduceMotion(boolean value) { reduceMotion = value; save(); }
+    public static void setBadge(int position, int size) {
+        hudPosition = Math.clamp(position, 0, 5);
+        hudSize = Math.clamp(size, 0, 2);
+        save();
     }
 
     private static boolean readBoolean(Properties properties, String key) {
@@ -330,7 +372,8 @@ public final class OlelandConfig {
                 Files.createDirectories(parent);
             }
             Files.writeString(path, FILE_TEXT.formatted(animation.id(), chat, otherPlayers,
-                    realWorldChanges, serverCommands, forceLoad, attack, hud, contentSource.id(), leaveHurt), StandardCharsets.UTF_8);
+                    realWorldChanges, serverCommands, forceLoad, attack, hud, contentSource.id(), leaveHurt,
+                    hudPosition, hudSize, uiScale, matrix, directions, reduceMotion), StandardCharsets.UTF_8);
         } catch (IOException failure) {
             OlelandClient.LOGGER.warn("Oleland: could not write its settings file {}", path, failure);
         }

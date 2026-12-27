@@ -5,6 +5,7 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
 
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import java.lang.reflect.Method;
 
 /** Render-only neighbours at the edge of a finite copy. No tickets or synthetic terrain. */
@@ -38,13 +39,18 @@ public final class SandboxEdges {
                 }
             });
         } catch (NoSuchMethodException absent) {
-            if (entering) copy.forEachChunkKey(key -> {
-                int x = ChunkPos.getX(key), z = ChunkPos.getZ(key);
-                for (int dx = -1; dx <= 1; dx++) for (int dz = -1; dz <= 1; dz++) {
-                    if (!copy.hasChunk(x + dx, z + dz))
-                        mc.levelRenderer.onChunkReadyToRender(new ChunkPos(x + dx, z + dz));
-                }
-            });
+            if (entering) {
+                // Adjacent copied chunks share missing neighbours; notify each boundary slot once.
+                var notified = new LongOpenHashSet();
+                copy.forEachChunkKey(key -> {
+                    int x = ChunkPos.getX(key), z = ChunkPos.getZ(key);
+                    for (int dx = -1; dx <= 1; dx++) for (int dz = -1; dz <= 1; dz++) {
+                        int nx = x + dx, nz = z + dz;
+                        if (!copy.hasChunk(nx, nz) && notified.add(ChunkPos.asLong(nx, nz)))
+                            mc.levelRenderer.onChunkReadyToRender(new ChunkPos(nx, nz));
+                    }
+                });
+            }
         } catch (ReflectiveOperationException | RuntimeException ex) {
             tracker = null;
             org.slf4j.LoggerFactory.getLogger("Oleland").warn("Could not refresh sandbox render boundary", ex);

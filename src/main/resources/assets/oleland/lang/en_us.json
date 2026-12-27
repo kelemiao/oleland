@@ -1,6 +1,8 @@
 {
   "key.category.oleland.main": "Oleland",
   "key.oleland.enter_sandbox": "Enter or leave the sandbox",
+  "key.oleland.tools": "Sandbox tools",
+  "key.oleland.probe": "Toggle probe at crosshair",
   "oleland.message.waiting_for_server": "Waiting for the real world before leaving the sandbox...",
   "oleland.message.enter_failed": "The sandbox could not be opened: %s",
   "oleland.message.return_failed": "The real world could not be shown again: %s",

@@ -356,6 +356,7 @@ final class ReleaseTest implements Stage {
         BACK
     }
 
+    private final boolean realServux;
     private final String host;
     private final int port;
     /**
@@ -413,6 +414,10 @@ final class ReleaseTest implements Stage {
 
     ReleaseTest(SelfTestProperties properties) {
         this.host = properties.host();
+        realServux = properties.scenario().equals("realservux");
+        if (realServux && !"127.0.0.1".equals(host)) {
+            throw new IllegalArgumentException("Use a disposable loopback server for realservux");
+        }
         this.port = properties.port();
         this.stayTicks = Math.max(FIRST_STAY_TICKS, properties.stayTicks());
     }
@@ -516,6 +521,7 @@ final class ReleaseTest implements Stage {
                         + " player(s)");
                 ServerWithoutTags.stillLacking(run, "tags-stay-apart-when-ready");
                 ServerWithoutTags.hasWhatTheVanillaWorldNeeds(ready.server(), run, "sandbox-has-what-vanilla-needs-when-ready");
+                if (realServux) return new LiveServuxTest();
                 run.note("the next sandbox is " + (SandboxSession.oneServerAtATime()
                         ? "made ready with its server started only once those of the others have ended: a mod that does not take two servers at once is installed, or was found out"
                         : "made ready beside the one in charge, as with Fabric API alone"));

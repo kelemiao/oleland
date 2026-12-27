@@ -1,6 +1,7 @@
 package io.github.kelemiao.oleland.sandbox;
 
 import io.github.kelemiao.oleland.OlelandClient;
+import io.github.kelemiao.oleland.kernel.ConnectionScope;
 import io.github.kelemiao.oleland.mixin.session.FabricAddonAccessor;
 import net.minecraft.client.Minecraft;
 import net.fabricmc.fabric.impl.networking.AbstractChanneledNetworkAddon;
@@ -104,16 +105,12 @@ public final class FabricNetworking {
         synchronized (setters) {
             ClientConfigurationNetworkAddon configuration = FABRIC.oleland$configurationAddon();
             lastFoundConfiguration = configuration != null;
-            if (configuration != null && !isOf(configuration, own)) {
-                // Another's configuration is going on: nothing of Fabric API's is this sandbox's to touch.
-                return;
-            }
-            if (configuration != null) {
-                // Its own, of a configuration that did not come to an end.
+            ClientPlayNetworkAddon play = FABRIC.oleland$playAddon();
+            var cleanup = ConnectionScope.cleanup(own, owner(configuration), owner(play));
+            if (cleanup == ConnectionScope.Cleanup.CLEAR_CONFIG || cleanup == ConnectionScope.Cleanup.CLEAR_AND_RESTORE) {
                 ClientNetworkingImpl.setClientConfigurationAddon(null);
             }
-            ClientPlayNetworkAddon play = FABRIC.oleland$playAddon();
-            if (play == null || isOf(play, own)) {
+            if (cleanup == ConnectionScope.Cleanup.RESTORE_PLAY || cleanup == ConnectionScope.Cleanup.CLEAR_AND_RESTORE) {
                 Connection connection = real.getConnection();
                 boolean playing = connection.isConnected() && connection.getPacketListener() == real;
                 ClientNetworkingImpl.setClientPlayAddon(playing ? ClientNetworkingImpl.getAddon(real) : null);
@@ -130,8 +127,7 @@ public final class FabricNetworking {
         return lastFoundConfiguration;
     }
 
-    /** Whether the addon is the one of {@code connection}. */
-    private static boolean isOf(AbstractChanneledNetworkAddon<?> addon, Connection connection) {
-        return ((FabricAddonAccessor) addon).oleland$connection() == connection;
+    private static Connection owner(AbstractChanneledNetworkAddon<?> addon) {
+        return addon == null ? null : ((FabricAddonAccessor) addon).oleland$connection();
     }
 }

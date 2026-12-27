@@ -18,6 +18,7 @@ Oleland 用全自动自测代替手工试玩。每次运行一个“场景”，
 | `java/.../selftest/HeavyTest.java` | 场景 `heavy`：先 `/summon` 3800 个盔甲架再进沙盒，检查沙盒服务端收齐全部实体，并量进入/退出掉帧 |
 | `java/.../selftest/CameraTest.java` | 场景 `camera`：验证客户端独占相机在沙盒内关闭后不会在退出时被错误恢复 |
 | `java/.../selftest/ExportTest.java` | 场景 `export`：进沙盒改一块石头，用 `/oleland export changes`、`/oleland export all` 导出并读回 .litematic 核对 |
+| `java/.../selftest/FieldUiTest.java` | 场景 `ui` 在本地沙盒内取样、步进、触发断点、对照两次记录并验证不同窗口和缩放下的屏幕输入。直接调用 Screen 的输入方法，不操作系统鼠标和键盘。 |
 | `java/.../selftest/SingleplayerTest.java` | 场景 `singleplayer`：从标题界面新建一个单人世界，进沙盒改一块石头再退出，核对单人服务端还在、世界没被改 |
 | `java/.../selftest/LitematicaTest.java` | 场景 `litematica`：写一个 3x3 石台的小 `.litematic` 并让 Litematica 读进来、摆到脚下，把内容来源设成 Litematica 投影，核对沙盒里就是投影里的石头 |
 | `java/.../selftest/DimensionTest.java` | 场景 `dimension`：进沙盒后在沙盒里发换维度的命令，核对沙盒自行结束、回到真实世界的维度与身体原位，并留下原因日志 |
@@ -34,6 +35,8 @@ Oleland 用全自动自测代替手工试玩。每次运行一个“场景”，
 
 发布的 jar 里没有任何自测代码：不带上述属性时，这些源文件不参与编译。
 
+复测界面可在仓库根目录执行 `.\selftest\run-selftest.ps1 -Scenario ui -ViewDistance 4 -TimeoutSeconds 280`。截图位于 `run-selftest/client/field-captures/`。核对导出内容另跑 `-Scenario export`。自测和普通构建分开执行，分发前重新运行不带 `-Poleland.selftest` 的构建。
+
 ## 运行
 
 ```powershell
@@ -44,7 +47,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File selftest\run-selftest.ps1
 
 | 参数 | 含义 |
 |---|---|
-| `-Scenario <名称>` | 要跑的场景：`smoke`（默认）、`sandbox`、`soak`、`sync`、`camera`、`carpet`、`carpetplus`、`heavy`、`export`、`singleplayer`、`litematica`、`dimension`、`tntdupe`、`redstoneclock` 或 `pistonclock` |
+| `-Scenario <名称>` | 要跑的场景：`smoke`（默认）、`sandbox`、`soak`、`sync`、`camera`、`carpet`、`carpetplus`、`heavy`、`export`、`singleplayer`、`litematica`、`ui`、`dimension`、`tntdupe`、`redstoneclock` 或 `pistonclock` |
 | `-StaySeconds <秒>` | `smoke`：客户端进入世界后停留多久，默认 10 秒 |
 | `-Iterations <次数>` | `sandbox`：打开并关闭沙盒多少轮，默认 20 |
 | `-SoakSeconds <秒>` | `soak`：沙盒开多久，期间测试服照常运转，默认 600 |
@@ -67,6 +70,75 @@ python -I selftest/audit-mixins.py <游戏 jar> <解包后的 Fabric API 类目�
 ```
 
 游戏 jar 用 Loom 缓存里带 Mojang 名字的那一个（`~/.gradle/caches/fabric-loom/minecraftMaven/…/minecraft-merged-1.21.11-*.jar`）。`javap` 取自 `JAVA_HOME`，没有就取自 `PATH`。第一个参数必须是**游戏**的 jar：传了模组自己的 jar，缓存里记下的就是空的类清单，每个 mixin 都报 `NO TARGET`，这时要删掉缓存目录里空的 `*.txt` 再重跑。脚本还会查处理方法和目标方法的静态与否是否一致。
+
+## 内核隔离测试
+
+在项目根目录用 JDK 21 或更高版本执行。第二个脚本需要 1.21.11 开发客户端生成的 Loom 类路径。两个脚本均不连接服务器。
+
+```powershell
+./selftest/kernel/run.ps1
+./selftest/kernel/machines.ps1
+```
+
+前者检查会话转换、服务启动互斥、准备与排队取消、启动时重复取消、执行器拒绝任务、异常退出、桥接协议与能力约束。后者检查不同线程和嵌套回调的连接归属、清理条件、机器成组放行、Servux 就绪索引、唤醒队列次序和并发去重。
+
+另有独立进程诊断。只传入自己信任、已安装依赖、已有 EULA 接受记录的 1.21.11 原版或 Fabric 测试服目录。目录内入口须为 `server.jar`。示例目录属于本机测试夹具，不随仓库分发。
+
+```powershell
+$java = (Get-Command java.exe).Source
+$template = 'run-selftest/server-combined054'
+./selftest/kernel/dedicated.ps1 -Template $template -Java $java
+```
+
+脚本只复制启动程序、依赖、配置、模组和已有许可记录。在 `build/kernel-tests/dedicated-<随机值>` 生成独立的本地回环测试服，保留日志和数据供检查。不会复制源世界，不会自动接受 EULA。默认根据英文控制台输出识别版本与就绪，验证冻结、1 / 10 / 100 刻后世界时间、调速、恢复与退出。若模组改变了命令或输出，应先核查日志。
+
+对带 Fabric API 的同版测试服还可运行桥接测试。先单独构建自测包。脚本从映射后的自测包中提取时钟协议和独立服务端入口，生成只放进临时测试服的桥接模组。客户端正式包和自测包都不要直接装到服务端。
+
+```powershell
+./gradlew.bat :1.21.11:build '-Poleland.selftest=release'
+$probe = 'versions/1.21.11/build/libs/oleland-0.3.77+1.21.11.jar'
+./selftest/kernel/dedicated.ps1 -Template $template -Java $java -BridgeFrom $probe
+```
+
+桥接测试使用回环套接字和每次启动新生成的凭据。服务端在模拟线程读取时间、冻结与速率，返回实际状态。只测试时钟，不导入玩家或世界。完成后不带自测参数重新构建正式包。
+
+继续使用上面的临时服务端模板和映射后的自测包验证区块恢复。普通时钟测试不包含放置方块的夹具。
+
+```powershell
+./selftest/kernel/dedicated.ps1 -Template $template -Java $java -BridgeFrom $probe -SnapshotTest
+```
+
+脚本创建三个相互独立的测试目录，顺序运行源世界与两个恢复世界。只有源世界放置测试方块。检查库存、状态、计划刻、拒绝错误输入、冻结读取和迟到请求。记录每个世界的实际输出，分别比对源世界两次采样以后的十个游戏刻。每次运行的证据在脚本输出的 `probe.log`。
+
+分别执行下面两轮，检查原版模式从未挂载测试入口，以及启用后只在沙盒运行时产生配对回调。测试入口只在自测构建里登记。两轮之间保留各自的 `build/selftest/result.txt`。
+
+```powershell
+$prior = $env:ORG_GRADLE_PROJECT_olelandLogicProbe
+try {
+    $env:ORG_GRADLE_PROJECT_olelandLogicProbe = '0'
+    ./selftest/run-selftest.ps1 -Scenario ui
+    Copy-Item build/selftest/result.txt build/selftest/vanilla-result.txt
+    $env:ORG_GRADLE_PROJECT_olelandLogicProbe = '1'
+    ./selftest/run-selftest.ps1 -Scenario ui
+    Copy-Item build/selftest/result.txt build/selftest/adapter-result.txt
+} finally {
+    $env:ORG_GRADLE_PROJECT_olelandLogicProbe = $prior
+}
+```
+
+## 真实 Servux 与运行中造石机
+
+`realservux` 使用带自测入口的发行映射包、专用客户端副本和本机一次性 Fabric 测试服。测试会放置结构、强制加载区块并传送测试玩家。只在新建的平坦测试世界中运行。需要服务端启用 Servux 实体同步，安装 `world/generated/oleland/structures/stone103.nbt` 夹具，授予离线测试账号 OlelandRelease 命令权限。结构文件和整合包均不随仓库分发。
+
+先按发行测试说明准备独立客户端目录，启动仅监听 127.0.0.1 的测试服。下面的 `$copy` 和 `$properties` 分别指向该客户端副本和这个测试服的 server.properties 文件。测试构建只用于自测。
+
+```powershell
+./gradlew.bat :1.21.11:build '-Poleland.selftest=release'
+$testJar = (Resolve-Path 'versions/1.21.11/build/libs/oleland-0.3.77+1.21.11.jar').Path
+./selftest/release/launch.ps1 -Scenario realservux -Dest $copy -ServerProperties $properties -Jar $testJar -Run 1 -Xmx 5G
+```
+
+原服生成至少三枚 TNT 后才进入。沙盒服务端独立记录 240 刻内的 TNT 数量、间隔及滞留情况，检查真实 Servux 的方块实体回答。随后由原服跨区块传送，核对落点箱子的 64 颗钻石和比较器强度 1，连续读取 50 个服务端刻并退出。测试不会注入模拟 Servux 回答。每轮使用干净的测试世界，以免之前的机器和计划刻影响结果。
 
 ## 测试服
 
@@ -309,7 +381,7 @@ Carpet 的两系列附加包——TIS Addition（`carpet-tis-addition`）与 Gug
 
 运行 `powershell -NoProfile -ExecutionPolicy Bypass -File selftest/run-selftest.ps1 -Scenario redstoneclock`。
 
-两枚相对的侦测器跨区块驱动二档中继器、比较器、红石粉、红石火把和灯，电路内没有活塞和 TNT。沙盒服务端逐刻检查两边是否一起开始模拟、比较器输出是否与通电状态及独立输出线一致。让启动瞬态经过后，连续 96 个游戏刻内两个侦测器各应翻转 32 次，其余五个采样点各 16 次。另一条三档中继器线路应跨过短暂的低电平并保持通电。测试退出后清除临时电路。翻转次数只验证频率，原服和沙盒逐刻的相位比较另见整机记录。
+两枚相对的侦测器跨区块驱动二档中继器、比较器、红石粉、红石火把和灯，电路内没有活塞和 TNT。先搭好输出线路，再放第二枚侦测器。进入前记录 48 个客户端刻，检查出现两侧均低和左右各自高的状态，排除原服已经处于四刻周期的情况。沙盒服务端逐刻检查两边是否一起开始模拟、比较器输出是否与通电状态及独立输出线一致。让启动瞬态经过后，连续 96 个游戏刻内两个侦测器各应翻转 32 次，其余五个采样点各 16 次。另一条三档中继器线路应跨过短暂的低电平并保持通电。测试退出后清除临时电路。翻转次数只验证频率，原服和沙盒逐刻的相位比较另见整机记录。
 
 ## `pistonclock` 场景
 

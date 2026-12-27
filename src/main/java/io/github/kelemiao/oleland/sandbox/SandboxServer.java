@@ -2,6 +2,11 @@ package io.github.kelemiao.oleland.sandbox;
 
 import com.google.gson.JsonElement;
 import com.mojang.serialization.JsonOps;
+import io.github.kelemiao.oleland.kernel.ServerLane;
+import io.github.kelemiao.oleland.kernel.execution.BackendRun;
+import io.github.kelemiao.oleland.kernel.execution.ExecutionBackend;
+import io.github.kelemiao.oleland.kernel.execution.TickCommand;
+import io.github.kelemiao.oleland.kernel.ServerLogicHost;
 import io.github.kelemiao.oleland.OlelandClient;
 import io.github.kelemiao.oleland.mixin.session.ClientPacketListenerAccessor;
 import io.github.kelemiao.oleland.mixin.session.MinecraftServerAccessor;
@@ -77,15 +82,10 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionException;
-import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.BooleanSupplier;
+
 
 /**
  * A normal integrated server whose world is disposable: it is created around a snapshot, lives in a
@@ -101,10 +101,10 @@ import java.util.function.BooleanSupplier;
  * nothing above it, of which next to nothing has to be loaded. The third is void. Until then the
  * server is logged into and running, which is what makes taking the player in a thing of a tick.
  *
- * <p>Its world comes up in the background while the player goes on playing, see {@link Pending}: loading
+ * <p>Its world comes up in the background while the player goes on playing, see {@link VanillaBackend}: loading
  * the data of the world's packs takes longer than a frame, and it is not the client's to wait for.
  */
-public final class SandboxServer extends IntegratedServer {
+public final class SandboxServer extends IntegratedServer implements ExecutionBackend.Host {
     public final ViaBlocks viaBlocks = new ViaBlocks();
     private static final String WORLD_NAME = "Oleland sandbox";
     private static final String DIRECTORY_PREFIX = "sandbox-";
@@ -182,6 +182,9 @@ public final class SandboxServer extends IntegratedServer {
     private volatile boolean settled;
     /** Set once the server's world is loaded, see {@link #initServer()}. */
     private volatile boolean initialized;
+    private ServerLogicHost logic;
+
+    public ServerLogicHost logic() { return logic; }
 
     private SandboxServer(Thread thread, LevelStorageSource.LevelStorageAccess storage, PackRepository packs,
                           WorldStem stem, ResourceKey<Level> dimension, Path directory, SnapshotChunkGenerator generator,
@@ -241,6 +244,7 @@ public final class SandboxServer extends IntegratedServer {
      */
     @Override
     public boolean initServer() {
+        logic = ServerLogicHost.resolve();
         boolean ready = super.initServer();
         if (ready) {
             getPlayerList().setViewDistance(PARKED_DISTANCE);
@@ -299,157 +303,89 @@ public final class SandboxServer extends IntegratedServer {
         return STEM_FACTORY;
     }
 
-    /**
-     * A sandbox world on its way: its data loading in the background, and its server started there once
-     * they are, and once the servers of the sandboxes before it have ended where that is waited for, see
-     * {@link #startOnlyWhere}. Nothing of it is done on the client's thread, which asks {@link #isDone()}
-     * and then takes the server: starting one there held a frame back each time a sandbox was prepared
-     * (8 to 19 ms).
-     */
-    static final class Pending {
+    public static final ExecutionBackend.Profile PROFILE = new ExecutionBackend.Profile(
+            "vanilla", ExecutionBackend.Deployment.EMBEDDED, ExecutionBackend.Scheduling.SINGLE,
+            java.util.Set.of(ExecutionBackend.Capability.LOCAL_HANDOFF, ExecutionBackend.Capability.GLOBAL_CLOCK,
+                    ExecutionBackend.Capability.SIGNAL_RECORDER));
+
+    @Override public boolean readyForLogin() { return isInitialized() && !isShutdown(); }
+    @Override public java.util.concurrent.CompletionStage<?> termination() {
+        return ServerLane.threadExit(getRunningThread());
+    }
+    @Override public void requestStop() { stopTicking(); }
+
+    /** Called on the simulation thread, including when a condition stops a multi-step run. */
+    @Override public boolean control(TickCommand command) {
+        if (!isSameThread() || isShutdown()) return false;
+        var clock = tickRateManager();
+        switch (command.kind()) {
+            case PAUSE, RESUME -> {
+                clock.stopStepping();
+                clock.setFrozen(command.kind() == TickCommand.Kind.PAUSE);
+            }
+            case STEP -> {
+                if (clock.isSteppingForward()) return false;
+                clock.setFrozen(true);
+                return clock.stepGameIfPaused(command.value());
+            }
+            case RATE -> clock.setTickRate(command.value());
+        }
+        return true;
+    }
+
+    /** Only this adapter constructs a local Minecraft world. Capture client objects before leaving the client thread. */
+    private static final class VanillaBackend implements ExecutionBackend<SandboxServer> {
         private final ResourceKey<Level> dimension;
         private final int viewDistance;
         private final int simulationDistance;
-        /** The dimension type of the real world on the screen, where it had one; the sandbox's own is used unless it is taller or lower. */
+        private final Path root;
         private final DimensionType dimensionType;
-        /** The client's registries at the time, that the dimension type may be written in the terms of. */
         private final RegistryAccess clientRegistries;
         private final AtomicReference<SnapshotChunkGenerator> generator = new AtomicReference<>();
-        private final CompletableFuture<WorldStem> stem;
-        /** The server of the world, started on the loading thread once its data is there, see {@link #launch}. */
-        private final CompletableFuture<SandboxServer> launched;
-        /** Set on the loading thread, before {@link #stem} is done. */
-        private volatile Path directory;
-        private volatile LevelStorageSource.LevelStorageAccess storage;
-        private volatile PackRepository packs;
-        /** Set on the loading thread once it has started the server: how long that took. */
-        private volatile long launchNanos;
-        /** Whether the sandbox was given up before anyone took the server: then none is started, or it is stopped at once. */
-        private volatile boolean givenUp;
-        /** Whether the world is done away with already, by the loading thread; there is nothing left for {@link #discard} then. */
-        private volatile boolean removed;
-        /**
-         * Whether no server of another sandbox is running; set on the client's thread with
-         * {@link #startOnlyWhere} where no server is to run beside another, and asked on the loading
-         * thread before the server is started, see {@link #launch}. Until the way is clear the data of the
-         * world is loaded as ever; only its server waits.
-         */
-        private volatile BooleanSupplier theWayIsClear;
+        private Path directory;
+        private LevelStorageSource.LevelStorageAccess storage;
+        private PackRepository packs;
+        private WorldStem loaded;
+        private boolean transferred;
 
-        private Pending(ResourceKey<Level> dimension, int viewDistance, int simulationDistance, Path root,
-                        DimensionType dimensionType, RegistryAccess clientRegistries) {
+        VanillaBackend(ResourceKey<Level> dimension, int viewDistance, int simulationDistance, Path root,
+                       DimensionType dimensionType, RegistryAccess clientRegistries) {
             this.dimension = dimension;
             this.viewDistance = viewDistance;
             this.simulationDistance = simulationDistance;
+            this.root = root;
             this.dimensionType = dimensionType;
             this.clientRegistries = clientRegistries;
-            this.stem = CompletableFuture.supplyAsync(() -> loadWorld(this, root), LOADER);
-            this.launched = this.stem.thenApplyAsync(loaded -> launch(this, loaded), LOADER);
         }
 
-        /** Whether the world is loaded and its server started, or it could not be. */
-        boolean isDone() {
-            return launched.isDone();
+        @Override public Profile profile() { return PROFILE; }
+
+        @Override public void prepare() {
+            loaded = loadWorld(this, root);
+            if (generator.get() == null) throw new IllegalStateException("Missing sandbox generator");
+            generator.get().bind(loaded.registries().compositeAccess());
+            storage.saveDataTag(loaded.registries().compositeAccess(), loaded.worldData());
         }
 
-        /**
-         * Waits up to the given time for the loading thread to be done with this world: the world
-         * loaded and its server started, or the world cleared away after it was given up. Used when
-         * the game closes so that a load still in flight is not reported as a world left behind.
-         */
-        boolean awaitDone(long millis) {
+        @Override public SandboxServer launch() {
+            SandboxServer host = MinecraftServer.spin(thread -> new SandboxServer(thread, storage, packs,
+                    loaded, dimension, directory, generator.get(), viewDistance, simulationDistance));
+            transferred = true;
+            return host;
+        }
+
+        @Override public void dispose() throws IOException {
+            // Before spin the loader owns both handles. After spin Minecraft closes them at shutdown.
             try {
-                launched.get(millis, TimeUnit.MILLISECONDS);
-            } catch (InterruptedException interrupted) {
-                Thread.currentThread().interrupt();
-            } catch (ExecutionException | TimeoutException ignored) {
-                // The failure, or the world left behind, is looked at by the caller.
+                if (!transferred && loaded != null) loaded.close();
+            } finally {
+                if (!transferred && storage != null) storage.close();
+                if (directory != null && Files.exists(directory)) deleteDirectory(directory);
             }
-            return isDone();
-        }
-
-        /** The server, once it is started; {@code null} until then, and if none was. */
-        SandboxServer started() {
-            return launched.isDone() && !launched.isCompletedExceptionally() ? launched.join() : null;
-        }
-
-        /** How long starting the server took, on the loading thread; read once {@link #isDone()}. */
-        long launchNanos() {
-            return launchNanos;
-        }
-
-        /**
-         * The server of the world. Call on the client thread once {@link #isDone()}.
-         *
-         * @throws IllegalStateException if the world's data could not be loaded or its server started, or
-         *                               the sandbox was given up first; nothing is left behind then
-         */
-        SandboxServer take() {
-            SandboxServer server;
-            try {
-                server = launched.join();
-            } catch (CompletionException failure) {
-                throw new IllegalStateException("The sandbox world's data could not be loaded, or its server could not be started",
-                        failure.getCause());
-            }
-            if (server == null) {
-                throw new IllegalStateException("The sandbox was given up before its server was started");
-            }
-            return server;
-        }
-
-        /** Says that nobody will take the server: none is started for it any more, or the one started is stopped. */
-        void giveUp() {
-            givenUp = true;
-        }
-
-        /**
-         * The server of this world is started only while {@code clear} says that no server of another sandbox
-         * is running: where the mods of this installation do not take two servers at once, see
-         * {@code SandboxSession.oneServerAtATime}. Call on the client's thread, right after the loading
-         * began.
-         */
-        void startOnlyWhere(BooleanSupplier clear) {
-            theWayIsClear = clear;
-        }
-
-        /**
-         * On the loading thread: waits, if it was told to, until no server of another sandbox is running,
-         * see {@link #startOnlyWhere}. The waiting has no end of its own: a sandbox may be in charge for as
-         * long as the player likes, and that is no fault to wait out. A server that was told to stop and
-         * does not end is left out of what stands in the way by {@code SandboxSession.noServerBeside}.
-         *
-         * @return whether the server is to be started after all: not if the sandbox was given up meanwhile
-         */
-        private boolean awaitTheWayIsClear() {
-            BooleanSupplier clear = theWayIsClear;
-            if (clear == null || clear.getAsBoolean()) {
-                return !givenUp;
-            }
-            while (!clear.getAsBoolean()) {
-                if (givenUp) {
-                    return false;
-                }
-                try {
-                    Thread.sleep(25);
-                } catch (InterruptedException interrupted) {
-                    Thread.currentThread().interrupt();
-                    return true;
-                }
-            }
-            return !givenUp;
         }
     }
 
-    /**
-     * Starts loading a world for a sandbox, in the background, and its server once the world is loaded.
-     * Nothing of the client waits for it: the client thread asks {@link Pending#isDone()} and then takes
-     * the server, see {@link Pending#take}.
-     *
-     * @param dimension the dimension the client is in, and so the one of the sandbox world the snapshot
-     *                  is placed in. Where the player is started is the waiting dimension, see the class
-     */
-    static Pending startLoading(ResourceKey<Level> dimension) {
+    static BackendRun<SandboxServer> startLoading(ResourceKey<Level> dimension) {
         Minecraft mc = Minecraft.getInstance();
         // The world on the screen, as the real server has it: its height may not be the sandbox's own.
         DimensionType dimensionType = mc.level == null ? null : mc.level.dimensionType();
@@ -460,7 +396,8 @@ public final class SandboxServer extends IntegratedServer {
                 ? listener.oleland$serverSimulationDistance() : 0;
         int viewDistance = realViewDistance > 0 ? realViewDistance : mc.options.renderDistance().get();
         int simulationDistance = realSimulationDistance > 0 ? realSimulationDistance : mc.options.simulationDistance().get();
-        return new Pending(dimension, viewDistance, simulationDistance, root(), dimensionType, registries);
+        return BackendRun.start(new VanillaBackend(dimension, viewDistance, simulationDistance, root(), dimensionType, registries),
+                LOADER, ExecutionBackend.Capability.LOCAL_HANDOFF);
     }
 
     /**
@@ -468,17 +405,17 @@ public final class SandboxServer extends IntegratedServer {
      * it. Only what was read is made into recipes and the like elsewhere, on {@link #APPLIER}, since that
      * is what vanilla gives the client's thread to do; nothing of it is the client's.
      */
-    private static WorldStem loadWorld(Pending pending, Path root) {
+    private static WorldStem loadWorld(VanillaBackend pending, Path root) {
         Path directory;
         LevelStorageSource.LevelStorageAccess storage;
         try {
             Files.createDirectories(root);
             directory = Files.createTempDirectory(root, DIRECTORY_PREFIX);
+            pending.directory = directory;
             storage = LevelStorageSource.createDefault(root).createAccess(directory.getFileName().toString());
         } catch (IOException failure) {
             throw new UncheckedIOException(failure);
         }
-        pending.directory = directory;
         pending.storage = storage;
         // Before the packs are read: a world of another height than the sandbox's own is one the snapshot's
         // chunks do not fit, and every chunk generation fails on it (run 1243, the user's server).
@@ -561,115 +498,13 @@ public final class SandboxServer extends IntegratedServer {
     }
 
     /**
-     * On the loading thread, once the world's data is loaded: the snapshot's generator is told of the
-     * world's registries, the world's data tag is written, and the server is started. It is all done
-     * there, and not on the client's thread, so that a frame on its way to the screen is not held back.
-     *
-     * @return the server, which is starting; wait for {@link #isReady()}; or {@code null} if the sandbox
-     *         was given up while the world loaded or while it waited for the servers before it, in which
-     *         case the world is done away with here
-     * @throws IllegalStateException if the world has no generator for the snapshot, or its server could
-     *                               not be started; nothing is left behind then
-     */
-    private static SandboxServer launch(Pending pending, WorldStem loaded) {
-        if (pending.givenUp || !pending.awaitTheWayIsClear()) {
-            // Given up while the world loaded or while it waited for the servers before it: none is started for it.
-            discard(pending, loaded, null);
-            return null;
-        }
-        SnapshotChunkGenerator generator = pending.generator.get();
-        if (generator == null) {
-            IllegalStateException failure = new IllegalStateException("The sandbox world has no generator for the snapshot");
-            discard(pending, loaded, failure);
-            throw failure;
-        }
-        long launchStarted = System.nanoTime();
-        try {
-            generator.bind(loaded.registries().compositeAccess());
-            pending.storage.saveDataTag(loaded.registries().compositeAccess(), loaded.worldData());
-            SandboxServer server = MinecraftServer.spin(thread -> new SandboxServer(thread, pending.storage, pending.packs, loaded,
-                    pending.dimension, pending.directory, generator, pending.viewDistance, pending.simulationDistance));
-            pending.launchNanos = System.nanoTime() - launchStarted;
-            if (pending.givenUp) {
-                // Given up in the very moment of starting. Whoever did finds the server on their next tick and
-                // sees to it there, see SandboxSession.finishStopping; should nobody come, as the game closes,
-                // it stops by itself, and its world is swept up at the next start.
-                server.stopTicking();
-            }
-            return server;
-        } catch (RuntimeException | Error failure) {
-            discard(pending, loaded, failure);
-            throw failure;
-        }
-    }
-
-    /**
-     * Does away with the world of a sandbox that was given up, or could not get its server, before any
-     * server ran in it: closes its files and deletes its directory. Call on the loading thread.
-     *
-     * @param failure what came of it, to be told of what goes wrong here; {@code null} if the sandbox was
-     *                only given up
-     */
-    private static void discard(Pending pending, WorldStem loaded, Throwable failure) {
-        try {
-            loaded.close();
-        } catch (Throwable cleanupFailure) {
-            if (failure != null) {
-                failure.addSuppressed(cleanupFailure);
-            } else {
-                OlelandClient.LOGGER.error("Could not close the world of a sandbox that was given up", cleanupFailure);
-            }
-        }
-        remove(pending.storage, pending.directory);
-        pending.removed = true;
-    }
-
-    /**
-     * Removes what is left of the world of a sandbox that was given up before its server started. There
-     * is nothing to do once the loading thread has done with it, see {@link #launch}; what is left is a
-     * world whose data could not be loaded. Call on the client thread.
-     */
-    static void discard(Pending pending) {
-        if (pending.removed) {
-            return;
-        }
-        try {
-            if (!pending.stem.isCompletedExceptionally()) {
-                pending.stem.join().close();
-            }
-            remove(pending.storage, pending.directory);
-        } catch (RuntimeException | Error failure) {
-            OlelandClient.LOGGER.error("Could not remove the world of a sandbox at {}", pending.directory, failure);
-        }
-    }
-
-    /** Closes the world's files and deletes its directory, if there are any. */
-    private static void remove(LevelStorageSource.LevelStorageAccess storage, Path directory) {
-        try {
-            if (storage != null) {
-                try {
-                    storage.close();
-                } catch (IOException failure) {
-                    throw new UncheckedIOException(failure);
-                }
-            }
-            if (directory != null && Files.exists(directory)) {
-                // Gone already when the world was given up twice, which loading may have done itself.
-                deleteDirectory(directory);
-            }
-        } catch (RuntimeException | Error failure) {
-            OlelandClient.LOGGER.error("Could not remove the world of a sandbox at {}", directory, failure);
-        }
-    }
-
-    /**
      * Writes the real world's dimension type into a datapack of the sandbox world, where it is not the
      * sandbox's own: without it the world is made of the sandbox's height, and the snapshot's chunks, taken
      * from the real world, do not fit into it. The client's type is written in its own terms, with the
      * registries the client has, so that the sandbox's packs read it back as they read any datapack's.
      * A type the sandbox's packs cannot read is left out: the world is then the sandbox's own, as before.
      */
-    private static void writeTheDimensionsType(Pending pending, Path directory, ResourceKey<DimensionType> key) {
+    private static void writeTheDimensionsType(VanillaBackend pending, Path directory, ResourceKey<DimensionType> key) {
         DimensionType type = pending.dimensionType;
         if (type == null || pending.clientRegistries == null) {
             return;
@@ -832,6 +667,7 @@ public final class SandboxServer extends IntegratedServer {
         if (!isShutdown()) {
             // The interface is added to the server by its mixin when the game starts.
             ((MinecraftServerAccessor) (MinecraftServer) this).oleland$running(false);
+            java.util.concurrent.locks.LockSupport.unpark(getRunningThread());
         }
     }
 
@@ -890,5 +726,13 @@ public final class SandboxServer extends IntegratedServer {
     /** The level the snapshot is placed in: the one the client is in. */
     public ServerLevel sandboxLevel() {
         return getLevel(dimension);
+    }
+
+    // On the server thread, end the parked world's outstanding 50 ms idle interval.
+    void beginEntryTicks() {
+        var clock = (MinecraftServerAccessor) (MinecraftServer) this;
+        long now = Util.getNanos();
+        clock.oleland$nextTick(now);
+        clock.oleland$delayedDeadline(now);
     }
 }

@@ -1,5 +1,6 @@
 package io.github.kelemiao.oleland.snapshot;
 
+import io.github.kelemiao.oleland.kernel.MachineWakeQueue;
 import io.github.kelemiao.oleland.sandbox.RecentBlockChanges;
 import io.github.kelemiao.oleland.sandbox.SandboxSession;
 import io.github.kelemiao.oleland.mixin.session.DiodeBlockInvoker;
@@ -58,7 +59,6 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.function.Predicate;
 
 /**
@@ -92,8 +92,9 @@ public final class SnapshotChunkGenerator extends SandboxFlatGenerator {
      * sandbox's server has their chunk: otherwise a powered repeater would never turn off, a pressed
      * button would never release, and a machine would run oddly or stop.
      */
-    private final ConcurrentLinkedQueue<BlockPos> toWake = new ConcurrentLinkedQueue<>();
-    private final Set<Long> wakeQueued = ConcurrentHashMap.newKeySet();
+    private final MachineWakeQueue toWake = new MachineWakeQueue();
+
+    public int pendingWakeups() { return toWake.size(); }
     /**
      * Chunks generated before their new real terrain reached the snapshot. Only these need to be
      * patched after the player is moved; chunks generated after publication already contain the
@@ -275,9 +276,7 @@ public final class SnapshotChunkGenerator extends SandboxFlatGenerator {
                         BlockState state = section.getBlockState(x, y, z);
                         if (needsWake(state) || hasFlowingFluid(state)) {
                             BlockPos at = new BlockPos(pos.getMinBlockX() + x, baseY + y, pos.getMinBlockZ() + z);
-                            if (wakeQueued.add(at.asLong())) {
-                                toWake.add(at);
-                            }
+                            toWake.offer(at);
                         }
                     }
                 }
@@ -351,10 +350,7 @@ public final class SnapshotChunkGenerator extends SandboxFlatGenerator {
      */
     public void noteBlockState(BlockPos pos, BlockState state) {
         if (needsWake(state) || hasFlowingFluid(state)) {
-            BlockPos immutable = pos.immutable();
-            if (wakeQueued.add(immutable.asLong())) {
-                toWake.add(immutable);
-            }
+            toWake.offer(pos);
         }
     }
 
@@ -398,9 +394,7 @@ public final class SnapshotChunkGenerator extends SandboxFlatGenerator {
     }
 
     private void queueIfWakes(BlockPos pos, BlockState state) {
-        if (needsWake(state) && wakeQueued.add(pos.asLong())) {
-            toWake.add(pos.immutable());
-        }
+        if (needsWake(state)) toWake.offer(pos);
     }
 
     /**
@@ -420,26 +414,14 @@ public final class SnapshotChunkGenerator extends SandboxFlatGenerator {
      * {@link SandboxSession#chunkMayTick}.
      */
     public void wakeOnServerTick(ServerLevel level, int maxWakeups, long budgetNanos) {
-        wake(level, toWake, maxWakeups, budgetNanos, level.getGameTime(), (pos, state) -> 0);
+        wake(level, null, maxWakeups, budgetNanos, level.getGameTime(), (pos, state) -> 0);
     }
 
     /** Restore queued delays relative to the captured frame, before the first simulation step. */
     public void wakeMachines(ServerLevel level, Set<Long> released, long frameTime,
                              java.util.function.ToIntBiFunction<BlockPos, BlockState> timing,
                              Predicate<BlockPos> edited, java.util.function.Consumer<java.util.List<BlockPos>> order) {
-        var ready = new java.util.ArrayList<BlockPos>();
-        int count = toWake.size();
-        for (int i = 0; i < count; i++) {
-            BlockPos pos = toWake.poll();
-            if (pos == null) {
-                break;
-            }
-            if (released.contains(ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4))) {
-                ready.add(pos);
-            } else {
-                toWake.add(pos);
-            }
-        }
+        var ready = toWake.takeMachine(released);
         // Servux may have sampled the comparator a few ticks later than the
         // POWERED bit. Restore its latch before any downstream diode reads it.
         for (BlockPos pos : ready) {
@@ -454,7 +436,7 @@ public final class SnapshotChunkGenerator extends SandboxFlatGenerator {
         // The batch is bounded by the captured queue. Splitting it on a wall-clock
         // deadline loses the remaining edge delays and starts half a circuit a tick late.
         order.accept(ready);
-        wake(level, new java.util.ArrayDeque<>(ready), ready.size(), 0, frameTime, timing);
+        wake(level, ready, ready.size(), 0, frameTime, timing);
     }
 
     private static void alignComparator(ServerLevel level, BlockPos pos, BlockState state,
@@ -497,16 +479,14 @@ public final class SnapshotChunkGenerator extends SandboxFlatGenerator {
         comparator.setOutputSignal(signal);
     }
 
-    private void wake(ServerLevel level, java.util.Queue<BlockPos> queue, int maxWakeups, long budgetNanos, long frameTime, java.util.function.ToIntBiFunction<BlockPos, BlockState> timing) {
-        if (queue.isEmpty()) {
-            return;
-        }
+    private void wake(ServerLevel level, java.util.List<BlockPos> machine, int maxWakeups, long budgetNanos, long frameTime, java.util.function.ToIntBiFunction<BlockPos, BlockState> timing) {
+        int waiting = machine == null ? toWake.size() : machine.size();
+        if (waiting == 0) return;
         int checked = 0;
         int wokeCount = 0;
-        int waiting = queue.size();
         long until = System.nanoTime() + budgetNanos;
         while (checked < waiting && wokeCount < maxWakeups && (budgetNanos == 0 || System.nanoTime() < until)) {
-            BlockPos pos = queue.poll();
+            BlockPos pos = machine == null ? toWake.poll() : machine.get(checked);
             if (pos == null) {
                 break;
             }
@@ -515,7 +495,7 @@ public final class SnapshotChunkGenerator extends SandboxFlatGenerator {
             int chunkZ = pos.getZ() >> 4;
             LevelChunk chunk = SandboxSession.loadedChunk(level, chunkX, chunkZ);
             if (chunk == null || !SandboxSession.chunkMayTick(level, ChunkPos.asLong(chunkX, chunkZ))) {
-                toWake.add(pos);
+                toWake.defer(pos);
                 continue;
             }
             BlockState state = chunk.getBlockState(pos);
@@ -525,10 +505,10 @@ public final class SnapshotChunkGenerator extends SandboxFlatGenerator {
                 // A diode or torch decides from the signals around it. With a neighbour chunk not
                 // loaded yet the signals read as zero, which would look like a state that needs
                 // changing and could pulse a quiet machine. Wait until the neighbours are there.
-                toWake.add(pos);
+                toWake.defer(pos);
                 continue;
             }
-            wakeQueued.remove(pos.asLong());
+            toWake.complete(pos);
             boolean woke = false;
             int edgeDelay = block instanceof ObserverBlock || block instanceof DiodeBlock
                     || block instanceof RedstoneTorchBlock || state.is(Blocks.REDSTONE_LAMP)

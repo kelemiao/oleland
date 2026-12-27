@@ -78,7 +78,10 @@ final class RedstoneClockTest implements Stage {
                     + " " + coordinates(start.east(9).south(3).below()) + " stone");
         } else if (ticks >= 8 && ticks < 8 + ROW.length) {
             int x = ticks - 8;
-            mc.player.connection.sendCommand("setblock " + coordinates(start.east(x)) + " " + ROW[x]);
+            // Do not arm the pair while its output row is still being installed. Separate client
+            // commands can land in the same server tick. That can seed a four-tick oscillator
+            // on the origin itself, for which the six-tick reference below would be invalid.
+            if (x != 1) mc.player.connection.sendCommand("setblock " + coordinates(start.east(x)) + " " + ROW[x]);
             if (x == 0) {
                 // Place the bridge in the same tick so its initial state is independent
                 // of the observer pair's phase while the test row is being built.
@@ -87,11 +90,16 @@ final class RedstoneClockTest implements Stage {
                             + " " + ROW[i].replace("delay=2", "delay=3"));
                 }
             }
+        } else if (ticks == 28) {
+            mc.player.connection.sendCommand("setblock " + coordinates(start.east()) + " " + ROW[1]);
         } else if (ticks >= 48 && ticks < 96) {
             original.append(pair(mc.level, start));
             steadyTrace.append(mc.level.getBlockState(start.south(3).east(3)).getValue(BlockStateProperties.POWERED) ? '1' : '0');
         } else if (!requested && ticks >= 100 && SandboxSession.parked() != null && SandboxSession.parked().isReady()) {
             run.note("three-delay trace " + steadyTrace);
+            // A six-tick pair has two low ticks per cycle. The four-tick mode never has both low.
+            run.check("clock-six-tick-origin", original.indexOf("0") >= 0 && original.indexOf("1") >= 0
+                    && original.indexOf("2") >= 0, "origin trace " + original);
             run.check("steady-repeater-on-origin",
                     steadyTrace.indexOf("0") < 0,
                     "the second output stays on across the low interval");

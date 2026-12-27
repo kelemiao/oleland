@@ -32,10 +32,7 @@ import net.fabricmc.fabric.api.networking.v1.ServerConfigurationConnectionEvents
 import net.fabricmc.fabric.impl.networking.client.ClientPlayNetworkAddon;
 import net.minecraft.client.GuiMessage;
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.gui.components.Button;
-import net.minecraft.client.gui.components.events.GuiEventListener;
-import net.minecraft.client.gui.screens.Screen;
-import net.minecraft.client.input.InputWithModifiers;
+import net.minecraft.client.input.KeyEvent;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.multiplayer.ClientChunkCache;
 import net.minecraft.client.multiplayer.ClientPacketListener;
@@ -60,7 +57,6 @@ import net.minecraft.nbt.ListTag;
 import net.minecraft.nbt.NbtOps;
 import net.minecraft.network.Connection;
 import net.minecraft.network.chat.Component;
-import net.minecraft.network.chat.contents.TranslatableContents;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.common.ClientboundCustomPayloadPacket;
 import net.minecraft.network.protocol.common.ServerboundCustomPayloadPacket;
@@ -611,6 +607,7 @@ final class SandboxTest implements Stage {
     private LocalPlayer realPlayer;
     private MultiPlayerGameMode realMode;
     private ClientPacketListener realListener;
+    private net.minecraft.client.multiplayer.ClientAdvancements beforeEntry;
     private GameType realModeType;
     private Map<String, Integer> threadsBefore;
     /** Taken after the first return: the first sandbox starts threads that are shared from then on. */
@@ -2004,6 +2001,13 @@ final class SandboxTest implements Stage {
                             + " ms after the key; the sandbox was in"
                             + " charge " + SandboxSession.current().inChargeAfterMillis() + " ms after the key");
                     SandboxSession session = SandboxSession.current();
+                    var view = realListener.getAdvancements();
+                    var inheritedNodes = beforeEntry.getTree().nodes();
+                    run.check("advancement-view" + tag(), view != beforeEntry && view == realListener.getAdvancements()
+                            && !inheritedNodes.isEmpty() && inheritedNodes.stream().allMatch(node -> {
+                                var local = view.getTree().get(node.holder().id());
+                                return local != null && local != node;
+                            }), "independent sandbox view inherits " + inheritedNodes.size() + " nodes");
                     run.note("entry " + iteration + ": in charge " + session.inChargeAfterMillis() + " ms after the key, its server started after "
                             + session.serverUpAfterMillis() + " ms; " + partTicks + " ticks later the longest pause between frames was "
                             + entryPause + " ms; " + session.snapshot().chunkCount() + " chunks in the snapshot");
@@ -2861,29 +2865,12 @@ final class SandboxTest implements Stage {
         return this;
     }
 
-    /** Presses the button of the open screen whose translation key is {@code key}, if there is one. */
-    private static boolean clickExitButton(Minecraft mc, String key) {
-        if (!(mc.screen instanceof Screen screen)) {
-            return false;
-        }
-        for (GuiEventListener child : screen.children()) {
-            if (child instanceof Button button && button.getMessage().getContents() instanceof TranslatableContents text
-                    && text.getKey().equals(key)) {
-                button.onPress(new InputWithModifiers() {
-                    @Override
-                    public int input() {
-                        return 0;
-                    }
-
-                    @Override
-                    public int modifiers() {
-                        return 0;
-                    }
-                });
-                return true;
-            }
-        }
-        return false;
+    /** The first action must not leave. The separate confirmation key commits the discard. */
+    private static boolean confirmDiscard(Minecraft mc) {
+        return mc.screen instanceof OlelandExitScreen exit
+                && exit.keyPressed(new KeyEvent('D', 0, 0)) && mc.screen == exit
+                && SandboxManager.state() == SandboxManager.State.ACTIVE
+                && exit.keyPressed(new KeyEvent('Y', 0, 0));
     }
 
     /**
@@ -2966,7 +2953,7 @@ final class SandboxTest implements Stage {
                 } else if (keyTicks >= KEY_HOLD_TICKS) {
                     run.check("key-held-stays-in-exit-screen", true, "still in the sandbox with the exit screen open " + keyTicks
                             + " ticks after the key was pressed again, held down all the while");
-                    boolean clicked = clickExitButton(mc, "oleland.exit.discard");
+                    boolean clicked = confirmDiscard(mc);
                     run.check("exit-screen-discard-pressed", clicked, clicked
                             ? "the Discard button of the exit screen was pressed"
                             : "no Discard button was found on " + mc.screen);
@@ -3083,6 +3070,7 @@ final class SandboxTest implements Stage {
         lastYaw = mc.player.getYRot();
         lastPitch = mc.player.getXRot();
         lastDayTime = mc.level.getDayTime();
+        beforeEntry = mc.getConnection().getAdvancements();
         FrameClock.mark();
         ticksAtKey = ticks;
         questionsAtKey = Servux.questions();

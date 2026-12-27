@@ -1,60 +1,70 @@
 package io.github.kelemiao.oleland.compat;
 
 import io.github.kelemiao.oleland.OlelandConfig;
-import net.minecraft.client.gui.GuiGraphics;
-import net.minecraft.client.gui.components.Button;
-import net.minecraft.client.gui.components.CycleButton;
+import io.github.kelemiao.oleland.ui.FieldCanvas;
+import io.github.kelemiao.oleland.ui.FieldScreen;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.Component;
+import static io.github.kelemiao.oleland.ui.FieldCanvas.*;
+import static org.lwjgl.glfw.GLFW.*;
 
-/**
- * 沙盒期间真实世界的本体挨打、被击退或被打死时弹出的显著警告。
- *
- * <p>沙盒里屏幕上是沙盒的世界，本体在真实世界的遭遇看不见，所以单独弹出来。可以立刻离开沙盒
- * （走那个熟悉的离开窗口），也可以把「以后受伤时自动离开沙盒」打开。这个窗口不暂停游戏，也不
- * 冻住沙盒的服务端。</p>
- */
-public final class OlelandHurtScreen extends Screen {
-    private final Screen parent;
+/** A warning about the other player body. The original world and simulation keep running. */
+public final class OlelandHurtScreen extends FieldScreen {
     private final Component reason;
+    private boolean strip;
+    private final PageTrack<Boolean> pages=new PageTrack<>();
 
     public OlelandHurtScreen(Screen parent, Component reason) {
-        super(Component.translatable("oleland.hurt.title"));
-        this.parent = parent;
-        this.reason = reason;
+        super(parent, Component.translatable("oleland.hurt.title").getString());
+        this.reason=reason;
     }
 
-    @Override
-    protected void init() {
-        int x = this.width / 2 - 100;
-        int y = this.height / 2 - 30;
-        this.addRenderableWidget(Button.builder(Component.translatable("oleland.hurt.leave"),
-                button -> this.minecraft.setScreen(new OlelandExitScreen(null))).bounds(x, y, 200, 20).build());
-        this.addRenderableWidget(Button.builder(Component.translatable("oleland.hurt.stay"),
-                button -> this.onClose()).bounds(x, y + 24, 200, 20).build());
-        this.addRenderableWidget(CycleButton.builder(OlelandConfigScreen::onOffLabel, OlelandConfig.leaveWhenHurt())
-                .withValues(Boolean.FALSE, Boolean.TRUE)
-                .create(x, y + 48, 200, 20, Component.translatable("oleland.hurt.auto"),
-                        (button, value) -> OlelandConfig.setLeaveWhenHurt(value)));
-    }
-
-    @Override
-    public void render(GuiGraphics graphics, int mouseX, int mouseY, float partialTick) {
-        super.render(graphics, mouseX, mouseY, partialTick);
-        graphics.drawCenteredString(this.font, this.title, this.width / 2, this.height / 2 - 78, 0xFFFF5555);
-        graphics.drawCenteredString(this.font, this.reason, this.width / 2, this.height / 2 - 58, 0xFFFFFFFF);
-    }
-
-    @Override
-    public void onClose() {
-        if (this.minecraft != null) {
-            this.minecraft.setScreen(this.parent);
+    private void leave() { minecraft.setScreen(new OlelandExitScreen(null)); }
+    private void autoLeave() { OlelandConfig.setLeaveWhenHurt(!OlelandConfig.leaveWhenHurt()); }
+    private void toggle() { strip=!strip; refresh(); }
+    @Override protected boolean key(int code) {
+        switch(code) {
+            case GLFW_KEY_V -> toggle();
+            case GLFW_KEY_A -> autoLeave();
+            case GLFW_KEY_ENTER -> leave();
+            default -> {return false;}
         }
+        return true;
     }
 
-    /** 警告窗在单人世界里打开也不暂停：暂停会连带把沙盒的服务端一起冻住。 */
-    @Override
-    public boolean isPauseScreen() {
-        return false;
+    @Override protected void draw(FieldCanvas c) {
+        pages.draw(c,strip,mode->warning(c,mode));
+    }
+    private void warning(FieldCanvas c,boolean strip) {
+        c.part(Part.GROUND);
+        c.box(0,0,c.w,c.h,strip?0x1a2a0003:0x65290508);
+        int width=Math.min(850,c.right-c.left), left=(c.w-width)/2;
+        boolean stack=width<490;
+        int side=strip||stack?0:Math.min(260,width/3);
+        int x=left+side, w=width-side, h=stack?230:176;
+        int y=strip?c.pad:(c.h-h)/2-(int)(progress(165)*15);
+        c.part(Part.ART);
+        if(side>0)c.image("state-hurt",left,y+(h-side)/2,side,side);
+        if(stack&&!strip)c.image("state-hurt",c.w/2-54,y-112,108,108);
+        c.part(Part.BODY);
+        c.box(x,y,w,h,0xfa130f10);
+        c.box(x,y,4,h,RED);
+        int col=stack?w-36:Math.min(168,w/3), text=stack?w-36:w-col-48;
+        c.part(Part.HEADER);
+        c.bold("!    W A R N I N G    /    O V E R W O R L D",x+18,y+19,9,RED,text);
+        c.bold(tr("本体正在受伤","Player in danger"),x+18,y+38,32,WHITE,text);
+        c.part(Part.BODY);
+        c.wrap(reason.getString(),x+18,y+80,text,12,2,WHITE);
+        c.part(Part.CONTROLS);
+        String auto=tr("以后受伤自动离开","Auto-leave on damage")+"    [A]    "+(OlelandConfig.leaveWhenHurt()?"ON":"OFF");
+        if(hit(x+15,y+115,text,26,this::autoLeave))c.box(x+15,y+115,text,26,0x33ff3449);
+        c.bold(auto,x+18,y+121,11,RED,text);
+        int ax=stack?x+18:x+w-col-16, ay=stack?y+148:y+25;
+        int span=stack?(col-6)/2:col;
+        primary(c,tr("离开沙盒…","Leave…"),"EXIT OPTIONS",ax,ay,span,42,0xffd90c39,WHITE,this::leave);
+        button(c,tr("留在沙盒","Stay"),stack?ax+span+6:ax,stack?ay:ay+50,span,stack?42:34,0xff292123,WHITE,this::onClose);
+        int vy=stack?ay+48:ay+92;
+        hit(ax,vy,col,24,this::toggle);
+        c.label(strip?tr("[V]   切换弹窗","[V]   Dialog"):tr("[V]   切换窄条","[V]   Banner"),ax,vy+5,11,MUTED,col);
     }
 }

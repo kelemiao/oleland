@@ -860,3 +860,15 @@ day time from <https://github.com/JCraft-EoE/jcraft-eoe> (the Made in Heaven tim
 `TimeAccelStatePacket` / `TimeAccelerationMove`). That project's README states "license is all
 rights reserved"; no source code, assets, models, sounds or textures from it are copied or
 bundled here — only the shape of the acceleration curve was re-derived and written anew.
+## Field Cut interface
+
+Oleland uses Modern UI Core 3.13.0 and Arc3D Core/Sketch 2026.2.0 by BloCamLimb / Icyllis Milica
+(LGPL-3.0-or-later). Shadow relocates these libraries under io.github.kelemiao.oleland.libs.
+The matching sources are published on Maven Central under dev.icyllis and at
+https://github.com/BloCamLimb/ModernUI and https://github.com/BloCamLimb/Arc3D.
+To relink, replace the textEngine dependencies in build.gradle.kts and rebuild the mod.
+
+Inter Frozen Medium © 2016 The Inter Project Authors, modified by BloCamLimb 2025.
+Source Han Sans CN Medium © 2014–2021 Adobe, reserved font name Source.
+Both faces are bundled unmodified under SIL OFL 1.1. License texts are in
+META-INF/licenses/oleland-ui (fonts.txt and LGPL-3.0.txt).

@@ -7,6 +7,9 @@ import io.github.kelemiao.oleland.gta.GtaAnimation;
 import io.github.kelemiao.oleland.heaven.HeavenAnimation;
 import io.github.kelemiao.oleland.surge.SurgeEffect;
 import io.github.kelemiao.oleland.timestop.TimeStopEffect;
+import io.github.kelemiao.oleland.kernel.SessionLifecycle;
+import io.github.kelemiao.oleland.kernel.SessionLifecycle.Action;
+import io.github.kelemiao.oleland.kernel.SessionLifecycle.Status;
 import net.minecraft.client.Minecraft;
 import net.minecraft.network.chat.Component;
 import net.minecraft.world.phys.Vec3;
@@ -33,27 +36,43 @@ public final class SandboxManager {
         RETURNING
     }
 
-    /**
-     * How long the sandbox may take from being asked for to being in charge. The first time, the classes
-     * of a world and a server still have to be loaded.
-     */
-    private static final long OPEN_TIMEOUT_NANOS = 60_000_000_000L;
-
-    private static State state = State.IDLE;
-    private static boolean returnRequested;
-    /** GTA 退场：镜头正飞在天上，等它到了真实世界身体的正上方才真正切回真实世界。 */
-    private static boolean exitFlight;
+    private static final SessionLifecycle lifecycle = new SessionLifecycle();
 
     private SandboxManager() {
     }
 
+    /** Run on the render thread after initial resources are ready, before a world is entered. */
+    public static void warmEntry(Minecraft mc) {
+        // Only initialise classes whose static state is independent of the world.
+        // Player, terrain and packet state must still be captured on the actual handoff tick.
+        try {
+            var lookup = java.lang.invoke.MethodHandles.lookup();
+            for (Class<?> type : new Class<?>[]{PlayerState.class, WorldState.class, WorldUndo.class,
+                    DeferredPackets.class, SandboxAdvancements.class, SandboxEdges.class}) {
+                lookup.ensureInitialized(type);
+            }
+        } catch (IllegalAccessException ex) {
+            OlelandClient.LOGGER.warn("Could not preload sandbox state classes", ex);
+        }
+        // Retain the entry-time warm call as a fast cache check after a setting/resource change.
+        var animation = OlelandConfig.animation();
+        if (animation == OlelandConfig.Animation.SURGE) SurgeEffect.warm(mc);
+        else if (animation == OlelandConfig.Animation.TIMESTOP) TimeStopEffect.warm(mc);
+    }
+
     public static State state() {
-        return state;
+        return switch (lifecycle.phase()) {
+            case IDLE -> State.IDLE;
+            case SPINNING -> State.SPINNING;
+            case OPENING -> State.OPENING;
+            case ACTIVE -> State.ACTIVE;
+            case EXIT_FLIGHT, RETURNING -> State.RETURNING;
+        };
     }
 
     /** Whether the player is in the sandbox, or on the way in or out. */
     public static boolean isActive() {
-        return state != State.IDLE;
+        return lifecycle.phase() != SessionLifecycle.Phase.IDLE;
     }
 
     /**
@@ -85,7 +104,7 @@ public final class SandboxManager {
      */
     public static boolean enter() {
         Minecraft mc = Minecraft.getInstance();
-        if (state != State.IDLE) {
+        if (isActive()) {
             feedback("oleland.message.already_open");
             return false;
         }
@@ -112,12 +131,6 @@ public final class SandboxManager {
 
         SandboxSession.clearFailure();
         OlelandConfig.Animation animation = OlelandConfig.animation();
-        if (animation == OlelandConfig.Animation.HEAVEN) {
-            // 天堂制造：先把屏幕上的天空放快（15 秒，走 10 个昼夜，并放 BGM），播完由 tick() 接着去开沙盒。
-            state = State.SPINNING;
-            HeavenAnimation.begin(true);
-            return true;
-        }
         if (animation == OlelandConfig.Animation.SURGE) {
             SurgeEffect.warm(mc);
         } else if (animation == OlelandConfig.Animation.TIMESTOP) {
@@ -126,20 +139,24 @@ public final class SandboxManager {
         } else if (animation.cameraFlight()) {
             GtaAnimation.beginEnter(mc.player);
         }
+        Action start = lifecycle.begin(animation == OlelandConfig.Animation.HEAVEN);
+        if (start == Action.NONE) return false;
+        if (start == Action.START_SPIN) {
+            HeavenAnimation.begin(true);
+            return true;
+        }
         return openTheSandbox();
     }
 
     /** 真的动手开沙盒（接管由 tick() 看着到账）。 */
     private static boolean openTheSandbox() {
         SandboxSession.clearFailure();
-        state = State.OPENING;
         try {
             SandboxSession.open();
         } catch (RuntimeException | Error failure) {
             SandboxSession.fail(failure);
         }
-        if (!SandboxSession.isActive()) {
-            state = State.IDLE;
+        if (lifecycle.opened(SandboxSession.isActive()) == Action.ENTRY_FAILED) {
             GtaAnimation.stop();
             entryFailed();
             return false;
@@ -151,118 +168,93 @@ public final class SandboxManager {
 
     /** Closes the sandbox at the end of the current client tick and puts the player back as the body. */
     public static void requestReturn() {
-        if (state == State.ACTIVE || state == State.OPENING) {
-            returnRequested = true;
-        }
+        lifecycle.requestReturn();
     }
 
-    /** Call once per client tick. */
+    /** Always pump the session, including idle ticks which retire old servers. */
     public static void tick() {
         GtaAnimation.tick();
-        // Must run whether or not a return is pending: it is what sees to servers stopping in the background.
-        // A failure in driving the entry is the entry's to end, and leaving is asked for here, so that it
-        // is carried out below in this same tick and not put off by what made it necessary.
-        SandboxSession session = SandboxSession.current();
+        SandboxSession previous = SandboxSession.current();
+        boolean failed = false;
         try {
             SandboxSession.tick();
         } catch (RuntimeException | Error failure) {
-            if (session == null || session.isReturning()) {
-                throw failure;
-            }
+            if (previous == null || previous.isReturning()) throw failure;
             fail("drive the sandbox", failure);
-            returnRequested = true;
+            failed = true;
         }
 
-        if (session != null && session.replacingWorld()) {
-            returnRequested = false;
-            exitFlight = false;
-            GtaAnimation.stop();
-            performReturn(session);
-            return;
-        }
-
-        if (state == State.SPINNING) {
-            // 天堂制造：天空加速的那段里什么都不做，播完才去开沙盒；这中间下了线就作罢。
-            Minecraft mc = Minecraft.getInstance();
-            if (mc.player == null || mc.level == null) {
-                state = State.IDLE;
-                HeavenAnimation.stop();
+        // World replacement belongs to the session that received the packet.
+        SandboxSession current = SandboxSession.current();
+        Status status = previous != null && previous.replacingWorld() ? Status.REPLACING_WORLD
+                : current == null ? Status.MISSING : current.inCharge() ? Status.IN_CHARGE : Status.PREPARING;
+        Minecraft mc = Minecraft.getInstance();
+        long started = status == Status.PREPARING ? current.openedNanos() : 0;
+        Action action = lifecycle.advance(status, started == 0 ? 0 : System.nanoTime() - started,
+                mc.player != null && mc.level != null,
+                lifecycle.phase() == SessionLifecycle.Phase.SPINNING && HeavenAnimation.running(),
+                lifecycle.phase() == SessionLifecycle.Phase.EXIT_FLIGHT && GtaAnimation.arrived(), failed);
+        switch (action) {
+            case STOP_SPIN -> HeavenAnimation.stop();
+            case OPEN -> {
+                openTheSandbox();
                 return;
             }
-            if (HeavenAnimation.running()) {
-                return;
-            }
-            openTheSandbox();
-            return;
-        }
-
-        if (state == State.OPENING) {
-            session = SandboxSession.current();
-            if (session != null && session.inCharge()) {
-                state = State.ACTIVE;
-                // 沙盒接管、场景被“冻结”的这一刻：仿 JOJO 时停表现；GTA 动画到这一刻才开始往下落。
-                OlelandConfig.Animation animation = OlelandConfig.animation();
-                if (animation == OlelandConfig.Animation.SURGE) {
-                    SurgeEffect.begin(false);
-                } else if (animation == OlelandConfig.Animation.TIMESTOP) {
-                    TimeStopEffect.trigger();
-                } else if (animation.cameraFlight()) {
-                    GtaAnimation.noteInCharge();
-                }
-            } else if (session == null) {
-                state = State.IDLE;
+            case ENTRY_FAILED -> {
                 GtaAnimation.stop();
                 entryFailed();
-            } else if (session.openedNanos() != 0 && System.nanoTime() - session.openedNanos() > OPEN_TIMEOUT_NANOS) {
+            }
+            case ACTIVATE -> activateEffects();
+            case TIMEOUT -> {
                 SandboxSession.fail(new IllegalStateException("The sandbox was not in charge after "
-                        + OPEN_TIMEOUT_NANOS / 1_000_000_000L + " s"));
-                returnRequested = true;
-            }
-        }
-
-        // GTA 退场：镜头在沙盒里升起、飞到本体上方，到地方才真正切回真实世界。
-        if (exitFlight) {
-            if (!GtaAnimation.arrived() && !returnRequested) {
+                        + SessionLifecycle.OPEN_TIMEOUT_NANOS / 1_000_000_000L + " s"));
+                performReturn(current);
                 return;
             }
-            returnRequested = false;
-            exitFlight = false;
-            performReturn(SandboxSession.current());
-            return;
+            case REPLACE_WORLD -> {
+                GtaAnimation.stop();
+                performReturn(previous);
+                return;
+            }
+            case RETURN -> {
+                performReturn(current);
+                return;
+            }
+            case NONE -> { }
+            default -> throw new IllegalStateException("Unexpected tick action " + action);
         }
 
-        if (!returnRequested || (state != State.ACTIVE && state != State.OPENING)) {
-            return;
-        }
-        returnRequested = false;
-        session = SandboxSession.current();
-        if (session == null) {
-            state = State.IDLE;
-            GtaAnimation.stop();
-            return;
-        }
-
-        if (state == State.ACTIVE && session.inCharge() && OlelandConfig.animation().cameraFlight()) {
-            Minecraft mc = Minecraft.getInstance();
-            SandboxSession.Stance body = session.body();
-            if (mc.player != null && body != null) {
+        if (!lifecycle.returnPending()) return;
+        current = SandboxSession.current();
+        SandboxSession.Stance body = current != null && current.inCharge() && mc.player != null
+                && OlelandConfig.animation().cameraFlight() ? current.body() : null;
+        switch (lifecycle.drainReturn(current != null, body != null)) {
+            case BEGIN_FLIGHT -> {
                 GtaAnimation.beginExit(mc.player, new Vec3(body.x(), body.y(), body.z()));
-                if (mc.screen instanceof OlelandExitScreen) {
-                    mc.setScreen(null);
-                }
-                state = State.RETURNING;
-                exitFlight = true;
-                return;
+                if (mc.screen instanceof OlelandExitScreen) mc.setScreen(null);
             }
+            case RETURN -> performReturn(current);
+            case LOST -> GtaAnimation.stop();
+            case NONE -> { }
+            default -> throw new IllegalStateException("Unexpected return action");
         }
+    }
 
-        performReturn(session);
+    private static void activateEffects() {
+        OlelandConfig.Animation animation = OlelandConfig.animation();
+        if (animation == OlelandConfig.Animation.SURGE) {
+            SurgeEffect.begin(false);
+        } else if (animation == OlelandConfig.Animation.TIMESTOP) {
+            TimeStopEffect.trigger();
+        } else if (animation.cameraFlight()) {
+            GtaAnimation.noteInCharge();
+        }
     }
 
     /** 真正切回真实世界并把玩家放回身体那里（时停与 GTA 两种退场共用）。 */
     private static void performReturn(SandboxSession session) {
         if (session == null) {
-            state = State.IDLE;
+            lifecycle.abandon();
             GtaAnimation.stop();
             return;
         }
@@ -270,21 +262,20 @@ public final class SandboxManager {
         Throwable entryFailure = SandboxSession.lastFailure();
         boolean inCharge = session.inCharge();
         boolean replacingWorld = session.replacingWorld();
-        state = State.RETURNING;
         try {
             session.returnToRemote();
         } catch (RuntimeException failure) {
             SandboxSession.fail(failure);
         }
-        if (SandboxSession.isActive()) {
+        boolean stillPresent = SandboxSession.isActive();
+        lifecycle.returned(stillPresent, inCharge);
+        if (stillPresent) {
             // Leaving failed and the sandbox is still there to be left later.
-            state = inCharge ? State.ACTIVE : State.OPENING;
             Throwable failure = SandboxSession.lastFailure();
             OlelandClient.LOGGER.error("Could not leave the sandbox", failure == null ? new IllegalStateException("unknown reason") : failure);
             feedback("oleland.message.return_failed", failure == null ? "unknown reason" : failure.getMessage());
             GtaAnimation.stop();
         } else {
-            state = State.IDLE;
             if (!inCharge) {
                 // It was given up before it ever was in charge: the player has to know why nothing happened.
                 if (SandboxSession.lastFailure() == null) {
@@ -292,10 +283,14 @@ public final class SandboxManager {
                 }
                 GtaAnimation.stop();
                 entryFailed();
-            } else if (replacingWorld) {
+                return;
+            }
+            if (replacingWorld) {
                 // Vanilla owns the new dimension and its loading screen.
                 return;
-            } else if (OlelandConfig.animation() == OlelandConfig.Animation.SURGE) {
+            }
+            SandboxHud.returned();
+            if (OlelandConfig.animation() == OlelandConfig.Animation.SURGE) {
                 SurgeEffect.begin(true);
             } else if (OlelandConfig.animation() == OlelandConfig.Animation.TIMESTOP) {
                 // 回到真实世界、时间重新流动：时停回落表现（音效 + 后处理 + 黑边）。
@@ -319,8 +314,7 @@ public final class SandboxManager {
         if (session == null || session.inCharge()) {
             return;
         }
-        state = State.IDLE;
-        returnRequested = false;
+        lifecycle.abandon();
         GtaAnimation.stop();
         SandboxSession.giveUpTheEntry();
     }

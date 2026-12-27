@@ -1,5 +1,6 @@
 
 plugins {
+    id("com.gradleup.shadow") version "9.6.1"
     // Picks net.fabricmc.fabric-loom-remap for obfuscated Minecraft (< 26.1) and net.fabricmc.fabric-loom
     // for unobfuscated Minecraft (>= 26.1), and aliases mod* configurations for the latter.
     id("dev.kikugie.loom-back-compat")
@@ -32,9 +33,17 @@ repositories {
         filter { groups.forEach(::includeGroup) }
     }
     strictMaven("https://api.modrinth.com/maven", "Modrinth", "maven.modrinth")
+    mavenCentral()
 }
 
+// Scope the text engine to Oleland. No changes to Minecraft's fonts or other mods' Modern UI.
+val textEngine = configurations.create("textEngine")
+configurations.implementation { extendsFrom(textEngine) }
+
 dependencies {
+    textEngine("dev.icyllis:modernui-core:3.13.0") { isTransitive = false }
+    textEngine("dev.icyllis:arc3d-core:2026.2.0") { isTransitive = false }
+    textEngine("dev.icyllis:arc3d-sketch:2026.2.0") { isTransitive = false }
     minecraft("com.mojang:minecraft:${sc.current.version}")
     // Mojang names everywhere; a no-op on unobfuscated versions.
     loomx.applyMojangMappings()
@@ -66,6 +75,9 @@ loom {
         generateRunConfig = true
         runDirectory = rootProject.file(if (selftest.isPresent) "run-selftest/client" else "run")
         if (selftest.isPresent) programArguments.addAll("--username", selftestPlayer)
+        if (selftest.isPresent && providers.gradleProperty("olelandLogicProbe").orNull == "1") {
+            jvmArguments.add("-Doleland.serverLogic=oleland")
+        }
         if (selftestRunId.isPresent) {
             require(selftestRunId.get().matches(Regex("[0-9a-f]{32}"))) { "oleland.selftestRunId must be 32 hex digits" }
             jvmArguments.add("-Doleland.selftest.runId=${selftestRunId.get()}")
@@ -89,6 +101,19 @@ java {
 }
 
 tasks {
+    val bundled = named<com.github.jengelman.gradle.plugins.shadow.tasks.ShadowJar>("shadowJar") {
+        configurations = listOf(textEngine)
+        destinationDirectory.set(layout.buildDirectory.dir("shadow"))
+        archiveClassifier.set("ui")
+        relocate("icyllis.modernui", "io.github.kelemiao.oleland.libs.modernui")
+        relocate("icyllis.arc3d", "io.github.kelemiao.oleland.libs.arc3d")
+    }
+    if (sc.current.parsed < "26.1") {
+        named<net.fabricmc.loom.task.RemapJarTask>("remapJar") {
+            inputFile.set(bundled.flatMap { it.archiveFile })
+        }
+    }
+
     processResources {
         fun MutableMap<String, String>.register(key: String, value: String) {
             inputs.property(key, value)
@@ -119,7 +144,9 @@ tasks {
 
             if (selftestEnabled) {
                 filter { line ->
-                    if (line.contains("\"$mainEntrypoint\"")) {
+                    if (line.contains("\"entrypoints\"")) {
+                        line + "\n    \"oleland_server_logic\": [\"io.github.kelemiao.oleland.selftest.LogicProbe\"],"
+                    } else if (line.contains("\"$mainEntrypoint\"")) {
                         line.replace("\"$mainEntrypoint\"", "\"$mainEntrypoint\",\n      \"$harnessEntrypoint\"")
                     } else {
                         line
