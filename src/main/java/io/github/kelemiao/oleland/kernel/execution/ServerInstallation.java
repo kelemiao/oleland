@@ -225,7 +225,7 @@ public final class ServerInstallation {
 
     /** The reviewed digest must come from the approved configuration, not from an automatic refresh. */
     public Stage stage(Path pool, String approvedDigest) throws IOException {
-        return stage(pool,approvedDigest,null,null,null);
+        return stage(pool,approvedDigest,null,null,null,null);
     }
 
     /** Native online-only admission for the explicit fresh platform UI. Folia
@@ -237,7 +237,7 @@ public final class ServerInstallation {
             throw new IOException("Expected a fresh platform installation");
         if(profile==null||name==null||!name.matches("[A-Za-z0-9_]{1,16}"))
             throw new IOException("A named native online profile is required");
-        return stage(pool,approvedDigest,profile,name,null);
+        return stage(pool,approvedDigest,profile,name,null,null);
     }
 
     /** Fresh, explicit terrain-only import. No native player or world phase
@@ -253,10 +253,23 @@ public final class ServerInstallation {
             throw new IOException("Explicit terrain-only scope and distinct source/target review required");
         if((profile==null)!=(name==null)||(name!=null&&!name.matches("[A-Za-z0-9_]{1,16}")))
             throw new IOException("Expected a separately chosen native profile or no login");
-        return stage(pool,approvedDigest,profile,name,terrain);
+        return stage(pool,approvedDigest,profile,name,terrain,null);
     }
 
-    private Stage stage(Path pool,String approvedDigest,UUID profile,String name,StaticTerrainPlan terrain)throws IOException{
+    /** No player is admitted; explicit bounded active Paper phase, separate from terrain-only. */
+    public Stage stageActivePaper(Path pool,String approvedDigest,PaperActivePlan active)throws IOException{
+        if(summary.kind()!=Kind.PAPER||active==null||active.sourceReview().equals(approvedDigest)
+                ||active.scope()!=PaperActivePlan.Scope.FROZEN_SINGLE_CHUNK_BLOCK_PHASE_DISCARD_PLAYER)
+            throw new IOException("Explicit bounded active Paper source/target review required");
+        if(!PaperActivePlan.VERIFIED_PAPER_SHA256.equals(files.get("server.jar").digest()))
+            throw new IOException("Active native adapter is verified only for official Paper 1.21.11 #133");
+        try(var plugin=new ZipFile(bridge.toFile())){
+            if(plugin.getEntry("io/github/kelemiao/oleland/platform/PaperActiveNativeBridge.class")==null)
+                throw new IOException("Reviewed platform bridge has no exact native Paper adapter");
+        }
+        return stage(pool,approvedDigest,null,null,null,active);
+    }
+    private Stage stage(Path pool,String approvedDigest,UUID profile,String name,StaticTerrainPlan terrain,PaperActivePlan active)throws IOException{
         if (!summary.digest().equals(approvedDigest)) throw new IOException("Installation has not been approved");
         if (pool.toAbsolutePath().normalize().startsWith(template)) throw new IOException("Cannot stage inside a template");
         var current = inspect(summary.kind(), summary.executable(), template, bridge, summary.heapMiB());
@@ -292,18 +305,18 @@ public final class ServerInstallation {
                 white-list=%s
                 enforce-whitelist=%s
                 """.formatted(port,profile!=null&&summary.kind()==Kind.FOLIA?2:1,
-                        profile!=null||terrain!=null,profile!=null||terrain!=null), StandardOpenOption.CREATE_NEW);
+                        profile!=null||terrain!=null||active!=null,profile!=null||terrain!=null||active!=null)+(active==null?"":"pause-when-empty-seconds=-1\n"), StandardOpenOption.CREATE_NEW);
         String admission=null;
-        if(profile!=null||terrain!=null){
+        if(profile!=null||terrain!=null||active!=null){
             var whitelist=root.resolve("whitelist.json");
             Files.writeString(whitelist,profile==null?"[]":"[{\"uuid\":\""+profile+"\",\"name\":\""+name+"\"}]",
                     StandardOpenOption.CREATE_NEW);
             admission=digest(whitelist);
         }
         var generated=new TreeMap<String,Entry>();
-        if(terrain!=null){
+        if(terrain!=null||active!=null){
             var regionDir=Files.createDirectories(root.resolve("world/region"));
-            for(var region:terrain.regions()){
+            for(var region:terrain!=null?terrain.regions():List.of(active.region())){
                 var path=regionDir.resolve(region.name()).normalize();
                 if(!path.getParent().equals(regionDir))throw new IOException("Unsafe region path");
                 Files.write(path,region.bytes(),StandardOpenOption.CREATE_NEW);
@@ -311,7 +324,7 @@ public final class ServerInstallation {
                 generated.put("world/region/"+region.name(),new Entry(path,Files.size(path),digest(path)));
             }
         }
-        return new Stage(root, port, digest(settings),admission,terrain==null?List.of():terrain.chunks(),terrain==null?null:terrain.landing(),generated);
+        return new Stage(root, port, digest(settings),admission,terrain==null?List.of():terrain.chunks(),terrain==null?null:terrain.landing(),active,generated);
     }
 
     /** Opaque per-run handle. Never point a launch at the original template. */
@@ -321,15 +334,16 @@ public final class ServerInstallation {
         private final String settings, whitelist;
         private final List<StaticTerrainPlan.ChunkProof> terrain;
         private final StaticTerrainPlan.Landing landing;
+        private final PaperActivePlan active;
         private final Map<String,Entry> generated;
         private boolean claimed;
 
-        private Stage(Path root, int port, String settings,String whitelist,List<StaticTerrainPlan.ChunkProof> terrain,StaticTerrainPlan.Landing landing,Map<String,Entry> generated) {
+        private Stage(Path root, int port, String settings,String whitelist,List<StaticTerrainPlan.ChunkProof> terrain,StaticTerrainPlan.Landing landing,PaperActivePlan active,Map<String,Entry> generated) {
             this.root = root;
             this.port = port;
             this.settings = settings;
             this.whitelist=whitelist;
-            this.terrain=List.copyOf(terrain);this.landing=landing;this.generated=Map.copyOf(generated);
+            this.terrain=List.copyOf(terrain);this.landing=landing;this.active=active;this.generated=Map.copyOf(generated);
         }
 
         public Summary profile() { return summary; }
@@ -337,6 +351,7 @@ public final class ServerInstallation {
         public Path directory() { return root; }
         public List<StaticTerrainPlan.ChunkProof> terrain(){return terrain;}
         public StaticTerrainPlan.Landing landing(){return landing;}
+        public PaperActivePlan active(){return active;}
 
         synchronized void claimForLaunch() throws IOException {
             if (claimed) throw new IOException("Staged installation already used");

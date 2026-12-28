@@ -197,6 +197,17 @@ public final class OlelandClient implements ClientModInitializer {
                                                                                         com.mojang.brigadier.arguments.StringArgumentType.getString(c,"sha256"),
                                                                                         com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(c,"heap")))))))))
                                 .then(terrainCommand())
+                                .then(ClientCommandManager.literal("paperphase")
+                                        .then(ClientCommandManager.literal("capture")
+                                                .then(ClientCommandManager.argument("archive",com.mojang.brigadier.arguments.StringArgumentType.word())
+                                                        .executes(c->io.github.kelemiao.oleland.sandbox.IndependentExperiment.capturePaperPhase(
+                                                                com.mojang.brigadier.arguments.StringArgumentType.getString(c,"archive")))))
+                                        .then(ClientCommandManager.literal("start")
+                                                .then(ClientCommandManager.argument("archive",com.mojang.brigadier.arguments.StringArgumentType.word())
+                                                        .executes(c->io.github.kelemiao.oleland.sandbox.IndependentExperiment.paperPhase(
+                                                                com.mojang.brigadier.arguments.StringArgumentType.getString(c,"archive")))))
+                                        .then(ClientCommandManager.literal("read")
+                                                .executes(c->io.github.kelemiao.oleland.sandbox.IndependentExperiment.readPaperPhase())))
                                 .then(ClientCommandManager.literal("fresh")
                                         .then(ClientCommandManager.argument("kind", com.mojang.brigadier.arguments.StringArgumentType.word())
                                                 .executes(c -> io.github.kelemiao.oleland.sandbox.IndependentExperiment.fresh(

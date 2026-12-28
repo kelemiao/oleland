@@ -1,0 +1,53 @@
+param(
+ [Parameter(Mandatory=$true)][string]$FabricTemplate,[Parameter(Mandatory=$true)][string]$FabricBridge,
+ [Parameter(Mandatory=$true)][string]$FabricFixture,[Parameter(Mandatory=$true)][string]$PaperTemplate,
+ [Parameter(Mandatory=$true)][string]$FoliaTemplate,[Parameter(Mandatory=$true)][string]$PlatformBridge,
+ [Parameter(Mandatory=$true)][string]$ActiveArchive,[Parameter(Mandatory=$true)][string]$ActiveReview,
+ [string]$JavaHome='C:\Program Files\Java\jdk-21.0.10'
+)
+$ErrorActionPreference='Stop'
+$root=(Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')).Path
+$work=Join-Path $root ('build/kernel-tests/paper-active-'+[guid]::NewGuid().ToString('N'))
+$source=Join-Path $work 'source'
+New-Item -ItemType Directory -Path $source|Out-Null
+$FabricTemplate=(Resolve-Path -LiteralPath $FabricTemplate).Path
+$FabricBridge=(Resolve-Path -LiteralPath $FabricBridge).Path
+foreach($name in 'server.jar','eula.txt','libraries','versions','.fabric','mods','config'){
+ $path=Join-Path $FabricTemplate $name
+ if(Test-Path -LiteralPath $path){Copy-Item -LiteralPath $path -Destination $source -Recurse}
+}
+if(!(Select-String -LiteralPath "$source/eula.txt" -Pattern '^eula=true$' -Quiet)){throw 'Missing prior accepted EULA'}
+$listener=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
+$listener.Start();try{$port=$listener.LocalEndpoint.Port}finally{$listener.Stop()}
+# Actual native source uses one synthetic profile on a separate disposable loopback fixture.
+@('server-ip=127.0.0.1',"server-port=$port",'level-name=world','level-type=minecraft\:flat',
+ 'generator-settings={"biome":"minecraft:plains","layers":[{"height":1,"block":"minecraft:bedrock"},{"height":3,"block":"minecraft:dirt"}]}',
+ 'enable-rcon=false','enable-query=false','management-server-enabled=false','view-distance=3','simulation-distance=3',
+ 'max-players=1','online-mode=false','level-seed=195421','generate-structures=false')|
+ Set-Content -LiteralPath "$source/server.properties" -Encoding Ascii
+New-Item -ItemType Directory -Path "$source/mods" -Force|Out-Null
+Copy-Item -LiteralPath $FabricBridge -Destination "$source/mods/oleland-fabric-bridge.jar"
+Copy-Item -LiteralPath $FabricFixture -Destination "$source/mods/oleland-bridge-fixture.jar"
+New-Item -ItemType File -Path "$source/oleland-paper-active.fixture"|Out-Null
+$kernel=Join-Path $root 'src/main/java/io/github/kelemiao/oleland/kernel'
+$cache=Join-Path $root '.gradle/loom-cache'
+$mapped=Get-ChildItem $cache -Recurse -Filter 'minecraft-merged*1.21.11*.jar'|Where Name -notmatch 'sources|javadoc'|Select -First 1
+$deps=Join-Path $cache 'projects/1.21.11/remapClasspath.txt'
+if(!$mapped -or !(Test-Path $deps)){throw 'No mapped 1.21.11 classpath'}
+$classes=Join-Path $work 'classes';New-Item -ItemType Directory -Path $classes|Out-Null
+$files=@((Get-ChildItem -LiteralPath "$kernel/execution" -Filter '*.java').FullName)
+$prior=$env:CLASSPATH; $java=Join-Path $JavaHome 'bin/java.exe'
+Push-Location -LiteralPath $work
+try {
+ $env:CLASSPATH="$classes;$($mapped.FullName);"+(Get-Content -LiteralPath $deps -Raw).Trim()
+ & (Join-Path $JavaHome 'bin/javac.exe') --release 21 -proc:none -encoding UTF-8 -d $classes "$kernel/ServerLane.java" @files "$kernel/nativeplay/NativePlayerData.java" "$kernel/nativeplay/NativePaperArchive.java" "$kernel/nativeplay/NativePaperPhase.java" "$PSScriptRoot/PlayerProcessTest.java" "$PSScriptRoot/SessionTrace.java" "$PSScriptRoot/PaperActiveTest.java"
+ if($LASTEXITCODE -ne 0){throw 'Active native test compile failed'}
+ Write-Output "Active Paper work=$work port=$port"
+
+ & $java PaperActiveTest $java $source $port $FabricTemplate $FabricBridge $PaperTemplate $FoliaTemplate $PlatformBridge $work $ActiveArchive $ActiveReview |
+  Tee-Object -FilePath "$work/probe.log"
+ if($LASTEXITCODE -ne 0){throw 'Active native process test failed'}
+}finally{
+ $env:CLASSPATH=$prior
+ Pop-Location
+}

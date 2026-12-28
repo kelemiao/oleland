@@ -5,6 +5,8 @@ import io.github.kelemiao.oleland.kernel.execution.SignalTrace;
 import io.github.kelemiao.oleland.kernel.execution.TickCommand;
 import io.github.kelemiao.oleland.kernel.execution.StaticTerrainDigest;
 import io.github.kelemiao.oleland.kernel.execution.StaticTerrainPlan;
+import io.github.kelemiao.oleland.kernel.execution.PaperActivePlan;
+import io.github.kelemiao.oleland.kernel.execution.WorldContext;
 import org.bukkit.Chunk;
 import org.bukkit.block.Container;
 import org.bukkit.event.player.AsyncPlayerPreLoginEvent;
@@ -31,7 +33,10 @@ public final class PlatformBridgePlugin extends JavaPlugin implements Listener, 
     private volatile PlatformWire.Peer peer;
     private volatile boolean stopping;
     private String ticket;
-    private boolean terrainMode,landingMode;
+    private boolean terrainMode,landingMode,activeMode;
+    private PaperActiveAccess activeAccess;
+    private int activeX,activeZ;
+    private volatile boolean activePrepared,activeConfirmed;
     private volatile boolean terrainConfirmed;
     private volatile org.bukkit.Location confirmedLanding;
     private PlatformWire.Kind kind;
@@ -44,6 +49,13 @@ public final class PlatformBridgePlugin extends JavaPlugin implements Listener, 
         if(!"1.21.11".equals(getServer().getMinecraftVersion()) || !"127.0.0.1".equals(getServer().getIp()))
             throw new IllegalStateException("Expected Oleland 1.21.11 loopback server");
         kind=isFolia()?PlatformWire.Kind.FOLIA:PlatformWire.Kind.PAPER;
+        activeMode=ticket.endsWith(":paperphase4");
+        if(activeMode){
+            if(kind!=PlatformWire.Kind.PAPER)throw new IllegalStateException("Native active phase is Paper-only");
+            try{
+                activeAccess=(PaperActiveAccess)Class.forName("io.github.kelemiao.oleland.platform.PaperActiveNativeBridge").getConstructor().newInstance();
+            }catch(ReflectiveOperationException unavailable){throw new IllegalStateException("Exact reviewed native Paper adapter not installed",unavailable);}
+        }
         landingMode=ticket.endsWith(":terrain3");
         terrainMode=landingMode||ticket.endsWith(":terrain2");
         getServer().getPluginManager().registerEvents(this,this);
@@ -55,6 +67,11 @@ public final class PlatformBridgePlugin extends JavaPlugin implements Listener, 
     }
 
     @EventHandler public void loaded(ServerLoadEvent event) {
+        if(activeMode){
+            getServer().getServerTickManager().stopStepping();
+            getServer().getServerTickManager().setFrozen(true);
+            getLogger().info("OLELAND active Paper native clock frozen at load boundary");
+        }
         if(ticket==null || event.getType()!=ServerLoadEvent.LoadType.STARTUP) return;
         if(getServer().getWorld("world")==null) throw new IllegalStateException("Disposable world unavailable");
         var launchTicket=ticket;
@@ -65,7 +82,7 @@ public final class PlatformBridgePlugin extends JavaPlugin implements Listener, 
                 getLogger().info("OLELAND PLATFORM BRIDGE "+kind+" authenticated");
                 if(!stopping) link.serve(this);
             } catch(Exception closed) {
-                if(!stopping){ if(terrainMode&&!terrainConfirmed)getLogger().log(java.util.logging.Level.WARNING,"Static terrain native proof failed",closed); else getLogger().warning("Oleland platform controller disconnected"); }
+                if(!stopping){ if(activeMode&&!activeConfirmed)getLogger().log(java.util.logging.Level.WARNING,"Native active Paper proof failed",closed); else if(terrainMode&&!terrainConfirmed)getLogger().log(java.util.logging.Level.WARNING,"Static terrain native proof failed",closed); else getLogger().warning("Oleland platform controller disconnected"); }
             } finally {
                 peer=null;
                 if(!stopping && isEnabled()) {
@@ -102,6 +119,9 @@ public final class PlatformBridgePlugin extends JavaPlugin implements Listener, 
 
     @Override public PlatformWire.Clock clock(TickCommand command) throws Exception {
         if(kind!=PlatformWire.Kind.PAPER) throw new UnsupportedOperationException("Folia has no global simulation clock");
+        if(activeMode&&(!activeConfirmed||(command!=null&&command.kind()!=TickCommand.Kind.PAUSE
+                &&(command.kind()!=TickCommand.Kind.STEP||command.value()>100))))
+            throw new UnsupportedOperationException("Active phase only supports bounded frozen stepping");
         var result=new CompletableFuture<PlatformWire.Clock>();
         if(stopping || !clockTasks.offer(new ClockTask(command,result)))
             throw new RejectedExecutionException("Paper clock busy or closing");
@@ -159,8 +179,53 @@ public final class PlatformBridgePlugin extends JavaPlugin implements Listener, 
     }
 
     @EventHandler public void beforeLogin(AsyncPlayerPreLoginEvent event){
+        if(activeMode){event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_OTHER,net.kyori.adventure.text.Component.text("Bounded active Paper diagnostic has no player migration"));return;}
         if(terrainMode&&!terrainConfirmed)
             event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_OTHER,net.kyori.adventure.text.Component.text("Static terrain is not verified"));
+    }
+
+    private <T>T nativeGlobal(Callable<T> task)throws Exception{
+        return global(()->{try{return task.call();}catch(Exception failed){throw new CompletionException(failed);}});
+    }
+    @Override public PaperActivePlan.Reading prepareActive(int x,int z,WorldContext context,java.util.List<PaperActivePlan.Event> events)throws Exception{
+        if(!activeMode||activePrepared||activeConfirmed||stopping||activeAccess==null)throw new IOException("Active Paper not available");
+        var world=global(()->getServer().getWorld("world"));
+        if(world==null)throw new IOException("Missing disposable Paper world");
+        nativeGlobal(()->{activeAccess.restoreBeforeLoad(world,x,z,context);return true;});
+        var result=new CompletableFuture<Boolean>();
+        global(()->{
+            world.getChunkAtAsync(x,z,false,true).whenComplete((chunk,failure)->{
+                if(failure!=null){result.completeExceptionally(failure);return;}
+                if(chunk==null||chunk.getX()!=x||chunk.getZ()!=z){result.completeExceptionally(new IOException("Archived native chunk could not load without generation"));return;}
+                Runnable pin=()->{
+                    if(result.isDone()||stopping)return;
+                    try{
+                        if(!getServer().isOwnedByCurrentRegion(world,x,z))throw new IOException("Native Paper owner unavailable");
+                        chunk.addPluginChunkTicket(this);world.setChunkForceLoaded(x,z,true);
+                        result.complete(true);
+                    }catch(Throwable bad){result.completeExceptionally(bad);}
+                };
+                if(getServer().isOwnedByCurrentRegion(world,x,z))pin.run();
+                else getServer().getGlobalRegionScheduler().execute(this,pin);
+            });return true;
+        });
+        try{if(!result.get(30,TimeUnit.SECONDS))throw new IOException("Native archived chunk not pinned");}
+        catch(TimeoutException timeout){result.cancel(false);throw timeout;}
+        long until=System.nanoTime()+TimeUnit.SECONDS.toNanos(15);
+        while(!nativeGlobal(()->activeAccess.ticking(world,x,z))){
+            if(System.nanoTime()>until)throw new IOException("Actual Paper archived chunk not ticking");
+            Thread.sleep(25);
+        }
+        var actual=nativeGlobal(()->activeAccess.restoreEvents(world,x,z,events));
+        activeX=x;activeZ=z;activePrepared=true;return actual;
+    }
+    @Override public boolean confirmActive(){
+        if(!activeMode||!activePrepared||activeConfirmed||stopping)return false;
+        activeConfirmed=true;getLogger().info("OLELAND exact native frozen Paper active proof accepted; no player login");return true;
+    }
+    @Override public PaperActivePlan.Reading readActive()throws Exception{
+        if(!activeMode||!activeConfirmed||stopping)throw new IOException("No verified active phase");
+        return nativeGlobal(()->activeAccess.read(getServer().getWorld("world"),activeX,activeZ));
     }
 
     @Override public boolean configureLanding(StaticTerrainPlan.Landing landing)throws Exception{

@@ -73,6 +73,8 @@
   "oleland.independent.confirm.title": "Launch a separate Fabric experiment?",
   "oleland.independent.confirm.body": "Use the reviewed local archive in a fresh online-mode loopback server. When it is ready, Minecraft will disconnect the current world/server. Exiting the experiment returns to the title screen; rejoin the original world manually. This is not the ordinary seamless sandbox.",
   "oleland.independent.active": "Leave the independent Fabric experiment before opening the embedded sandbox.",
+  "oleland.independent.paperphase.title": "Prepare a frozen native Paper phase?",
+  "oleland.independent.paperphase.body": "Archive %s: one reviewed overworld chunk, supported block phase only. No player, entities, unbounded tick resume, or login. Your source connection and save stay unchanged.",
   "oleland.independent.terrain.title": "Prepare static terrain for %s?",
   "oleland.independent.terrain.body": "Archive %s: only strictly supported static blocks, biomes and simple containers are copied into a new %s world. Player state, clock, active machines and world phase are not imported. Unsupported content is refused; the current connection remains until a separate native proof and login decision.",
   "oleland.independent.terrain.landing.body": "Archive %s → %s static terrain only. Request a fresh spawn at block X %s, Y %s, Z %s. Native source and target must prove a safe full floor and open sky; unsafe or active content is refused. No player data or world phase imported. The source remains connected until a separate confirmation.",

@@ -13,6 +13,7 @@ public final class PlatformProcessBackend implements ExecutionBackend<PlatformPr
     private final PlatformWire.Kind kind;
     private final java.util.List<StaticTerrainPlan.ChunkProof> terrain;
     private final StaticTerrainPlan.Landing landing;
+    private final PaperActivePlan activePlan;
     private final Consumer<String> log;
     private ServerSocket listener;
     private PlatformWire wire;
@@ -25,7 +26,7 @@ public final class PlatformProcessBackend implements ExecutionBackend<PlatformPr
             default -> throw new IllegalArgumentException("Paper or Folia installation required");
         };
         process=DedicatedBackend.platformChild(stage, log);
-        terrain=stage.terrain();landing=stage.landing();this.log=Objects.requireNonNull(log);
+        terrain=stage.terrain();landing=stage.landing();activePlan=stage.active();this.log=Objects.requireNonNull(log);
     }
 
     public StaticTerrainPlan.Landing freshLanding(){return landing;}
@@ -33,6 +34,8 @@ public final class PlatformProcessBackend implements ExecutionBackend<PlatformPr
     public java.util.List<StaticTerrainPlan.ChunkProof> terrainProofs(){return java.util.List.copyOf(terrain);}
 
     public Profile profile() {
+        if(activePlan!=null)return new Profile("paper-bounded-active-phase",Deployment.PROCESS,Scheduling.SINGLE,
+                Set.of(Capability.GLOBAL_CLOCK,Capability.REGION_OBSERVATION,Capability.ACTIVE_PAPER_PHASE));
         if(!terrain.isEmpty())return kind==PlatformWire.Kind.PAPER
                 ?new Profile("paper-static-terrain",Deployment.PROCESS,Scheduling.SINGLE,Set.of(Capability.GLOBAL_CLOCK,Capability.REGION_OBSERVATION,Capability.STATIC_TERRAIN_IMPORT))
                 :new Profile("folia-static-terrain",Deployment.PROCESS,Scheduling.REGIONS,Set.of(Capability.REGION_OBSERVATION,Capability.STATIC_TERRAIN_IMPORT));
@@ -44,7 +47,7 @@ public final class PlatformProcessBackend implements ExecutionBackend<PlatformPr
     }
 
     public void prepare() throws IOException {
-        process.prepare(); wire=PlatformWire.fresh(kind,!terrain.isEmpty(),landing!=null);
+        process.prepare(); wire=activePlan==null?PlatformWire.fresh(kind,!terrain.isEmpty(),landing!=null):PlatformWire.freshActivePaper();
         listener=new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"));
         listener.setSoTimeout(120000);
     }
@@ -52,7 +55,7 @@ public final class PlatformProcessBackend implements ExecutionBackend<PlatformPr
     public Link launch() throws IOException {
         var child=process.launch(PlatformWire.ENV, wire.ticket(listener.getLocalPort()));
         try {
-            link=new Link(child, listener, wire, kind,terrain,landing,log);
+            link=new Link(child, listener, wire, kind,terrain,landing,activePlan,log);
             link.start();
             return link;
         } catch (RuntimeException | Error failure) {
@@ -82,14 +85,15 @@ public final class PlatformProcessBackend implements ExecutionBackend<PlatformPr
         private final PlatformWire.Kind kind;
         private final java.util.List<StaticTerrainPlan.ChunkProof> terrain;
         private final StaticTerrainPlan.Landing landing;
+        private final PaperActivePlan activePlan;
         private final Consumer<String> log;
         private final ArrayBlockingQueue<Request<?>> requests=new ArrayBlockingQueue<>(32);
         private volatile Socket socket;
         private volatile boolean ready, closing;
         private volatile Throwable failure;
 
-        Link(DedicatedBackend.ConsoleHost child, ServerSocket listener, PlatformWire wire, PlatformWire.Kind kind,java.util.List<StaticTerrainPlan.ChunkProof> terrain,StaticTerrainPlan.Landing landing,Consumer<String> log) {
-            this.terrain=terrain;this.landing=landing;this.log=log;
+        Link(DedicatedBackend.ConsoleHost child, ServerSocket listener, PlatformWire wire, PlatformWire.Kind kind,java.util.List<StaticTerrainPlan.ChunkProof> terrain,StaticTerrainPlan.Landing landing,PaperActivePlan activePlan,Consumer<String> log) {
+            this.terrain=terrain;this.landing=landing;this.activePlan=activePlan;this.log=log;
             this.child=child; this.listener=listener; this.wire=wire; this.kind=kind;
             exit=child.termination().whenComplete((value,error)->{
                 if (!closing) stop(error!=null?error:new IOException("Platform server exited before retirement"));
@@ -121,6 +125,14 @@ public final class PlatformProcessBackend implements ExecutionBackend<PlatformPr
                         log.accept("VERIFIED native fresh spawn with radius zero at "+landing+"; no source player state imported");
                     }
                     if(!wire.confirmTerrain(in,out))throw new IOException("Platform static terrain admission refused");
+                    accepted.setSoTimeout(10000);
+                }
+                if(activePlan!=null){
+                    accepted.setSoTimeout(60000);
+                    var actual=wire.prepareActive(in,out,activePlan);
+                    if(!activePlan.initial().equals(actual))throw new IOException("Native active Paper proof mismatch expected="+activePlan.initial()+" actual="+actual);
+                    if(!wire.confirmActive(in,out))throw new IOException("Native active Paper proof gate refused");
+                    log.accept("VERIFIED frozen native Paper active phase "+actual.proof()+" exact context, player not imported");
                     accepted.setSoTimeout(10000);
                 }
                 ready=true;
@@ -155,21 +167,23 @@ public final class PlatformProcessBackend implements ExecutionBackend<PlatformPr
         }
 
         public Throwable failure() { return failure; }
-        public boolean readyForLogin() { return ready && !closing; }
+        public boolean readyForLogin() { return activePlan==null&&ready&&!closing; }
+        public boolean readyForNativePhase(){return activePlan!=null&&ready&&!closing;}
         public CompletionStage<?> termination() { return exit; }
         public void requestStop() { stop(null); }
 
         private synchronized <T> CompletionStage<T> submit(Operation<T> operation) {
             var request=new Request<>(operation,new CompletableFuture<>());
-            if (!readyForLogin() || !requests.offer(request))
+            if (!ready || closing || !requests.offer(request))
                 request.reply().completeExceptionally(new RejectedExecutionException("Platform closed or busy"));
             return request.reply().minimalCompletionStage();
         }
         public boolean control(TickCommand command) {
             if (kind != PlatformWire.Kind.PAPER) return false;
             Objects.requireNonNull(command);
+            if(!allowed(command))return false;
             synchronized (this) {
-                return readyForLogin() && requests.offer(new Request<>((in,out)->wire.clock(in,out,Objects.requireNonNull(command)),
+                return ready&&!closing&&requests.offer(new Request<>((in,out)->wire.clock(in,out,Objects.requireNonNull(command)),
                         new CompletableFuture<>()));
             }
         }
@@ -180,7 +194,16 @@ public final class PlatformProcessBackend implements ExecutionBackend<PlatformPr
         public CompletionStage<PlatformWire.Clock> apply(TickCommand command) {
             if (kind!=PlatformWire.Kind.PAPER) throw new UnsupportedOperationException("Region scheduler has no global simulation clock");
             Objects.requireNonNull(command);
+            if(!allowed(command))return CompletableFuture.failedFuture(new UnsupportedOperationException("Active phase permits only bounded frozen stepping"));
             return submit((in,out)->wire.clock(in,out,command));
+        }
+        private boolean allowed(TickCommand command){
+            return activePlan==null||command.kind()==TickCommand.Kind.PAUSE
+                    ||(command.kind()==TickCommand.Kind.STEP&&command.value()<=100);
+        }
+        public CompletionStage<PaperActivePlan.Reading> readActivePhase(){
+            if(activePlan==null)throw new UnsupportedOperationException("No native active Paper phase");
+            return submit((in,out)->wire.readActive(in,out));
         }
         public CompletionStage<PlatformWire.Reading> observe(SignalTrace.Point point) {
             Objects.requireNonNull(point);

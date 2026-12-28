@@ -578,6 +578,51 @@ public final class PlayerProcessTest implements AutoCloseable {
     record CapturedStatic(FrozenSession frame,RegistryAccess.Frozen registries){}
 
     /** Actual native source login and two distant static chunks. No synthetic terrain postprocessing. */
+    record CapturedPaper(java.util.List<FrozenSession> frames,net.minecraft.core.RegistryAccess registries){}
+    static CapturedPaper paperActive(Path java,Path directory,int port)throws Exception{
+        destination=new Vec3(-517.25,-60,673.75);
+        var backend=FabricProcessBackend.sessionProbe(java,directory,System.out::println,ID,null);
+        var area=List.of(new ChunkBatch.Position(-33,42));
+        try(var executor=Executors.newVirtualThreadPerTaskExecutor()){
+            var run=BackendRun.start(backend,executor,ExecutionBackend.Capability.WORLD_CONTEXT);
+            var frames=new java.util.ArrayList<FrozenSession>();net.minecraft.core.RegistryAccess registries;
+            FabricProcessBackend.Link link;
+            try(run){
+                link=run.host();long until=System.nanoTime()+TimeUnit.SECONDS.toNanos(135);
+                while(!link.readyForLogin()){
+                    if(link.failure()!=null||run.isRetired()||System.nanoTime()>until)throw new AssertionError("Active source boot failed",link.failure());
+                    Thread.sleep(30);
+                }
+                if(link.playerPort()!=port)throw new AssertionError("Wrong active source port");
+                var clock=get(link.readClock());if(!clock.frozen())throw new AssertionError("Source not frozen");
+                try(var client=new PlayerProcessTest(new InetSocketAddress("127.0.0.1",port),NAME)){
+                    client.awaitLogin();client.acknowledge(client.delayedTeleport);client.connection.send(new ServerboundPlayerLoadedPacket());
+                    var player=waitFor(link,PlayerSnapshot.Status.CAPTURED);client.checkGameplay(player,null);
+                    registries=client.registries;
+                    for(int step=0;step<=12;step++){
+                        if(step!=0){
+                            long expected=clock.gameTime()+step;
+                            if(!get(link.apply(TickCommand.step(1))).accepted())throw new AssertionError("Actual source step refused");
+                            long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(10);
+                            while(true){
+                                var now=get(link.readClock());
+                                if(now.frozen()&&!now.stepping()&&now.gameTime()==expected)break;
+                                if(now.gameTime()>expected||System.nanoTime()>deadline)throw new AssertionError("Actual source tick diverged "+now);
+                                Thread.sleep(15);
+                            }
+                        }
+                        var frame=get(link.captureSession(area)).orElseThrow(()->new AssertionError("Missing actual source active frame"));
+                        if(frame.context()==null||frame.player().gameTime()!=clock.gameTime()+step)throw new AssertionError("Mixed source phase time");
+                        frames.add(frame);
+                    }
+                }
+            }finally{if(!run.awaitRetired(30000))throw new AssertionError("Active source not retired");}
+            if(!(get(link.termination()) instanceof Process child)||child.exitValue()!=0)throw new AssertionError("Active source exit");
+            System.out.println("PASS actual frozen Fabric source per-tick native active frames and retirement "+frames.size());
+            return new CapturedPaper(List.copyOf(frames),registries);
+        }
+    }
+
     static CapturedStatic staticTerrain(Path java,Path directory,int port)throws Exception{
         destination=new Vec3(-517.25,-60,673.75);
         var backend=FabricProcessBackend.sessionProbe(java,directory,System.out::println,ID,null);

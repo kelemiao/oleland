@@ -64,6 +64,24 @@ public final class PlatformWireTest {
             throw new AssertionError("Landing acknowledgement refused");
         rejects(()->terrain.configureLanding(new DataInputStream(InputStream.nullInputStream()),out,freshPoint));
         try{new StaticTerrainPlan.Landing(3,Integer.MAX_VALUE,4);throw new AssertionError("Landing y overflow");}catch(IllegalArgumentException expectedFailure){}
-        System.out.println("PASS platform wire kind, token, Folia clock rejection, stale/wrong point, unowned reading, exact terrain/landing versions and old peer refusal");
+        var active=PlatformWire.freshActivePaper();
+        String[] activeTicket=active.ticket(1).split(":");
+        if(!activeTicket[3].equals("paperphase4"))throw new AssertionError("Active Paper wire downgrade");
+        long activeId=Long.parseLong(activeTicket[1]);byte[] activeKey=Base64.getUrlDecoder().decode(activeTicket[2]);
+        rejects(()->active.accept(hello(activeId,activeKey,0,3),out));
+        rejects(()->active.accept(hello(activeId,activeKey,1,4),out));
+        rejects(()->landing.accept(hello(landingId,landingKey,0,4),out));
+        active.accept(hello(activeId,activeKey,0,4),out);
+        var ctx=new WorldContext(7,17,2,false,false,new WorldContext.Weather(false,false,1,2,3,0,0,0,0),
+                new WorldContext.Border(0,0,1000,29999984,0.2,5,5,15),java.util.List.of(
+                new WorldContext.Rule("minecraft:advance_weather",false,0),new WorldContext.Rule("minecraft:random_tick_speed",true,0),
+                new WorldContext.Rule("minecraft:spawn_mobs",false,0),new WorldContext.Rule("minecraft:spawn_monsters",false,0)));
+        var activeProof=new PaperActivePlan.Reading(new PaperActivePlan.Proof(-33,42,7,"b".repeat(64),1,1,0),ctx);
+        var activeFrame=new ByteArrayOutputStream();var activeResponse=new DataOutputStream(activeFrame);
+        activeResponse.writeLong(activeId);activeResponse.writeLong(1);activeProof.write(activeResponse);
+        if(!active.readActive(new DataInputStream(new ByteArrayInputStream(activeFrame.toByteArray())),out).equals(activeProof))throw new AssertionError("Active phase receipt");
+        rejects(()->landing.readActive(new DataInputStream(InputStream.nullInputStream()),out));
+        try{new PaperActivePlan.Event(-522,64,678,"minecraft:piston",0,1);throw new AssertionError("Vertical event admitted");}catch(IllegalArgumentException expectedFailure){}
+        System.out.println("PASS platform wire kind, token, Folia clock rejection, stale/wrong point, unowned reading, exact terrain/landing/active Paper versions and old peer refusal");
     }
 }

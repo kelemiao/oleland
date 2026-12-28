@@ -36,6 +36,10 @@ import net.minecraft.world.ticks.TickPriority;
 /** Opt-in fixture in a disposable installation. Only the source is populated. */
 public final class FabricSnapshotFixture implements DedicatedServerModInitializer {
     @Override public void onInitializeServer() {
+        if(java.nio.file.Files.isRegularFile(java.nio.file.Path.of("oleland-paper-active.fixture"))){
+            if(System.getenv(ClockBridge.ENV)==null)return;
+            FabricPlayerFixture.register(true);paperActive();return;
+        }
         if(java.nio.file.Files.isRegularFile(java.nio.file.Path.of("oleland-static-terrain.fixture"))){
             if(System.getenv(ClockBridge.ENV)==null)return;
             FabricPlayerFixture.register(true);
@@ -64,6 +68,55 @@ public final class FabricSnapshotFixture implements DedicatedServerModInitialize
         boolean player = java.nio.file.Files.isRegularFile(java.nio.file.Path.of("oleland-player.fixture"));
         if (player) FabricPlayerFixture.register(grouped);
         if (!player || grouped) register(grouped);
+    }
+
+    private static void paperActive(){
+        var chunk=new ChunkPos(-33,42);
+        ServerLifecycleEvents.SERVER_STARTING.register(server->{
+            if(FabricBridge.awaited.isEmpty())FabricBridge.awaited=List.of(chunk);
+        });
+        ServerLifecycleEvents.SERVER_STARTED.register(server->{
+            if(FabricBridge.rejected)return;
+            var level=server.overworld();server.tickRateManager().setFrozen(true);
+            level.setChunkForced(chunk.x,chunk.z,true);level.getChunk(chunk.x,chunk.z);
+            level.getGameRules().set(GameRules.SPAWN_MOBS,false,server);
+            level.getGameRules().set(GameRules.SPAWN_MONSTERS,false,server);
+            level.getGameRules().set(GameRules.ADVANCE_WEATHER,false,server);
+            level.getGameRules().set(GameRules.RANDOM_TICK_SPEED,0,server);
+            level.getGameRules().set(GameRules.ADVANCE_TIME,true,server);
+            level.setDayTime(6000L);
+            var data=server.getWorldData().overworldData();data.setRaining(false);data.setThundering(false);
+            data.setClearWeatherTime(12345);data.setRainTime(23456);data.setThunderTime(34567);
+            level.setRainLevel(0);level.setThunderLevel(0);
+            var weather=(NativeWeatherAccess)(Object)level;weather.oleland$oldRain(0);weather.oleland$oldThunder(0);
+            var piston=chunk.getBlockAt(6,64,6);var observer=chunk.getBlockAt(6,64,10);
+            level.setBlock(piston.east(),Blocks.STONE.defaultBlockState(),Block.UPDATE_CLIENTS);
+            level.setBlock(piston.west(),Blocks.REDSTONE_BLOCK.defaultBlockState(),Block.UPDATE_CLIENTS);
+            level.setBlock(piston,Blocks.PISTON.defaultBlockState().setValue(PistonBaseBlock.FACING,Direction.EAST),Block.UPDATE_CLIENTS);
+            level.blockEvent(piston,Blocks.PISTON,0,Direction.EAST.get3DDataValue());
+            level.setBlock(observer,Blocks.OBSERVER.defaultBlockState().setValue(ObserverBlock.FACING,Direction.WEST),Block.UPDATE_CLIENTS);
+            level.scheduleTick(observer,Blocks.OBSERVER,4,TickPriority.HIGH);
+            System.out.println("FIXTURE actual native pending piston event and scheduled high-priority observer tick");
+            long base=level.getGameTime();var negative=new ItemEntity[1];boolean[] edge={false};
+            ServerTickEvents.END_SERVER_TICK.register(tick->{
+                long elapsed=level.getGameTime()-base;
+                if(elapsed==11&&negative[0]==null){
+                    var at=chunk.getBlockAt(10,70,10);
+                    var item=new ItemEntity(level,at.getX()+0.5,at.getY(),at.getZ()+0.5,new ItemStack(Items.IRON_INGOT,1),0,0,0);
+                    item.setPickUpDelay(100);if(!level.addFreshEntity(item))throw new AssertionError("Actual unsupported entity did not spawn");
+                    negative[0]=item;System.out.println("FIXTURE actual unsupported item entity inserted after verified source timeline");
+                }
+                if(elapsed==12&&!edge[0]){
+                    edge[0]=true;if(negative[0]!=null)negative[0].discard();
+                    var at=chunk.getBlockAt(12,64,9);
+                    for(int d=1;d<=3;d++)level.setBlock(at.east(d),Blocks.STONE.defaultBlockState(),Block.UPDATE_CLIENTS);
+                    level.setBlock(at.west(),Blocks.REDSTONE_BLOCK.defaultBlockState(),Block.UPDATE_CLIENTS);
+                    level.setBlock(at,Blocks.PISTON.defaultBlockState().setValue(PistonBaseBlock.FACING,Direction.EAST),Block.UPDATE_CLIENTS);
+                    level.blockEvent(at,Blocks.PISTON,0,Direction.EAST.get3DDataValue());
+                    System.out.println("FIXTURE actual unsupported piston chain reaches native chunk edge");
+                }
+            });
+        });
     }
 
     private static void staticTerrain(){

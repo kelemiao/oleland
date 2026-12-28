@@ -3,6 +3,7 @@ package io.github.kelemiao.oleland.sandbox;
 import io.github.kelemiao.oleland.kernel.execution.*;
 import io.github.kelemiao.oleland.kernel.nativeplay.NativePlayerData;
 import io.github.kelemiao.oleland.kernel.nativeplay.NativeWorldContext;
+import io.github.kelemiao.oleland.kernel.nativeplay.NativePaperArchive;
 import io.github.kelemiao.oleland.mixin.session.ServerLevelAccessor;
 import java.io.*;
 import java.util.*;
@@ -40,7 +41,7 @@ public final class EmbeddedSessionCapture {
         if(level==null||level!=server.overworld()||!clock.isFrozen()||clock.isSteppingForward())
             throw new IOException("Pause an overworld sandbox before exporting");
         if(server.viaBlocks.hasIdentities())throw new IOException("Translated block identity requires the embedded compatibility adapter");
-        return captureAtBoundary(server,level,null,radius);
+        return captureAtBoundary(server,level,null,radius,false);
     }
 
     /** Only a local singleplayer source explicitly requested by the current profile.
@@ -48,11 +49,20 @@ public final class EmbeddedSessionCapture {
     public static FrozenSession captureIntegrated(IntegratedServer server,UUID profile,int radius)throws IOException{
         if(!server.isSameThread())throw new IllegalStateException("Not the integrated owner thread");
         if(server.isPublished())throw new IOException("Direct capture requires an unshared singleplayer world");
-        return captureAtBoundary(server,server.overworld(),Objects.requireNonNull(profile),radius);
+        return captureAtBoundary(server,server.overworld(),Objects.requireNonNull(profile),radius,false);
     }
 
-    private static FrozenSession captureAtBoundary(MinecraftServer server,ServerLevel level,UUID profile,int radius)throws IOException{
-        if(radius<1||radius>3)throw new IllegalArgumentException("Radius must be 1..3");
+    /** A separate narrowly scoped current-chunk capture for the no-login Paper block phase.
+     * This does not relax the ordinary Fabric archive's landing-player invariant. */
+    public static FrozenSession captureIntegratedPaperPhase(IntegratedServer server,UUID profile)throws IOException{
+        if(!server.isSameThread())throw new IllegalStateException("Not the integrated owner thread");
+        if(server.isPublished())throw new IOException("Direct capture requires an unshared singleplayer world");
+        return captureAtBoundary(server,server.overworld(),Objects.requireNonNull(profile),0,true);
+    }
+
+    private static FrozenSession captureAtBoundary(MinecraftServer server,ServerLevel level,UUID profile,int radius,
+                                                    boolean paperPhase)throws IOException{
+        if(paperPhase?radius!=0:radius<1||radius>3)throw new IllegalArgumentException("Invalid capture scope");
         if(level==null||!Level.OVERWORLD.equals(level.dimension())||level.isHandlingTick()||server.isShutdown())
             throw new IOException("No complete native overworld tick boundary");
         if(server.getPlayerList().getPlayers().size()!=1)
@@ -66,6 +76,8 @@ public final class EmbeddedSessionCapture {
         var positions=new ArrayList<ChunkBatch.Position>();
         var owners=new LinkedHashSet<ChunkPos>();
         var center=player.chunkPosition();
+        if(paperPhase&&!PaperActivePlan.remoteChunk(center.x,center.z))
+            throw new IOException("Paper phase requires the player's current remote overworld chunk (|x| or |z| >= 16)");
         for(int dx=-radius;dx<=radius;dx++)for(int dz=-radius;dz<=radius;dz++){
             var owner=new ChunkPos(center.x+dx,center.z+dz);
             if(level.getChunkSource().getChunkNow(owner.x,owner.z)==null
@@ -99,6 +111,11 @@ public final class EmbeddedSessionCapture {
         });
         if(result==null||level.getGameTime()!=frame.gameTime()||level.isHandlingTick())
             throw new IOException("Could not capture a complete native tick frame");
+        if(paperPhase){
+            var actual=NativePaperArchive.readFrozenPhase(result,level.registryAccess()).proof();
+            if(actual.ticks()+actual.events()+actual.movingPistons()==0)
+                throw new IOException("Current chunk has no supported active block phase");
+        }
         return result;
     }
 

@@ -11,6 +11,7 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.ConfirmScreen;
 import net.minecraft.client.gui.screens.Screen;
 import io.github.kelemiao.oleland.kernel.nativeplay.NativeStaticTerrain;
+import io.github.kelemiao.oleland.kernel.nativeplay.NativePaperArchive;
 import net.minecraft.client.gui.screens.TitleScreen;
 import net.minecraft.client.gui.screens.ConnectScreen;
 import net.minecraft.client.multiplayer.ServerData;
@@ -51,6 +52,8 @@ public final class IndependentExperiment {
     private static boolean readingSignals,readingSignalExplicit,readingClock;
     private static Runnable pendingSignal;
     private static boolean savingArchive;
+    private static volatile PaperActivePlan.Reading lastPaperPhase;
+    private static boolean paperPhaseRequest;
     private static volatile String lastMessage="";
     private static List<SignalTrace.Point> signalPoints=List.of();
 
@@ -208,6 +211,50 @@ public final class IndependentExperiment {
         return 1;
     }
 
+    /** Capture only the native current chunk of the user's own unshared singleplayer source.
+     * The original continues ticking; no gamerule, clock, world or player change is made. */
+    public static int capturePaperPhase(String requested){
+        Minecraft mc=Minecraft.getInstance();
+        var source=mc.getSingleplayerServer();
+        final Path archive;
+        try{archive=directory(mc).resolve(name(requested)+".oleland");}
+        catch(RuntimeException invalid){message(invalid.getMessage());return 0;}
+        if(source==null||!canReviewTerrain(mc)||!profileExists(mc,ServerInstallation.Kind.FABRIC)){
+            message("仅当前未共享的原版单人世界及已审核 Fabric 源配置可捕获 Paper 活跃相位");return 0;
+        }
+        if(Files.exists(archive,LinkOption.NOFOLLOW_LINKS)){message("档案已存在，不覆盖");return 0;}
+        var profile=mc.player.getUUID();var dir=directory(mc);var game=mc.gameDirectory.toPath();
+        if(!profile.equals(mc.getUser().getProfileId())){message("当前原版玩家与审核档所属身份不一致");return 0;}
+        final Properties reviewed;
+        try{reviewed=reviewedConfig(dir,ServerInstallation.Kind.FABRIC);}
+        catch(Exception invalid){message("Paper 相位源审核拒绝: "+invalid.getMessage());return 0;}
+        var sourceConnection=mc.getConnection();var sourceLevel=mc.level;
+        source.execute(()->{
+            try{
+                var frame=EmbeddedSessionCapture.captureIntegratedPaperPhase(source,profile);
+                mc.execute(()->{
+                    if(mc.getSingleplayerServer()!=source||mc.getConnection()!=sourceConnection||mc.level!=sourceLevel
+                            ||mc.player==null||!profile.equals(mc.player.getUUID())||!profile.equals(mc.getUser().getProfileId())
+                            ||busy()||SandboxManager.isActive()){
+                        message("原版单人来源已变化，取消本次 Paper 相位档写入");return;
+                    }
+                    Thread.startVirtualThread(()->{
+                        try{
+                            // Never attach a later review to an earlier native snapshot.
+                            if(!reviewed.equals(reviewedConfig(dir,ServerInstallation.Kind.FABRIC)))
+                                throw new IOException("Fabric 源审核已变化");
+                            reviewedInstallation(ServerInstallation.Kind.FABRIC,game,reviewed);
+                            Files.createDirectories(archive.getParent());
+                            SessionArchive.writeNew(archive,reviewed.getProperty("sha256"),frame);
+                            message("当前远端单区块原生相位已导出 @GT "+frame.player().gameTime()+"；原存档未冻结或写回: "+archive.getFileName());
+                        }catch(Exception failure){message("Paper 相位档写入拒绝: "+failure.getMessage());}
+                    });
+                });
+            }catch(Exception failure){message("原生 Paper 相位捕获拒绝: "+failure.getMessage());}
+        });
+        return 1;
+    }
+
     public static int launch(String archive){
         Minecraft mc=Minecraft.getInstance();
         final String valid;
@@ -269,6 +316,24 @@ public final class IndependentExperiment {
         return 1;
     }
 
+    /** Explicit confirmation for a native block-phase diagnostic; this path never initiates login. */
+    public static int paperPhase(String requested){
+        Minecraft mc=Minecraft.getInstance();
+        final String archive;
+        try{archive=name(requested);}catch(RuntimeException invalid){message(invalid.getMessage());return 0;}
+        if(!canReviewTerrain(mc)||!profileExists(mc,ServerInstallation.Kind.PAPER)){
+            message("需要当前同版世界注册表、已审核 Fabric 源和官方 Paper 目标配置，且未进入其他实验");return 0;
+        }
+        var prior=mc.screen;var source=mc.getConnection();var level=mc.level;
+        mc.setScreen(new ConfirmScreen(accepted->{
+            mc.setScreen(prior);
+            if(accepted&&mc.getConnection()==source&&mc.level==level&&canReviewTerrain(mc))
+                begin(mc,archive,ServerInstallation.Kind.PAPER,null,true);
+        },Component.translatable("oleland.independent.paperphase.title"),
+                Component.translatable("oleland.independent.paperphase.body",archive)));
+        return 1;
+    }
+
     private static Properties reviewedConfig(Path dir,ServerInstallation.Kind kind)throws IOException{
         var file=dir.resolve(configName(kind));
         if(!Files.isRegularFile(file,LinkOption.NOFOLLOW_LINKS))throw new IOException("缺少已审核 "+configName(kind));
@@ -287,6 +352,10 @@ public final class IndependentExperiment {
 
     private static boolean staticTerrain(){
         return plan!=null&&plan.backend().profile().capabilities().contains(ExecutionBackend.Capability.STATIC_TERRAIN_IMPORT);
+    }
+
+    private static boolean activePaper(){
+        return plan!=null&&plan.backend().profile().capabilities().contains(ExecutionBackend.Capability.ACTIVE_PAPER_PHASE);
     }
 
     private static void requireUnchangedSource(Minecraft mc)throws IOException{
@@ -337,10 +406,16 @@ public final class IndependentExperiment {
 
     private static void begin(Minecraft mc,String archive,ServerInstallation.Kind kind){begin(mc,archive,kind,null);}
     private static void begin(Minecraft mc,String archive,ServerInstallation.Kind kind,StaticTerrainPlan.Landing landing){
+        begin(mc,archive,kind,landing,false);
+    }
+    private static void begin(Minecraft mc,String archive,ServerInstallation.Kind kind,StaticTerrainPlan.Landing landing,
+                              boolean paperPhase){
         if(busy()||SandboxManager.isActive())return;
-        boolean terrain=archive!=null&&kind!=ServerInstallation.Kind.FABRIC;
-        if(terrain&&!canReviewTerrain(mc)||landing!=null&&!terrain)return;
-        var access=terrain?mc.level.registryAccess():null;
+        boolean platformArchive=archive!=null&&kind!=ServerInstallation.Kind.FABRIC;
+        boolean terrain=platformArchive&&!paperPhase;
+        if(platformArchive&&!canReviewTerrain(mc)||landing!=null&&!terrain
+                ||paperPhase&&(!platformArchive||kind!=ServerInstallation.Kind.PAPER))return;
+        var access=platformArchive?mc.level.registryAccess():null;
         var dir=directory(mc);var game=mc.gameDirectory.toPath();var player=mc.getUser().getProfileId();var playerName=mc.getUser().getName();
         // While preparing, retain the original connection. Only a confirmed ready
         // independent local endpoint may initiate a new vanilla client connection.
@@ -352,19 +427,25 @@ public final class IndependentExperiment {
         preparation=CompletableFuture.supplyAsync(()->{
             try{
                 var cfg=reviewedConfig(dir,kind);String sha=cfg.getProperty("sha256");
-                FrozenSession frame=archive==null||terrain?null:SessionArchive.read(dir.resolve(archive+".oleland"),sha,player);
+                FrozenSession frame=archive==null||platformArchive?null:SessionArchive.read(dir.resolve(archive+".oleland"),sha,player);
                 var profile=reviewedInstallation(kind,game,cfg);
                 ServerInstallation.Stage stage;
-                if(terrain){
+                if(platformArchive){
                     var source=reviewedConfig(dir,ServerInstallation.Kind.FABRIC);
                     String sourceSha=source.getProperty("sha256");
                     // Check the original reviewed Fabric installation independently of the target.
                     reviewedInstallation(ServerInstallation.Kind.FABRIC,game,source);
-                    var scratch=Files.createDirectories(dir.resolve("terrain-preflight"));
-                    if(Files.isSymbolicLink(scratch))throw new IOException("静态校验临时目录不能为链接");
-                    var staticPlan=NativeStaticTerrain.prepareArchive(dir.resolve(archive+".oleland"),sourceSha,player,access,scratch,
-                            StaticTerrainPlan.Scope.TERRAIN_ONLY_DISCARD_PLAYER_AND_WORLD_PHASE,landing);
-                    stage=profile.stageStaticTerrain(dir.resolve("runs"),sha,staticPlan,player,playerName);
+                    var scratch=Files.createDirectories(dir.resolve(paperPhase?"paper-phase-preflight":"terrain-preflight"));
+                    if(Files.isSymbolicLink(scratch))throw new IOException("校验临时目录不能为链接");
+                    if(paperPhase){
+                        var activePlan=NativePaperArchive.prepareArchive(dir.resolve(archive+".oleland"),sourceSha,player,access,scratch,
+                                PaperActivePlan.Scope.FROZEN_SINGLE_CHUNK_BLOCK_PHASE_DISCARD_PLAYER);
+                        stage=profile.stageActivePaper(dir.resolve("runs"),sha,activePlan);
+                    }else{
+                        var staticPlan=NativeStaticTerrain.prepareArchive(dir.resolve(archive+".oleland"),sourceSha,player,access,scratch,
+                                StaticTerrainPlan.Scope.TERRAIN_ONLY_DISCARD_PLAYER_AND_WORLD_PHASE,landing);
+                        stage=profile.stageStaticTerrain(dir.resolve("runs"),sha,staticPlan,player,playerName);
+                    }
                 }else stage=frame==null?profile.stageForProfile(dir.resolve("runs"),sha,player,playerName):profile.stage(dir.resolve("runs"),sha);
                 java.util.function.Consumer<String> log=line->OlelandClient.LOGGER.debug("Independent local: {}",line);
                 ExecutionBackend<? extends ExecutionBackend.Host> backend=frame!=null
@@ -375,7 +456,8 @@ public final class IndependentExperiment {
                     backend.profile().require(ExecutionBackend.Capability.SIGNAL_RECORDER);
                     if(frame.context()!=null)backend.profile().require(ExecutionBackend.Capability.WORLD_CONTEXT);
                 }
-                else backend.profile().require(terrain?ExecutionBackend.Capability.STATIC_TERRAIN_IMPORT:ExecutionBackend.Capability.REGION_OBSERVATION);
+                else backend.profile().require(paperPhase?ExecutionBackend.Capability.ACTIVE_PAPER_PHASE:
+                        terrain?ExecutionBackend.Capability.STATIC_TERRAIN_IMPORT:ExecutionBackend.Capability.REGION_OBSERVATION);
                 return new Plan(backend,frame,stage.port(),kind,sha);
             }catch(Exception failure){throw new CompletionException(failure);}
         },worker);
@@ -398,7 +480,9 @@ public final class IndependentExperiment {
                         return;
                     }
                     plan=preparation.join();
+                    if(activePaper())requireUnchangedSource(mc);
                     var needed=plan.frame()!=null?ExecutionBackend.Capability.FROZEN_SESSION:
+                            activePaper()?ExecutionBackend.Capability.ACTIVE_PAPER_PHASE:
                             staticTerrain()?ExecutionBackend.Capability.STATIC_TERRAIN_IMPORT:ExecutionBackend.Capability.REGION_OBSERVATION;
                     run=BackendRun.start(plan.backend(),worker,needed);
                     phase=Phase.STARTING;deadline=System.nanoTime()+START_TIMEOUT;
@@ -409,7 +493,10 @@ public final class IndependentExperiment {
                         return;
                     }
                     host=run.host();
-                    if(!host.readyForLogin()){
+                    boolean phaseOnly=activePaper();
+                    if(phaseOnly&&host.readyForLogin())throw new IOException("Native phase must not permit player login");
+                    boolean ready=phaseOnly?host instanceof PlatformProcessBackend.Link platform&&platform.readyForNativePhase():host.readyForLogin();
+                    if(!ready){
                         Throwable failure=host instanceof FabricProcessBackend.Link fabric?fabric.failure()
                                 :host instanceof PlatformProcessBackend.Link platform?platform.failure():null;
                         if(failure!=null)throw new IOException("独立桥接启动失败",failure);
@@ -419,7 +506,12 @@ public final class IndependentExperiment {
                     port=plan.port();
                     if(host instanceof FabricProcessBackend.Link fabric&&fabric.playerPort()!=port)
                         throw new IOException("独立回环端点不匹配");
-                    if(staticTerrain())confirmTerrainLogin(mc);
+                    if(phaseOnly){
+                        requireUnchangedSource(mc);
+                        phase=Phase.RUNNING;
+                        message("Paper 已实际核验冻结单区块活跃方块相位；原连接保留、不会登录。可用 step / paperphase read / exit。");
+                        readPaperPhase();
+                    }else if(staticTerrain())confirmTerrainLogin(mc);
                     else connectPrepared(mc);
                 }
                 case AWAITING_TERRAIN_LOGIN -> {
@@ -470,13 +562,20 @@ public final class IndependentExperiment {
                     message("独立 Fabric 原版实验已就绪。/oleland independent exit 离开至标题；不会自动连接原服。");
                 }
                 case RUNNING -> {
-                    if(!connected(mc)||run.isRetired())stop(mc,false);
+                    if(activePaper()){
+                        requireUnchangedSource(mc);
+                        if(run.isRetired()||!(host instanceof PlatformProcessBackend.Link platform)
+                                ||!platform.readyForNativePhase()||platform.readyForLogin()){
+                            stop(mc,false);
+                        }
+                    }else if(!connected(mc)||run.isRetired())stop(mc,false);
                 }
                 case STOPPING -> {
                     if((preparation==null||preparation.isDone())&&(run==null||run.isRetired())){
                         if(worker!=null)worker.shutdown();
                         worker=null;preparation=null;run=null;host=null;plan=null;request=null;port=0;departingConnection=null;departingLevel=null;terrainPrompt=null;terrainBack=null;
                         lastTrace=null;lastClock=null;signalPoints=List.of();readingSignals=readingSignalExplicit=readingClock=false;pendingSignal=null;savingArchive=false;
+                        lastPaperPhase=null;paperPhaseRequest=false;
                         phase=Phase.IDLE;
                     }
                 }
@@ -484,12 +583,75 @@ public final class IndependentExperiment {
             }
         }catch(Exception failure){
             message("实验未能完成: "+failure.getMessage());
-            stop(mc,connected(mc));
+            stop(mc,!activePaper()&&connected(mc));
         }
+    }
+
+    public static PaperActivePlan.Reading paperPhaseReading(){return lastPaperPhase;}
+
+    private static void reportPaperPhase(PaperActivePlan.Reading reading){
+        lastPaperPhase=reading;
+        var proof=reading.proof();
+        message("Paper 原生 @GT "+proof.gameTime()+" 区块("+proof.x()+","+proof.z()+")：计划刻 "+proof.ticks()
+                +"，事件 "+proof.events()+"，运动活塞 "+proof.movingPistons()+"，SHA-256 "+proof.sha256());
+    }
+
+    public static int readPaperPhase(){
+        if(phase!=Phase.RUNNING||!activePaper()||!(host instanceof PlatformProcessBackend.Link platform)){
+            message("没有运行中的冻结 Paper 活跃相位");return 0;
+        }
+        if(paperPhaseRequest){message("上一条原生相位请求仍在执行");return 0;}
+        paperPhaseRequest=true;
+        platform.readActivePhase().whenComplete((reading,error)->Minecraft.getInstance().execute(()->{
+            if(phase!=Phase.RUNNING||host!=platform)return;
+            paperPhaseRequest=false;
+            try{requireUnchangedSource(Minecraft.getInstance());}
+            catch(IOException changed){stop(Minecraft.getInstance(),false);return;}
+            if(error==null)reportPaperPhase(reading);
+            else{message("Paper 原生读取失败: "+error.getMessage());stop(Minecraft.getInstance(),false);}
+        }));
+        return 1;
+    }
+
+    private static int stepPaperPhase(TickCommand command){
+        if(command.kind()!=TickCommand.Kind.STEP||command.value()<1||command.value()>100){
+            message("此限定 Paper 相位只允许冻结单步 1–100 刻；不允许恢复或改变速率");return 0;
+        }
+        if(paperPhaseRequest){message("上一条原生相位请求仍在执行");return 0;}
+        var platform=(PlatformProcessBackend.Link)host;
+        paperPhaseRequest=true;
+        CompletableFuture.supplyAsync(()->{
+            try{
+                var start=platform.readClock().toCompletableFuture().get(10,TimeUnit.SECONDS);
+                if(!start.frozen()||start.stepping())throw new IOException("Paper phase already stepping or not frozen");
+                long expected=Math.addExact(start.gameTime(),command.value());
+                var accepted=platform.apply(command).toCompletableFuture().get(10,TimeUnit.SECONDS);
+                if(!accepted.accepted())throw new IOException("Native Paper rejected bounded step");
+                long until=System.nanoTime()+TimeUnit.SECONDS.toNanos(20);
+                while(true){
+                    var actual=platform.readClock().toCompletableFuture().get(10,TimeUnit.SECONDS);
+                    if(actual.frozen()&&!actual.stepping()&&actual.gameTime()==expected)break;
+                    if(actual.gameTime()>expected||System.nanoTime()-until>=0)throw new IOException("Native Paper phase step diverged");
+                    Thread.sleep(20);
+                }
+                var reading=platform.readActivePhase().toCompletableFuture().get(10,TimeUnit.SECONDS);
+                if(reading.proof().gameTime()!=expected)throw new IOException("Native Paper proof time differs from step");
+                return reading;
+            }catch(Exception failure){throw new CompletionException(failure);}
+        },worker).whenComplete((reading,error)->Minecraft.getInstance().execute(()->{
+            if(phase!=Phase.RUNNING||host!=platform)return;
+            paperPhaseRequest=false;
+            try{requireUnchangedSource(Minecraft.getInstance());}
+            catch(IOException changed){stop(Minecraft.getInstance(),false);return;}
+            if(error==null)reportPaperPhase(reading);
+            else{message("Paper 原生步进未完成: "+error.getMessage());stop(Minecraft.getInstance(),false);}
+        }));
+        return 1;
     }
 
     public static int clock(TickCommand command){
         if(phase!=Phase.RUNNING||run==null){message("实验尚未就绪");return 0;}
+        if(activePaper())return stepPaperPhase(command);
         if(!run.profile().capabilities().contains(ExecutionBackend.Capability.GLOBAL_CLOCK)){
             message("此核心有独立区域时钟，不支持全局暂停、步进或恢复");return 0;
         }
@@ -672,14 +834,21 @@ public final class IndependentExperiment {
                 ||!run.profile().capabilities().contains(ExecutionBackend.Capability.REGION_OBSERVATION)){
             message("这个实验未协商区域点观测");return 0;
         }
-        try{platform.observe(new SignalTrace.Point(x,y,z)).whenComplete((reading,error)->
-                message(error==null?String.valueOf(reading):"区域点观测失败: "+error.getMessage()));return 1;}
+        if(activePaper()&&(paperPhaseRequest||lastPaperPhase==null||(x>>4)!=lastPaperPhase.proof().x()||(z>>4)!=lastPaperPhase.proof().z())){
+            message("Paper 活跃相位只能观测已证明的单区块");return 0;
+        }
+        var owner=host;
+        try{platform.observe(new SignalTrace.Point(x,y,z)).whenComplete((reading,error)->Minecraft.getInstance().execute(()->{
+                if(phase!=Phase.RUNNING||host!=owner)return;
+
+                message(error==null?String.valueOf(reading):"区域点观测失败: "+error.getMessage());
+        }));return 1;}
         catch(IllegalArgumentException invalid){message(invalid.getMessage());return 0;}
     }
 
     public static int exit(){
         if(!busy()){message("没有运行中的独立实验");return 0;}
-        stop(Minecraft.getInstance(),connected(Minecraft.getInstance()));return 1;
+        stop(Minecraft.getInstance(),!activePaper()&&connected(Minecraft.getInstance()));return 1;
     }
     private static void stop(Minecraft mc,boolean disconnect){
         if(phase==Phase.IDLE||phase==Phase.STOPPING)return;
