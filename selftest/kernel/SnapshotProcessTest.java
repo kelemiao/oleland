@@ -29,10 +29,14 @@ public final class SnapshotProcessTest {
     private static Observation observe(Path java, Path install, ChunkBatch initial, Executor loader) throws Exception {
         var trace = new CopyOnWriteArrayList<String>();
         var checked = new AtomicBoolean();
+        var verifiedEntities = new AtomicReference<Integer>();
         var verifiedEvents = new AtomicReference<Integer>();
         var atRestore = new AtomicReference<String>();
         java.util.function.Consumer<String> observer = line -> {
             System.out.println(line);
+            String entities = "VERIFIED active entities=";
+            if (line.contains(entities))
+                verifiedEntities.set(Integer.parseInt(line.substring(line.indexOf(entities) + entities.length()).trim()));
             String queue = "VERIFIED pending block events=";
             if (line.contains(queue)) verifiedEvents.set(Integer.parseInt(line.substring(line.indexOf(queue) + queue.length()).trim()));
             int start = line.indexOf("TRACE ");
@@ -86,11 +90,18 @@ public final class SnapshotProcessTest {
                     || !trace.getLast().contains("pendingLoads=[Block{minecraft:diorite}, Block{minecraft:diorite}, Block{minecraft:diorite}]")
                     || !trace.getFirst().contains("hopper=5/1 ") || !trace.getLast().contains("hopper=3/3 ")))
                 throw new AssertionError("inactive piston or hopper " + trace);
+            if (group && initial == null
+                    && (!trace.get(1).contains("shard/17/2@-33:") || !trace.get(1).contains("tnt/71@-32:")
+                    || !trace.get(6).contains("resting/3/7/true@-33:")
+                    || !trace.get(6).contains("shard/17/7@-32:") || !trace.get(6).contains("tnt/66@-33:")))
+                throw new AssertionError("expected both entities to cross the region boundary " + trace.get(6));
             result = new Observation(frames, List.copyOf(trace), atRestore.get());
             get(link.apply(TickCommand.RESUME));
             if (get(link.captureGroup(positions)).isPresent()) throw new AssertionError("read while running");
             if (initial != null && !checked.get()) throw new AssertionError("no import verification");
             if (initial != null) {
+                if (!Integer.valueOf(group ? 3 : 0).equals(verifiedEntities.get()))
+                    throw new AssertionError("wrong restored entity count " + verifiedEntities.get());
                 int expected = group && trace.getFirst().contains("pendingLoads=[extend/0.5/") ? 3 : 0;
                 if (!Integer.valueOf(expected).equals(verifiedEvents.get()))
                     throw new AssertionError("wrong restored event count " + verifiedEvents.get());
@@ -135,7 +146,7 @@ public final class SnapshotProcessTest {
                 }
                 System.out.println("PASS restored at +" + offset + ", next ten observations match the source");
             }
-            System.out.println(group ? "PASS six JVMs, cross-region piston, observer, lamp, hopper and fluid, five phases"
+            System.out.println(group ? "PASS six JVMs, cross-region TNT, item, piston, observer, lamp, hopper and fluid, five phases"
                     : "PASS three independent JVMs, terrain, chest, pending block and fluid ticks");
         }
     }

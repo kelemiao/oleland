@@ -2,5 +2,5 @@
   "required": true,
   "package": "io.github.kelemiao.oleland.bridge.mixin",
   "compatibilityLevel": "JAVA_21",
-  "mixins": ["PendingBlockEventsAccessor"]
+  "mixins": ["PendingBlockEventsAccessor", "EntityTickListAccessor", "EntityIdAccessor"]
 }

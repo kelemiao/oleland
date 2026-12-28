@@ -65,7 +65,9 @@ public final class ClockBridgeTest {
         rejects(() -> protocol.accept(hello(session, secret, 1, 3), out));
         rejects(() -> protocol.accept(hello(session, secret, 1, 7), out));
         rejects(() -> protocol.accept(hello(session, secret, 1, 9), out));
-        protocol.accept(hello(session, secret, 1, 11), out);
+        rejects(() -> protocol.accept(hello(session, secret, 1, 11), out));
+        rejects(() -> protocol.accept(hello(session, secret, 1, 15), out));
+        protocol.accept(hello(session, secret, 1, 27), out);
         rejects(() -> protocol.bootstrap(reply(session - 1, 0, 20), out, null));
         rejects(() -> protocol.capture(chunk(session, 1, -35, 0), out, -35, 42));
         rejects(() -> protocol.capture(chunk(session, 2, -35, 2), out, -35, 42));
@@ -120,7 +122,9 @@ public final class ClockBridgeTest {
         rejects(() -> peer.accept(hello(session, secret, 1, 3), discard));
         rejects(() -> peer.accept(hello(session, secret, 1, 7), discard));
         rejects(() -> peer.accept(hello(session, secret, 1, 11), discard));
-        peer.accept(hello(session, secret, 1, 15), discard);
+        rejects(() -> peer.accept(hello(session, secret, 1, 15), discard));
+        rejects(() -> peer.accept(hello(session, secret, 1, 27), discard));
+        peer.accept(hello(session, secret, 1, 31), discard);
         System.out.println("PASS group size, missing frames, mixed times, duplicate positions, order and capability");
     }
 

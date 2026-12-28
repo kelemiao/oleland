@@ -19,7 +19,8 @@ public final class ClockBridge {
     private static final int BATCH = 4;
     // Earlier chunk peers would silently discard the pending event queue on import.
     private static final int BLOCK_EVENTS = 8;
-    private static final int TERRAIN = SNAPSHOT | BLOCK_EVENTS;
+    private static final int ACTIVE_ENTITIES = 16;
+    private static final int TERRAIN = SNAPSHOT | BLOCK_EVENTS | ACTIVE_ENTITIES;
     private static final int SECRET_BYTES = 32;
 
     public record State(boolean accepted, long gameTime, boolean frozen, boolean stepping, float rate) {}

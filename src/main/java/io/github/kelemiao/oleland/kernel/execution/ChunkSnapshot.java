@@ -4,7 +4,7 @@ import java.io.DataInput;
 import java.io.DataOutput;
 import java.io.IOException;
 
-/** One frozen 1.21.11 overworld chunk, using vanilla's uncompressed chunk NBT with relative tick delays. */
+/** One frozen 1.21.11 overworld chunk, uncompressed vanilla chunk NBT plus bridge event and entity metadata. */
 public final class ChunkSnapshot {
     public static final int MAX_BYTES = 4 * 1024 * 1024;
     private final int x, z;

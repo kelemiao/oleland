@@ -107,9 +107,9 @@ if ($results[0] -ne 'PASS' -or $ms.Count -ne 24) { throw 'incomplete run' }
 ```powershell
 ./gradlew.bat :1.21.11:buildAndCollect :1.21.11:fabricBridge
 $java = (Get-Command java.exe).Source
-$client = 'build/libs/0.3.84/oleland-0.3.84+1.21.11.jar'
+$client = 'build/libs/0.3.85/oleland-0.3.85+1.21.11.jar'
 $main = 'io.github.kelemiao.oleland.kernel.execution.ServerDiagnostics'
-$bridge = 'build/libs/0.3.84/bridge/oleland-fabric-bridge-0.3.84+1.21.11.jar'
+$bridge = 'build/libs/0.3.85/bridge/oleland-fabric-bridge-0.3.85+1.21.11.jar'
 $template = 'run-selftest/server-combined054'
 & $java -cp $client $main inspect fabric $template 1536 $bridge
 ```
@@ -153,8 +153,8 @@ $template = 'run-selftest/server-combined054'
 
 ```powershell
 ./gradlew.bat :1.21.11:fabricBridge :1.21.11:bridgeFixture
-$bridge = 'build/libs/0.3.84/bridge/oleland-fabric-bridge-0.3.84+1.21.11.jar'
-$fixture = 'versions/1.21.11/build/bridge-test/oleland-bridge-fixture-0.3.84+1.21.11.jar'
+$bridge = 'build/libs/0.3.85/bridge/oleland-fabric-bridge-0.3.85+1.21.11.jar'
+$fixture = 'versions/1.21.11/build/bridge-test/oleland-bridge-fixture-0.3.85+1.21.11.jar'
 ./selftest/kernel/dedicated.ps1 -Template $template -Java $java -BridgeJar $bridge
 ./selftest/kernel/dedicated.ps1 -Template $template -Java $java -BridgeJar $bridge -FixtureJar $fixture -SnapshotTest
 ```
@@ -172,6 +172,8 @@ $fixture = 'versions/1.21.11/build/bridge-test/oleland-bridge-fixture-0.3.84+1.2
 六个独立服务端进程依次启动。源服以固定种子关闭结构生成，运行跨区文件的活塞、侦测器、灯、漏斗和水流。五个恢复服分别从第 2、3、4、5、7 刻恢复。先核对放行前的活塞方向、进度、负载、漏斗与箱子的物品数和冷却，再与源服逐刻比对后续十个游戏刻。额外检查进度非法、缺少部分区块和运行中读取。日志中的 `TRACE` 是运行时读数，`RESTORED` 是第一次步进前的机器读数，`VERIFIED` 是加载后重新序列化核对的结果。
 
 0.3.84 起还会在源服第 2 刻的事件阶段结束后依次为右区块、左区块、右区块的三台活塞通电。查看 `PASS interleaved piston events`、`VERIFIED pending block events=3` 与后续四轮的 `=0`。第 3 刻的 `pendingLoads` 应包含三个进度 0.5 的闪长岩负载。测试还会拒绝跨区重复顺序、混用队列、未知方块和错误参数等输入。单区块测试另检查缺少事件元数据时拒绝恢复。区块传输必须同时更新桥接包和控制端。
+
+0.3.85 起，`-GroupTest` 还会生成一枚已点燃 TNT、一组 17 个紫水晶碎片和一组 3 个落地绿宝石。第 4 至第 5 刻之间，前两者从相反方向跨越 X = -512。绿宝石先构造、后入队，用于暴露新进程编号变化导致的落地相位偏移。五轮恢复均应输出 `VERIFIED active entities=3`。复核 `active` 内每个 UUID、位置、速度、执行刻数、年龄、堆叠数及引信。原版 `DoubleTag` 将正负零编码成同一个值，速度比较仅统一零的符号，不舍入非零分量。源服应输出 `PASS active entity order and 15 rejected entity mutations`。单区块测试应输出 `VERIFIED active entities=0`，并拒绝未加载的实体存储、有拾取目标的掉落物和缺失实体元数据的快照。
 
 分别执行下面两轮，检查原版模式从未挂载测试入口，以及启用后只在沙盒运行时产生配对回调。测试入口只在自测构建里登记。两轮之间保留各自的 `build/selftest/result.txt`。
 
@@ -197,7 +199,7 @@ try {
 
 ```powershell
 ./gradlew.bat :1.21.11:build '-Poleland.selftest=release'
-$testJar = (Resolve-Path 'versions/1.21.11/build/libs/oleland-0.3.84+1.21.11.jar').Path
+$testJar = (Resolve-Path 'versions/1.21.11/build/libs/oleland-0.3.85+1.21.11.jar').Path
 ./selftest/release/launch.ps1 -Scenario realservux -Dest $copy -ServerProperties $properties -Jar $testJar -Run 1 -Xmx 5G
 ```
 

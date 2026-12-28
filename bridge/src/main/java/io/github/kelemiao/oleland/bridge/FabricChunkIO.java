@@ -29,9 +29,27 @@ final class FabricChunkIO {
         if (!ok) throw new IOException("Snapshot mismatch: " + key);
     }
 
-    static CompoundTag capture(MinecraftServer server, int x, int z, FabricBlockEvents events) {
+    static final class Capture {
+        final FabricBlockEvents events = new FabricBlockEvents();
+        final FabricActiveEntities entities = new FabricActiveEntities();
+    }
+
+    private static final class Import {
+        final FabricBlockEvents.Import events = new FabricBlockEvents.Import();
+        final FabricActiveEntities.Import entities = new FabricActiveEntities.Import();
+    }
+
+    static CompoundTag capture(MinecraftServer server, int x, int z, Capture capture) {
         var tag = terrain(server, x, z);
-        return tag != null && events.attach(server.overworld(), new ChunkPos(x, z), tag) ? tag : null;
+        var pos = new ChunkPos(x, z);
+        if (tag == null || !capture.events.attach(server.overworld(), pos, tag)) return null;
+        try {
+            capture.entities.attach(server.overworld(), pos, tag);
+            return tag;
+        } catch (IOException unavailable) {
+            com.mojang.logging.LogUtils.getLogger().warn("Unavailable entity snapshot at {}: {}", pos, unavailable.getMessage());
+            return null;
+        }
     }
 
     private static CompoundTag terrain(MinecraftServer server, int x, int z) {
@@ -83,7 +101,7 @@ final class FabricChunkIO {
         return pos;
     }
 
-    private static void validate(MinecraftServer server, CompoundTag tag, FabricBlockEvents.Import events) throws IOException {
+    private static void validate(MinecraftServer server, CompoundTag tag, Import plan) throws IOException {
         var access = server.registryAccess();
         var type = access.lookupOrThrow(Registries.DIMENSION_TYPE).getValueOrThrow(BuiltinDimensionTypes.OVERWORLD);
         var height = LevelHeightAccessor.create(type.minY(), type.height());
@@ -121,7 +139,8 @@ final class FabricChunkIO {
             check(sections.contains(y), "missing section " + y);
         var data = SerializableChunkData.parse(height, factory, tag);
         check(data != null && data.chunkStatus() == ChunkStatus.FULL && data.entities().isEmpty(), "expected full terrain only");
-        events.read(tag, data.chunkPos(), height);
+        plan.events.read(tag, data.chunkPos(), height);
+        plan.entities.read(tag, data.chunkPos(), height);
         var entities = new HashMap<BlockPos, CompoundTag>();
         for (var entity : data.blockEntities()) {
             var pos = position(entity, data.chunkPos(), height);
@@ -170,18 +189,20 @@ final class FabricChunkIO {
     }
 
     static CompoundTag validateInput(MinecraftServer server, ChunkSnapshot initial) throws IOException {
-        return validateInput(server, initial, new FabricBlockEvents.Import());
+        return validateInput(server, initial, new Import());
     }
 
-    private static CompoundTag validateInput(MinecraftServer server, ChunkSnapshot initial, FabricBlockEvents.Import events)
+    private static CompoundTag validateInput(MinecraftServer server, ChunkSnapshot initial, Import plan)
             throws IOException {
         var tag = decode(initial);
-        validate(server, tag, events);
+        validate(server, tag, plan);
+        tag.remove(FabricActiveEntities.KEY);
         tag.remove(FabricBlockEvents.KEY);
         return tag;
     }
 
-    record Imported(List<CompoundTag> chunks, List<net.minecraft.world.level.BlockEventData> events) {}
+    record Imported(List<CompoundTag> chunks, List<net.minecraft.world.level.BlockEventData> events,
+                    List<FabricActiveEntities.Saved> entities) {}
 
     /** Called during SERVER_STARTING, with no live world or region storage. */
     static Imported install(MinecraftServer server, ChunkBatch batch) throws IOException {
@@ -191,8 +212,8 @@ final class FabricChunkIO {
         check(root.equals(Path.of("world").toAbsolutePath().normalize()) && !Files.isSymbolicLink(root)
                 && !Files.exists(region, LinkOption.NOFOLLOW_LINKS), "world already in use");
         var tags = new ArrayList<CompoundTag>(batch.frames().size());
-        var events = new FabricBlockEvents.Import();
-        for (var frame : batch.frames()) tags.add(validateInput(server, frame, events));
+        var plan = new Import();
+        for (var frame : batch.frames()) tags.add(validateInput(server, frame, plan));
         // A partial write remains in the disposable staging directory and is never opened by Minecraft.
         var staging = Files.createTempDirectory(root, ".oleland-chunks-");
         var info = new RegionStorageInfo("oleland-test", Level.OVERWORLD, "chunk");
@@ -217,7 +238,7 @@ final class FabricChunkIO {
             }
         }
         Files.move(staging, region);
-        return new Imported(List.copyOf(tags), events.events());
+        return new Imported(List.copyOf(tags), plan.events.events(), plan.entities.entities());
     }
 
     /** Verify reloaded native data, not only bytes or the successful creation of the file. */

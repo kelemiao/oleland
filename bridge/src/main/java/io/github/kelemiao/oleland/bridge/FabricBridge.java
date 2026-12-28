@@ -15,8 +15,9 @@ import java.util.concurrent.TimeUnit;
 public final class FabricBridge implements DedicatedServerModInitializer {
     private ClockBridge.Peer peer;
     private FabricChunkIO.Imported imported;
-    private final FabricBlockEvents events = new FabricBlockEvents();
+    private final FabricChunkIO.Capture capture = new FabricChunkIO.Capture();
     static boolean restoring;
+    static boolean ready;
     static List<ChunkPos> awaited = List.of();
     private long deadline;
     static boolean rejected;
@@ -75,6 +76,7 @@ public final class FabricBridge implements DedicatedServerModInitializer {
             try {
                 if (imported != null) {
                     for (var expected : imported.chunks()) FabricChunkIO.verify(server, expected);
+                    FabricActiveEntities.restore(world, awaited, imported.entities());
                     FabricBlockEvents.restore(world, awaited, imported.events());
                 }
                 imported = null;
@@ -91,11 +93,12 @@ public final class FabricBridge implements DedicatedServerModInitializer {
 
     private void startClock(MinecraftServer server) throws java.io.IOException {
         peer.acknowledge(true);
+        ready = true;
         Thread.ofVirtual().name("Oleland test bridge").start(() -> {
             try (var socket = peer) {
                 socket.serve(command -> server.submit(() -> onServer(server, command)).get(5, TimeUnit.SECONDS),
                         (x, z) -> FabricChunkIO.encode(x, z, server.submit(() ->
-                                FabricChunkIO.capture(server, x, z, events)).get(5, TimeUnit.SECONDS)));
+                                FabricChunkIO.capture(server, x, z, capture)).get(5, TimeUnit.SECONDS)));
             } catch (Exception closed) {
                 if (server.isRunning()) server.halt(false);
             }

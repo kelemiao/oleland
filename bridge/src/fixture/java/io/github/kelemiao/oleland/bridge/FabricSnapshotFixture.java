@@ -12,6 +12,8 @@ import java.util.function.Consumer;
 import net.minecraft.core.Direction;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.entity.item.ItemEntity;
+import net.minecraft.world.entity.item.PrimedTnt;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.ChunkPos;
@@ -83,7 +85,6 @@ public final class FabricSnapshotFixture implements DedicatedServerModInitialize
                 level.scheduleTick(observer, Blocks.OBSERVER, 4, TickPriority.HIGH);
                 level.setBlock(water, Blocks.WATER.defaultBlockState(), Block.UPDATE_CLIENTS);
                 level.scheduleTick(water, Fluids.WATER, 5);
-                if (!grouped) rejectBadImports(server);
             }
             if (!(level.getBlockEntity(chest) instanceof ChestBlockEntity box)
                     || box.getItem(7).getCount() != 37 || !box.getItem(7).is(Items.REDSTONE)
@@ -93,15 +94,38 @@ public final class FabricSnapshotFixture implements DedicatedServerModInitialize
                     || !level.getFluidState(water).is(Fluids.WATER))
                 throw new AssertionError("lost blocks or inventory");
             System.out.println("FIXTURE verified inventory, facing, water and observer, restored=" + FabricBridge.restoring);
-            if (grouped && FabricBridge.restoring) {
-                System.out.println("RESTORED" + machineTrace(level, hopper, piston, pending));
-                if (level.getBlockEntity(piston.east()) instanceof PistonMovingBlockEntity)
-                    rejectBadMotion(server, pos);
-            }
+            boolean[] inspected = {false};
             long base = level.getGameTime();
             long[] previous = {base};
             ServerTickEvents.END_SERVER_TICK.register(tick -> {
                 long now = level.getGameTime();
+                if (FabricBridge.ready && !inspected[0]) {
+                    inspected[0] = true;
+                    if (!grouped && !FabricBridge.restoring) rejectBadImports(server);
+                    // Insert after BOTH chunks start ticking, so chunk activation cannot reorder them.
+                    if (grouped && !FabricBridge.restoring) {
+                        // Construct first and add last. Vanilla staggers grounded item motion by runtime id.
+                        var pad = pos.getBlockAt(6, 12, 5);
+                        level.setBlock(pad, Blocks.SMOOTH_STONE.defaultBlockState(), Block.UPDATE_CLIENTS);
+                        var resting = new ItemEntity(level, pad.getX() + 0.5, pad.getY() + 1, pad.getZ() + 0.5,
+                                new ItemStack(Items.EMERALD, 3), 0, 0, 0);
+                        resting.setOnGround(true);
+                        double boundary = adjacent.getMinBlockX();
+                        var charge = new PrimedTnt(level, boundary + 2.25, 36, lamp.getZ() + 0.5, null);
+                        charge.setDeltaMovement(-0.55, 0.05, 0);
+                        charge.setFuse(73);
+                        var item = new ItemEntity(level, boundary - 2.25, 28, lamp.getZ() + 0.5,
+                                new ItemStack(Items.AMETHYST_SHARD, 17), 0.55, 0.04, 0);
+                        item.setPickUpDelay(38);
+                        if (!level.addFreshEntity(charge) || !level.addFreshEntity(item) || !level.addFreshEntity(resting))
+                            throw new AssertionError("fixture entities did not spawn");
+                    }
+                    if (grouped && FabricBridge.restoring) {
+                        System.out.println("RESTORED" + machineTrace(level, hopper, piston, pending));
+                        if (level.getBlockEntity(piston.east()) instanceof PistonMovingBlockEntity)
+                            rejectBadMotion(server, pos);
+                    }
+                }
                 if (now == previous[0] || now - base > 20) return;
                 previous[0] = now;
                 if (grouped && !FabricBridge.restoring && now - base == 2) {
@@ -110,6 +134,7 @@ public final class FabricSnapshotFixture implements DedicatedServerModInitialize
                     for (var at : pending)
                         level.setBlock(at.below(), Blocks.REDSTONE_BLOCK.defaultBlockState(), Block.UPDATE_ALL);
                     checkPending(level, pos, adjacent, pending);
+                    checkActive(level, pos, adjacent);
                 }
                 System.out.println("TRACE " + (now - base)
                         + " powered=" + level.getBlockState(observer).getValue(ObserverBlock.POWERED)
@@ -118,6 +143,65 @@ public final class FabricSnapshotFixture implements DedicatedServerModInitialize
                         + (grouped ? machineTrace(level, hopper, piston, pending) : ""));
             });
         });
+    }
+
+    private static CompoundTag entityData(CompoundTag meta) {
+        return event(meta, 0).getCompoundOrEmpty("data");
+    }
+
+    private static void checkActive(ServerLevel level, ChunkPos left, ChunkPos right) {
+        var capture = new FabricActiveEntities();
+        var a = new CompoundTag();
+        var b = new CompoundTag();
+        var plan = new FabricActiveEntities.Import();
+        try {
+            capture.attach(level, left, a);
+            capture.attach(level, right, b);
+            plan.read(a, left, level);
+            plan.read(b, right, level);
+        } catch (IOException invalid) {
+            throw new AssertionError("active entity frame rejected", invalid);
+        }
+        var ordered = plan.entities();
+        if (ordered.size() != 3 || !"minecraft:tnt".equals(ordered.getFirst().data().getStringOr("id", ""))
+                || !"minecraft:item".equals(ordered.getLast().data().getStringOr("id", "")))
+            throw new AssertionError("lost original tick order");
+        var item = a.getCompoundOrEmpty(FabricActiveEntities.KEY);
+        List<Consumer<CompoundTag>> mutations = List.of(
+                meta -> meta.remove("entries"),
+                meta -> meta.putString("epoch", java.util.UUID.randomUUID().toString()),
+                meta -> meta.putInt("count", 0),
+                meta -> event(meta, 0).put("order", event(item, 0).get("order").copy()),
+                meta -> event(meta, 0).putInt("ticks", -1),
+                meta -> entityData(meta).put("UUID", entityData(item).get("UUID").copy()),
+                meta -> entityData(meta).remove("UUID"),
+                meta -> entityData(meta).putString("id", "minecraft:player"),
+                meta -> entityData(meta).put("Passengers", new net.minecraft.nbt.ListTag()),
+                meta -> entityData(meta).putString("owner", "linked"),
+                meta -> entityData(meta).putShort("fuse", (short) 0),
+                meta -> entityData(meta).getListOrEmpty("Pos").set(0, net.minecraft.nbt.DoubleTag.valueOf(0.0)),
+                meta -> entityData(meta).getListOrEmpty("Motion").set(0, net.minecraft.nbt.DoubleTag.valueOf(Double.NaN)));
+        for (var mutation : mutations) {
+            var copy = b.copy();
+            mutation.accept(copy.getCompoundOrEmpty(FabricActiveEntities.KEY));
+            var invalid = new FabricActiveEntities.Import();
+            try {
+                invalid.read(a, left, level);
+                invalid.read(copy, right, level);
+                throw new AssertionError("accepted malformed entity frame");
+            } catch (IOException expected) { }
+        }
+        for (int phase : new int[]{-1, 4}) {
+            var copy = a.copy();
+            var entry = event(copy.getCompoundOrEmpty(FabricActiveEntities.KEY), 0);
+            if (phase < 0) entry.remove("itemPhase");
+            else entry.putInt("itemPhase", phase);
+            try {
+                new FabricActiveEntities.Import().read(copy, left, level);
+                throw new AssertionError("accepted invalid item phase");
+            } catch (IOException expected) { }
+        }
+        System.out.println("PASS active entity order and " + (mutations.size() + 2) + " rejected entity mutations");
     }
 
     private static void checkPending(ServerLevel level, ChunkPos left, ChunkPos right, List<BlockPos> order) {
@@ -181,7 +265,27 @@ public final class FabricSnapshotFixture implements DedicatedServerModInitialize
         return " hopper=" + input.getCount() + "/" + output.getCount() + " cooldown=" + cooldown
                 + " base=" + motion(level, piston) + " head=" + motion(level, piston.east())
                 + " load=" + motion(level, piston.east(2))
-                + " pendingLoads=" + pending.stream().map(at -> motion(level, at.east(2))).toList();
+                + " pendingLoads=" + pending.stream().map(at -> motion(level, at.east(2))).toList()
+                + entityTrace(level);
+    }
+
+    private static String entityTrace(ServerLevel level) {
+        var rows = new java.util.ArrayList<String>();
+        for (var entity : level.getAllEntities()) {
+            String details;
+            if (entity instanceof PrimedTnt charge) details = "tnt/" + charge.getFuse();
+            else if (entity instanceof ItemEntity item && item.getItem().is(Items.AMETHYST_SHARD))
+                details = "shard/" + item.getItem().getCount() + "/" + item.getAge();
+            else if (entity instanceof ItemEntity item && item.getItem().is(Items.EMERALD))
+                details = "resting/" + item.getItem().getCount() + "/" + item.getAge() + "/" + item.onGround();
+            else continue;
+            // DoubleTag.valueOf serializes both signs of zero as ZERO. Compare exact numeric
+            // components without rounding nonzero velocities or changing the live entity.
+            rows.add(details + "@" + entity.chunkPosition().x + ":" + entity.getUUID()
+                    + "/" + entity.tickCount + "/" + entity.position() + "/" + entity.getDeltaMovement().add(0.0));
+        }
+        rows.sort(String::compareTo);
+        return " active=" + rows;
     }
 
     private static String motion(ServerLevel level, BlockPos pos) {
@@ -193,7 +297,7 @@ public final class FabricSnapshotFixture implements DedicatedServerModInitialize
 
     private static void rejectBadMotion(MinecraftServer server, ChunkPos pos) {
         try {
-            var data = FabricChunkIO.capture(server, pos.x, pos.z, new FabricBlockEvents());
+            var data = FabricChunkIO.capture(server, pos.x, pos.z, new FabricChunkIO.Capture());
             FabricChunkIO.validateInput(server, FabricChunkIO.encode(pos.x, pos.z, data));
             for (float invalid : new float[]{-0.5F, 1.5F, Float.NaN}) {
                 bad(server, data, tag -> {
@@ -215,9 +319,25 @@ public final class FabricSnapshotFixture implements DedicatedServerModInitialize
 
     private static void rejectBadImports(MinecraftServer server) {
         try {
-            var data = FabricChunkIO.capture(server, -35, 42, new FabricBlockEvents());
+            var data = FabricChunkIO.capture(server, -35, 42, new FabricChunkIO.Capture());
             FabricChunkIO.validateInput(server, FabricChunkIO.encode(-35, 42, data));
             bad(server, data, tag -> tag.remove(FabricBlockEvents.KEY));
+            bad(server, data, tag -> tag.remove(FabricActiveEntities.KEY));
+            var level = server.overworld();
+            try {
+                new FabricActiveEntities().attach(level, new ChunkPos(500, 500), new CompoundTag());
+                throw new AssertionError("accepted unloaded entity storage");
+            } catch (IOException expected) { }
+            var linked = new ItemEntity(level, -556, 30, 680, new ItemStack(Items.REDSTONE));
+            linked.setTarget(java.util.UUID.randomUUID());
+            if (!level.addFreshEntity(linked)) throw new AssertionError("linked item not spawned");
+            try {
+                if (FabricChunkIO.capture(server, -35, 42, new FabricChunkIO.Capture()) != null)
+                    throw new AssertionError("silently detached pickup target");
+            } finally {
+                linked.discard();
+            }
+            System.out.println("PASS refused linked item, unavailable storage and missing entity metadata");
             bad(server, data, tag -> tag.putInt("DataVersion", -1));
             bad(server, data, tag -> tag.putInt("xPos", 42));
             bad(server, data, tag -> {
