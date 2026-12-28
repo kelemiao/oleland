@@ -9,6 +9,7 @@ import io.github.kelemiao.oleland.sandbox.SandboxSession;
 import net.minecraft.CrashReport;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.network.chat.Component;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
@@ -55,6 +56,15 @@ public abstract class MinecraftMixin {
         }
     }
 
+    /** The integrated-world exit helper first disconnects ClientLevel, then calls disconnect().
+     * Retire a parked host while the source server and its mod lifecycle are still intact. */
+    @Inject(method = "disconnectFromWorld", at = @At("HEAD"))
+    private void oleland$beforeLevelDisconnect(Component reason, CallbackInfo ci) {
+        SandboxSession session = SandboxSession.current();
+        if (((Minecraft) (Object) this).hasSingleplayerServer() && (session == null || session.isReturning()))
+            SandboxSession.beforeRealWorldDisconnect();
+    }
+
     /**
      * The pause menu's disconnect button, and what vanilla does when a play connection drops, both end
      * here. Either would also drop the real server, so while the sandbox is open the player is only
@@ -80,5 +90,8 @@ public abstract class MinecraftMixin {
             // disconnect goes on to clear the world and show why (run 1243).
             SandboxManager.abandonTheEntry();
         }
+        // Vanilla is actually about to unload its world. Retire any pending warmup
+        // before it can finish login against the world being disconnected.
+        SandboxSession.beforeRealWorldDisconnect();
     }
 }

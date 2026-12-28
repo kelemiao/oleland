@@ -265,7 +265,8 @@ function Get-ClientLogErrors {
     foreach ($path in $Paths) {
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
         $errors += @(Get-Content -LiteralPath $path -Encoding UTF8 |
-            Where-Object { $_ -match '/FATAL\]' -or $_ -match '/ERROR\] \((Oleland|OlelandSelfTest)[)/]' })
+            Where-Object { $_ -match '/FATAL\]' -or $_ -match '/ERROR\] \((Oleland|OlelandSelfTest)[)/]' -or
+                $_ -match '/ERROR\].*(Failed to handle packet|Couldn.t place player in world)' })
     }
     foreach ($text in $Expected) {
         $errors = @($errors | Where-Object { -not $_.Contains($text) })
@@ -668,7 +669,7 @@ function Invoke-Client {
     Set-Content -LiteralPath (Join-Path $clientDir 'oleland-selftest.properties') -Encoding Ascii -Value @(
         "scenario=$Scenario",
         'host=127.0.0.1',
-        "port=$($Server.Port)",
+        "port=$(if ($null -eq $Server) { 0 } else { $Server.Port })",
         "result=$resultFile",
         "status=$statusFile",
         "ack=$ackFile",
@@ -726,7 +727,7 @@ function Invoke-Client {
                 }
                 $nextProcessQuery = $now.AddSeconds(2)
             }
-            $serverLines += $Server.ReadNewOutputLines()
+            if ($null -ne $Server) { $serverLines += $Server.ReadNewOutputLines() }
             if ($null -ne $soakStart) {
                 # Whatever is due now of what the test server does while the sandbox is open.
                 $soakElapsed = ((Get-Date) - $soakStart).TotalSeconds
@@ -1055,7 +1056,7 @@ function Invoke-Client {
     $jobOutput = @(Receive-Job $job -ErrorAction SilentlyContinue)
     Remove-JobQuietly $job
     foreach ($line in $jobOutput) { Write-Host "  $line" }
-    $serverLines += $Server.ReadNewOutputLines()
+    if ($null -ne $Server) { $serverLines += $Server.ReadNewOutputLines() }
 
     $outcome = 'FAIL'
     $resultLines = @()
@@ -1105,7 +1106,9 @@ try {
     Write-Log "Oleland self-test: scenario '$Scenario', Minecraft $minecraftVersion"
     if ($Scenario -eq 'soak') { Install-SoakDataPack }
     if ($Scenario -eq 'sandbox' -or $Scenario -eq 'soak' -or $Scenario -eq 'sync') { Install-RegistryTestDataPack }
-    $server = Start-TestServer $ServerJar $javaPath
+    if ($Scenario -ne 'singleplayer' -or $ServerOnly) {
+        $server = Start-TestServer $ServerJar $javaPath
+    }
 
     if ($Scenario -eq 'soak') {
         # The pack has to be on: otherwise the soak would compare vanilla's tags with vanilla's.
@@ -1140,7 +1143,7 @@ try {
         Write-Log "Result file: $($client.ResultFile)"
         Write-Log "Client log:  $($client.ClientLog)"
         Write-Log "Gradle log:  $($client.GradleLog)"
-        Write-Log "Server log:  $($server.LogPath)"
+        if ($null -ne $server) { Write-Log "Server log:  $($server.LogPath)" }
 
         $bodyMoved = $false
         if ($Scenario -eq 'sandbox' -or $Scenario -eq 'soak') {

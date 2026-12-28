@@ -182,6 +182,7 @@ public final class SelfTest implements ClientModInitializer {
             mc.options.pauseOnLostFocus = false;
         }
 
+        if (run == null) return;
         run.tick(mc);
         if (keyToStrike != null) {
             strikeKey(mc);

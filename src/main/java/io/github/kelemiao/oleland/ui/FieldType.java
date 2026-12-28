@@ -105,7 +105,9 @@ public final class FieldType {
     }
 
     static void draw(GuiGraphics g, String text, float x, float y, float size, int color, boolean strong) {
-        if (text.isEmpty() || size <= 0) return;
+        // Vanilla's fallback font promotes tiny/zero alpha to opaque. Never submit
+        // an invisible glyph; both font paths must respect the page crossover.
+        if (text.isEmpty() || size <= 0 || (color >>> 24) <= 3) return;
         var layout = run(text);
         if (layout != null) {
             float physical = (float) Math.hypot(g.pose().m00(), g.pose().m01()) * size

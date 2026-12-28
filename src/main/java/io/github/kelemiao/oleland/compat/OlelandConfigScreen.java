@@ -35,7 +35,7 @@ public final class OlelandConfigScreen extends FieldScreen {
         new Option(tr("切换动画","Transition"),tr("切换前后播放，界潮无音效。","Surge is silent. Applies on entry and return."),null,null,false,false),
         new Option(tr("沙盒标识","Sandbox HUD"),tr("显示沙盒状态与模组版本。","Display the session badge and version."),OlelandConfig::sandboxHud,OlelandConfig::setSandboxHud,true,false)},
         {new Option(tr("服务器消息同步","Server chat"),tr("接收原服消息，普通聊天会发往原服。","Send and receive real server chat."),OlelandConfig::chatSync,OlelandConfig::setChatSync,true,true),
-        new Option(tr("同步服务器指令","Server commands"),tr("有权限的指令可能直接改变原服。","Allowed commands may change the real server."),OlelandConfig::syncServerCommands,OlelandConfig::setSyncServerCommands,false,true),
+        new Option(tr("同步服务器指令","Server commands"),tr("仅多人游戏。允许的指令可能改变原服。","Multiplayer only. Allowed commands may change the server."),OlelandConfig::syncServerCommands,OlelandConfig::setSyncServerCommands,false,true),
         new Option(tr("同步其他玩家","Other players"),tr("只显示原服玩家的位置与动作。","Show remote players and their movements."),OlelandConfig::syncOtherPlayers,OlelandConfig::setSyncOtherPlayers,false,false),
         new Option(tr("同步真实世界改动","World updates"),tr("接收原服方块改动，保留本地实验改动。","Mirror block changes while keeping local edits."),OlelandConfig::syncRealWorldChanges,OlelandConfig::setSyncRealWorldChanges,false,false),
         new Option(tr("沙盒中可攻击其他玩家","Local hit feedback"),tr("仅显示击打反馈，不伤害原服玩家。","Visual only. No damage to real players."),OlelandConfig::attackPlayers,OlelandConfig::setAttackPlayers,true,false)},
@@ -107,8 +107,8 @@ public final class OlelandConfigScreen extends FieldScreen {
         return true;
     }
     @Override protected void draw(FieldCanvas c) {
-        long now=System.nanoTime();
-        float follow=OlelandConfig.reduceMotion()?1:(float)-Math.expm1((previousFrame-now)/55_000_000.0);
+        long now=FieldMotion.now();
+        float follow=FieldMotion.follow(previousFrame,now,63);
         tabPosition+=(group-tabPosition)*follow;
         previousFrame=now;
         pages.draw(c,dialog==0 && OlelandConfig.matrix()?-1:dialog,current->{
@@ -346,7 +346,7 @@ public final class OlelandConfigScreen extends FieldScreen {
         c.part(Part.BODY);
         String[] samples={tr("普通聊天","Chat"),"/setblock","/advancement"};
         for(int i=0;i<3;i++){
-            boolean enabled=i==0?OlelandConfig.chatSync():i==1&&OlelandConfig.syncServerCommands();
+            boolean enabled=i==0?OlelandConfig.chatSync():i==1&&!minecraft.hasSingleplayerServer()&&OlelandConfig.syncServerCommands();
             int y=102+i*49;
             c.box(x,y,w,44,WHITE);
             c.bold(samples[i],x+9,y+14,13,INK,w*2/5-12);

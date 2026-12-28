@@ -1,5 +1,6 @@
 package io.github.kelemiao.oleland.sandbox;
 
+import io.github.kelemiao.oleland.kernel.IntegratedInputs;
 import io.github.kelemiao.oleland.OlelandClient;
 import io.github.kelemiao.oleland.kernel.ChunkReadiness;
 import io.github.kelemiao.oleland.kernel.InputEvidence;
@@ -144,8 +145,11 @@ final class ToldInFull {
     /** The same of a block entity: where it is, and what kind, which is read first. */
     private static final List<String> OF_THE_BLOCK_APART = List.of("id", "x", "y", "z", "keepPacked");
 
+    private final IntegratedInputs integrated;
+
     /** A question not sent yet: of a block entity, keyed by where it is, or of an entity, keyed by its id. */
-    private record Unsent(Object key, byte[] question, int tries) {
+    private record Unsent(Object key, byte[] question, int tries, UUID identity) {
+        Unsent(Object key, byte[] question, int tries) { this(key, question, tries, null); }
     }
 
     /**
@@ -254,6 +258,7 @@ final class ToldInFull {
         this.screen = screen;
         this.mirrors = mirrors;
         this.session = session;
+        integrated = session.integratedInputs();
         InputEvidence evidence = session.inputEvidence();
         blockAnswers = evidence.blocks();
         entityAnswers = evidence.entities();
@@ -283,7 +288,7 @@ final class ToldInFull {
      */
     static ToldInFull ask(EntityMirrors mirrors, ClientLevel screen, Entity player, int radius,
                           SandboxSession session) {
-        return Servux.tells() ? make(mirrors, screen, player, radius, session) : null;
+        return session.integratedInputs() != null || Servux.tells() ? make(mirrors, screen, player, radius, session) : null;
     }
 
     /** Starts asking now if the server only said it tells in full after the sandbox began. Client thread. */
@@ -326,7 +331,7 @@ final class ToldInFull {
             if (!entityAnswers.request(id)) {
                 continue;
             }
-            entitiesUnsent.add(new Unsent(id, Servux.ofAnEntity(id, version), 1));
+            entitiesUnsent.add(new Unsent(id, integrated == null ? Servux.ofAnEntity(id, version) : null, 1, entity.getUUID()));
             askedOfEntities.incrementAndGet();
         }
     }
@@ -411,7 +416,7 @@ final class ToldInFull {
         if (over || deaf) {
             return;
         }
-        askAgainWhatWasNotAnswered();
+        if (integrated == null) askAgainWhatWasNotAnswered();
         if (deaf) {
             return;
         }
@@ -424,7 +429,7 @@ final class ToldInFull {
             } else if (entityAnswers.status((Integer) failed.key()) != Outcome.REJECTED) continue;
             retryOrRelease(failed);
         }
-        int onTheirWay = sentOfBlocks.size() + sentOfEntities.size();
+        int onTheirWay = integrated == null ? sentOfBlocks.size() + sentOfEntities.size() : integrated.pending();
         if (onTheirWay < WINDOW) {
             lookThrough(byNearness.isEmpty() && entitiesUnsent.isEmpty()
                     ? LOOKING_ON_NANOS_A_TICK : LOOKING_NANOS_A_TICK);
@@ -497,7 +502,7 @@ final class ToldInFull {
                         if (!blockAnswers.request(block)) {
                             continue;
                         }
-                        questions.unsent.add(new Unsent(block, Servux.ofABlock(pos, version), 1));
+                        questions.unsent.add(new Unsent(block, integrated == null ? Servux.ofABlock(pos, version) : null, 1));
                         outstandingBlocks.add(block);
                         askedOfBlocks.incrementAndGet();
                         found++;
@@ -529,6 +534,13 @@ final class ToldInFull {
             ofAnEntity = false;
         }
         blocksSinceAnEntity = ofAnEntity ? 0 : blocksSinceAnEntity + 1;
+        if (integrated != null) {
+            if (ofAnEntity) {
+                int id = (Integer) next.key();
+                integrated.entity(id, next.identity());
+            } else integrated.block(BlockPos.of((Long) next.key()));
+            return true;
+        }
         Sent sent = new Sent(next, System.nanoTime(), ++sentSerial);
         if (ofAnEntity) {
             sentOfEntities.put((Integer) next.key(), sent);
@@ -798,6 +810,14 @@ final class ToldInFull {
         }
         long until = System.nanoTime() + ANSWERS_TIME_A_TICK_NANOS;
         int handled = 0;
+        if (integrated != null) {
+            while (!over && handled < ANSWERS_A_TURN && System.nanoTime() < until) {
+                var copy = integrated.poll();
+                if (copy == null) break;
+                give(new Servux.Answer(copy.id(), copy.block(), copy.data()), level);
+                handled++;
+            }
+        }
         Delivery delivery;
         while (!over && handled < ANSWERS_A_TURN && System.nanoTime() < until
                 && (delivery = answers.poll()) != null) {

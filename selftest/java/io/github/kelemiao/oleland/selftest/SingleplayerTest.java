@@ -1,177 +1,331 @@
 package io.github.kelemiao.oleland.selftest;
 
+import io.github.kelemiao.oleland.OlelandConfig;
 import io.github.kelemiao.oleland.sandbox.SandboxManager;
 import io.github.kelemiao.oleland.sandbox.SandboxSession;
 import io.github.kelemiao.oleland.selftest.SelfTestRun.Stage;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.gui.screens.worldselection.WorldOpenFlows;
+import net.minecraft.client.gui.screens.PauseScreen;
 import net.minecraft.core.BlockPos;
+import net.minecraft.network.chat.Component;
+import net.minecraft.network.protocol.game.ServerboundChatCommandPacket;
+import net.minecraft.resources.Identifier;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.world.Difficulty;
+import net.minecraft.world.entity.decoration.ArmorStand;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.LevelSettings;
 import net.minecraft.world.level.WorldDataConfiguration;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.entity.BarrelBlockEntity;
 import net.minecraft.world.level.gamerules.GameRules;
 import net.minecraft.world.level.levelgen.WorldOptions;
 import net.minecraft.world.level.levelgen.presets.WorldPresets;
+import net.minecraft.world.level.material.Fluids;
+import net.minecraft.world.ticks.TickPriority;
+import net.minecraft.world.phys.AABB;
 
-import java.io.IOException;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.util.Comparator;
 import java.util.OptionalDouble;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
-import java.util.stream.Stream;
 
-/**
- * Scenario "singleplayer": the sandbox works in a singleplayer world, whose server is the game's own
- * integrated server, with no server to connect to at all.
- *
- * <p>The scenario makes a world of its own from the title screen (a fresh, ordinary world the way the
- * "create new world" screen makes one), opens the sandbox, puts a block of stone inside it, and leaves
- * again: the stone is on the screen while the sandbox is in charge and is not in the singleplayer
- * server's world; after leaving, the player is back in that world, its server is still running and its
- * tick count still goes up.
- */
+/** Real integrated saves, owned by this run. No existing save is opened or deleted. */
 final class SingleplayerTest implements Stage {
-    private static final String WORLD_NAME = "oleland-selftest";
-    private static final int WAIT_TICKS = 1200;
-    private static final int SETTLE_TICKS = 40;
-    private static final int GOES_ON_TICKS = 40;
-    private static final int STONE_ABOVE = 3;
-    private static final long TIMEOUT_MILLIS = 300_000L;
+    private enum Part { TITLE, LOAD, SETUP, SCHEDULE, READY, CANCEL, ENTER, MUTATE, CHECK, VERIFIED, PAUSE, RESUME,
+        LEAVE, BACK, SAVE, REOPEN, RELOADED, DONE }
 
-    private enum Part {
-        TITLE,
-        LOADING,
-        SETTLE,
-        ENTER,
-        CHANGE,
-        LEAVING,
-        BACK
-    }
-
+    private final int rounds;
+    private final String prefix = "oleland-check-" + UUID.randomUUID();
+    private GameType mode = GameType.CREATIVE;
     private Part part = Part.TITLE;
-    private int ticks;
-    private MinecraftServer server;
-    private BlockPos changeAt;
-    private int tickBefore;
+    private MinecraftServer source;
+    private volatile MinecraftServer crash;
+    private BlockPos marker, barrel, scheduled, water;
+    private UUID stand, owner;
+    private int round, ticks, before;
+    private boolean cancelled, reloading, failOpen;
+    private CompletableFuture<String> pending;
+    private record Times(long source, long sandbox) {}
+    private CompletableFuture<Times> first, second;
 
-    @Override
-    public String name() {
-        return "singleplayer/" + part;
+    private CompletableFuture<Times> sampleTimes() {
+        var sandbox = SandboxSession.current().server();
+        return source.submit(() -> source.overworld().getGameTime())
+                .thenCombine(sandbox.submit(() -> sandbox.sandboxLevel().getGameTime()), Times::new);
     }
 
-    @Override
-    public long timeoutMillis() {
-        return TIMEOUT_MILLIS;
+    SingleplayerTest(int rounds) {
+        this.rounds = Math.max(1, rounds);
+        ServerTickEvents.START_SERVER_TICK.register(server -> {
+            if (server == crash) {
+                crash = null;
+                throw new IllegalStateException("Self-test: intentional singleplayer sandbox crash");
+            }
+        });
     }
 
-    @Override
-    public Stage tick(Minecraft mc, SelfTestRun run) {
-        ticks++;
+    private String world() { return prefix + "-" + mode.getName(); }
+    @Override public String name() { return "singleplayer/" + mode + "/" + round + "/" + part; }
+    @Override public long timeoutMillis() { return 600_000L; }
+
+    private String sourceState() {
+        var level = source.overworld();
+        var player = source.getPlayerList().getPlayer(owner);
+        if (player == null || player.level() != level || player.gameMode() != mode) return "player/mode/dimension";
+        if (!level.getFluidTicks().hasScheduledTick(water, Fluids.WATER)) return "scheduled fluid";
+        if (!level.getBlockTicks().hasScheduledTick(scheduled, Blocks.GLASS)) return "scheduled tick";
+        if (!level.getBlockState(marker).isAir()) return "unexpected block " + level.getBlockState(marker);
+        if (!player.getInventory().getItem(8).is(Items.BRICK) || player.getInventory().getItem(8).getCount() != 7)
+            return "inventory";
+        if (!(level.getBlockEntity(barrel) instanceof BarrelBlockEntity container)
+                || !container.getItem(5).is(Items.EMERALD) || container.getItem(5).getCount() != 19) return "barrel";
+        if (!(level.getEntity(stand) instanceof ArmorStand)) return "armor stand";
+        var advancement = source.getAdvancements().get(Identifier.withDefaultNamespace("end/kill_dragon"));
+        if (advancement == null || player.getAdvancements().getOrStartProgress(advancement).isDone())
+            return "advancement";
+        return "intact";
+    }
+
+    private static String xyz(BlockPos p) { return p.getX()+" "+p.getY()+" "+p.getZ(); }
+
+    @Override public Stage tick(Minecraft mc, SelfTestRun run) {
+        if (++ticks > 1600) throw new AssertionError("stalled " + name() + ", screen=" + mc.screen
+                + ", failure=" + SandboxSession.lastFailure());
         switch (part) {
             case TITLE -> {
-                if (mc.level == null && mc.player == null && mc.getOverlay() == null && mc.screen != null) {
-                    Path save = mc.gameDirectory.toPath().resolve("saves").resolve(WORLD_NAME);
-                    boolean removed = deleteTree(save);
-                    run.note("before making the world: " + (removed ? "an old " + save + " was removed"
-                            : "nothing at " + save));
-                    if (FabricLoader.getInstance().isModLoaded("carpet-tis-addition")) checkTisSampler(run);
-                    startFreshWorld(mc);
-                    go(Part.LOADING);
-                } else if (ticks > WAIT_TICKS) {
-                    run.check("title-screen-reached", false, "the title screen did not come: screen=" + mc.screen
-                            + ", overlay=" + mc.getOverlay() + ", level=" + mc.level);
-                }
+                if (mc.level != null || mc.player != null || mc.getOverlay() != null || mc.screen == null) break;
+                if (mode == GameType.CREATIVE && FabricLoader.getInstance().isModLoaded("carpet-tis-addition"))
+                    checkTisSampler(run);
+                OlelandConfig.setSyncServerCommands(true);
+                OlelandConfig.setAnimation(OlelandConfig.Animation.OFF);
+                OlelandConfig.setContentSource(OlelandConfig.ContentSource.WORLD);
+                mc.options.renderDistance().set(6);
+                mc.options.simulationDistance().set(5);
+                var settings = new LevelSettings(world(), mode, false, Difficulty.PEACEFUL,
+                        mode == GameType.CREATIVE, new GameRules(WorldDataConfiguration.DEFAULT.enabledFeatures()),
+                        WorldDataConfiguration.DEFAULT);
+                go(Part.LOAD);
+                mc.createWorldOpenFlows().createFreshLevel(world(), settings, new WorldOptions(12111089L, false, false),
+                        WorldPresets::createNormalWorldDimensions, null);
             }
-            case LOADING -> {
-                if (mc.level != null && mc.player != null && mc.hasSingleplayerServer()
-                        && mc.getSingleplayerServer() != null) {
-                    server = mc.getSingleplayerServer();
-                    run.check("singleplayer-world-is-loaded", !server.isStopped(), "the singleplayer server is "
-                            + server + " at tick " + server.getTickCount());
-                    go(Part.SETTLE);
-                } else if (ticks > WAIT_TICKS) {
-                    run.check("singleplayer-world-is-loaded", false, "no singleplayer world after " + ticks
-                            + " ticks: screen=" + mc.screen + ", level=" + mc.level + ", player=" + mc.player
-                            + ", hasSingleplayerServer=" + mc.hasSingleplayerServer());
+            case LOAD -> {
+                if (mc.level == null || mc.player == null || mc.getSingleplayerServer() == null
+                        || mc.getOverlay() != null || mc.screen != null || ticks < 25) break;
+                source = mc.getSingleplayerServer();
+                if (reloading) {
+                    if (ticks < 55) break;
+                    pending = source.submit(this::sourceState);
+                    go(Part.RELOADED);
+                    break;
                 }
+                owner = mc.player.getUUID();
+                marker = mc.player.blockPosition().above(4);
+                barrel = marker.east();
+                scheduled = marker.west();
+                water = marker.above(4);
+                pending = source.submit(() -> {
+                    var level = source.overworld();
+                    level.setBlockAndUpdate(marker, Blocks.AIR.defaultBlockState());
+                    level.setBlockAndUpdate(scheduled, Blocks.GLASS.defaultBlockState());
+                    for (var face : net.minecraft.core.Direction.values())
+                        level.setBlockAndUpdate(water.relative(face), Blocks.GLASS.defaultBlockState());
+                    level.setBlockAndUpdate(water, Blocks.WATER.defaultBlockState());
+                    level.setBlockAndUpdate(barrel, Blocks.BARREL.defaultBlockState());
+                    var storage = (BarrelBlockEntity) level.getBlockEntity(barrel);
+                    storage.setItem(5, new ItemStack(Items.EMERALD, 19));
+                    storage.setChanged();
+                    var player = source.getPlayerList().getPlayer(owner);
+                    player.getInventory().setItem(8, new ItemStack(Items.BRICK, 7));
+                    var target = new ArmorStand(level, marker.getX()+2.5, marker.getY(), marker.getZ()+.5);
+                    target.setNoGravity(true);
+                    stand = target.getUUID();
+                    level.addFreshEntity(target);
+                    return "prepared";
+                });
+                go(Part.SETUP);
             }
-            case SETTLE -> {
-                if (ticks >= SETTLE_TICKS) {
-                    changeAt = mc.player.blockPosition().above(STONE_ABOVE);
-                    boolean inTheScreen = mc.level.getBlockState(changeAt).is(Blocks.STONE);
-                    boolean inTheServer = server.overworld().getBlockState(changeAt).is(Blocks.STONE);
-                    run.check("the-spot-is-free-beforehand", !inTheScreen && !inTheServer, "at "
-                            + changeAt.toShortString() + " the screen has " + mc.level.getBlockState(changeAt)
-                            + " and the singleplayer server " + server.overworld().getBlockState(changeAt));
-                    boolean asked = SandboxManager.enter();
-                    run.check("sandbox-asked-for", asked, "SandboxManager.enter() returned " + asked);
-                    go(Part.ENTER);
-                }
+            case SETUP -> {
+                if (!pending.isDone() || ticks < 15 || !mc.level.getBlockState(barrel).is(Blocks.BARREL)) break;
+                pending.join();
+                pending = source.submit(() -> {
+                    var level = source.overworld();
+                    level.scheduleTick(scheduled, Blocks.GLASS, 8000, TickPriority.HIGH);
+                    level.scheduleTick(water, Fluids.WATER, 8000, TickPriority.LOW);
+                    source.saveEverything(false, true, true);
+                    return sourceState();
+                });
+                go(Part.SCHEDULE);
+            }
+            case SCHEDULE -> {
+                if (!pending.isDone()) break;
+                run.check("source-prepared", pending.join().equals("intact"), mode+" "+pending.join());
+                go(Part.READY);
+            }
+            case READY -> {
+                if (ticks < 10) break;
+                run.check("singleplayer-enter", SandboxManager.enter(), name());
+                if (!cancelled) {
+                    mc.player.connection.sendCommand("setblock "+xyz(marker)+" minecraft:gold_block");
+                    SandboxManager.requestReturn();
+                    go(Part.CANCEL);
+                } else go(Part.ENTER);
+            }
+            case CANCEL -> {
+                if (SandboxSession.current() != null || SandboxManager.isActive() || ticks < 8) break;
+                cancelled = true;
+                pending = source.submit(this::sourceState);
+                go(Part.BACK);
             }
             case ENTER -> {
-                SandboxSession open = SandboxSession.current();
-                if (open != null && open.inCharge()) {
-                    run.check("singleplayer-world-still-behind-the-sandbox",
-                            mc.hasSingleplayerServer() && mc.getSingleplayerServer() == server && !server.isStopped(),
-                            "while the sandbox is in charge the singleplayer server is " + mc.getSingleplayerServer()
-                                    + " at tick " + server.getTickCount());
-                    go(Part.CHANGE);
-                } else if (ticks > WAIT_TICKS) {
-                    run.check("sandbox-entered", false, "the sandbox did not take charge: current=" + open
-                            + ", failure=" + SandboxSession.lastFailure());
-                }
+                var s = SandboxSession.current();
+                if (s == null || !s.inCharge() || s.isSimulationFrozenForTakeIn()) break;
+                if (s.waitingForChunk(barrel.getX()>>4,barrel.getZ()>>4)) break;
+                run.note("barrel ready "+s.blockEvidence(barrel)+" source ticks="+s.integratedTickRange());
+                run.check("source-owner", source == mc.getSingleplayerServer() && s.server() != source, name());
+                pending = s.server().submit(() -> {
+                    var level = s.server().sandboxLevel();
+                    var restored = s.restoredTicks();
+                    if (restored == null || restored.blocks() < 1 || !level.getBlockTicks().hasScheduledTick(scheduled, Blocks.GLASS))
+                        return "missing scheduled tick " + restored;
+                    if (restored.fluids() < 1 || !level.getFluidTicks().hasScheduledTick(water, Fluids.WATER))
+                        return "missing scheduled fluid " + restored;
+                    var data = level.getBlockEntity(barrel);
+                    if (!(data instanceof BarrelBlockEntity storage)) return "missing barrel";
+                    if (level.getEntitiesOfClass(ArmorStand.class, new AABB(marker).inflate(8)).isEmpty())
+                        return "missing stand";
+                    return storage.getItem(5).is(Items.EMERALD) && storage.getItem(5).getCount()==19
+                            ? "copied" : "contents="+storage.getItem(5);
+                });
+                go(Part.MUTATE);
             }
-            case CHANGE -> {
-                if (ticks == 1) {
-                    mc.player.connection.sendCommand("setblock " + changeAt.getX() + " " + changeAt.getY() + " "
-                            + changeAt.getZ() + " minecraft:stone");
-                } else if (mc.level.getBlockState(changeAt).is(Blocks.STONE)) {
-                    run.check("sandbox-change-is-made", true, "stone put at " + changeAt.toShortString()
-                            + " through a command to the sandbox");
-                    run.check("singleplayer-world-untouched", !server.overworld().getBlockState(changeAt).is(Blocks.STONE),
-                            "the singleplayer server's overworld at " + changeAt.toShortString() + " is "
-                                    + server.overworld().getBlockState(changeAt));
+            case MUTATE -> {
+                if (!pending.isDone()) break;
+                run.check("singleplayer-native-data", pending.join().equals("copied"), pending.join());
+                var connection = mc.player.connection;
+                connection.send(new ServerboundChatCommandPacket("setblock "+xyz(marker)+" minecraft:stone"));
+                connection.sendCommand("setblock "+xyz(barrel)+" minecraft:air");
+                connection.sendCommand("clear @s minecraft:brick");
+                connection.sendCommand("advancement grant @s only minecraft:end/kill_dragon");
+                connection.sendCommand("kill @e[type=minecraft:armor_stand,distance=..12]");
+                go(Part.CHECK);
+            }
+            case CHECK -> {
+                if (ticks < 6 || !mc.level.getBlockState(marker).is(Blocks.STONE)
+                        || !mc.level.getBlockState(barrel).isAir() || !mc.player.getInventory().getItem(8).isEmpty()) break;
+                var s = SandboxSession.current();
+                run.check("commands-local", s.mappedRealCommands()==0 && !s.kernelStatus().servux(), name());
+                var local = s.server();
+                pending = local.submit(() -> {
+                    var player = local.getPlayerList().getPlayers().getFirst();
+                    var advancement = local.getAdvancements().get(Identifier.withDefaultNamespace("end/kill_dragon"));
+                    if (!player.getAdvancements().getOrStartProgress(advancement).isDone()) return "advancement";
+                    if (!local.sandboxLevel().getEntitiesOfClass(ArmorStand.class,
+                            new AABB(marker).inflate(8)).isEmpty()) return "stand";
+                    return "mutated";
+                });
+                go(Part.VERIFIED);
+            }
+            case VERIFIED -> {
+                if (!pending.isDone()) break;
+                run.check("sandbox-mutated", pending.join().equals("mutated"), pending.join());
+                var s = SandboxSession.current();
+                run.check("handoff-timing", s.entryTiming() != null && s.entryTiming().total() > 0, name());
+                if (round == rounds) {
+                    mc.player.connection.sendCommand("execute in minecraft:the_nether run tp @s 0 64 0");
+                    go(Part.LEAVE);
+                } else if (round > rounds) {
+                    run.expectedError("Self-test: intentional singleplayer sandbox crash");
+                    run.expectedError("The sandbox server crashed while the player was in it.");
+                    crash = s.server();
+                    go(Part.LEAVE);
+                } else if (round == 0) {
+                    mc.setScreen(new PauseScreen(true));
+                    go(Part.PAUSE);
+                } else {
                     SandboxManager.requestReturn();
-                    go(Part.LEAVING);
-                } else if (ticks > WAIT_TICKS) {
-                    run.check("sandbox-change-is-made", false, "a stone was asked for at " + changeAt.toShortString()
-                            + "; after " + ticks + " ticks there is " + mc.level.getBlockState(changeAt));
+                    go(Part.LEAVE);
                 }
             }
-            case LEAVING -> {
-                if (SandboxManager.state() == SandboxManager.State.IDLE && SandboxSession.current() == null) {
-                    run.check("back-in-the-real-world", !mc.level.getBlockState(changeAt).is(Blocks.STONE),
-                            "after leaving the sandbox, at " + changeAt.toShortString() + " the screen has "
-                                    + mc.level.getBlockState(changeAt));
-                    run.check("singleplayer-server-still-runs",
-                            mc.getSingleplayerServer() == server && !server.isStopped(),
-                            "after leaving the sandbox the singleplayer server is " + mc.getSingleplayerServer()
-                                    + " at tick " + server.getTickCount());
-                    tickBefore = server.getTickCount();
-                    go(Part.BACK);
-                } else if (ticks > WAIT_TICKS) {
-                    run.check("sandbox-left", false, "the sandbox did not finish leaving: state="
-                            + SandboxManager.state() + ", current=" + SandboxSession.current());
-                }
+            case PAUSE -> {
+                if (ticks < 5 || !mc.isPaused()) break;
+                if (first == null) first = sampleTimes();
+                if (ticks < 13 || !first.isDone()) break;
+                if (second == null) second = sampleTimes();
+                if (!second.isDone()) break;
+                run.check("menu-pause", first.join().equals(second.join()), name());
+                second = null;
+                mc.setScreen(null);
+                go(Part.RESUME);
+            }
+            case RESUME -> {
+                if (ticks < 10 || mc.isPaused()) break;
+                if (second == null) second = sampleTimes();
+                if (!second.isDone()) break;
+                run.check("resume", second.join().source() > first.join().source()
+                        && second.join().sandbox() > first.join().sandbox(), name());
+                SandboxManager.requestReturn();
+                go(Part.LEAVE);
+            }
+            case LEAVE -> {
+                if (SandboxSession.current()!=null || SandboxManager.isActive()) break;
+                round++;
+                before = source.getTickCount();
+                pending = source.submit(this::sourceState);
+                go(Part.BACK);
             }
             case BACK -> {
-                if (ticks >= GOES_ON_TICKS) {
-                    run.check("singleplayer-world-goes-on", server.getTickCount() > tickBefore,
-                            "the singleplayer server's tick count went from " + tickBefore + " to "
-                                    + server.getTickCount() + " in " + ticks + " ticks");
-                    return null;
+                if (!pending.isDone() || ticks < 9) break;
+                run.check("source-intact", pending.join().equals("intact"), name()+" "+pending.join());
+                run.check("client-restored", mc.getSingleplayerServer()==source && mc.getCameraEntity()==mc.player
+                        && mc.level.getBlockState(marker).isAir() && mc.level.getBlockState(barrel).is(Blocks.BARREL)
+                        && mc.player.getInventory().getItem(8).getCount()==7 && source.getTickCount()>before, name());
+                if (round <= rounds + 1) go(Part.READY);
+                else {
+                    pending = source.submit(() -> { source.saveEverything(false,true,true); return sourceState(); });
+                    go(Part.SAVE);
                 }
+            }
+            case SAVE -> {
+                if (!pending.isDone() || SandboxSession.parked() == null) break;
+                run.check("save-before-close", pending.join().equals("intact"), name());
+                run.note("close with warmup, ready=" + SandboxSession.parked().isReady()
+                        + ", configuring=" + SandboxSession.parked().isConfiguring());
+                go(Part.REOPEN);
+                mc.disconnectFromWorld(Component.literal("Self-test save verification"));
+                run.check("warmup-retired-on-save", SandboxSession.parked() == null, name());
+            }
+            case REOPEN -> {
+                if (!source.isStopped() || mc.level!=null || mc.getOverlay()!=null || ticks<12) break;
+                reloading=true;
+                go(Part.LOAD);
+                mc.createWorldOpenFlows().openWorld(world(), () -> failOpen=true);
+            }
+            case RELOADED -> {
+                if (!pending.isDone() || SandboxSession.parked() == null) break;
+                run.check("save-reopened", !failOpen && pending.join().equals("intact"), name()+" "+pending.join());
+                run.note("reloaded close with warmup, ready=" + SandboxSession.parked().isReady()
+                        + ", configuring=" + SandboxSession.parked().isConfiguring());
+                go(Part.DONE);
+                mc.disconnectFromWorld(Component.literal("Self-test save verification"));
+                run.check("warmup-retired-on-reload", SandboxSession.parked() == null, name());
+            }
+            case DONE -> {
+                if (ticks < 8 || !source.isStopped()) break;
+                if (mode == GameType.SURVIVAL) return null;
+                round=before=0;
+                first = second = null;
+                cancelled=reloading=false;
+                mode=GameType.SURVIVAL;
+                go(Part.TITLE);
             }
         }
         return this;
     }
-
     // Exercise the transformed third-party class without changing the live logger or its rules.
     private static void checkTisSampler(SelfTestRun run) {
         try {
@@ -207,32 +361,4 @@ final class SingleplayerTest implements Stage {
         ticks = 0;
     }
 
-    /** Makes a fresh world the way the "create new world" screen does, and goes into it. */
-    private static void startFreshWorld(Minecraft mc) {
-        WorldOpenFlows flows = mc.createWorldOpenFlows();
-        GameRules rules = new GameRules(WorldDataConfiguration.DEFAULT.enabledFeatures());
-        LevelSettings settings = new LevelSettings(WORLD_NAME, GameType.CREATIVE, false, Difficulty.NORMAL, true,
-                rules, WorldDataConfiguration.DEFAULT);
-        flows.createFreshLevel(WORLD_NAME, settings, WorldOptions.defaultWithRandomSeed(),
-                WorldPresets::createNormalWorldDimensions, null);
-    }
-
-    /** Deletes a directory and everything in it; says whether there was one. */
-    private static boolean deleteTree(Path dir) {
-        if (!Files.exists(dir)) {
-            return false;
-        }
-        try (Stream<Path> walk = Files.walk(dir)) {
-            walk.sorted(Comparator.reverseOrder()).forEach(path -> {
-                try {
-                    Files.deleteIfExists(path);
-                } catch (IOException e) {
-                    // Left for the next run's note to show.
-                }
-            });
-        } catch (IOException e) {
-            return false;
-        }
-        return !Files.exists(dir);
-    }
 }

@@ -19,7 +19,8 @@ public abstract class FieldScreen extends Screen {
     protected int mx, my;
     protected boolean moved;
     private float scale = 1;
-    private int inset, dragOffset;
+    private int inset;
+    private float dragX,dragY;
     private FieldCanvas canvas;
     private final FieldMotion travel;
     private FieldScreen returning;
@@ -28,7 +29,7 @@ public abstract class FieldScreen extends Screen {
     private int focus = -1;
     private long changed = System.nanoTime();
     private final List<Hit> hits = new ArrayList<>();
-    private record Hit(int x,int y,int w,int h,int offset,Runnable action) {
+    private record Hit(float x,float y,int w,int h,float dx,float dy,Runnable action) {
         boolean contains(float px,float py) { return px>=x && px<x+w && py>=y && py<y+h; }
     }
     protected FieldScreen(Screen parent, String title) {
@@ -60,7 +61,8 @@ public abstract class FieldScreen extends Screen {
     protected boolean drag(int x,int y) { return false; }
     protected void release() {}
     @Override public boolean mouseDragged(MouseButtonEvent event,double dx,double dy) {
-        return event.button()==0 && drag((int)(event.x()/scale),(int)((event.y()-inset)/scale)-dragOffset);
+        return !closingToWorld && event.button()==0
+                && drag((int)(event.x()/scale-dragX),(int)((event.y()-inset)/scale-dragY));
     }
     @Override public boolean mouseReleased(MouseButtonEvent event) {
         release();
@@ -68,13 +70,22 @@ public abstract class FieldScreen extends Screen {
     }
     protected void refresh() { hits.clear();focus=-1; changed=System.nanoTime(); }
     protected float phase(int ms) {
-        return OlelandConfig.reduceMotion()?1:Math.min(1f,(System.nanoTime()-changed)/(ms*1_000_000f));
+        return OlelandConfig.reduceMotion()?1:Math.clamp((FieldMotion.now()-changed)/(ms*1_000_000f),0f,1f);
     }
     protected float progress(int ms) {
         return FieldMotion.out(phase(ms));
     }
 
     @Override public final void render(GuiGraphics g,int x,int y,float delta) {
+        long previous=FieldMotion.beginFrame();
+        try {
+            renderScene(g,x,y);
+        } finally {
+            FieldMotion.endFrame(previous);
+        }
+    }
+
+    private void renderScene(GuiGraphics g,int x,int y) {
         if (blur() && minecraft.level!=null) renderBlurredBackground(g);
         if(closingToWorld){
             float p=travel.toward(false);
@@ -131,8 +142,9 @@ public abstract class FieldScreen extends Screen {
             if(live && focus>=0) {
                 var h=hits.get(focus);
                 c.part(FieldCanvas.Part.WORLD);
-                c.border(h.x-2,h.y-2,h.w+4,h.h+4,INK);
-                c.border(h.x-3,h.y-3,h.w+6,h.h+6,SUN);
+                int left=Math.round(h.x),top=Math.round(h.y);
+                c.border(left-2,top-2,h.w+4,h.h+4,INK);
+                c.border(left-3,top-3,h.w+6,h.h+6,SUN);
             }
         } finally {canvas=null;passive=oldPassive;}
     }
@@ -147,32 +159,43 @@ public abstract class FieldScreen extends Screen {
         public void draw(FieldCanvas c,T target,Consumer<T> paint) {
             if(tracks.isEmpty())tracks.put(target,new FieldMotion(470,1));
             tracks.computeIfAbsent(target,k->new FieldMotion(470));
+            // Multiple interrupted journeys can have different start stamps.
+            // Normalize their displayed weights so at most one owns the text.
+            var poses=new java.util.LinkedHashMap<T,Float>();
+            float total=0;
+            for(var e:tracks.entrySet()) {
+                float p=e.getValue().toward(target.equals(e.getKey()));
+                poses.put(e.getKey(),p);
+                total+=p;
+            }
+            float normalization=Math.max(1,total);
             var it=tracks.entrySet().iterator();
-            float outer=c.presence;
+            float outer=c.presence, stagger=c.stagger;
             var stage=c.part;
             boolean oldPassive=passive, oldMoved=moved;
             try {
                 while(it.hasNext()) {
                     var e=it.next();
                     boolean live=target.equals(e.getKey());
-                    float p=e.getValue().toward(live);
+                    float p=poses.get(e.getKey());
                     if(p<=.001f){if(!live)it.remove();continue;}
-                    c.scene(outer*p,FieldCanvas.Part.BODY);
+                    c.scene(outer*p/normalization,FieldCanvas.Part.BODY);
                     passive=oldPassive||!live;moved=oldMoved&&!passive;
                     paint.accept(e.getKey());
                 }
-            } finally { c.scene(outer,stage);passive=oldPassive;moved=oldMoved; }
+            } finally { c.presence=outer;c.part(stage,stagger);passive=oldPassive;moved=oldMoved; }
         }
     }
 
     protected boolean over(int x,int y,int w,int h) {
-        int py=my-(canvas==null?0:canvas.offset);
-        return mx>=x && mx<x+w && py>=y && py<y+h;
+        if (passive || canvas==null || canvas.ink<.30f) return false;
+        float px=mx-canvas.offsetX, py=my-canvas.offsetY;
+        return px>=x && px<x+w && py>=y && py<y+h;
     }
     protected boolean hit(int x,int y,int w,int h,Runnable action) {
         if(passive||canvas==null||canvas.ink<.30f||w<=0||h<=0)return false;
         boolean active=hits.size()==focus || over(x,y,w,h);
-        hits.add(new Hit(x,y+canvas.offset,w,h,canvas.offset,action));
+        hits.add(new Hit(x+canvas.offsetX,y+canvas.offsetY,w,h,canvas.offsetX,canvas.offsetY,action));
         return active;
     }
     private final java.util.Map<String,FieldMotion> highlights=new java.util.LinkedHashMap<>() {
@@ -230,6 +253,7 @@ public abstract class FieldScreen extends Screen {
     }
 
     @Override public boolean mouseClicked(MouseButtonEvent event,boolean twice) {
+        if(closingToWorld)return true;
         if(event.button()!=0) return false;
         mx=(int)(event.x()/scale);
         my=(int)((event.y()-inset)/scale);
@@ -237,7 +261,9 @@ public abstract class FieldScreen extends Screen {
         for(int i=hits.size()-1;i>=0;i--) {
             Hit area=hits.get(i);
             if (area.contains((float)event.x()/scale,(float)(event.y()-inset)/scale)) {
-                dragOffset=area.offset;my-=dragOffset;
+                dragX=area.dx;dragY=area.dy;
+                mx=(int)(event.x()/scale-dragX);
+                my=(int)((event.y()-inset)/scale-dragY);
                 hits.clear();
                 area.action.run();
                 return true;

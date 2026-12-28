@@ -110,6 +110,8 @@ public final class OlelandClient implements ClientModInitializer {
                             if (session != null) {
                                 var info = session.kernelStatus();
                                 var sync = info.synchronization();
+                                var timing = session.entryTiming();
+                                if (timing != null) report += "\n" + timing + "\n";
                                 report += "   chunks=" + info.chunks() + "   held=" + info.heldMachineChunks()
                                         + "   wake=" + info.queuedWakeups() + "   frozen=" + info.frozen()
                                         + "   Servux=" + (info.servux() ? "waiting " + sync.waiting()
@@ -120,10 +122,16 @@ public final class OlelandClient implements ClientModInitializer {
                                     report += "\n#" + scope.capture() + " " + scope.dimension() + " " + scope.terrain()
                                             + " @clientGT " + scope.clientTick() + "   missingAtKey=" + scope.missingAtCapture()
                                             + "   added=" + inputs.laterChunks() + "   inferredBlockTicks=" + inputs.inferredBlockTicks();
-                                    if (info.servux()) {
+                                    String localTicks = session.integratedTickRange();
+                                    if (localTicks != null) report += "   integrated NBT @GT " + localTicks;
+                                    var restored = session.restoredTicks();
+                                    if (restored != null) report += "\nLanding @GT " + restored.tick()
+                                            + " blocks=" + restored.blocks() + " fluids=" + restored.fluids()
+                                            + " events=" + restored.events() + " skipped=" + restored.skipped();
+                                    if (info.servux() || localTicks != null) {
                                         var blocks = inputs.blocks();
                                         var entities = inputs.entities();
-                                        report += "\nServux blocks=" + blocks.accepted() + " entities=" + entities.accepted()
+                                        report += (localTicks == null ? "\nServux blocks=" : "\nIntegrated blocks=") + blocks.accepted() + " entities=" + entities.accepted()
                                                 + " pending=" + (blocks.pending() + entities.pending() + entities.buffered())
                                                 + " missing=" + (blocks.missing() + entities.missing())
                                                 + " noData=" + (blocks.noData() + entities.noData())

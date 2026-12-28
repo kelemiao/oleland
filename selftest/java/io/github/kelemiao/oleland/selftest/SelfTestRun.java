@@ -100,7 +100,7 @@ final class SelfTestRun {
             case "modded" -> new ModdedTest();
             case "export" -> JoinWorld.forGold(properties, new ExportTest());
             case "ui" -> JoinWorld.forGold(properties, new FieldUiTest());
-            case "singleplayer" -> new SingleplayerTest();
+            case "singleplayer" -> new SingleplayerTest(properties.iterations());
             case "litematica" -> JoinWorld.forGold(properties, new LitematicaTest());
             case "dimension" -> JoinWorld.forGold(properties, new DimensionTest());
             case "tntdupe" -> JoinWorld.forGold(properties, new TntDupeTest(properties));

@@ -73,8 +73,8 @@ public final class ToolScreen extends FieldScreen {
     }
 
     @Override protected void draw(FieldCanvas c) {
-        long now=System.nanoTime();
-        float blend=OlelandConfig.reduceMotion()?1:(float)-Math.expm1((lastFrame-now)/58_000_000.0);
+        long now=FieldMotion.now();
+        float blend=FieldMotion.follow(lastFrame,now,65);
         lastFrame=now;
         cursor+=(selected-cursor)*blend;
         float turn=selected-angle;
@@ -163,6 +163,7 @@ public final class ToolScreen extends FieldScreen {
         } else {
             int sw=w/4;
             for(int i=0;i<4;i++) {
+                c.part(Part.CONTROLS,i*.04f);
                 int idx=i, x=c.left+i*sw, fg=selected==i?color:enabled(i)?ink:MUTED;
                 hit(x,navY,sw-4,47,()->open(idx));
                 if(moved && over(x,navY,sw-4,47))select(i);
@@ -187,7 +188,7 @@ public final class ToolScreen extends FieldScreen {
             if(r<4)return;
             final int reach=r;
             int inner=r*42/100;
-            int vx=mx-cx,vy=my-c.offset-cy;
+            float vx=mx-c.offsetX-cx,vy=my-c.offsetY-cy;
             if(moved && Math.hypot(vx,vy)>inner && Math.hypot(vx,vy)<r+14)
                 select(Math.abs(vx)>Math.abs(vy)?(vx>0?1:3):(vy>0?2:0));
             hit(cx-r,cy-r,2*r,2*r,()->{

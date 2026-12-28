@@ -291,6 +291,22 @@ final class FieldUiTest implements SelfTestRun.Stage {
                 });
             }
             case 7 -> {
+                for (float depth : new float[]{.65f, 1, 1.35f, 1.85f, 2.35f, 2.95f, 4}) {
+                    float previous=0;
+                    for (int i=0;i<=240;i++) {
+                        float p=FieldMotion.out(i/240f);
+                        float current=FieldMotion.layer(p,depth);
+                        float sum=FieldMotion.coverage(p,depth)+FieldMotion.coverage(1-p,depth);
+                        if (current<previous || current>1 || Math.abs(sum-1)>1e-5)
+                            throw new AssertionError("Layer discontinuity at "+i+" depth "+depth);
+                        if (FieldMotion.glyphOpacity(p)>0 && FieldMotion.glyphOpacity(1-p)>0)
+                            throw new AssertionError("Text overlaps at "+i+" depth "+depth);
+                        previous=current;
+                    }
+                }
+                run.check("field-layer-continuity",true,"7 depths, 241 samples each, complementary exit");
+                run.check("field-glyph-handoff",FieldMotion.glyphOpacity(0)==0 && FieldMotion.glyphOpacity(.5f)==0
+                        && FieldMotion.glyphOpacity(1)==1,"no outgoing/incoming glyph overlap");
                 float quarter=FieldMotion.out(.25f);
                 float heading=FieldMotion.layer(quarter,1.35f),footer=FieldMotion.layer(quarter,2.95f);
                 run.check("field-fast-layered-motion",quarter>.78f && quarter<.84f && heading-footer>.30f

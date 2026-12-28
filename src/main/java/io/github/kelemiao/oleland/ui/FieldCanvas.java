@@ -25,21 +25,26 @@ public final class FieldCanvas implements AutoCloseable {
     /** Independently timed sheets. Only art turns and scales, about its own centre.
      * The world and the background sheet never translate. */
     public enum Part {
-        GROUND(.65f,0), GRID(.84f,0), ART(1,0), HEADER(1.35f,-28),
-        BODY(1.85f,35), CONTROLS(2.35f,26), FOOT(2.95f,15), WORLD(1,0);
-        final float bias,lift;
-        Part(float bias,float lift){this.bias=bias;this.lift=lift;}
+        GROUND(.65f,0,0), GRID(.84f,0,0), ART(1,0,0), HEADER(1.35f,-28,-11),
+        BODY(1.85f,35,16), CONTROLS(2.35f,26,22), FOOT(2.95f,15,-9), WORLD(1,0,0);
+        final float bias,lift,drift;
+        Part(float bias,float lift,float drift){this.bias=bias;this.lift=lift;this.drift=drift;}
     }
-    float presence=1, ink=1;
-    int offset;
+    float presence=1, ink=1, offsetX, offsetY, stagger;
     Part part=Part.BODY;
     public void part(Part value) {part(value,0);}
     public void part(Part value,float stagger) {
         part=value;
-        ink=FieldMotion.layer(presence,value.bias+3*stagger);
-        int y=Math.round((1-ink)*value.lift);
-        if(offset!=y)g.pose().translate(0,y-offset);
-        offset=y;
+        this.stagger=stagger;
+        float depth=value.bias+3*stagger;
+        float remaining=1-FieldMotion.layer(presence,depth);
+        ink=FieldMotion.coverage(presence,depth);
+        // Quadratic horizontal drift settles first. Keep the fractional tail
+        // through the GUI matrix and use precisely this transform for picking.
+        float x=value.drift*remaining*remaining, y=value.lift*remaining;
+        if(offsetX!=x||offsetY!=y)g.pose().translate(x-offsetX,y-offsetY);
+        offsetX=x;
+        offsetY=y;
     }
     void scene(float value,Part stage){presence=value;part(stage);}
     private int tint(int color) {
@@ -172,6 +177,13 @@ public final class FieldCanvas implements AutoCloseable {
     }
 
     public float measure(String s,float size) { return FieldType.width(s,size); }
+    // Retire glyphs before the incoming page occupies the same baseline.
+    // Surfaces keep their complementary opacity throughout the transition.
+    private int textTint(int color) {
+        if (ink >= 1) return color;
+        float t = Math.min(ink, FieldMotion.glyphOpacity(presence));
+        return (color & 0xffffff) | Math.round((color >>> 24) * t) << 24;
+    }
     public void label(String s,int x,int y,float size,int color,int limit) {
         write(s,x,y,size,color,limit,false,false);
     }
@@ -184,7 +196,7 @@ public final class FieldCanvas implements AutoCloseable {
     public void center(String s,int x,int y,int width,int height,float size,int color,boolean bold) {
         float fit=Math.min(size,(width-6)/Math.max(.1f,measure(s,1)));
         if(fit<=0)return;
-        FieldType.draw(g,s,x+(width-measure(s,fit))/2f,y+(height-fit)/2f,fit,tint(color),bold);
+        FieldType.draw(g,s,x+(width-measure(s,fit))/2f,y+(height-fit)/2f,fit,textTint(color),bold);
     }
     private void write(String s,int x,int y,float size,int color,int limit,boolean bold,boolean right) {
         if (limit<=0 || s.isEmpty()) return;
@@ -200,7 +212,7 @@ public final class FieldCanvas implements AutoCloseable {
             if(low>0&&Character.isHighSurrogate(s.charAt(low-1))) low--;
             s=s.substring(0,low)+"…";
         }
-        FieldType.draw(g,s,right?x-measure(s,fit):x,y+(size-fit)*.5f,fit,tint(color),bold);
+        FieldType.draw(g,s,right?x-measure(s,fit):x,y+(size-fit)*.5f,fit,textTint(color),bold);
     }
     public void wrap(String s,int x,int y,int max,int size,int lines,int color) {
         for(int row=0;row<lines && !s.isEmpty();row++){

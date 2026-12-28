@@ -6,6 +6,7 @@ import io.github.kelemiao.oleland.mixin.session.BossOverlayAccessor;
 import io.github.kelemiao.oleland.mixin.session.ChatComponentAccessor;
 import io.github.kelemiao.oleland.ui.FieldCanvas;
 import io.github.kelemiao.oleland.ui.FieldScreen;
+import io.github.kelemiao.oleland.ui.FieldMotion;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.network.chat.Component;
@@ -31,8 +32,10 @@ public final class SandboxHud {
         // No FieldType atlas creation, image decoding or texture uploads during world handoff.
         long now=System.nanoTime();
         if(state==SandboxManager.State.IDLE) {
-            float t=OlelandConfig.reduceMotion()?1:Math.clamp((returnedUntil-now)/280_000_000f,0f,1f);
-            message(graphics,tr("已返回原世界","Returned to world"),MINT,12-Math.round(10*(1-t*t)));
+            long left=returnedUntil-now;
+            float t=OlelandConfig.reduceMotion()?1:Math.min(FieldMotion.out((2_600_000_000L-left)/370_000_000f),
+                    1-FieldMotion.out(1-left/260_000_000f));
+            if(t>.02f)message(graphics,tr("已返回原世界","Returned to world"),MINT,12-Math.round(10*(1-t)),t);
         } else if(state!=SandboxManager.State.ACTIVE) {
             boolean leaving=state==SandboxManager.State.RETURNING;
             message(graphics,leaving?tr("正在返回","Returning"):tr("正在准备世界快照","Preparing snapshot"),
@@ -46,15 +49,20 @@ public final class SandboxHud {
             int waiting=session.inFull().waiting();
             if(session.isSimulationFrozenForTakeIn() || waiting>0)
                 message(graphics,session.isSimulationFrozenForTakeIn()?tr("等待接管 · 正在恢复机器状态","Restoring machine state"):
-                        tr("等待 Servux 数据  ","Servux requests  ")+waiting,WARN,graphics.guiHeight()-75);
+                        (session.integratedInputs()==null ? tr("等待 Servux 数据  ","Servux requests  ")
+                                : tr("等待本地数据  ","Local requests  "))+waiting,WARN,graphics.guiHeight()-75);
         }
     }
 
     private static void message(GuiGraphics g,String text,int color,int y) {
+        message(g,text,color,y,1);
+    }
+
+    private static void message(GuiGraphics g,String text,int color,int y,float opacity) {
         var font=Minecraft.getInstance().font;
         int width=font.width(text),x=(g.guiWidth()-width)/2;
-        g.fill(x-5,y-3,x+width+5,y+font.lineHeight+3,0xb0081512);
-        g.drawString(font,text,x,y,color);
+        g.fill(x-5,y-3,x+width+5,y+font.lineHeight+3,FieldMotion.mix(0x00081512,0xb0081512,opacity));
+        g.drawString(font,text,x,y,FieldMotion.mix(color&0xffffff,color,opacity));
     }
 
     private static void classic(GuiGraphics g,int x,int y,float zoom) {

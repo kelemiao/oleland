@@ -282,7 +282,7 @@ public final class SandboxManager {
                     SandboxSession.fail(entryFailure);
                 }
                 GtaAnimation.stop();
-                entryFailed();
+                if (SandboxSession.lastFailure() != null) entryFailed();
                 return;
             }
             if (replacingWorld) {
