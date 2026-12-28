@@ -1,7 +1,7 @@
 # Test-only receiver for a native file exported through the actual in-game command.
 param([Parameter(Mandatory=$true)][string]$Template,[Parameter(Mandatory=$true)][string]$Java,
       [Parameter(Mandatory=$true)][string]$BridgeJar,[Parameter(Mandatory=$true)][string]$Archive,
-      [Parameter(Mandatory=$true)][string]$Review)
+      [Parameter(Mandatory=$true)][string]$Review,[switch]$DirectIntegrated)
 $ErrorActionPreference='Stop'
 $root=(Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')).Path
 $source=(Resolve-Path -LiteralPath $Template).Path
@@ -36,6 +36,7 @@ try{
     $env:CLASSPATH="$work;$($mapped.FullName);"+(Get-Content -LiteralPath $dependencies -Raw).Trim()
     javac --release 21 -encoding UTF-8 -d $work "$kernel/ServerLane.java" @files "$kernel/nativeplay/NativePlayerData.java" "$PSScriptRoot/PlayerProcessTest.java" "$PSScriptRoot/SessionTrace.java"
     if($LASTEXITCODE){throw 'Embedded receiver test compilation failed'}
-    & $Java PlayerProcessTest $Java $server $port embedded $frame $Review | Tee-Object -FilePath (Join-Path $work 'probe.log')
+    $mode=if($DirectIntegrated){'integrated'}else{'embedded'}
+    & $Java PlayerProcessTest $Java $server $port $mode $frame $Review | Tee-Object -FilePath (Join-Path $work 'probe.log')
     if($LASTEXITCODE){throw 'Embedded receiver test failed'}
 }finally{$env:CLASSPATH=$prior;Pop-Location}

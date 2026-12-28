@@ -2,6 +2,8 @@ package io.github.kelemiao.oleland.bridge;
 
 import io.github.kelemiao.oleland.kernel.execution.ClockBridge;
 import io.github.kelemiao.oleland.kernel.execution.TickCommand;
+import io.github.kelemiao.oleland.kernel.execution.WorldContext;
+import io.github.kelemiao.oleland.kernel.nativeplay.NativeWorldContext;
 import net.fabricmc.api.DedicatedServerModInitializer;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
@@ -16,6 +18,7 @@ public final class FabricBridge implements DedicatedServerModInitializer {
     private ClockBridge.Peer peer;
     private FabricChunkIO.Imported imported;
     private FabricPlayerTransfer players;
+    private WorldContext startupContext;
     private FabricSignals signals;
     private final FabricChunkIO.Capture capture = new FabricChunkIO.Capture();
     static boolean restoring;
@@ -39,9 +42,11 @@ public final class FabricBridge implements DedicatedServerModInitializer {
             try {
                 peer = ClockBridge.connect(ticket);
                 if (peer.signals()) signals = new FabricSignals();
+                startupContext=peer.initialContext();
+                if(startupContext!=null)NativeWorldContext.prepare(server,startupContext);
                 if (peer.playerId() != null) {
                     var target = peer.initialPlayer();
-                    players = new FabricPlayerTransfer(server, peer.playerId(), target, peer.combined(), peer.initial());
+                    players = new FabricPlayerTransfer(server, peer.playerId(), target, peer.combined(), peer.initial(),peer.worldContext(),startupContext);
                     if (target != null) awaited = List.of(new ChunkPos(net.minecraft.core.BlockPos.containing(
                             target.x(), target.y(), target.z())));
                 }
@@ -61,6 +66,7 @@ public final class FabricBridge implements DedicatedServerModInitializer {
             try {
                 if (!"127.0.0.1".equals(server.getLocalIp())) throw new IllegalStateException("Non-local server");
                 if (players != null) server.tickRateManager().setFrozen(true);
+                if(startupContext!=null)NativeWorldContext.restore(server,startupContext);
                 if (awaited.isEmpty()) {
                     startClock(server);
                     return;
@@ -93,6 +99,8 @@ public final class FabricBridge implements DedicatedServerModInitializer {
                     FabricBlockEvents.restore(world, awaited, imported.events());
                     if (players != null) players.expectWorld(imported);
                 }
+                if(startupContext!=null)NativeWorldContext.verify(world,startupContext);
+                startupContext=null;
                 imported = null;
                 startClock(server);
             } catch (Exception failure) {
@@ -136,6 +144,7 @@ public final class FabricBridge implements DedicatedServerModInitializer {
         rejected = true;
         deadline = 0;
         imported = null;
+        startupContext=null;
         if (peer != null) {
             try (var socket = peer) { socket.reject(stage); }
             catch (Exception cleanup) { failure.addSuppressed(cleanup); }

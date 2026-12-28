@@ -57,7 +57,7 @@ final class FabricChunkIO {
 
     static FrozenSession captureSession(MinecraftServer server, List<ChunkBatch.Position> positions,
                                         Capture capture, ServerPlayer player, PlayerSnapshot frame,
-                                        Imported expected) throws IOException {
+                                        Imported expected,io.github.kelemiao.oleland.kernel.execution.WorldContext context) throws IOException {
         var level = server.overworld();
         var owners = new HashSet<ChunkPos>();
         for (var pos : positions) {
@@ -71,7 +71,7 @@ final class FabricChunkIO {
         if (events == null) return null;
         var entities = capture.entities.index(level, owners, player);
         var check = expected == null ? null : new Readback(expected);
-        var result = FrozenSession.capture(frame, positions, (x, z) -> {
+        var result = FrozenSession.capture(frame, context,positions, (x, z) -> {
             var tag = terrain(server, x, z);
             if (tag == null) return null;
             var owner = new ChunkPos(x, z);

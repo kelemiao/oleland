@@ -26,7 +26,13 @@ public final class FabricProcessBackend implements ExecutionBackend<FabricProces
             Scheduling.SINGLE,Set.of(Capability.GLOBAL_CLOCK,Capability.PLAYER_SNAPSHOT,Capability.FROZEN_SESSION,Capability.SIGNAL_RECORDER));
     private static final Profile INSTRUMENTED = new Profile("fabric-signal-probe", Deployment.PROCESS,
             Scheduling.SINGLE, Set.of(Capability.GLOBAL_CLOCK, Capability.SIGNAL_RECORDER));
+    private static final Profile CONTEXT_SESSION=new Profile("fabric-context-session",Deployment.PROCESS,Scheduling.SINGLE,
+            Set.of(Capability.GLOBAL_CLOCK,Capability.PLAYER_SNAPSHOT,Capability.FROZEN_SESSION,Capability.WORLD_CONTEXT));
+    private static final Profile CONTEXT_INSTRUMENTED=new Profile("fabric-context-session-instrumented",Deployment.PROCESS,Scheduling.SINGLE,
+            Set.of(Capability.GLOBAL_CLOCK,Capability.PLAYER_SNAPSHOT,Capability.FROZEN_SESSION,Capability.WORLD_CONTEXT,Capability.SIGNAL_RECORDER));
     private final UUID player;
+    private final boolean worldContext;
+    private WorldContext initialContext;
     private final boolean signals;
     private PlayerSnapshot initialPlayer;
     private final DedicatedBackend process;
@@ -74,7 +80,8 @@ public final class FabricProcessBackend implements ExecutionBackend<FabricProces
         Objects.requireNonNull(profile);
         if (initial != null && !initial.player().id().equals(profile)) throw new IllegalArgumentException("Wrong player");
         return new FabricProcessBackend(new DedicatedBackend(java, directory, log), true,
-                initial == null ? null : initial.chunks(), profile, initial == null ? null : initial.player());
+                initial == null ? null : initial.chunks(), profile, initial == null ? null : initial.player(),false,
+                initial==null||initial.context()!=null,initial==null?null:initial.context());
     }
 
     /** Reviewed production installation. The staged server uses native online login; it
@@ -85,7 +92,8 @@ public final class FabricProcessBackend implements ExecutionBackend<FabricProces
         Objects.requireNonNull(profile);
         if(initial!=null&&!initial.player().id().equals(profile))throw new IllegalArgumentException("Wrong player");
         return new FabricProcessBackend(new DedicatedBackend(stage,log),true,
-                initial==null?null:initial.chunks(),profile,initial==null?null:initial.player());
+                initial==null?null:initial.chunks(),profile,initial==null?null:initial.player(),false,
+                initial==null||initial.context()!=null,initial==null?null:initial.context());
     }
 
     /** Session recorder requires the independent combined wire capability; never
@@ -106,7 +114,7 @@ public final class FabricProcessBackend implements ExecutionBackend<FabricProces
         Objects.requireNonNull(profile);
         if(initial!=null&&!initial.player().id().equals(profile))throw new IllegalArgumentException("Wrong player");
         return new FabricProcessBackend(process,true,initial==null?null:initial.chunks(),profile,
-                initial==null?null:initial.player(),true);
+                initial==null?null:initial.player(),true,initial==null||initial.context()!=null,initial==null?null:initial.context());
     }
 
     private FabricProcessBackend(DedicatedBackend process, boolean snapshots, ChunkBatch initial) {
@@ -120,7 +128,14 @@ public final class FabricProcessBackend implements ExecutionBackend<FabricProces
 
     private FabricProcessBackend(DedicatedBackend process, boolean snapshots, ChunkBatch initial,
                                  UUID player, PlayerSnapshot initialPlayer, boolean signals) {
-        this.signals = signals;
+        this(process,snapshots,initial,player,initialPlayer,signals,false,null);
+    }
+
+    private FabricProcessBackend(DedicatedBackend process,boolean snapshots,ChunkBatch initial,UUID player,
+                                 PlayerSnapshot initialPlayer,boolean signals,boolean worldContext,WorldContext initialContext){
+        this.signals=signals;
+        this.worldContext=worldContext;
+        this.initialContext=initialContext;
         this.player = player;
         this.initialPlayer = initialPlayer;
         this.process = process;
@@ -139,6 +154,7 @@ public final class FabricProcessBackend implements ExecutionBackend<FabricProces
     }
 
     @Override public Profile profile() {
+        if(worldContext)return signals?CONTEXT_INSTRUMENTED:CONTEXT_SESSION;
         if (signals && player!=null && snapshots) return SESSION_INSTRUMENTED;
         if (signals) return INSTRUMENTED;
         if (player != null) return snapshots ? SESSIONS : PLAYERS;
@@ -147,9 +163,9 @@ public final class FabricProcessBackend implements ExecutionBackend<FabricProces
 
     @Override public void prepare() throws IOException {
         process.prepare();
-        if (signals && player!=null && snapshots) protocol=ClockBridge.forSessionSignals(player);
+        if (signals && player!=null && snapshots) protocol=ClockBridge.forSessionSignals(player,worldContext);
         else if (signals) protocol = ClockBridge.forSignals();
-        else if (player != null) protocol = snapshots ? ClockBridge.forSession(player) : ClockBridge.forPlayer(player);
+        else if (player != null) protocol = snapshots ? ClockBridge.forSession(player,worldContext) : ClockBridge.forPlayer(player);
         else protocol = ClockBridge.fresh(snapshots, initial != null && initial.frames().size() > 1);
         listener = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"));
         listener.setSoTimeout(120000);
@@ -159,8 +175,9 @@ public final class FabricProcessBackend implements ExecutionBackend<FabricProces
         int expectedPort = player == null ? 0 : process.configuredPort();
         var child = process.launch(protocol.ticket(listener.getLocalPort()));
         try {
-            link = new Link(child, listener, protocol, snapshots, initial, expectedPort, initialPlayer, signals);
+            link = new Link(child, listener, protocol, snapshots, initial, expectedPort, initialPlayer, signals,initialContext);
             initialPlayer = null;
+            initialContext=null;
             initial = null;
             link.start();
             return link;
@@ -192,6 +209,7 @@ public final class FabricProcessBackend implements ExecutionBackend<FabricProces
         private ChunkBatch initial;
         private final int playerPort;
         private PlayerSnapshot initialPlayer;
+        private WorldContext initialContext;
         private final ArrayBlockingQueue<Request<?>> requests = new ArrayBlockingQueue<>(32);
         private final DedicatedBackend.ConsoleHost child;
         private final CompletionStage<?> exit;
@@ -203,7 +221,8 @@ public final class FabricProcessBackend implements ExecutionBackend<FabricProces
         private volatile Throwable failure;
 
         private Link(DedicatedBackend.ConsoleHost child, ServerSocket listener, ClockBridge protocol,
-                     boolean snapshots, ChunkBatch initial, int playerPort, PlayerSnapshot initialPlayer, boolean signals) {
+                     boolean snapshots, ChunkBatch initial, int playerPort, PlayerSnapshot initialPlayer, boolean signals,WorldContext initialContext) {
+            this.initialContext=initialContext;
             this.signals = signals;
             this.playerPort = playerPort;
             this.initialPlayer = initialPlayer;
@@ -239,7 +258,7 @@ public final class FabricProcessBackend implements ExecutionBackend<FabricProces
                 phase = Phase.BOOTSTRAP;
                 accepted.setSoTimeout(120000);
                 if (playerPort == 0) protocol.bootstrap(in, out, initial);
-                else if (protocol.bootstrapPlayer(in, out, initialPlayer, initial) != playerPort)
+                else if (protocol.bootstrapPlayer(in, out, initialPlayer, initial,initialContext) != playerPort)
                     throw new IOException("Player port differs from the staged endpoint");
                 initialPlayer = null;
                 initial = null;

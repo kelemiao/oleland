@@ -28,6 +28,7 @@
     "session.ClientAdvancementsAccessor",
     "session.AdvancementProgressAccessor",
     "session.PlayerAdvancementsAccessor",
+    "session.WorldWeatherAccessor",
     "session.ClientPacketListenerAccessor",
     "session.ClientPacketListenerMixin",
     "session.ClientPlayNetworkAddonMixin",

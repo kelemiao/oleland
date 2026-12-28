@@ -127,6 +127,8 @@ final class NativeArchiveTest implements SelfTestRun.Stage {
                         run.check("native-command-player-state",state.getIntOr("XpLevel",-1)==7&&ender&&effect
                                         &&state.getFloatOr("Health",0)>0,
                                 "actual sandbox command XP7, night vision and ender lapis captured in native tagged frame");
+                        run.check("native-command-world-context",frame.context()!=null&&frame.context().gameTime()==nativeTime,
+                                "actual paused embedded world supplied an explicit V2 native context");
                         run.check("native-command-archive",frame.positions().size()==9&&frame.player().gameTime()==nativeTime&&chest&&observer,
                                 "actual 9 chunks, native GT="+frame.player().gameTime()+", chest="+chest+", observer inventory="+observer+", profile="+profile);
                         var session=SandboxSession.current();

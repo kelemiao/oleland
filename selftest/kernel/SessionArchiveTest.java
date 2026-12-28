@@ -28,6 +28,24 @@ public final class SessionArchiveTest {
         var changed=dir.resolve("archive.changed");Files.write(changed,broken);reject(()->SessionArchive.read(changed,review,id));
         var shortFile=dir.resolve("archive.short");Files.write(shortFile,Arrays.copyOf(original,original.length-1));reject(()->SessionArchive.read(shortFile,review,id));
         var trailing=dir.resolve("archive.trailing");Files.write(trailing,Arrays.copyOf(original,original.length+1));reject(()->SessionArchive.read(trailing,review,id));
+        if(opened.context()!=null)throw new AssertionError("Legacy context invented");
+        var context=new WorldContext(71,75432,2,true,false,
+                new WorldContext.Weather(true,false,0,123,456,.5F,.45F,.3F,.29F),
+                new WorldContext.Border(4,-9,1024,29999984,.2,5,5,15),
+                List.of(new WorldContext.Rule("minecraft:advance_time",false,1),new WorldContext.Rule("minecraft:random_tick_speed",true,7)));
+        var contextual=FrozenSession.capture(player,context,frame.positions(),(x,z)->frame.chunks().frames().getFirst());
+        var v2=dir.resolve("archive.context");SessionArchive.writeNew(v2,review,contextual);
+        if(!context.equals(SessionArchive.read(v2,review,id).context()))throw new AssertionError("Context archive drift");
+        var v2data=Files.readAllBytes(v2);
+        if(java.nio.ByteBuffer.wrap(v2data).getInt(4)!=2||java.nio.ByteBuffer.wrap(original).getInt(4)!=1)
+            throw new AssertionError("Missing distinct archive format");
+        var forged=v2data.clone();java.nio.ByteBuffer.wrap(forged).putInt(4,1);
+        var disguised=dir.resolve("archive.context-disguised");Files.write(disguised,forged);
+        reject(()->SessionArchive.read(disguised,review,id));
+        var stale=new WorldContext(70,context.dayTime(),context.difficulty(),context.difficultyLocked(),context.hardcore(),
+                context.weather(),context.border(),context.rules());
+        reject(()->FrozenSession.capture(player,stale,frame.positions(),(x,z)->frame.chunks().frames().getFirst()));
+        System.out.println("PASS V1 absent context, V2 bounded exact context, no downgrade or mixed tick");
         System.out.println("PASS archive native-frame envelope, installation/profile, digest, truncation, trailing bytes and no overwrite");
     }
 }

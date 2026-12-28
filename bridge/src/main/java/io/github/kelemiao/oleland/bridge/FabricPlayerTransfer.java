@@ -5,6 +5,8 @@ import io.github.kelemiao.oleland.kernel.execution.ChunkBatch;
 import io.github.kelemiao.oleland.kernel.execution.FrozenSession;
 import io.github.kelemiao.oleland.kernel.execution.PlayerSnapshot;
 import io.github.kelemiao.oleland.kernel.nativeplay.NativePlayerData;
+import io.github.kelemiao.oleland.kernel.nativeplay.NativeWorldContext;
+import io.github.kelemiao.oleland.kernel.execution.WorldContext;
 import io.github.kelemiao.oleland.kernel.execution.PlayerSnapshot.Observation;
 import io.github.kelemiao.oleland.kernel.execution.PlayerSnapshot.Status;
 import java.io.*;
@@ -27,7 +29,8 @@ final class FabricPlayerTransfer {
     private final UUID profile;
     private ServerGamePacketListenerImpl connection;
     private boolean verified;
-    private final boolean combined;
+    private final boolean combined,worldContext;
+    private WorldContext expectedContext;
     private final List<ChunkBatch.Position> required;
     private Status status = Status.WAITING;
     private PlayerSnapshot initial;
@@ -35,9 +38,13 @@ final class FabricPlayerTransfer {
     private FabricChunkIO.Imported expectedWorld;
 
     FabricPlayerTransfer(MinecraftServer server, UUID profile, PlayerSnapshot input, boolean combined,
-                         ChunkBatch terrain) throws IOException {
+                         ChunkBatch terrain,boolean worldContext,WorldContext expectedContext) throws IOException {
         this.server = server;
         this.combined = combined;
+        this.worldContext=worldContext;
+        this.expectedContext=expectedContext;
+        if((worldContext&&!combined)||(input!=null&&worldContext!=(expectedContext!=null))||(input==null&&expectedContext!=null))
+            throw new IOException("World context and native handoff mode differ");
         required = terrain == null ? List.of() : terrain.frames().stream()
                 .map(f -> new ChunkBatch.Position(f.x(), f.z())).toList();
         this.profile = profile;
@@ -148,7 +155,9 @@ final class FabricPlayerTransfer {
         if (frame == null) return null;
         try {
             if (initial != null && expectedWorld == null) return null;
-            var result = FabricChunkIO.captureSession(server, positions, capture, connection.player, frame, expectedWorld);
+            var context=worldContext?NativeWorldContext.capture(server.overworld()):null;
+            if(expectedContext!=null&&!expectedContext.equals(context))throw new IOException("World context drift during native login");
+            var result = FabricChunkIO.captureSession(server, positions, capture, connection.player, frame, expectedWorld,context);
             if (result == null || !connection.isAcceptingMessages()) return null;
             confirm();
             return result;
@@ -168,6 +177,7 @@ final class FabricPlayerTransfer {
         initial = null;
         expectedPlayer = null;
         expectedWorld = null;
+        expectedContext=null;
     }
 
     private Observation readPlayer() throws IOException {

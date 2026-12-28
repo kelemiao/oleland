@@ -15,6 +15,8 @@ Oleland 用全自动自测代替手工试玩。每次运行一个“场景”，
 | `java/.../selftest/SandboxTest.java` | 场景 `sandbox` |
 | `java/.../selftest/SoakTest.java` | 场景 `soak` |
 | `java/.../selftest/SyncTest.java` | 场景 `sync`：四项真实服务器同步、接管窗口状态与 TNT 引信、命令映射与过滤、传送新地形、红石掉落，以及 Servux 的近处先问、容器先知后模拟、数据没到的区块不模拟 |
+| `java/.../selftest/RouteProtectionTest.java` | 场景 `routeprotection`：实际原服命令同步开启，沙盒内原生嵌套进度与停止指令不外泄；原服连接原样且原服实际回应进度不变 |
+| `java/.../selftest/IntegratedArchiveTest.java` | 场景 `integratedarchive`：无作弊单人原始世界直接命令读取 V2 同刻档案，核对实际原生规则、容器/计划刻/玩家；继续运行并正常保存重开 |
 | `java/.../selftest/HeavyTest.java` | 场景 `heavy`：先 `/summon` 3800 个盔甲架再进沙盒，检查沙盒服务端收齐全部实体，并量进入/退出掉帧 |
 | `java/.../selftest/CameraTest.java` | 场景 `camera`：验证客户端独占相机在沙盒内关闭后不会在退出时被错误恢复 |
 | `java/.../selftest/ExportTest.java` | 场景 `export`：进沙盒改一块石头，用 `/oleland export changes`、`/oleland export all` 导出并读回 .litematic 核对 |

@@ -423,6 +423,45 @@ public final class PlayerProcessTest implements AutoCloseable {
                 frame.yaw(),frame.pitch(),frame.selected(),NativePlayerData.bytes(tag));
     }
 
+    private static void rejectContextPeer(Path java,Path dir,Executor executor,FrozenSession frame)throws Exception{
+        var backend=FabricProcessBackend.sessionInstrumented(java,dir,System.out::println,ID,frame);
+        var run=BackendRun.start(backend,executor,ExecutionBackend.Capability.WORLD_CONTEXT);
+        try(run){
+            var link=run.host();
+            long until=System.nanoTime()+TimeUnit.SECONDS.toNanos(135);
+            while(!link.readyForLogin()&&link.failure()==null&&System.nanoTime()<until)Thread.sleep(30);
+            if(link.readyForLogin()||link.failure()==null)throw new AssertionError("Older contextless bridge admitted context");
+            System.out.println("PASS actual prior contextless bridge refused context-aware negotiation before native login: "+link.failure());
+        }finally{if(!run.awaitRetired(30000))throw new AssertionError("Old context peer not reaped");}
+    }
+
+    private static void legacyContext(Path java,Path dir,int port,Executor executor,FrozenSession frame)throws Exception{
+        if(frame.context()!=null)throw new AssertionError("Expected legacy frame");
+        var backend=FabricProcessBackend.sessionInstrumented(java,dir,System.out::println,ID,frame);
+        if(backend.profile().capabilities().contains(ExecutionBackend.Capability.WORLD_CONTEXT))
+            throw new AssertionError("Legacy context invented");
+        var run=BackendRun.start(backend,executor,ExecutionBackend.Capability.FROZEN_SESSION);
+        FabricProcessBackend.Link link;
+        try(run){
+            link=run.host();
+            long until=System.nanoTime()+TimeUnit.SECONDS.toNanos(135);
+            while(!link.readyForLogin()){
+                if(link.failure()!=null||run.isRetired()||System.nanoTime()>until)throw new AssertionError("Legacy context boot failed",link.failure());
+                Thread.sleep(30);
+            }
+            try(var client=new PlayerProcessTest(new InetSocketAddress("127.0.0.1",port),NAME)){
+                client.awaitLogin();client.acknowledge(client.delayedTeleport);
+                client.connection.send(new ServerboundPlayerLoadedPacket());
+                var observed=waitFor(link,PlayerSnapshot.Status.CAPTURED);
+                client.checkGameplay(observed,frame.player());
+                var nativeFrame=get(link.captureSession(frame.positions())).orElseThrow();
+                if(nativeFrame.context()!=null)throw new AssertionError("Legacy context invented on capture");
+                System.out.println("PASS actual legacy v1 contextless receiver admitted, native frame context remains absent");
+            }
+        }finally{if(!run.awaitRetired(30000))throw new AssertionError("Legacy context receiver not reaped");}
+        if(!(get(link.termination()) instanceof Process process)||process.exitValue()!=0)throw new AssertionError("Legacy context exit");
+    }
+
     private boolean inventoryMatches(PlayerSnapshot frame)throws IOException{
         if(registries==null||inventory.size()!=46)return false;
         var tag=net.minecraft.nbt.NbtIo.read(new DataInputStream(new ByteArrayInputStream(frame.inventory())),
@@ -454,7 +493,7 @@ public final class PlayerProcessTest implements AutoCloseable {
     }
 
     /** The input file came from a real in-game /oleland independent export, not a source fixture. */
-    private static void runEmbedded(Path java,Path dir,int port,Executor executor,Path archive,String review)throws Exception{
+    private static void runEmbedded(Path java,Path dir,int port,Executor executor,Path archive,String review,boolean integrated)throws Exception{
         String name="OlelandSelfTest";
         UUID id=UUIDUtil.createOfflinePlayerUUID(name);
         var initial=SessionArchive.read(archive,review,id);
@@ -481,22 +520,9 @@ public final class PlayerProcessTest implements AutoCloseable {
                 if(!NativePlayerData.matches(NativePlayerData.decode(initial.player().inventory(),client.registries),
                         NativePlayerData.decode(observed.inventory(),client.registries).canonical()))throw new AssertionError("archived player data changed");
                 var restored=get(link.captureSession(initial.positions())).orElseThrow();
-                if(!restored.positions().equals(initial.positions())||restored.player().gameTime()!=clock.gameTime())
+                if(!restored.positions().equals(initial.positions())||restored.player().gameTime()!=clock.gameTime()||!Objects.equals(initial.context(),restored.context()))
                     throw new AssertionError("embedded archive batch did not verify");
-                boolean diamond=false;
-                for(var chunk:restored.chunks().frames()){
-                    var nbt=net.minecraft.nbt.NbtIo.read(new DataInputStream(new ByteArrayInputStream(chunk.nbt())),
-                            net.minecraft.nbt.NbtAccounter.create(16L<<20));
-                    for(var value:nbt.getListOrEmpty("block_entities")){
-                        var tag=(net.minecraft.nbt.CompoundTag)value;
-                        if(!"minecraft:chest".equals(tag.getStringOr("id","")))continue;
-                        for(var v:tag.getListOrEmpty("Items")){
-                            var item=(net.minecraft.nbt.CompoundTag)v;
-                            if("minecraft:diamond".equals(item.getStringOr("id",""))&&item.getIntOr("count",0)==5)diamond=true;
-                        }
-                    }
-                }
-                if(!diamond)throw new AssertionError("source in-game chest lost");
+                verifyRealArchiveContents(restored,integrated);
                 if(!get(link.apply(TickCommand.step(10))).accepted())throw new AssertionError("embedded frame step refused");
                 long target=clock.gameTime()+10;
                 long until=System.nanoTime()+TimeUnit.SECONDS.toNanos(10);
@@ -508,13 +534,45 @@ public final class PlayerProcessTest implements AutoCloseable {
                 }
                 var after=get(link.captureSession(initial.positions())).orElseThrow();
                 if(after.player().gameTime()!=target)throw new AssertionError("wrong subsequent time");
-                System.out.println("PASS actual embedded game archive: native login and inventory/pose, "+initial.positions().size()
-                        +" chunks, five-diamond chest, independently advanced native GT "+clock.gameTime()+" -> "+target);
+                verifyRealArchiveContents(after,integrated);
+                if(integrated&&initial.context()!=null){
+                    var context=after.context();
+                    if(context==null||context.gameTime()!=target||context.dayTime()!=initial.context().dayTime()
+                            ||!context.rules().equals(initial.context().rules())||!context.border().equals(initial.context().border())
+                            ||context.difficulty()!=initial.context().difficulty()||context.difficultyLocked()!=initial.context().difficultyLocked())
+                        throw new AssertionError("original integrated native world context changed unexpectedly");
+                    System.out.println("PASS direct actual context preserved across native 10 ticks, day "+context.dayTime()+", rules "+context.rules().size());
+                }
+                System.out.println("PASS actual "+(integrated?"original integrated":"embedded")+" game archive: native login and player state, "+initial.positions().size()
+                        +" chunks, "+(integrated?"nine-copper barrel and actual pending glass tick":"five-diamond chest")
+                        +", independently advanced native GT "+clock.gameTime()+" -> "+target);
             }
         }finally{
             if(!run.awaitRetired(30000))throw new AssertionError("embedded receiver did not retire");
         }
         if(!(get(link.termination()) instanceof Process child)||child.exitValue()!=0)throw new AssertionError("embedded receiver exit");
+    }
+
+    private static void verifyRealArchiveContents(FrozenSession frame,boolean integrated)throws Exception{
+        boolean storage=false,scheduled=false;
+        for(var chunk:frame.chunks().frames()){
+            var nbt=net.minecraft.nbt.NbtIo.read(new DataInputStream(new ByteArrayInputStream(chunk.nbt())),
+                    net.minecraft.nbt.NbtAccounter.create(16L<<20));
+            for(var value:nbt.getListOrEmpty("block_entities")){
+                var tag=(net.minecraft.nbt.CompoundTag)value;
+                if(!(integrated?"minecraft:barrel":"minecraft:chest").equals(tag.getStringOr("id","")))continue;
+                for(var item:tag.getListOrEmpty("Items")){
+                    var data=(net.minecraft.nbt.CompoundTag)item;
+                    if((integrated?"minecraft:copper_ingot":"minecraft:diamond").equals(data.getStringOr("id",""))
+                            &&data.getIntOr("count",0)==(integrated?9:5))storage=true;
+                }
+            }
+            if(integrated)for(var value:nbt.getListOrEmpty("block_ticks")){
+                var tick=(net.minecraft.nbt.CompoundTag)value;
+                if("minecraft:glass".equals(tick.getStringOr("i",""))&&tick.getIntOr("t",0)>0)scheduled=true;
+            }
+        }
+        if(!storage||integrated&&!scheduled)throw new AssertionError("actual source container or native pending tick lost");
     }
 
     public static void main(String[] args) throws Exception {
@@ -525,8 +583,8 @@ public final class PlayerProcessTest implements AutoCloseable {
         var java = Path.of(args[0]);
         int port = Integer.parseInt(args[2]);
         try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
-            if(args.length==6&&args[3].equals("embedded")){
-                runEmbedded(java,source,port,executor,Path.of(args[4]),args[5]);return;
+            if(args.length==6&&(args[3].equals("embedded")||args[3].equals("integrated"))){
+                runEmbedded(java,source,port,executor,Path.of(args[4]),args[5],args[3].equals("integrated"));return;
             }
             boolean combined = args.length == 4 && args[3].equals("combined");
             if (combined) destination = new Vec3(-517.25, -60, 673.75);
@@ -547,6 +605,15 @@ public final class PlayerProcessTest implements AutoCloseable {
                 trace=trace.archived(source.resolveSibling("native-session.oleland"),review);
                 System.out.println("Fixture archive review="+review);
                 run(java, source.resolveSibling("player-drift"), port, executor, frame, trace.replay(0, true));
+                if(Files.isDirectory(source.resolveSibling("player-context-drift")))
+                    run(java,source.resolveSibling("player-context-drift"),port,executor,frame,trace.replay(0,true));
+                if(Files.isDirectory(source.resolveSibling("player-context-old")))
+                    rejectContextPeer(java,source.resolveSibling("player-context-old"),executor,trace.initial());
+                if(Files.isDirectory(source.resolveSibling("player-context-legacy"))){
+                    var path=source.resolveSibling("legacy-context-session.oleland");
+                    SessionArchive.writeNew(path,review,trace.withoutContext());
+                    legacyContext(java,source.resolveSibling("player-context-legacy"),port,executor,SessionArchive.read(path,review,ID));
+                }
                 run(java, source.resolveSibling("player-motion"), port, executor, frame, trace.replay(1, false));
             }
             run(java, source.resolveSibling("player-target"), port, executor, frame, trace);

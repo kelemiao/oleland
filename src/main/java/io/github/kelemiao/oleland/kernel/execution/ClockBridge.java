@@ -28,6 +28,7 @@ public final class ClockBridge {
     // Older peers advertised separate SESSION and SIGNALS yet rejected their
     // combination. This distinct capability prevents a false negotiation.
     private static final int SESSION_SIGNALS = 256;
+    private static final int WORLD_CONTEXT = 512;
     private static final int TERRAIN = SNAPSHOT | BLOCK_EVENTS | ACTIVE_ENTITIES;
     private static final int COMBINED = CLOCK | TERRAIN | BATCH | PLAYER | SESSION;
     private static final int SECRET_BYTES = 32;
@@ -69,7 +70,7 @@ public final class ClockBridge {
     private final boolean batch;
     private long sequence;
     private UUID player;
-    private boolean signals;
+    private boolean signals,worldContext;
     private long signalGeneration;
     private List<SignalTrace.Point> signalPoints = List.of();
 
@@ -104,14 +105,19 @@ public final class ClockBridge {
         return bridge;
     }
 
-    static ClockBridge forSession(UUID id) {
+    static ClockBridge forSession(UUID id) {return forSession(id,false);}
+
+    static ClockBridge forSession(UUID id,boolean worldContext) {
         var bridge = fresh(true, true);
+        bridge.worldContext=worldContext;
         bridge.player = java.util.Objects.requireNonNull(id);
         return bridge;
     }
 
-    static ClockBridge forSessionSignals(UUID id) {
-        var bridge=forSession(id);
+    static ClockBridge forSessionSignals(UUID id) {return forSessionSignals(id,false);}
+
+    static ClockBridge forSessionSignals(UUID id,boolean worldContext) {
+        var bridge=forSession(id,worldContext);
         bridge.signals=true;
         return bridge;
     }
@@ -129,7 +135,7 @@ public final class ClockBridge {
         out.writeInt(VERSION);
         out.writeLong(session);
         out.write(secret);
-        out.writeInt(COMBINED | SIGNALS | SESSION_SIGNALS);
+        out.writeInt(COMBINED | SIGNALS | SESSION_SIGNALS | WORLD_CONTEXT);
         out.flush();
     }
 
@@ -144,6 +150,7 @@ public final class ClockBridge {
             required |= SIGNALS;
             if(chunks&&player!=null)required|=SESSION_SIGNALS;
         }
+        if(worldContext){require(chunks&&player!=null);required|=WORLD_CONTEXT;}
         int common = in.readInt() & required;
         require(common == required);
         out.writeInt(common);
@@ -213,7 +220,13 @@ public final class ClockBridge {
 
     int bootstrapPlayer(DataInputStream in, DataOutputStream out, PlayerSnapshot initial, ChunkBatch terrain)
             throws IOException {
+        return bootstrapPlayer(in,out,initial,terrain,null);
+    }
+
+    int bootstrapPlayer(DataInputStream in,DataOutputStream out,PlayerSnapshot initial,ChunkBatch terrain,WorldContext context)throws IOException{
         require(player != null && (initial == null || initial.id().equals(player)));
+        require(initial==null?context==null:worldContext==(context!=null));
+        if(context!=null)require(context.gameTime()==initial.gameTime()&&terrain!=null&&terrain.gameTime()==context.gameTime());
         require(chunks ? (initial == null) == (terrain == null) : terrain == null);
         out.writeLong(session);
         out.writeLong(0);
@@ -222,6 +235,7 @@ public final class ClockBridge {
         out.writeBoolean(initial != null);
         if (initial != null) initial.write(out);
         if (terrain != null) terrain.write(out);
+        if(context!=null)context.write(out);
         out.flush();
         require(in.readLong() == session && in.readLong() == 0);
         int status = in.readUnsignedByte();
@@ -258,7 +272,7 @@ public final class ClockBridge {
         int code = in.readUnsignedByte();
         if (code == 0) return null;
         require(code == 1);
-        var frame = FrozenSession.read(in, player);
+        var frame = FrozenSession.read(in, player,worldContext);
         require(frame.positions().equals(positions));
         return frame;
     }
@@ -356,6 +370,7 @@ public final class ClockBridge {
         private final boolean chunks;
         private ChunkBatch initial;
         private PlayerSnapshot initialPlayer;
+        private WorldContext initialContext;
         private boolean replied, booted;
 
         private Peer(ClockBridge bridge, Socket socket) throws IOException {
@@ -366,7 +381,9 @@ public final class ClockBridge {
             bridge.hello(out);
             int requested = in.readInt();
             bridge.signals = (requested & SIGNALS) != 0;
-            int capabilities = requested & ~(SIGNALS|SESSION_SIGNALS);
+            bridge.worldContext=(requested&WORLD_CONTEXT)!=0;
+            int capabilities = requested & ~(SIGNALS|SESSION_SIGNALS|WORLD_CONTEXT);
+            require(!bridge.worldContext||capabilities==COMBINED);
             // A combined recorder must explicitly negotiate the new bit. Legacy
             // clock/session/recorder-only peers keep their original semantics.
             boolean combinedRecorder=bridge.signals&&capabilities==COMBINED;
@@ -380,7 +397,8 @@ public final class ClockBridge {
                 bridge.player = new UUID(in.readLong(), in.readLong());
                 if (in.readBoolean()) {
                     if (chunks) {
-                        var frame = FrozenSession.read(in, bridge.player);
+                        var frame = FrozenSession.read(in, bridge.player,bridge.worldContext);
+                        initialContext=frame.context();
                         initialPlayer = frame.player();
                         initial = frame.chunks();
                     } else initialPlayer = PlayerSnapshot.read(in, bridge.player);
@@ -396,6 +414,8 @@ public final class ClockBridge {
 
         public boolean combined() { return chunks && bridge.player != null; }
         public boolean signals() { return bridge.signals; }
+        public boolean worldContext(){return bridge.worldContext;}
+        public WorldContext initialContext(){return initialContext;}
         public UUID playerId() { return bridge.player; }
         public PlayerSnapshot initialPlayer() { return initialPlayer; }
         public ChunkBatch initial() { return initial; }
@@ -425,6 +445,7 @@ public final class ClockBridge {
             booted = status == 1;
             initial = null;
             initialPlayer = null;
+            initialContext=null;
             if (!chunks && bridge.player == null) return;
             header();
             out.writeByte(status);
@@ -477,7 +498,7 @@ public final class ClockBridge {
                         var result = sessions.capture(ChunkBatch.validateRequest(requested));
                         header();
                         out.writeBoolean(result != null);
-                        if (result != null) result.write(out);
+                        if (result != null) result.write(out,bridge.worldContext);
                     } catch (IllegalArgumentException invalid) {
                         throw new IOException("Invalid session request", invalid);
                     }

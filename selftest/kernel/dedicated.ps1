@@ -56,6 +56,16 @@ if ($PlayerTest) {
     Copy-Item -LiteralPath $server -Destination $target -Recurse
     if ($CombinedTest) {
         Copy-Item -LiteralPath $server -Destination (Join-Path $work 'player-motion') -Recurse
+        Copy-Item -LiteralPath $server -Destination (Join-Path $work 'player-context-legacy') -Recurse
+        $contextDrift=Join-Path $work 'player-context-drift'
+        Copy-Item -LiteralPath $server -Destination $contextDrift -Recurse
+        Copy-Item -LiteralPath $FixtureJar -Destination (Join-Path $contextDrift 'mods/oleland-bridge-fixture.jar')
+        New-Item -ItemType File -Path (Join-Path $contextDrift 'oleland-context-drift.fixture') | Out-Null
+        if($LegacyBridgeJar){
+            $old=Join-Path $work 'player-context-old'
+            Copy-Item -LiteralPath $server -Destination $old -Recurse
+            Copy-Item -LiteralPath $LegacyBridgeJar -Destination (Join-Path $old 'mods/oleland-fabric-bridge.jar') -Force
+        }
         $drift = Join-Path $work 'player-drift'
         Copy-Item -LiteralPath $server -Destination $drift -Recurse
         Copy-Item -LiteralPath $FixtureJar -Destination (Join-Path $drift 'mods/oleland-bridge-fixture.jar')

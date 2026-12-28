@@ -2,5 +2,5 @@
   "required": true,
   "package": "io.github.kelemiao.oleland.bridge.mixin",
   "compatibilityLevel": "JAVA_21",
-  "mixins": ["PendingBlockEventsAccessor", "EntityTickListAccessor", "EntityIdAccessor", "PlayerTeleportAccessor", "PendingPlayerTickMixin"]
+  "mixins": ["PendingBlockEventsAccessor", "EntityTickListAccessor", "EntityIdAccessor", "PlayerTeleportAccessor", "PendingPlayerTickMixin", "WorldWeatherAccessor"]
 }

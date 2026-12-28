@@ -90,6 +90,7 @@ final class SelfTestRun {
                 yield new JoinWorld(properties, scenario::markers, scenario, true, false);
             }
             case "sync" -> JoinWorld.forGold(properties, new SyncTest(properties));
+            case "routeprotection" -> JoinWorld.forGold(properties, new RouteProtectionTest());
             case "camera" -> JoinWorld.forGold(properties, new CameraTest());
             case "carpet" -> JoinWorld.forGold(properties, new CarpetTest());
             case "carpetplus" -> JoinWorld.forGold(properties, new CarpetPlusTest());
@@ -104,6 +105,7 @@ final class SelfTestRun {
             case "export" -> JoinWorld.forGold(properties, new ExportTest());
             case "ui" -> JoinWorld.forGold(properties, new FieldUiTest());
             case "singleplayer" -> new SingleplayerTest(properties.iterations());
+            case "integratedarchive" -> new IntegratedArchiveTest();
             case "litematica" -> JoinWorld.forGold(properties, new LitematicaTest());
             case "dimension" -> JoinWorld.forGold(properties, new DimensionTest());
             case "tntdupe" -> JoinWorld.forGold(properties, new TntDupeTest(properties));

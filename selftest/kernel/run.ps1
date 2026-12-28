@@ -4,10 +4,12 @@ $output = Join-Path $PSScriptRoot ([guid]::NewGuid().ToString('N'))
 $classes = New-Item -Path $output -ItemType Directory
 try {
     $files = (Get-ChildItem -LiteralPath "$kernel/execution" -Filter '*.java').FullName
-    $tests = 'SessionArchiveTest', 'InitialPlaybackTest', 'RollbackJournalTest', 'ReturnJournalTest', 'EntryHandoffTest', 'InputEvidenceTest', 'KernelTest', 'BackendTest', 'ClockBridgeTest', 'PlatformWireTest', 'InstallationTest', 'ProcessFailureTest' |
+    $tests = 'CommandRouteTest', 'SessionArchiveTest', 'InitialPlaybackTest', 'RollbackJournalTest', 'ReturnJournalTest', 'EntryHandoffTest', 'InputEvidenceTest', 'KernelTest', 'BackendTest', 'ClockBridgeTest', 'PlatformWireTest', 'InstallationTest', 'ProcessFailureTest' |
         ForEach-Object { Join-Path $PSScriptRoot "$_.java" }
-    javac --release 21 -encoding UTF-8 -d $output "$kernel/InitialPlayback.java" "$kernel/RollbackJournal.java" "$kernel/ReturnJournal.java" "$kernel/EntryHandoff.java" "$kernel/EntryOutbox.java" "$kernel/ServerLane.java" "$kernel/SessionLifecycle.java" "$kernel/InputEvidence.java" @tests @files
+    javac --release 21 -encoding UTF-8 -d $output "$kernel/CommandRoute.java" "$kernel/InitialPlayback.java" "$kernel/RollbackJournal.java" "$kernel/ReturnJournal.java" "$kernel/EntryHandoff.java" "$kernel/EntryOutbox.java" "$kernel/ServerLane.java" "$kernel/SessionLifecycle.java" "$kernel/InputEvidence.java" @tests @files
     if ($LASTEXITCODE -ne 0) { throw 'Kernel test compilation failed' }
+    java -cp $output CommandRouteTest
+    if ($LASTEXITCODE -ne 0) { throw 'Command ownership policy test failed' }
     java -cp $output io.github.kelemiao.oleland.kernel.execution.SessionArchiveTest $output
     if ($LASTEXITCODE -ne 0) { throw 'Session archive test failed' }
     java -cp $output InitialPlaybackTest

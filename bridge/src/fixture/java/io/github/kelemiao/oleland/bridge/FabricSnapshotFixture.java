@@ -6,6 +6,9 @@ import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.world.Difficulty;
+import net.minecraft.world.level.gamerules.GameRules;
+import io.github.kelemiao.oleland.kernel.nativeplay.NativeWeatherAccess;
 import java.io.IOException;
 import java.util.List;
 import java.util.function.Consumer;
@@ -33,6 +36,14 @@ import net.minecraft.world.ticks.TickPriority;
 /** Opt-in fixture in a disposable installation. Only the source is populated. */
 public final class FabricSnapshotFixture implements DedicatedServerModInitializer {
     @Override public void onInitializeServer() {
+        if (java.nio.file.Files.isRegularFile(java.nio.file.Path.of("oleland-context-drift.fixture"))) {
+            if(System.getenv(ClockBridge.ENV)==null)return;
+            net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents.JOIN.register((handler,sender,host)->{
+                host.overworld().setDayTime(host.overworld().getDayTime()+11);
+                System.out.println("FIXTURE changed native day time during login");
+            });
+            return;
+        }
         if (java.nio.file.Files.isRegularFile(java.nio.file.Path.of("oleland-drift.fixture"))) {
             if (System.getenv(ClockBridge.ENV) == null) return;
             // Simulate a listener changing the machine after startup verification, while the clock is frozen.
@@ -75,6 +86,29 @@ public final class FabricSnapshotFixture implements DedicatedServerModInitialize
                 level.getChunk(required.x, required.z);
             }
             if (!FabricBridge.restoring) {
+                if(grouped&&java.nio.file.Files.isRegularFile(java.nio.file.Path.of("oleland-player.fixture"))){
+                    level.setDayTime(13791);
+                    server.setDifficulty(Difficulty.HARD,true);server.setDifficultyLocked(true);
+                    var primary=server.getWorldData().overworldData();
+                    primary.setRaining(true);primary.setThundering(true);
+                    primary.setClearWeatherTime(0);primary.setRainTime(1200);primary.setThunderTime(900);
+                    level.setRainLevel(.35F);level.setThunderLevel(.22F);
+                    var raw=(NativeWeatherAccess)(Object)level;
+                    raw.oleland$oldRain(.30F);raw.oleland$oldThunder(.19F);
+                    var rules=level.getGameRules();
+                    rules.set(GameRules.ADVANCE_TIME,true,server);rules.set(GameRules.ADVANCE_WEATHER,true,server);
+                    rules.set(GameRules.RANDOM_TICK_SPEED,7,server);
+                    rules.set(GameRules.SPAWN_MOBS,false,server);rules.set(GameRules.SPAWN_MONSTERS,false,server);
+                    rules.set(GameRules.MOB_GRIEFING,false,server);
+                    rules.set(GameRules.NATURAL_HEALTH_REGENERATION,false,server);
+                    rules.set(GameRules.KEEP_INVENTORY,true,server);
+                    rules.set(GameRules.WATER_SOURCE_CONVERSION,false,server);
+                    rules.set(GameRules.PLAYERS_SLEEPING_PERCENTAGE,37,server);
+                    var border=level.getWorldBorder();
+                    border.setCenter(-500,670);border.setSize(4096);border.setSafeZone(3.5);
+                    border.setDamagePerBlock(.75);border.setWarningBlocks(9);border.setWarningTime(31);
+                    System.out.println("FIXTURE set actual nondefault native world context");
+                }
                 level.setBlock(chest, Blocks.CHEST.defaultBlockState().setValue(ChestBlock.FACING, Direction.WEST), Block.UPDATE_CLIENTS);
                 ((ChestBlockEntity) level.getBlockEntity(chest)).setItem(7, new ItemStack(Items.REDSTONE, 37));
                 if (grouped) {

@@ -312,7 +312,23 @@ public final class ClockBridgeTest {
         System.out.println("PASS signal capability, stale and truncated frames, duplicates and bounded ticks");
     }
 
+    private static void worldContext()throws IOException{
+        var id=new java.util.UUID(101,202);
+        var protocol=ClockBridge.forSessionSignals(id,true);
+        var ticket=protocol.ticket(1).split(":");
+        long session=Long.parseLong(ticket[1]);byte[] key=Base64.getUrlDecoder().decode(ticket[2]);
+        var out=new DataOutputStream(OutputStream.nullOutputStream());
+        rejects(()->protocol.accept(hello(session,key,1,511),out));
+        rejects(()->protocol.accept(hello(session,key,1,767),out)); // no combined recorder bit
+        protocol.accept(hello(session,key,1,1023),out);
+        var legacy=ClockBridge.forSession(id);
+        var old=legacy.ticket(1).split(":");
+        legacy.accept(hello(Long.parseLong(old[1]),Base64.getUrlDecoder().decode(old[2]),1,127),out);
+        System.out.println("PASS context bit512 coexistence with combined recorder and legacy capability");
+    }
+
     public static void main(String[] args) throws Exception {
+        worldContext();
         signals();
         playerFrames();
         combinedFrames();

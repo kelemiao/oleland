@@ -2,12 +2,15 @@ package io.github.kelemiao.oleland.sandbox;
 
 import io.github.kelemiao.oleland.kernel.execution.*;
 import io.github.kelemiao.oleland.kernel.nativeplay.NativePlayerData;
+import io.github.kelemiao.oleland.kernel.nativeplay.NativeWorldContext;
 import io.github.kelemiao.oleland.mixin.session.ServerLevelAccessor;
 import java.io.*;
 import java.util.*;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.*;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.client.server.IntegratedServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.util.ProblemReporter;
@@ -21,32 +24,45 @@ import net.minecraft.world.level.block.piston.PistonMovingBlockEntity;
 import net.minecraft.world.level.chunk.storage.SerializableChunkData;
 import net.minecraft.world.level.storage.TagValueOutput;
 
-/** Native one-tick export from an already-created, explicitly paused embedded
- * experiment. The original client/server world is never opened, saved or frozen.
- * Receivers consume the same bounded vanilla NBT and ordered metadata as the
- * independent Fabric bridge. Unknown/linked state refuses the entire export.
+/** Native one-tick owner-thread exports. Embedded experiments must already
+ * be explicitly paused. An explicitly requested local integrated frame is a
+ * read-only sample between native ticks, without freezing or saving its source.
+ * No remote source is queried or reconstructed. Missing/linked state refuses.
  */
 public final class EmbeddedSessionCapture {
     private EmbeddedSessionCapture(){}
     private static final int MAX_ENTITIES=1024, MAX_TICKING=16384, MAX_EVENTS=4096;
 
     public static FrozenSession capture(SandboxServer server,int radius)throws IOException{
-        if(radius<1||radius>3)throw new IllegalArgumentException("Radius must be 1..3");
         if(!server.isSameThread())throw new IllegalStateException("Not the sandbox owner thread");
         var clock=server.tickRateManager();
         var level=server.sandboxLevel();
-        if(level==null||level!=server.overworld()||!Level.OVERWORLD.equals(level.dimension())
-                ||!clock.isFrozen()||clock.isSteppingForward()||level.isHandlingTick())
+        if(level==null||level!=server.overworld()||!clock.isFrozen()||clock.isSteppingForward())
             throw new IOException("Pause an overworld sandbox before exporting");
+        if(server.viaBlocks.hasIdentities())throw new IOException("Translated block identity requires the embedded compatibility adapter");
+        return captureAtBoundary(server,level,null,radius);
+    }
+
+    /** Only a local singleplayer source explicitly requested by the current profile.
+     * Minecraft owns all world state; no modifications or new chunk tickets. */
+    public static FrozenSession captureIntegrated(IntegratedServer server,UUID profile,int radius)throws IOException{
+        if(!server.isSameThread())throw new IllegalStateException("Not the integrated owner thread");
+        if(server.isPublished())throw new IOException("Direct capture requires an unshared singleplayer world");
+        return captureAtBoundary(server,server.overworld(),Objects.requireNonNull(profile),radius);
+    }
+
+    private static FrozenSession captureAtBoundary(MinecraftServer server,ServerLevel level,UUID profile,int radius)throws IOException{
+        if(radius<1||radius>3)throw new IllegalArgumentException("Radius must be 1..3");
+        if(level==null||!Level.OVERWORLD.equals(level.dimension())||level.isHandlingTick()||server.isShutdown())
+            throw new IOException("No complete native overworld tick boundary");
         if(server.getPlayerList().getPlayers().size()!=1)
             throw new IOException("Only one unlinked player is supported");
         var player=server.getPlayerList().getPlayers().getFirst();
-        if(player.level()!=level||!player.isAlive()||player.isRemoved()||player.isPassenger()
-                ||player.isVehicle()||player.isSleeping()||player.isChangingDimension()
+        if((profile!=null&&!profile.equals(player.getUUID()))||player.level()!=level||!player.isAlive()
+                ||player.isRemoved()||player.isPassenger()||player.isVehicle()||player.isSleeping()||player.isChangingDimension()
                 ||player.containerMenu!=player.inventoryMenu||!player.inventoryMenu.getCarried().isEmpty()
                 ||!player.inventoryMenu.getCraftSlots().isEmpty())
             throw new IOException("Unsupported player state or open crafting/container menu");
-        if(server.viaBlocks.hasIdentities())throw new IOException("Translated block identity requires the embedded compatibility adapter");
         var positions=new ArrayList<ChunkBatch.Position>();
         var owners=new LinkedHashSet<ChunkPos>();
         var center=player.chunkPosition();
@@ -62,7 +78,7 @@ public final class EmbeddedSessionCapture {
         var entityFrames=entities(level,owners,player);
         var frame=player(player,level.getGameTime());
         UUID eventEpoch=UUID.randomUUID(),entityEpoch=UUID.randomUUID();
-        var result=FrozenSession.capture(frame,positions,(x,z)->{
+        var result=FrozenSession.capture(frame,NativeWorldContext.capture(level),positions,(x,z)->{
             var owner=new ChunkPos(x,z);
             var chunk=level.getChunkSource().getChunkNow(x,z);
             if(chunk==null)return null;
@@ -81,7 +97,8 @@ public final class EmbeddedSessionCapture {
             NbtIo.write(tag,new DataOutputStream(bytes));
             return new ChunkSnapshot(x,z,frame.gameTime(),bytes.toByteArray());
         });
-        if(result==null)throw new IOException("Could not capture a complete native frozen frame");
+        if(result==null||level.getGameTime()!=frame.gameTime()||level.isHandlingTick())
+            throw new IOException("Could not capture a complete native tick frame");
         return result;
     }
 

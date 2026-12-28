@@ -30,21 +30,23 @@ final class SessionTrace {
         SessionArchive.writeNew(path,review,original);
         var restored=SessionArchive.read(path,review,original.player().id());
         if(!restored.positions().equals(original.positions())||restored.player().gameTime()!=original.player().gameTime()
-                ||!Arrays.equals(restored.player().inventory(),original.player().inventory()))
+                ||!Arrays.equals(restored.player().inventory(),original.player().inventory())||!Objects.equals(original.context(),restored.context()))
             throw new AssertionError("archive lost player or ordered chunks");
         for(int i=0;i<original.chunks().frames().size();i++)
             if(!Arrays.equals(original.chunks().frames().get(i).nbt(),restored.chunks().frames().get(i).nbt()))
                 throw new AssertionError("archive lost native chunk NBT");
-        // The wire/archive envelope stays v1: an older inventory-only frame remains readable.
+        // A contextless v1 archive keeps its older semantics; v2 contains exact native context.
         var oldPlayer=PlayerProcessTest.legacy(original.player());
         var oldSession=FrozenSession.capture(oldPlayer,original.positions(),(x,z)->original.chunks().frames().stream()
                 .filter(f->f.x()==x&&f.z()==z).findFirst().orElse(null));
         var oldArchive=path.resolveSibling("legacy-inventory-session.oleland");
         SessionArchive.writeNew(oldArchive,review,oldSession);
         var oldRestored=SessionArchive.read(oldArchive,review,oldPlayer.id());
-        if(!Arrays.equals(oldPlayer.inventory(),oldRestored.player().inventory())||!oldRestored.positions().equals(original.positions()))
+        if(oldRestored.context()!=null||!Arrays.equals(oldPlayer.inventory(),oldRestored.player().inventory())||!oldRestored.positions().equals(original.positions()))
             throw new AssertionError("Legacy inventory archive lost material");
         System.out.println("PASS older inventory-only native session archive remains readable");
+        if(restored.context()==null)throw new AssertionError("New actual archive lost native world context");
+        System.out.println("PASS actual v2 world context archived and reopened exactly, v1 remains explicitly absent");
         var frames=new ArrayList<>(reference);
         frames.set(0,restored);
         System.out.println("PASS archived and reopened actual frozen native player/chunk frame");
@@ -89,7 +91,7 @@ final class SessionTrace {
                     || get(link.apply(TickCommand.step(1))).accepted() || get(link.apply(TickCommand.RESUME)).accepted()
                     || get(link.readClock()).gameTime() != time)
                 throw new AssertionError("released a machine modified during login");
-            System.out.println("PASS rejected container drift during frozen login, no step or resume");
+            System.out.println("PASS rejected native context or container drift during frozen login, no step or resume");
             return;
         }
         for (int tick = 0; tick <= (receiver ? 10 : 11); tick++) {
@@ -98,6 +100,7 @@ final class SessionTrace {
             player.compare(frame.player(), time);
             if (receiver) {
                 var expected = reference.get(tick);
+                if(!Objects.equals(expected.context(),frame.context()))throw new AssertionError("Native world context diverged at +"+tick+": "+expected.context()+" vs "+frame.context());
                 for (int i = 0; i < AREA.size(); i++) {
                     var before = values(expected.chunks().frames().get(i));
                     var after = values(frame.chunks().frames().get(i));
@@ -108,12 +111,44 @@ final class SessionTrace {
                 }
             } else {
                 if (tick == 0 || tick == 5) checkActivity(frame, tick);
+                checkWorldContext(frame,tick==0?null:reference.getLast());
                 reference.add(frame);
             }
             System.out.println("SESSION " + (receiver ? "verified" : "source") + " +" + tick + " gameTime=" + time);
         }
+        if(receiver)System.out.println("PASS native context (day, difficulty/lock, weather flags/counters/levels, bounded vanilla rules and stationary border) source/receiver exact at same tick and next 10");
         if (receiver) System.out.println("PASS same frozen tick and next ten ticks: player, terrain, containers, "
                 + "scheduled ticks, piston events, item motion, falling sand and TNT across regions");
+    }
+
+    private static int rule(WorldContext context,String id){
+        return context.rules().stream().filter(r->r.id().equals("minecraft:"+id)).findFirst().orElseThrow().value();
+    }
+
+    private static void checkWorldContext(FrozenSession frame,FrozenSession previous){
+        var c=frame.context();
+        if(c==null||c.gameTime()!=frame.player().gameTime()||c.difficulty()!=3||!c.difficultyLocked()||c.hardcore()
+                ||!c.weather().raining()||!c.weather().thundering()
+                ||rule(c,"random_tick_speed")!=7||rule(c,"spawn_mobs")!=0||rule(c,"mob_griefing")!=0
+                ||rule(c,"keep_inventory")!=1||rule(c,"players_sleeping_percentage")!=37
+                ||c.border().centerX()!=-500||c.border().centerZ()!=670||c.border().size()!=4096
+                ||c.border().damagePerBlock()!=.75||c.border().safeZone()!=3.5
+                ||c.border().warningBlocks()!=9||c.border().warningTime()!=31)
+            throw new AssertionError("Native source context fixture did not reach capture: "+c);
+        if(previous!=null){
+            var p=previous.context();
+            if(c.dayTime()!=p.dayTime()+1||c.weather().rainTime()!=p.weather().rainTime()-1
+                    ||c.weather().thunderTime()!=p.weather().thunderTime()-1)
+                throw new AssertionError("Native source context did not advance one world tick: "+p+" -> "+c);
+        }
+        System.out.println("CONTEXT actual source GT="+c.gameTime()+" day="+c.dayTime()+" weather="+c.weather()
+                +" rules="+c.rules().size()+" randomTickSpeed="+rule(c,"random_tick_speed")+" border="+c.border());
+    }
+
+    FrozenSession withoutContext()throws IOException{
+        var original=initial();
+        return FrozenSession.capture(original.player(),original.positions(),(x,z)->original.chunks().frames().stream()
+                .filter(f->f.x()==x&&f.z()==z).findFirst().orElse(null));
     }
 
     private static CompoundTag tag(ChunkSnapshot frame) throws IOException {

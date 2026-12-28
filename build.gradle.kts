@@ -187,13 +187,13 @@ if (sc.current.version == "1.21.11") {
     val gameClasspath = sourceSets.main.get().compileClasspath
     val compiler = javaToolchains.compilerFor { languageVersion.set(JavaLanguageVersion.of(21)) }
     val protocolSources = rootProject.fileTree("src/main/java/io/github/kelemiao/oleland/kernel/execution") {
-        include("ClockBridge.java", "ChunkBatch.java", "ChunkSnapshot.java", "PlayerSnapshot.java", "FrozenSession.java", "TickCommand.java", "SignalTrace.java")
+        include("ClockBridge.java", "ChunkBatch.java", "ChunkSnapshot.java", "PlayerSnapshot.java", "FrozenSession.java", "WorldContext.java", "TickCommand.java", "SignalTrace.java")
     }
     val serverClasses = tasks.register<JavaCompile>("compileFabricBridge") {
         javaCompiler.set(compiler)
         options.encoding = "UTF-8"
         options.release.set(21)
-        source(rootProject.file("bridge/src/main/java"), protocolSources, rootProject.file("src/main/java/io/github/kelemiao/oleland/kernel/nativeplay/NativePlayerData.java"))
+        source(rootProject.file("bridge/src/main/java"), protocolSources, rootProject.file("src/main/java/io/github/kelemiao/oleland/kernel/nativeplay/NativePlayerData.java"), rootProject.file("src/main/java/io/github/kelemiao/oleland/kernel/nativeplay/NativeWorldContext.java"), rootProject.file("src/main/java/io/github/kelemiao/oleland/kernel/nativeplay/NativeWeatherAccess.java"))
         classpath = gameClasspath
         destinationDirectory.set(layout.buildDirectory.dir("classes/bridge"))
     }

@@ -261,6 +261,11 @@ final class IndependentEntryTest implements SelfTestRun.Stage {
                     if(Files.isRegularFile(file)){
                         try{
                             var saved=SessionArchive.read(file,"d".repeat(64),archive.player().id());
+                            run.check("independent-native-checkpoint-context",archive.context()!=null&&saved.context()!=null
+                                            &&saved.context().gameTime()==frozenTime+10
+                                            &&saved.context().rules().equals(archive.context().rules())
+                                            &&saved.context().border().equals(archive.context().border()),
+                                    "native checkpoint retained V2 world context after real step and edit");
                             run.check("independent-native-checkpoint",saved.positions().size()==9
                                             &&saved.player().gameTime()==frozenTime+10&&saved.player().selected()==checkpointSelected,
                                     "new native frame GT="+saved.player().gameTime()+", selected="+saved.player().selected());

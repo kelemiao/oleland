@@ -173,6 +173,37 @@ public final class IndependentExperiment {
         return 1;
     }
 
+    /** Direct owner-thread sampling is possible only for this client's own
+     * unshared integrated server, not an arbitrary multiplayer source. */
+    public static int exportIntegrated(String requested,String sha,int radius){
+        Minecraft mc=Minecraft.getInstance();
+        var source=mc.getSingleplayerServer();
+        final Path archive;
+        try{
+            digest(sha);
+            if(radius<1||radius>3)throw new IllegalArgumentException("Radius must be 1..3");
+            archive=directory(mc).resolve(name(requested)+".oleland");
+        }catch(RuntimeException invalid){message(invalid.getMessage());return 0;}
+        if(source==null||mc.player==null||mc.level==null||busy()||SandboxManager.isActive()||SandboxSession.current()!=null){
+            message("只可由当前未进入沙盒的本地单人世界直接导出");return 0;
+        }
+        if(Files.exists(archive,LinkOption.NOFOLLOW_LINKS)){message("档案已存在，不覆盖");return 0;}
+        UUID profile=mc.player.getUUID();
+        source.execute(()->{
+            try{
+                var frame=EmbeddedSessionCapture.captureIntegrated(source,profile,radius);
+                Thread.startVirtualThread(()->{
+                    try{
+                        Files.createDirectories(archive.getParent());SessionArchive.writeNew(archive,sha,frame);
+                        message("已直接读取原版整合服 "+frame.positions().size()+" 个活跃区块 @GT "+frame.player().gameTime()
+                                +"；未冻结、保存或写回原存档");
+                    }catch(Exception failure){message("单人档案写入失败: "+failure.getMessage());}
+                });
+            }catch(Exception unavailable){message("原版单人读取拒绝: "+unavailable.getMessage());}
+        });
+        return 1;
+    }
+
     public static int launch(String archive){
         Minecraft mc=Minecraft.getInstance();
         final String valid;
@@ -233,6 +264,7 @@ public final class IndependentExperiment {
                 if(frame!=null){
                     backend.profile().require(ExecutionBackend.Capability.FROZEN_SESSION);
                     backend.profile().require(ExecutionBackend.Capability.SIGNAL_RECORDER);
+                    if(frame.context()!=null)backend.profile().require(ExecutionBackend.Capability.WORLD_CONTEXT);
                 }
                 else backend.profile().require(ExecutionBackend.Capability.REGION_OBSERVATION);
                 return new Plan(backend,frame,stage.port(),kind,sha);

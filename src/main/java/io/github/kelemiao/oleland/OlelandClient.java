@@ -152,6 +152,14 @@ public final class OlelandClient implements ClientModInitializer {
                                                                         com.mojang.brigadier.arguments.StringArgumentType.getString(c,"archive"),
                                                                         com.mojang.brigadier.arguments.StringArgumentType.getString(c,"sha256"),
                                                                         com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(c,"radius")))))))
+                                .then(ClientCommandManager.literal("export-integrated")
+                                        .then(ClientCommandManager.argument("archive",com.mojang.brigadier.arguments.StringArgumentType.word())
+                                                .then(ClientCommandManager.argument("sha256",com.mojang.brigadier.arguments.StringArgumentType.word())
+                                                        .then(ClientCommandManager.argument("radius",com.mojang.brigadier.arguments.IntegerArgumentType.integer(1,3))
+                                                                .executes(c -> io.github.kelemiao.oleland.sandbox.IndependentExperiment.exportIntegrated(
+                                                                        com.mojang.brigadier.arguments.StringArgumentType.getString(c,"archive"),
+                                                                        com.mojang.brigadier.arguments.StringArgumentType.getString(c,"sha256"),
+                                                                        com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(c,"radius")))))))
                                 .then(ClientCommandManager.literal("launch")
                                         .then(ClientCommandManager.argument("archive", com.mojang.brigadier.arguments.StringArgumentType.word())
                                                 .executes(c -> io.github.kelemiao.oleland.sandbox.IndependentExperiment.launch(
@@ -275,7 +283,7 @@ public final class OlelandClient implements ClientModInitializer {
      * The same command tree still appears in normal Fabric suggestions. */
     public static boolean executeLocalCommand(ClientPacketListener listener,String command){
         String words=command.startsWith("/")?command.substring(1):command;
-        if(!words.equals("oleland")&&!(words.startsWith("oleland")&&words.length()>7&&Character.isWhitespace(words.charAt(7))))return false;
+        if(!io.github.kelemiao.oleland.kernel.CommandRoute.clientOnly(words))return false;
         var mc=Minecraft.getInstance();
         if(!mc.isSameThread()){
             mc.execute(()->executeLocalCommand(listener,command));return true;

@@ -6,6 +6,7 @@ import io.github.kelemiao.oleland.compat.OlelandHurtScreen;
 import io.github.kelemiao.oleland.kernel.ConnectionScope;
 import io.github.kelemiao.oleland.kernel.EntryHandoff;
 import io.github.kelemiao.oleland.kernel.EntryOutbox;
+import io.github.kelemiao.oleland.kernel.CommandRoute;
 import io.github.kelemiao.oleland.kernel.EntryHandoff.ChargePhase;
 import io.github.kelemiao.oleland.kernel.IntegratedInputs;
 import io.github.kelemiao.oleland.kernel.PistonHandoff;
@@ -682,17 +683,6 @@ public final class SandboxSession {
     /** How long after a real-server teleport new terrain chunks are taken into the snapshot, and how far around its target. */
     private static final long REAL_TERRAIN_WINDOW_NANOS = 15_000_000_000L;
     private static final int REAL_TERRAIN_RADIUS_CHUNKS = 32;
-    /**
-     * Commands whose local execution would duplicate the real teleport flow or affect the sandbox
-     * server rather than its world.
-     */
-    private static final Set<String> NOT_RUN_LOCALLY = Set.of(
-            "tp", "teleport", "spreadplayers", "stop", "reload", "op", "deop", "kick",
-            "ban", "ban-ip", "pardon", "pardon-ip", "whitelist", "banlist", "save-all",
-            "save-off", "save-on", "forceload",
-            // These only say something through the real server, whose answer is shown already.
-            "say", "me", "tell", "msg", "w", "message", "tellraw", "teammsg", "tm",
-            "title", "list", "help", "?", "seed");
     /**
      * How long a real teleport waits for the terrain round its target, and then for that terrain's
      * block entities to be told in full before the sandbox follows; after that it follows and the
@@ -4987,7 +4977,8 @@ public final class SandboxSession {
      * would have sent them.
      */
     private void say(boolean command, String words) {
-        if (command && isTheStopCommand(words)) {
+        if(command&&CommandRoute.clientOnly(words)){OlelandClient.executeLocalCommand(real,words);return;}
+        if (command && CommandRoute.leaves(words,nativeCommandRoots(words))) {
             // design.md: /stop typed in the sandbox is taken as leaving the sandbox. Neither the real
             // server nor the sandbox's own server is stopped by it, and the client stays connected.
             OlelandClient.LOGGER.info("Sandbox: command /{} is taken as leaving the sandbox; no server is stopped", words);
@@ -5017,49 +5008,55 @@ public final class SandboxSession {
      * @return whether it went to the real server
      */
     private boolean sayToTheReal(boolean command, String words) {
-        if (command) {
-            if (!forwardCommands()) {
-                return false;
-            }
-            // Both servers can expose Carpet. Never spawn or remove a sandbox loader on
-            // the remote server just because its command tree accepts the same command.
-            String text = words.startsWith("/") ? words.substring(1) : words;
-            // Even operators must be able to experiment without editing real progress.
-            if (text.matches("(?s)(?:(?:minecraft:)?execute\\s+.*?\\brun\\s+)?(?:minecraft:)?advancement(?:\\s+.*)?")) {
-                return false;
-            }
-            if (text.startsWith("player ") && sandbox != null
-                    && sandbox.getCommands().getRoot().getChild("player") != null
-                    && net.fabricmc.loader.api.FabricLoader.getInstance().isModLoaded("carpet")) {
-                return false;
-            }
-            if (!commandMayGoToTheRealServer(words)) {
+        var roots=command?nativeCommandRoots(words):List.<String>of();
+        boolean carpet=command&&sandbox!=null&&sandbox.getCommands().getRoot().getChild("player")!=null
+                &&net.fabricmc.loader.api.FabricLoader.getInstance().isModLoaded("carpet");
+        var route=CommandRoute.resolve(command,words,roots,forwardCommands(),OlelandConfig.chatSync(),
+                carpet,()->commandMayGoToTheRealServer(words));
+        switch(route){
+            case CLIENT_ONLY -> {OlelandClient.executeLocalCommand(real,words);return true;}
+            case LEAVE -> {notifyLocal(Component.translatable("oleland.message.stop_leaves"));SandboxManager.requestReturn();return true;}
+            case LOCAL -> {return false;}
+            case FILTERED -> {
                 filteredAdminCommands++;
-                OlelandClient.LOGGER.info("Sandbox: command /{} is filtered as an administrator command and stays local", words);
+                OlelandClient.LOGGER.info("Sandbox: command /{} is filtered as an administrator command and stays local",words);
                 return false;
             }
-            commandFeedbackUntilNanos = System.nanoTime() + COMMAND_FEEDBACK_NANOS;
-            mappedRealCommands++;
-            realTraffic++;
-            try {
-                real.sendCommand(words);
-            } finally {
-                realTraffic--;
+            case REMOTE_CHAT -> {
+                realTraffic++;
+                try {real.sendChat(words);}finally{realTraffic--;}
+                return true;
             }
-            mirrorTheCommandInTheSandbox(words);
-            return true;
+            case REMOTE_ONLY,REMOTE_AND_MIRROR -> {
+                commandFeedbackUntilNanos=System.nanoTime()+COMMAND_FEEDBACK_NANOS;
+                mappedRealCommands++;
+                realTraffic++;
+                try{real.sendCommand(words);}finally{realTraffic--;}
+                if(route==CommandRoute.Action.REMOTE_AND_MIRROR)mirrorTheCommandInTheSandbox(words);
+                return true;
+            }
         }
-        if (!OlelandConfig.chatSync()) {
-            return false;
-        }
-        realTraffic++;
-        try {
-            // Signed with the real player's own session, exactly as if typed in the real world.
-            real.sendChat(words);
-        } finally {
-            realTraffic--;
-        }
-        return true;
+        return false;
+    }
+
+    /** Parsed redirect roots of the sandbox's actual native command tree. No
+     * synthetic parser or remote permission assumption substitutes for this. */
+    private List<String> nativeCommandRoots(String words){
+        var listener=sandbox;
+        if(listener==null)return List.of();
+        try{
+            var tree=listener.getCommands();
+            var parsed=tree.parse(CommandRoute.text(words),listener.getSuggestionsProvider());
+            if(!parsed.getExceptions().isEmpty()||parsed.getReader().canRead())return List.of();
+            var roots=new ArrayList<String>();
+            for(var part=parsed.getContext();part!=null;part=part.getChild()){
+                // Only contexts redirected to the actual dispatcher root start a command.
+                // execute as/if/at continuations themselves are not terminal command roots.
+                if(part.getRootNode()==tree.getRoot()&&!part.getNodes().isEmpty())
+                    roots.add(part.getNodes().getFirst().getNode().getName());
+            }
+            return List.copyOf(roots);
+        }catch(RuntimeException unavailable){return List.of();}
     }
 
     /**
@@ -5095,14 +5092,6 @@ public final class SandboxSession {
         }
     }
 
-    /** Whether the words are the command /stop (in any of its names), which in the sandbox means leaving it. */
-    private static boolean isTheStopCommand(String words) {
-        String text = words.startsWith("/") ? words.substring(1) : words;
-        int end = text.indexOf(' ');
-        String root = (end < 0 ? text : text.substring(0, end)).toLowerCase(java.util.Locale.ROOT);
-        return root.equals("stop") || root.equals("minecraft:stop");
-    }
-
     /** A chat message as vanilla sends one without a signature. */
     private static ServerboundChatPacket chatPacket(String message) {
         return new ServerboundChatPacket(message, Instant.now(), 0L, null,
@@ -5110,15 +5099,7 @@ public final class SandboxSession {
     }
 
     private void mirrorTheCommandInTheSandbox(String command) {
-        String text = command.startsWith("/") ? command.substring(1) : command;
-        int end = text.indexOf(' ');
-        String root = (end < 0 ? text : text.substring(0, end)).toLowerCase(java.util.Locale.ROOT);
-        if (NOT_RUN_LOCALLY.contains(root)) {
-            return;
-        }
-        if (root.equals("execute") && text.matches("(?s).*\\brun\\s+(?:tp|teleport)\\b.*")) {
-            return;
-        }
+        String text=CommandRoute.text(command);
         SandboxServer started = server;
         if (started == null) {
             return;
@@ -5163,6 +5144,10 @@ public final class SandboxSession {
         }, text -> {
             if (target == null || !target.isConnected()) return;
             if (!commit) {
+                // A failed handoff must not leak an Oleland local action or a
+                // protected stop command back to the original server.
+                if(text.command()&&(CommandRoute.clientOnly(text.words())
+                        ||CommandRoute.leaves(text.words(),nativeCommandRoots(text.words()))))return;
                 realTraffic++;
                 try {
                     if (text.command()) real.sendCommand(text.words());

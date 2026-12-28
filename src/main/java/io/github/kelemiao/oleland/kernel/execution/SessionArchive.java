@@ -14,9 +14,9 @@ import java.util.UUID;
  * the explicitly reviewed installation digest and expected player identity.
  */
 public final class SessionArchive {
-    private static final int MAGIC=0x4f4c5341, VERSION=1;
+    private static final int MAGIC=0x4f4c5341, VERSION=1, VERSION_CONTEXT=2;
     private static final String GAME="1.21.11";
-    private static final int MAX_PAYLOAD=ChunkBatch.MAX_BYTES+PlayerSnapshot.MAX_BYTES+4096;
+    private static final int MAX_PAYLOAD=ChunkBatch.MAX_BYTES+PlayerSnapshot.MAX_BYTES+WorldContext.MAX_BYTES+4096;
     private SessionArchive(){}
 
     private static void digestFormat(String digest){
@@ -31,12 +31,12 @@ public final class SessionArchive {
     public static void writeNew(Path destination,String installation,FrozenSession session)throws IOException{
         digestFormat(installation);Objects.requireNonNull(session);
         var encoded=new ByteArrayOutputStream();
-        try(var out=new DataOutputStream(encoded)){session.write(out);}
+        try(var out=new DataOutputStream(encoded)){session.write(out,session.context()!=null);}
         byte[] payload=encoded.toByteArray();
         if(payload.length<1||payload.length>MAX_PAYLOAD)throw new IOException("Session archive exceeds budget");
         try(var channel=FileChannel.open(destination,StandardOpenOption.CREATE_NEW,StandardOpenOption.WRITE);
             var out=new DataOutputStream(Channels.newOutputStream(channel))){
-            out.writeInt(MAGIC);out.writeInt(VERSION);out.writeUTF(GAME);out.writeUTF(installation);
+            out.writeInt(MAGIC);out.writeInt(session.context()==null?VERSION:VERSION_CONTEXT);out.writeUTF(GAME);out.writeUTF(installation);
             var id=session.player().id();
             out.writeLong(id.getMostSignificantBits());out.writeLong(id.getLeastSignificantBits());
             out.writeInt(payload.length);out.write(hash(payload));out.write(payload);out.flush();channel.force(true);
@@ -48,7 +48,9 @@ public final class SessionArchive {
         if(!Files.isRegularFile(source,LinkOption.NOFOLLOW_LINKS)||Files.size(source)>MAX_PAYLOAD+1024L)
             throw new IOException("Invalid session archive file");
         try(var in=new DataInputStream(Files.newInputStream(source,LinkOption.NOFOLLOW_LINKS))){
-            if(in.readInt()!=MAGIC||in.readInt()!=VERSION||!GAME.equals(in.readUTF()))
+            if(in.readInt()!=MAGIC)throw new IOException("Wrong archive format");
+            int version=in.readInt();
+            if((version!=VERSION&&version!=VERSION_CONTEXT)||!GAME.equals(in.readUTF()))
                 throw new IOException("Wrong archive format or Minecraft version");
             if(!expectedInstallation.equals(in.readUTF()))throw new IOException("Installation review mismatch");
             var id=new UUID(in.readLong(),in.readLong());
@@ -60,7 +62,7 @@ public final class SessionArchive {
             if(in.read()!=-1||!MessageDigest.isEqual(expectedHash,hash(payload)))
                 throw new IOException("Incomplete, changed or trailing archive data");
             try(var frame=new DataInputStream(new ByteArrayInputStream(payload))){
-                var session=FrozenSession.read(frame,expectedPlayer);
+                var session=FrozenSession.read(frame,expectedPlayer,version==VERSION_CONTEXT);
                 if(frame.read()!=-1)throw new IOException("Trailing session payload");
                 return session;
             }
