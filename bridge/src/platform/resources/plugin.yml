@@ -1,0 +1,7 @@
+name: OlelandPlatformBridge
+version: "%VERSION%"
+main: io.github.kelemiao.oleland.platform.PlatformBridgePlugin
+api-version: '1.21.11'
+folia-supported: true
+load: POSTWORLD
+description: Authenticated local Oleland platform diagnostic

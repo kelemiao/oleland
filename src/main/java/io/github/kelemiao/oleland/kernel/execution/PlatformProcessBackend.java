@@ -1,0 +1,160 @@
+package io.github.kelemiao.oleland.kernel.execution;
+
+import java.io.*;
+import java.net.*;
+import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.*;
+import java.util.function.Consumer;
+
+/** Only an approved, disposable Paper or Folia installation may open this diagnostic backend. */
+public final class PlatformProcessBackend implements ExecutionBackend<PlatformProcessBackend.Link> {
+    private final DedicatedBackend process;
+    private final PlatformWire.Kind kind;
+    private ServerSocket listener;
+    private PlatformWire wire;
+    private Link link;
+
+    public PlatformProcessBackend(ServerInstallation.Stage stage, Consumer<String> log) {
+        kind=switch(stage.profile().kind()) {
+            case PAPER -> PlatformWire.Kind.PAPER;
+            case FOLIA -> PlatformWire.Kind.FOLIA;
+            default -> throw new IllegalArgumentException("Paper or Folia installation required");
+        };
+        process=DedicatedBackend.platformChild(stage, log);
+    }
+
+    public Profile profile() {
+        return kind==PlatformWire.Kind.PAPER
+                ? new Profile("paper-platform-probe", Deployment.PROCESS, Scheduling.SINGLE,
+                    Set.of(Capability.GLOBAL_CLOCK, Capability.REGION_OBSERVATION))
+                : new Profile("folia-platform-probe", Deployment.PROCESS, Scheduling.REGIONS,
+                    Set.of(Capability.REGION_OBSERVATION));
+    }
+
+    public void prepare() throws IOException {
+        process.prepare(); wire=PlatformWire.fresh(kind);
+        listener=new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"));
+        listener.setSoTimeout(120000);
+    }
+
+    public Link launch() throws IOException {
+        var child=process.launch(PlatformWire.ENV, wire.ticket(listener.getLocalPort()));
+        try {
+            link=new Link(child, listener, wire, kind);
+            link.start();
+            return link;
+        } catch (RuntimeException | Error failure) {
+            child.requestStop(); child.termination().toCompletableFuture().join(); throw failure;
+        }
+    }
+
+    public void dispose() throws IOException {
+        if (link!=null) link.requestStop();
+        if (listener!=null) listener.close();
+        process.dispose();
+    }
+
+    public static final class Link implements Host {
+        @FunctionalInterface private interface Operation<T> {
+            T run(DataInputStream in, DataOutputStream out) throws IOException;
+        }
+        private record Request<T>(Operation<T> operation, CompletableFuture<T> reply) {
+            void execute(DataInputStream in, DataOutputStream out) throws IOException {
+                reply.complete(operation.run(in,out));
+            }
+        }
+        private final DedicatedBackend.ConsoleHost child;
+        private final CompletionStage<?> exit;
+        private final ServerSocket listener;
+        private final PlatformWire wire;
+        private final PlatformWire.Kind kind;
+        private final ArrayBlockingQueue<Request<?>> requests=new ArrayBlockingQueue<>(32);
+        private volatile Socket socket;
+        private volatile boolean ready, closing;
+        private volatile Throwable failure;
+
+        Link(DedicatedBackend.ConsoleHost child, ServerSocket listener, PlatformWire wire, PlatformWire.Kind kind) {
+            this.child=child; this.listener=listener; this.wire=wire; this.kind=kind;
+            exit=child.termination().whenComplete((value,error)->{
+                if (!closing) stop(error!=null?error:new IOException("Platform server exited before retirement"));
+            });
+        }
+
+        void start() { Thread.ofVirtual().name("Oleland platform bridge").inheritInheritableThreadLocals(false).start(this::pump); }
+
+        private void pump() {
+            Request<?> active=null;
+            try (Socket accepted=listener.accept()) {
+                socket=accepted;listener.close();
+                if (closing) return;
+                accepted.setSoTimeout(10000);accepted.setTcpNoDelay(true);
+                var in=new DataInputStream(accepted.getInputStream());
+                var out=new DataOutputStream(new BufferedOutputStream(accepted.getOutputStream()));
+                wire.accept(in,out);
+                if (!wire.heartbeat(in,out)) throw new IOException("Platform scheduler unavailable");
+                ready=true;
+                while (!closing) {
+                    active=requests.poll(1,TimeUnit.SECONDS);
+                    if (closing) break;
+                    if (active==null) {
+                        if (!wire.heartbeat(in,out)) throw new IOException("Platform heartbeat refused");
+                    } else active.execute(in,out);
+                    active=null;
+                }
+            } catch (Exception problem) {
+                stop(problem);
+                if (problem instanceof InterruptedException) Thread.currentThread().interrupt();
+            } finally {
+                requestStop();
+                Throwable reason=failure==null?new CancellationException("Platform closed"):failure;
+                if (active!=null) active.reply().completeExceptionally(reason);
+                for (Request<?> next; (next=requests.poll())!=null;) next.reply().completeExceptionally(reason);
+            }
+        }
+
+        private void stop(Throwable cause) {
+            synchronized(this) {
+                if (closing) return;
+                closing=true; failure=cause; ready=false;
+            }
+            child.requestStop();
+            try { listener.close(); } catch(IOException ignored) {}
+            Socket active=socket;
+            if (active!=null) try { active.close(); } catch(IOException ignored) {}
+        }
+
+        public Throwable failure() { return failure; }
+        public boolean readyForLogin() { return ready && !closing; }
+        public CompletionStage<?> termination() { return exit; }
+        public void requestStop() { stop(null); }
+
+        private synchronized <T> CompletionStage<T> submit(Operation<T> operation) {
+            var request=new Request<>(operation,new CompletableFuture<>());
+            if (!readyForLogin() || !requests.offer(request))
+                request.reply().completeExceptionally(new RejectedExecutionException("Platform closed or busy"));
+            return request.reply().minimalCompletionStage();
+        }
+        public boolean control(TickCommand command) {
+            if (kind != PlatformWire.Kind.PAPER) return false;
+            Objects.requireNonNull(command);
+            synchronized (this) {
+                return readyForLogin() && requests.offer(new Request<>((in,out)->wire.clock(in,out,Objects.requireNonNull(command)),
+                        new CompletableFuture<>()));
+            }
+        }
+        public CompletionStage<PlatformWire.Clock> readClock() {
+            if (kind!=PlatformWire.Kind.PAPER) throw new UnsupportedOperationException("Region scheduler has no global simulation clock");
+            return submit((in,out)->wire.clock(in,out,null));
+        }
+        public CompletionStage<PlatformWire.Clock> apply(TickCommand command) {
+            if (kind!=PlatformWire.Kind.PAPER) throw new UnsupportedOperationException("Region scheduler has no global simulation clock");
+            Objects.requireNonNull(command);
+            return submit((in,out)->wire.clock(in,out,command));
+        }
+        public CompletionStage<PlatformWire.Reading> observe(SignalTrace.Point point) {
+            Objects.requireNonNull(point);
+            return submit((in,out)->wire.observe(in,out,point));
+        }
+    }
+}

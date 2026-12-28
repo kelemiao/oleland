@@ -2,6 +2,20 @@
 
 面向 Minecraft 1.21.11。默认使用同版本游戏内的整合服务端，原服连接不变。独立进程后端是主动选择的高级模式。核心切换要新开一次沙盒，禁止在同一轮实验中静默更换规则。本文的验收条件同时约束从真实世界和 Litematica 投影进入的路径。
 
+## 0.3.91 的 Paper / Folia 独立诊断
+
+新增 `PlatformProcessBackend`、`PlatformWire` 和单独的 `oleland-platform-bridge` 插件，从确认来源和文件摘要的 `ServerInstallation` 一次性暂存目录启动。Paper/Folia 两套 profile 均有 `REGION_OBSERVATION`；仅 Paper 有 `GLOBAL_CLOCK`。桥采用回环专用会话凭据、请求序号、有限队列和退出屏障。没有任意控制台、账号、存档路径或静默回退；误把 Folia 交给旧纯控制台后端会拒绝启动。
+
+Paper 的时钟控制必须在 `ServerTickEndEvent` 世界刻已结束后提交并确认。首次真实试验发现单纯在全局调度器修改冻结状态，会允许已经在途的一刻推进；已改为刻末确认，之后稳定冻结及 1/10/100 刻的原版步进、速率与恢复全部通过。
+
+Folia 的区域请求先检查已加载坐标，再由 `RegionScheduler` 在拥有区块的执行任务内核对所有权，重新确认区块仍存在，读取单点真实方块属性。不访问其它区域，不主动加载不存在的区块；无法归属、超时或卸载标记为不可用。读取结果携带该点观察时的世界 GT，**不是**互相同步的全局采样。Folia 禁用全局冻结、步进、速率和时钟读取，而不是仅禁用界面按钮。Paper/Folia 比较的是实际核心的规则，不声称与 Vanilla 逐刻完全相同。
+
+**实测 1.21.11**　Paper 官方构建 133（服务器 JAR SHA-256 `2b1e11c038d4ea44d7932c3bbd00c41b120f7e5b7824dd008fdc4dd18e5e8db1`），Folia 官方构建 14（`f52c408490a0225611e67907a3ca19f7e6da2c6bc899e715d5f46844e7103c39`）。两者使用同一经过核对的 Mojang 缓存、已接受的 Minecraft 自测 EULA、新建回环测试世界。独立夹具在相隔 64 区块的两点产生原版红石块和灯；Folia 两个回调各自拥有本区且均不拥有对方。真实测试确认原版信号、卸载点缺失、Paper 精确时钟、Folia 拒绝不支持的控制、退出回收/迟到请求均通过。随后实际从正式客户端 JAR 的 `ServerDiagnostics probe paper|folia` 分别启动并退出，均通过。安装层惰性测试覆盖类型错配、夹具混入、摘要/文件篡改和控制台绕过。生产插件与测试夹具单独构建。
+
+来源：[PaperMC 下载服务](https://docs.papermc.io/misc/downloads-service/)、[Paper / Folia 调度适配](https://docs.papermc.io/paper/dev/folia-support/)、[1.21.11 ServerTickManager](https://jd.papermc.io/paper/1.21.11/org/bukkit/ServerTickManager.html)。
+
+**未放行**　目前为独立可启动、真实时钟/安全点观测诊断；没有提供 Paper/Folia 玩家登录/世界快照传输、完整机器逐刻恢复、GUI 后端切换或全插件兼容。Folia 未验证区域拆分合并期间的实体迁移和跨区机器任务。独立 Fabric 正式玩家入口、完整迁移、Purpur/NeoForge/自定义核心仍需验收。默认内嵌原版路径不改变。
+
 ## 0.3.90 的独立 Fabric 逐刻信号记录
 
 `FabricProcessBackend.instrumented` 独立声明 `GLOBAL_CLOCK` 和 `SIGNAL_RECORDER`，握手额外协商 能力位 128；缺少能力的旧桥拒绝入场。原时钟、区块、玩家和联合会话模式继续使用旧能力及报文。控制端只能配置至多四个互不重复的方块坐标，读取不可变、最多 240 帧的主世界真实 GT 历史，或清空/解绑；没有任意命令接口。每次重新配置都分配一代，序号、会话、探针顺序、代际、帧数量和时间顺序须匹配。

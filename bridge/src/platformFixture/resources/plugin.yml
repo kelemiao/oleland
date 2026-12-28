@@ -1,0 +1,8 @@
+name: OlelandPlatformFixture
+version: "%VERSION%"
+main: io.github.kelemiao.oleland.platform.PlatformFixturePlugin
+api-version: '1.21.11'
+folia-supported: true
+load: POSTWORLD
+depend: [OlelandPlatformBridge]
+description: Isolated platform integration fixture only

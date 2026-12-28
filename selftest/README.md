@@ -103,6 +103,27 @@ UI 场景实际经过工具菜单、转场、三页连续切换与反向、缩�
 - `sandbox -Iterations 9` 第 7 轮在服务端首次加载每个镜像时检查难度与按键时一致，并验证 91 个实体在本地服可见，客户端对象在接管、返回时保持一致。第 8、9 轮分别用 Servux 第二代和第一代协议回复错误类型、正确类型和重复数据，核对实际实体状态与接收数。无 Servux 的轮次不应出现请求记录。
 - `realservux` 使用下面的[发行测试](#真实-servux-与运行中造石机)。核对传送落点箱子的应用状态、后补区块数和实际收包计数。它与上面的可控故障测试分开运行。
 
+### Paper / Folia 独立平台
+
+先核实官方 1.21.11 Paper JAR 的 SHA-256，用明确批准的摘要编译插件（不启动 JAR、不下载编译库）：
+
+```powershell
+./selftest/kernel/build-platform.ps1 -PaperJar $paperJar -ApprovedSha256 $paperJarSha256
+```
+
+脚本从经审核 JAR 的 Paper API 和内嵌依赖提取编译类路径，复用本地 Gradle 缓存的编译期注解（亦可显式传 `-CompileOnly`）；生产平台桥存到 `build/libs/<版本>/platform`，测试夹具留在新建的 `build/kernel-tests/platform-build-*`。两个插件绝不装进真实玩家实例。
+
+使用新建并核对的专用模板：`server.jar` 为相应官方核心；`cache/mojang_1.21.11.jar` 必须匹配核心声明的既有 Mojang 文件摘要；原已有同版 Minecraft 测试许可 `eula.txt`，测试时才放测试夹具到 `plugins`，不复制真实存档或管理员名单。生产桥由审查后的暂存步骤加入。分别执行：
+
+```powershell
+./selftest/kernel/platform.ps1 -Action inspect -Kind PAPER -Template $paperTemplate -Bridge $platformBridge
+./selftest/kernel/platform.ps1 -Action run -Kind PAPER -Template $paperTemplate -Bridge $platformBridge -ApprovedSha256 $paperApproved
+./selftest/kernel/platform.ps1 -Action inspect -Kind FOLIA -Template $foliaTemplate -Bridge $platformBridge
+./selftest/kernel/platform.ps1 -Action run -Kind FOLIA -Template $foliaTemplate -Bridge $platformBridge -ApprovedSha256 $foliaApproved
+```
+
+摘要必须是人工审核并批准的完整安装摘要，不是仅供应商服务器 JAR 的校验和。普通诊断使用同一 `ServerDiagnostics probe paper|folia`（现有 Java/模板/堆/桥/批准摘要/输出目录参数）。所有端口为回环，Paper 测试原版冻结/1/10/100 刻、速率、恢复；Folia 验证两个实际不同所有权的区域及拒绝全局时钟，均检查卸载点、干净退出和拒绝迟到请求。不要将正常启动或单点观察算作玩家世界可迁移或全插件已兼容。
+
 ### 独立 Fabric 信号记录
 
 先按独立桥接构建方式构建 `:1.21.11:fabricBridge` 与 `:1.21.11:bridgeFixture`，用既有许可和经核实安装的本机隔离模板运行：

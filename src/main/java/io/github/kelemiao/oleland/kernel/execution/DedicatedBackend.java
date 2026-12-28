@@ -33,6 +33,14 @@ public final class DedicatedBackend implements ExecutionBackend<DedicatedBackend
 
     public DedicatedBackend(ServerInstallation.Stage stage, Consumer<String> log) {
         this(stage.profile().executable(), stage.directory(), log, stage);
+        if(stage.profile().kind()==ServerInstallation.Kind.PAPER || stage.profile().kind()==ServerInstallation.Kind.FOLIA)
+            throw new IllegalArgumentException("Use the negotiated platform backend");
+    }
+
+    static DedicatedBackend platformChild(ServerInstallation.Stage stage, Consumer<String> log) {
+        if(stage.profile().kind()!=ServerInstallation.Kind.PAPER && stage.profile().kind()!=ServerInstallation.Kind.FOLIA)
+            throw new IllegalArgumentException("Expected a platform installation");
+        return new DedicatedBackend(stage.profile().executable(),stage.directory(),log,stage);
     }
 
     private DedicatedBackend(Path java, Path directory, Consumer<String> log, ServerInstallation.Stage stage) {
@@ -81,6 +89,12 @@ public final class DedicatedBackend implements ExecutionBackend<DedicatedBackend
     }
 
     ConsoleHost launch(String ticket) throws IOException {
+        return launch(ClockBridge.ENV, ticket);
+    }
+
+    ConsoleHost launch(String bridgeEnvironment, String ticket) throws IOException {
+        if (!Set.of(ClockBridge.ENV, PlatformWire.ENV).contains(bridgeEnvironment))
+            throw new IllegalArgumentException("Unknown bridge environment");
         // Preparation may run early and wait behind another host. Recheck the installation at launch.
         prepare();
         if (stage != null) stage.claimForLaunch();
@@ -95,8 +109,9 @@ public final class DedicatedBackend implements ExecutionBackend<DedicatedBackend
             var allowed = Set.of("SYSTEMROOT", "WINDIR", "OS", "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL", "TZ");
             builder.environment().keySet().removeIf(key -> !allowed.contains(key.toUpperCase(Locale.ROOT)));
         }
-        if (ticket == null) builder.environment().remove(ClockBridge.ENV);
-        else builder.environment().put(ClockBridge.ENV, ticket);
+        builder.environment().remove(ClockBridge.ENV);
+        builder.environment().remove(PlatformWire.ENV);
+        if (ticket != null) builder.environment().put(bridgeEnvironment, ticket);
         Process process = builder.start();
         try {
             return new ConsoleHost(process, log, ticket == null);

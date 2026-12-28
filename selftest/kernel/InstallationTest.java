@@ -124,6 +124,40 @@ public final class InstallationTest {
         stage.claimForLaunch();
         jar(bridge, Map.of(BRIDGE, "dummy", FIXTURE, "dummy"));
         rejects(() -> ServerInstallation.inspect(FABRIC, JAVA, template, bridge, 1024));
-        System.out.println("PASS vanilla and Fabric installation review, isolation, tamper and duplicate launch checks");
+        String platformClass="io/github/kelemiao/oleland/platform/PlatformBridgePlugin.class";
+        String fixtureClass="io/github/kelemiao/oleland/platform/PlatformFixturePlugin.class";
+        Path platformBridge=output.resolve("platform.jar");
+        jar(platformBridge,Map.of(platformClass,"inert","plugin.yml","inert"));
+        for(var kind:java.util.List.of(PAPER,FOLIA)) {
+            String stem=kind.name().toLowerCase(java.util.Locale.ROOT);
+            String api=kind==PAPER?"io/papermc/paper/paper-api":"dev/folia/folia-api";
+            Path platform=Files.createTempDirectory(output,stem+"-sample-");
+            Files.copy(Path.of(args[0]),platform.resolve("eula.txt"));
+            jar(platform.resolve("server.jar"),Map.of(
+                    "META-INF/versions.list","dummy\t1.21.11\t1.21.11/"+stem+"-1.21.11.jar\n",
+                    "META-INF/MANIFEST.MF","Main-Class: io.papermc.paperclip.Main",
+                    "META-INF/libraries/"+api+"/1.21.11-R0.1-SNAPSHOT/"+stem+"-api-1.21.11-R0.1-SNAPSHOT.jar","inert"));
+            Files.createDirectory(platform.resolve("world"));
+            Files.writeString(platform.resolve("world/level.dat"),"private");
+            Path localCache=Files.createDirectory(platform.resolve("cache"));
+            Files.writeString(localCache.resolve("reviewed.jar"),"inert");
+            rejects(()->ServerInstallation.inspect(kind==PAPER?FOLIA:PAPER,JAVA,platform,platformBridge,1024));
+            rejects(()->ServerInstallation.inspect(kind,JAVA,platform,null,1024));
+            var reviewed=ServerInstallation.inspect(kind,JAVA,platform,platformBridge,1024);
+            var platformStage=reviewed.stage(pool,reviewed.summary().digest());
+            check(!Files.exists(platformStage.directory().resolve("world")) &&
+                    Files.mismatch(platformBridge,platformStage.directory().resolve("plugins/oleland-platform-bridge.jar"))==-1);
+            var target=new PlatformProcessBackend(platformStage,line->{});
+            check(target.profile().scheduling()==(kind==PAPER?ExecutionBackend.Scheduling.SINGLE:ExecutionBackend.Scheduling.REGIONS));
+            check(target.profile().capabilities().contains(ExecutionBackend.Capability.GLOBAL_CLOCK)==(kind==PAPER));
+            try {new DedicatedBackend(platformStage,line->{});throw new AssertionError("console platform bypass");}
+            catch(IllegalArgumentException expected){}
+            Files.writeString(platformStage.directory().resolve("cache/reviewed.jar"),"changed");
+            rejects(platformStage::claimForLaunch);
+            jar(platformBridge,Map.of(platformClass,"inert",fixtureClass,"inert","plugin.yml","inert"));
+            rejects(()->ServerInstallation.inspect(kind,JAVA,platform,platformBridge,1024));
+            jar(platformBridge,Map.of(platformClass,"inert","plugin.yml","inert"));
+        }
+        System.out.println("PASS vanilla, Fabric, Paper and Folia installation review, isolation, tamper and duplicate launch checks");
     }
 }

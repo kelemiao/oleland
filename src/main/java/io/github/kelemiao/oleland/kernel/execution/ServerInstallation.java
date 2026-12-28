@@ -16,13 +16,17 @@ public final class ServerInstallation {
     public static final String GAME = "1.21.11";
     private static final String BRIDGE = "mods/oleland-fabric-bridge.jar";
     private static final String BRIDGE_CLASS = "io/github/kelemiao/oleland/bridge/FabricBridge.class";
+    private static final String PLATFORM_BRIDGE = "plugins/oleland-platform-bridge.jar";
+    private static final String PLATFORM_CLASS = "io/github/kelemiao/oleland/platform/PlatformBridgePlugin.class";
+    private static final String PLATFORM_FIXTURE = "io/github/kelemiao/oleland/platform/PlatformFixturePlugin.class";
+    private static final List<String> PLATFORM = List.of("cache", "libraries", "versions", "plugins", "config");
     private static final String FIXTURE_CLASS = "io/github/kelemiao/oleland/bridge/FabricSnapshotFixture.class";
     private static final int MAX_FILES = 20000;
     private static final long MAX_BYTES = 8L << 30;
     private static final List<String> BASE = List.of("server.jar", "eula.txt");
     private static final List<String> FABRIC = List.of("libraries", "versions", ".fabric", "mods", "config");
 
-    public enum Kind { VANILLA, FABRIC }
+    public enum Kind { VANILLA, FABRIC, PAPER, FOLIA }
 
     public record Summary(Kind kind, String game, String loader, Path executable, int heapMiB,
                           int fileCount, long bytes, String digest) {}
@@ -80,6 +84,19 @@ public final class ServerInstallation {
                 if (fields.length != 3 || !GAME.equals(fields[1]) || jar.getEntry("META-INF/versions/" + fields[2]) == null)
                     throw new IOException("Expected vanilla " + GAME + " bundler");
                 return "vanilla";
+            }
+            if (kind == Kind.PAPER || kind == Kind.FOLIA) {
+                String stem = kind.name().toLowerCase(Locale.ROOT);
+                String[] fields = metadata(jar, "META-INF/versions.list").strip().split("\\t");
+                String api = kind == Kind.PAPER ? "io/papermc/paper/paper-api" : "dev/folia/folia-api";
+                String artifact = stem + "-api";
+                if (fields.length != 3 || !GAME.equals(fields[1])
+                        || !fields[2].equals(GAME + "/" + stem + "-" + GAME + ".jar")
+                        || jar.getEntry("META-INF/libraries/" + api + "/" + GAME + "-R0.1-SNAPSHOT/"
+                                + artifact + "-" + GAME + "-R0.1-SNAPSHOT.jar") == null
+                        || !metadata(jar,"META-INF/MANIFEST.MF").contains("io.papermc.paperclip.Main"))
+                    throw new IOException("Expected " + stem + " " + GAME + " launcher metadata");
+                return stem;
             }
             Properties properties = new Properties();
             properties.load(new StringReader(metadata(jar, "install.properties")));
@@ -156,6 +173,28 @@ public final class ServerInstallation {
                 }
             }
             input.put(BRIDGE, bridge);
+        } else if (kind == Kind.PAPER || kind == Kind.FOLIA) {
+            if (bridge == null) throw new IOException("Explicit Paper/Folia bridge required");
+            bridge = bridge.toAbsolutePath().normalize();
+            regular(bridge);
+            try (var jar = new ZipFile(bridge.toFile())) {
+                if (jar.getEntry(PLATFORM_CLASS) == null || jar.getEntry(PLATFORM_FIXTURE) != null
+                        || jar.getEntry("plugin.yml") == null)
+                    throw new IOException("Expected the dedicated Oleland platform bridge");
+            }
+            for (String name : PLATFORM) {
+                Path path = root.resolve(name);
+                if (Files.exists(path, LinkOption.NOFOLLOW_LINKS)) tree(input,root,path);
+            }
+            for (var entry : input.entrySet()) {
+                String name=entry.getKey();
+                if (name.equalsIgnoreCase(PLATFORM_BRIDGE)) throw new IOException("Platform bridge path occupied");
+                if (!name.startsWith("plugins/") || !name.toLowerCase(Locale.ROOT).endsWith(".jar")) continue;
+                try(var jar=new ZipFile(entry.getValue().toFile())) {
+                    if (jar.getEntry(PLATFORM_CLASS)!=null) throw new IOException("Existing platform bridge in template");
+                }
+            }
+            input.put(PLATFORM_BRIDGE, bridge);
         } else if (bridge != null) throw new IOException("Unexpected bridge for vanilla");
         if (input.size() > MAX_FILES) throw new IOException("Too many installation files");
         long size = 0;

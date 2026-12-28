@@ -4,13 +4,20 @@
 > 仓库：`C:\IdeaProjects\oleland`  
 > 当前分支：`wip/sync-features`  
 > HEAD：本文件随本轮的最后一个提交一起入库，提交号以 `git log -1` 为准；它之前的提交见“Git”一节。  
-> 当前版本字段：`0.3.90`。从 0.3.39 起，启动日志和沙盒 HUD 从 Fabric 元数据读取同一版本号。
+> 当前版本字段：`0.3.91`。从 0.3.39 起，启动日志和沙盒 HUD 从 Fabric 元数据读取同一版本号。
 
 本文件记录当前进度、用户累计目标、已有证据和交接步骤。开始下一轮工作时先检查源码与 Git 状态，并 `git fetch origin`；不要假定上游没有更新（协作者会直接往 `main` 推功能）。
 
 ## 当前开发顺序（1.21.11 基线）
 
 以[路线图](docs/roadmap.md)为准。0.3.67 已接入分组设置和沙盒内工具。后续补齐单人支持，独立编写 Oleland 沙盒内核，替换 Simulatica 移植实现，保留 Minecraft 原版模拟逻辑和现有功能。26.x 原生适配暂缓。[交互原型](docs/ui-preview.html)只使用示例记录。
+
+## 0.3.91 Paper / Folia 独立调度诊断
+
+- 从已同步的 `eb1c867` 继续。官方 Paper build 133、Folia build 14 实际下载校验、用户授权隔离启动。没有向真实实例装插件或接受新条款。新 `PlatformProcessBackend`/`PlatformWire`/平台插件使用经审核安装、回环鉴权、会话序号、有限队列及原版调度；`REGION_OBSERVATION` 为单点所有权观测，Folia profile 完全没有 `GLOBAL_CLOCK`。
+- `build/kernel091/paper-run.log` 首次 Paper 冻结检查失败，原因是全局任务修改时钟时当前世界刻可能仍在执行。改为 `ServerTickEndEvent` 刻末处理请求后，`paper-run-v2.log` 的实际官方 JVM 正确冻结、精确 1/10/100 刻、速率/恢复、两点实际读数和卸载缺失、退出/旧请求拒绝均通过。
+- `folia-run-v2.log` 实际官方 Folia 的两处回调各拥有其点所在区域且互不拥有（相隔 64 区块），逐点真正读到红石块强度 15 和熄灭灯 0；卸载点不读世界。拒绝全球冻结、全局步进和全局时钟读取。进程正常退出且拒绝迟到请求。`paper-cli.log`、`folia-cli.log` 从正式客户端 JAR 的用户诊断入口再次实际运行，两平台均正常诊断退出。`kernel-final2.log` 的安装错配、摘要篡改、桥/测试夹具错混和旧控制台绕过也通过；正式客户端/Fabric 桥离线构建通过。
+- 平台桥 `build/libs/0.3.91/platform/oleland-platform-bridge-0.3.91+1.21.11.jar` 单独构建，测试插件单独留在测试构建目录。官方服务端、测试模板、世界和运行日志不提交。现已实装和验证独立平台基础运行/观察、Paper 时钟，**不是**完整的玩家世界接管支持；Folia 区域迁移、同刻机器对照、后端玩家登录和 GUI 切换及完整兼容矩阵仍待继续。
 
 ## 0.3.90 独立 Fabric 信号采样
 

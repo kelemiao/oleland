@@ -1,0 +1,172 @@
+package io.github.kelemiao.oleland.kernel.execution;
+
+import java.io.*;
+import java.net.*;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
+import java.util.Base64;
+
+/**
+ * Authenticated loopback bridge for Paper's single simulation thread and Folia's
+ * region scheduler. Unlike Fabric ClockBridge, the region peer cannot negotiate
+ * a fictitious global clock. An observation is one point, not an atomic world frame.
+ */
+public final class PlatformWire {
+    public static final String ENV = "OLELAND_PLATFORM_BRIDGE_V1";
+    private static final int MAGIC = 0x4f4c5042, VERSION = 1, SECRET = 32;
+    public enum Kind { PAPER, FOLIA }
+    public record Clock(boolean accepted, long gameTime, boolean frozen, boolean stepping, float rate) {
+        public Clock {
+            if (gameTime < 0 || !Float.isFinite(rate) || rate < 1 || rate > 10000)
+                throw new IllegalArgumentException("Invalid clock");
+        }
+    }
+    public record Reading(SignalTrace.Point point, long observedGameTime, SignalTrace.Sample sample, boolean owned) {
+        public Reading {
+            if (point == null || sample == null || observedGameTime < -1
+                    || (sample.loaded() && (!owned || observedGameTime < 0))
+                    || (!sample.loaded() && observedGameTime != -1))
+                throw new IllegalArgumentException("Invalid regional observation");
+        }
+        public static Reading unavailable(SignalTrace.Point point, boolean owned) {
+            return new Reading(point, -1, SignalTrace.Sample.UNLOADED, owned);
+        }
+    }
+
+    public interface Handler {
+        /** A heartbeat runs on the platform's owning global scheduler, not the socket's thread. */
+        boolean ready() throws Exception;
+        Clock clock(TickCommand command) throws Exception;
+        Reading observe(SignalTrace.Point point) throws Exception;
+    }
+
+    private final Kind kind;
+    private final long session;
+    private final byte[] secret;
+    private long sequence;
+
+    private PlatformWire(Kind kind, long session, byte[] secret) {
+        this.kind = kind;
+        this.session = session;
+        this.secret = secret.clone();
+    }
+
+    static PlatformWire fresh(Kind kind) {
+        var random = new SecureRandom();
+        byte[] secret = new byte[SECRET]; random.nextBytes(secret);
+        return new PlatformWire(kind, random.nextLong(), secret);
+    }
+
+    String ticket(int port) {
+        return port + ":" + session + ":" + Base64.getUrlEncoder().withoutPadding().encodeToString(secret);
+    }
+
+    private static void require(boolean valid) throws IOException {
+        if (!valid) throw new IOException("Platform bridge protocol/identity mismatch");
+    }
+
+    void accept(DataInputStream in, DataOutputStream out) throws IOException {
+        require(in.readInt()==MAGIC && in.readInt()==VERSION && in.readLong()==session);
+        byte[] supplied = new byte[SECRET];
+        in.readFully(supplied);
+        require(MessageDigest.isEqual(secret, supplied) && in.readUnsignedByte()==kind.ordinal());
+        out.writeBoolean(true);
+        out.flush();
+    }
+
+    private void header(DataOutputStream out, int opcode) throws IOException {
+        out.writeLong(session); out.writeLong(++sequence); out.writeByte(opcode);
+    }
+
+    private void reply(DataInputStream in) throws IOException {
+        require(in.readLong()==session && in.readLong()==sequence);
+    }
+
+    boolean heartbeat(DataInputStream in, DataOutputStream out) throws IOException {
+        header(out, 0); out.flush(); reply(in); return in.readBoolean();
+    }
+
+    Clock clock(DataInputStream in, DataOutputStream out, TickCommand command) throws IOException {
+        require(kind==Kind.PAPER);
+        header(out, 1);
+        out.writeByte(command==null ? 0 : command.kind().ordinal()+1);
+        out.writeInt(command==null ? 0 : command.value());
+        out.flush(); reply(in);
+        try {
+            return new Clock(in.readBoolean(), in.readLong(), in.readBoolean(), in.readBoolean(), in.readFloat());
+        } catch (IllegalArgumentException invalid) { throw new IOException("Malformed Paper clock", invalid); }
+    }
+
+    Reading observe(DataInputStream in, DataOutputStream out, SignalTrace.Point point) throws IOException {
+        header(out, 2); point.write(out); out.flush(); reply(in);
+        try {
+            var observed = SignalTrace.Point.read(in);
+            require(point.equals(observed));
+            return new Reading(observed, in.readLong(), SignalTrace.Sample.read(in), in.readBoolean());
+        } catch (IllegalArgumentException invalid) { throw new IOException("Malformed regional sample", invalid); }
+    }
+
+    private static TickCommand decode(int operation, int value) throws IOException {
+        if (operation==0 && value==0) return null;
+        require(operation>0 && operation<=TickCommand.Kind.values().length);
+        try { return new TickCommand(TickCommand.Kind.values()[operation-1], value); }
+        catch (IllegalArgumentException invalid) { throw new IOException("Invalid Paper clock command", invalid); }
+    }
+
+    public static Peer connect(String ticket, Kind kind) throws IOException {
+        String[] parts=ticket.split(":", -1);
+        require(parts.length==3);
+        byte[] secret=Base64.getUrlDecoder().decode(parts[2]); require(secret.length==SECRET);
+        var wire=new PlatformWire(kind, Long.parseLong(parts[1]), secret);
+        var socket=new Socket();
+        try {
+            socket.connect(new InetSocketAddress("127.0.0.1", Integer.parseInt(parts[0])), 5000);
+            socket.setTcpNoDelay(true); socket.setSoTimeout(15000);
+            var peer=new Peer(wire, socket);
+            peer.out.writeInt(MAGIC); peer.out.writeInt(VERSION); peer.out.writeLong(wire.session);
+            peer.out.write(wire.secret); peer.out.writeByte(kind.ordinal()); peer.out.flush();
+            require(peer.in.readBoolean());
+            return peer;
+        } catch (IOException | RuntimeException failure) {
+            socket.close(); throw failure;
+        }
+    }
+
+    public static final class Peer implements AutoCloseable {
+        private final PlatformWire wire;
+        private final Socket socket;
+        private final DataInputStream in;
+        private final DataOutputStream out;
+        Peer(PlatformWire wire, Socket socket) throws IOException {
+            this.wire=wire; this.socket=socket;
+            in=new DataInputStream(socket.getInputStream());
+            out=new DataOutputStream(new BufferedOutputStream(socket.getOutputStream()));
+        }
+        public void serve(Handler handler) throws Exception {
+            while (true) {
+                require(in.readLong()==wire.session && in.readLong()==++wire.sequence);
+                int opcode=in.readUnsignedByte();
+                out.writeLong(wire.session); out.writeLong(wire.sequence);
+                switch(opcode) {
+                    case 0 -> out.writeBoolean(handler.ready());
+                    case 1 -> {
+                        require(wire.kind==Kind.PAPER); // Never present a region peer with a global tick command.
+                        var clock=handler.clock(decode(in.readUnsignedByte(), in.readInt()));
+                        out.writeBoolean(clock.accepted()); out.writeLong(clock.gameTime());
+                        out.writeBoolean(clock.frozen()); out.writeBoolean(clock.stepping()); out.writeFloat(clock.rate());
+                    }
+                    case 2 -> {
+                        var point=SignalTrace.Point.read(in);
+                        var reading=handler.observe(point);
+                        require(reading.point().equals(point));
+                        point.write(out); out.writeLong(reading.observedGameTime());
+                        reading.sample().write(out); out.writeBoolean(reading.owned());
+                    }
+                    default -> throw new IOException("Unsupported platform operation");
+                }
+                out.flush();
+            }
+        }
+        public void close() throws IOException { socket.close(); }
+    }
+}
