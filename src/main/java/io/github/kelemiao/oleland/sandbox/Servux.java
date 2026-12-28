@@ -5,6 +5,7 @@ import io.github.kelemiao.oleland.mixin.session.PayloadTypeRegistryImplAccessor;
 import io.netty.buffer.Unpooled;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
 import net.fabricmc.fabric.impl.networking.PayloadTypeRegistryImpl;
+import net.fabricmc.fabric.impl.networking.client.ClientPlayNetworkAddon;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.core.BlockPos;
@@ -177,8 +178,9 @@ public final class Servux {
             if (!ClientPlayNetworking.getGlobalReceivers().contains(CHANNEL)) {
                 ClientPlayNetworking.registerGlobalReceiver(new CustomPacketPayload.Type<CustomPacketPayload>(CHANNEL),
                         (payload, context) -> {
-                            if (payload instanceof Answered answer) {
-                                hearFromFabric(answer);
+                            if (payload instanceof Answered answer
+                                    && context.responseSender() instanceof ClientPlayNetworkAddon addon) {
+                                FabricNetworking.receive(addon, answer, ignored -> {});
                             }
                         });
             }
@@ -370,42 +372,19 @@ public final class Servux {
      * question of the sandbox's, and whatever it says is as of the key; so it is when the server says
      * what it is, which was asked of it here; and so it is when nobody else has a use for it.
      */
-    static boolean hear(PacketListener listener, Answered answered) {
-        SandboxSession session = SandboxSession.current();
-        if (session != null && listener == session.realListener()) {
-            return session.hearServux(answered);
-        }
-        boolean dealtWith = false;
-        try {
-            Answer answer = read(answered.bytes());
-            dealtWith = answer != null && answer.saysWhatItIs() && learn(answer.tag());
-        } catch (IOException | RuntimeException failure) {
-            OlelandClient.LOGGER.warn("What came on Servux's channel is not an answer as this reads them", failure);
-        }
-        // When another mod owns the channel and decoded this payload, it must still receive it.
-        // Only a payload nobody claimed is ours alone to consume.
-        return answered.theirs() instanceof DiscardedPayload;
-    }
-
-    /**
-     * The same for an answer that Fabric API hands straight to the channel's handlers: NEB takes its
-     * inner packets apart beside Oleland's packet route, so the answer never comes through
-     * {@link SandboxSession#dispatch}. Without this, a second-generation answer wrapped for MiniHUD's
-     * first-generation handler would be cast to the handler's payload type on the client thread.
-     */
-    public static boolean hearFromFabric(Answered answered) {
-        SandboxSession session = SandboxSession.current();
-        if (session != null) {
-            return session.hearServux(answered);
-        }
-        try {
-            Answer answer = read(answered.bytes());
-            if (answer != null && answer.saysWhatItIs()) {
-                learn(answer.tag());
+    static boolean hear(SandboxSession source, boolean nativeMetadata, Answered answered) {
+        if (source != null) return source.hearServux(answered);
+        // Only the currently installed actual source can advertise Servux metadata. Warm,
+        // active local, retired or an unrelated native addon may not satisfy source requests.
+        if (nativeMetadata) {
+            try {
+                Answer answer = read(answered.bytes());
+                if (answer != null && answer.saysWhatItIs()) learn(answer.tag());
+            } catch (IOException | RuntimeException failure) {
+                OlelandClient.LOGGER.warn("What came on Servux's channel is not an answer as this reads them", failure);
             }
-        } catch (IOException | RuntimeException failure) {
-            OlelandClient.LOGGER.warn("What came on Servux's channel is not an answer as this reads them", failure);
         }
+        // Preserve a third-party decoder's own payload; consume only what no other mod claimed.
         return answered.theirs() instanceof DiscardedPayload;
     }
 

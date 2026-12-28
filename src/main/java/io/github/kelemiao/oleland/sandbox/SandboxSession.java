@@ -5,6 +5,7 @@ import io.github.kelemiao.oleland.OlelandConfig;
 import io.github.kelemiao.oleland.compat.OlelandHurtScreen;
 import io.github.kelemiao.oleland.kernel.ConnectionScope;
 import io.github.kelemiao.oleland.kernel.SessionPool;
+import io.github.kelemiao.oleland.kernel.InboundAuthority;
 import io.github.kelemiao.oleland.kernel.EntryHandoff;
 import io.github.kelemiao.oleland.kernel.EntryOutbox;
 import io.github.kelemiao.oleland.kernel.CommandRoute;
@@ -16,6 +17,8 @@ import io.github.kelemiao.oleland.kernel.InputEvidence;
 import io.github.kelemiao.oleland.kernel.execution.BackendRun;
 import io.github.kelemiao.oleland.kernel.execution.ExecutionBackend;
 import io.github.kelemiao.oleland.mixin.session.ClientPacketListenerAccessor;
+import io.github.kelemiao.oleland.mixin.session.ChunkMapAccessor;
+import io.github.kelemiao.oleland.mixin.session.TrackedEntityAccessor;
 import io.github.kelemiao.oleland.mixin.session.EntityAccessor;
 import io.github.kelemiao.oleland.mixin.session.LevelAccessor;
 import io.github.kelemiao.oleland.mixin.session.LocalPlayerInputAccessor;
@@ -86,6 +89,7 @@ import net.minecraft.network.chat.LastSeenMessages;
 import net.minecraft.network.protocol.common.ClientboundCustomPayloadPacket;
 import net.minecraft.network.protocol.common.ServerboundCustomPayloadPacket;
 import net.minecraft.network.protocol.common.custom.DiscardedPayload;
+import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
 import net.minecraft.network.protocol.common.ClientboundKeepAlivePacket;
 import net.minecraft.network.protocol.common.ClientboundPingPacket;
 import net.minecraft.network.protocol.common.ClientboundTransferPacket;
@@ -384,6 +388,8 @@ public final class SandboxSession {
     /** Why the last attempt to open a sandbox, or to leave one, failed. */
     private static volatile Throwable lastFailure;
     private static final ConnectionScope<Connection, PacketListener, SandboxSession> CONNECTIONS = new ConnectionScope<>();
+    private static final InboundAuthority.Scope<InboundAuthority.Unwrap<PacketListener,Connection>> SOURCE_UNWRAP
+            = new InboundAuthority.Scope<>();
     /** The largest id the real server has given an entity while the client listened. */
     private static volatile int highestRealId;
     /**
@@ -552,6 +558,7 @@ public final class SandboxSession {
      * nobody's but Oleland's: vanilla sends a ping in the configuration only, and then ids of its own.
      */
     private static final int SETTLED = 0x4F4C4E44;
+    private static final int NATIVE_REFRESHED = 0x4F4C4E45;
     /**
      * The real server moved or turned the player, or opened a container for them, while the way in was
      * made: the entry is given up, see {@link #fromReal}.
@@ -700,6 +707,12 @@ public final class SandboxSession {
      * server thread confirms that its first world/entity refresh is complete. */
     private volatile boolean awaitingInitialRefresh;
     private volatile Throwable initialRefreshFailure;
+    // Local wire-order fence: server refresh done is not the same as the client consuming
+    // every native initial tracker packet. Only the exact local native fence completes this.
+    private volatile boolean nativeRefreshReady, refreshFenceSent;
+    private boolean refreshFenceReceived;
+    private volatile IntSet trackedAtRefreshFence;
+    private final IntOpenHashSet provisionalInitialUntracks = new IntOpenHashSet();
     private boolean replayingInitial;
     private long initialPlaybackStart, lastInitialPlayback;
     private int initialKeptModPackets;
@@ -1373,8 +1386,9 @@ public final class SandboxSession {
                 OlelandClient.LOGGER.error("Sandbox: initial native refresh failed; refusing input publication",failure);
             } finally {
                 if (completed) {
-                    takingInFrozen = false;
-                    takingInFreezeDeadlineNanos = 0L;
+                    // The server must send an ordered native marker after the native end-of-tick
+                    // tracker processing; a shared boolean alone races the client's packet queue.
+                    nativeRefreshReady = true;
                 }
             }
         });
@@ -1773,12 +1787,70 @@ public final class SandboxSession {
         }else finishTakeIn(started,true);
     }
 
+    /**
+     * End of the actual native owner tick, before gameplay resumes. The same connection's
+     * ordered ping follows the initial native tracker packets. The proof is observed from
+     * that host's real tracker, not estimated from proximity or from the client display.
+     */
+    private void sendInitialRefreshFence(SandboxServer started) {
+        if (!nativeRefreshReady || refreshFenceSent || returning || !inCharge()
+                || !takingInFrozen || !awaitingInitialRefresh) return;
+        try {
+            var host = theSandboxPlayer(started);
+            var level = started.sandboxLevel();
+            IntSet initial = entitiesBefore;
+            if (server != started || host.level() != level || initial == null)
+                throw new IllegalStateException("Native initial tracker owner changed");
+            var map = ((ChunkMapAccessor) level.getChunkSource().chunkMap).oleland$trackedEntities();
+            var tracked = new IntOpenHashSet(initial.size());
+            EntityMirrors nativeMirrors = mirrors;
+            for (int id : initial) {
+                Object current = map.get(id);
+                if (current == null) continue;
+                if (!(current instanceof TrackedEntityAccessor access))
+                    throw new IllegalStateException("Native tracker accessor unavailable");
+                Entity entity = access.oleland$entity();
+                if (nativeMirrors != null && entity == nativeMirrors.made(id)
+                        && entity == level.getEntity(id) && !entity.isRemoved()
+                        && access.oleland$seenBy().contains(host.connection)) tracked.add(id);
+            }
+            trackedAtRefreshFence = tracked; // owner constructed; never mutated after publication
+            refreshFenceSent = true;
+            host.connection.send(new ClientboundPingPacket(NATIVE_REFRESHED));
+            // All subsequent native gameplay packets are on the other side of the marker.
+            // The client still rejects held input until it consumes the marker itself.
+            takingInFrozen = false;
+        } catch (RuntimeException | Error failure) {
+            initialRefreshFailure = failure;
+            OlelandClient.LOGGER.error("Sandbox: could not prove native tracker refresh fence", failure);
+        }
+    }
+
+    /** The fence is consumed only on the exact admitted local play connection. */
+    private void receiveInitialRefreshFence() {
+        if (!active || !awaitingInitialRefresh || !refreshFenceSent || refreshFenceReceived
+                || trackedAtRefreshFence == null || localConnection == null) return;
+        localConnection.send(new ServerboundPongPacket(NATIVE_REFRESHED));
+        refreshFenceReceived = true;
+        IntSet tracked = trackedAtRefreshFence;
+        int[] nativeAbsent = provisionalInitialUntracks.intStream().filter(id -> !tracked.contains(id)).toArray();
+        int retained = provisionalInitialUntracks.size() - nativeAbsent.length;
+        provisionalInitialUntracks.clear();
+        // The original source display was borrowed during frozen initialization. Only its
+        // actual still-tracked native mirrors retain identity; genuine absent/untracked
+        // native entities are removed. After the fence new native remove packets always pass.
+        if (nativeAbsent.length > 0) sandbox.handleRemoveEntities(new ClientboundRemoveEntitiesPacket(nativeAbsent));
+        OlelandClient.LOGGER.info("Sandbox: ordered native tracker fence; {} initially tracked, {} transient untracks retained, {} genuine untracks forwarded",
+                tracked.size(), retained, nativeAbsent.length);
+    }
+
     /** The client publishes held input only after the native server task has
      * restored entities, queues and time. Cancellation after routing discards it. */
     private void completeInitialRefresh(){
         if(!awaitingInitialRefresh||!inCharge())return;
         if(initialRefreshFailure!=null)throw new IllegalStateException("Native takeover refresh failed",initialRefreshFailure);
-        if(initialPlaying||takingInFrozen)return;
+        if(initialPlaying||takingInFrozen||!refreshFenceReceived)return;
+        takingInFreezeDeadlineNanos=0L;
         awaitingInitialRefresh=false;
         int input=resolveInput(true);
         activeNanos=System.nanoTime();
@@ -1930,6 +2002,10 @@ public final class SandboxSession {
             if (active) {
                 showTheCommandsOfTheSandbox();
             }
+            return;
+        }
+        if (packet instanceof ClientboundPingPacket ping && ping.getId() == NATIVE_REFRESHED) {
+            receiveInitialRefreshFence();
             return;
         }
         if (!active) {
@@ -2294,16 +2370,25 @@ public final class SandboxSession {
             }
             return;
         }
-        if (takingInFrozen && mirrors != null && packet instanceof ClientboundRemoveEntitiesPacket removed) {
-            // Tracking can drop and re-add a whole batch while the local player moves out of
-            // the waiting dimension. catchUp already chose the surviving screen objects.
-            // Their replacement spawns are suppressed below, so ignore the matching untrack.
+        if (!refreshFenceReceived && (takingInFrozen || awaitingInitialRefresh)
+                && mirrors != null && packet instanceof ClientboundRemoveEntitiesPacket removed) {
+            // Frozen initialization may untrack/retrack the screen's same entities. The
+            // server can finish refresh before these packets are consumed on the client.
+            // Record only the exact source mirrors and resolve against the actual native
+            // tracker proof at the ordered marker. New/native-only IDs pass immediately.
             var ids = removed.getEntityIds();
             if (ids.size() == 1) {
                 int id = ids.getInt(0);
-                if (entitiesBefore.contains(id) && mirrors.has(id)) return;
+                if (entitiesBefore.contains(id) && mirrors.has(id)) {
+                    provisionalInitialUntracks.add(id);
+                    return;
+                }
             } else {
-                int[] forward = ids.intStream().filter(id -> !entitiesBefore.contains(id) || !mirrors.has(id)).toArray();
+                int[] forward = ids.intStream().filter(id -> {
+                    if (!entitiesBefore.contains(id) || !mirrors.has(id)) return true;
+                    provisionalInitialUntracks.add(id);
+                    return false;
+                }).toArray();
                 if (forward.length != ids.size()) {
                     if (forward.length > 0) sandbox.handleRemoveEntities(new ClientboundRemoveEntitiesPacket(forward));
                     return;
@@ -2312,8 +2397,33 @@ public final class SandboxSession {
         }
         if (packet instanceof ClientboundAddEntityPacket added) {
             if (mirrors != null && mirrors.has(added.getId())) {
-                // The sandbox's server spawns an entity of the real world: the screen has had it all along,
-                // and what the server says it is like was the screen's to begin with.
+                int id = added.getId();
+                Entity original = mirrors.originalScreen(id);
+                if (original == null) return; // real source retired during preparation
+                if (!original.getUUID().equals(added.getUUID()) || original.getType()!=added.getType()) {
+                    OlelandClient.LOGGER.error("Sandbox: native mirror spawn identity conflict for {}",id);
+                    SandboxManager.requestReturn();
+                    return;
+                }
+                Entity present = levelAtSnapshot.getEntity(id);
+                if (present != null && !present.isRemoved()) {
+                    if (mirrors.isKnownScreenObject(id,present) && present.getUUID().equals(added.getUUID())
+                            && present.getType()==added.getType()) return;
+                    OlelandClient.LOGGER.error("Sandbox: unrelated visible object occupies native mirror id {}",id);
+                    SandboxManager.requestReturn();
+                    return;
+                }
+                // A genuine native untrack happened after initialization. The corresponding
+                // re-track must be delivered; the borrowed original object remains in rollback.
+                show.run();
+                Entity replacement = levelAtSnapshot.getEntity(id);
+                if (replacement != null && !replacement.isRemoved()
+                        && replacement.getUUID().equals(added.getUUID()) && replacement.getType()==added.getType()) {
+                    mirrors.rememberRetracked(id,replacement);
+                } else {
+                    OlelandClient.LOGGER.error("Sandbox: native mirror re-track did not create the expected visible entity {}",id);
+                    SandboxManager.requestReturn();
+                }
                 return;
             }
             undo.entityAdded(added.getId(), added.getType());
@@ -4288,57 +4398,109 @@ public final class SandboxSession {
      * the members of a bundle included.
      */
     public static void dispatch(PacketListener listener, Packet<?> packet, Runnable show) {
-        var binding = CONNECTIONS.binding(listener);
-        Connection owner = binding == null ? null : binding.get();
-        SandboxSession byConnection = owner == null ? null : owning(owner);
-        // A retired packet cannot update NEB state, satisfy a Servux request or reach another mod.
-        if (byConnection == null && binding != null && binding.local()) return;
-        if (byConnection != null) {
-            // The main thread may process a configuration reply between a real-world
-            // departure and the next sandbox tick. It must not borrow the replacement
-            // world's registries (or a null level) or touch other mods' live state.
-            Minecraft mc = Minecraft.getInstance();
-            if (byConnection.returning || (mc.isSameThread() && !byConnection.active
-                    && !byConnection.stillWanted(mc))) return;
-        }
-        Neb.observe(listener, packet);
-        if (byConnection != null && isXaeroPacket(packet)) {
-            // XAero's server side gives every world a random level id. The sandbox is not a world of its
-            // own: accepting this id splits the real server's map into a new mw$... folder. None of
-            // XAero's server-to-client messages may cross the sandbox connection.
-            return;
-        }
+        var authority = inbound(listener);
+        if (authority.route() == InboundAuthority.Route.DROP) return;
+        if (authority.local() && isXaeroPacket(packet)) return;
+        if (!authority.local() && packet instanceof ClientboundCustomPayloadPacket && installedPlay(listener)) Neb.observe(listener, packet);
         if (packet instanceof ClientboundCustomPayloadPacket custom && custom.payload() instanceof Servux.Answered answered) {
-            // Of Servux's channel, see Servux. Whether it is dealt with here is said there.
-            if (Servux.hear(listener, answered)) {
-                return;
-            }
+            if (!installedPlay(listener)) return; // queued payload from a replaced/closed protocol is not source evidence
+            if (Servux.hear(authority.source(), nativeMetadata(authority, listener), answered)) return;
             if (!(answered.theirs() instanceof DiscardedPayload)) {
-                // Nobody here asked for it: what the game or another mod made of it on the way in is handed on as it was.
-                ((Packet) new ClientboundCustomPayloadPacket(answered.theirs())).handle(listener);
+                // Preserve the original mod's own decoded payload through the SAME chosen native route.
+                var forwarded = new ClientboundCustomPayloadPacket(answered.theirs());
+                forward(authority, forwarded, () -> ((Packet) forwarded).handle(listener));
             }
             return;
         }
-        if (packet instanceof ClientboundCustomPayloadPacket custom && Neb.isAggregation(custom.payload())) {
-            SandboxSession session = POOL.active();
-            // Only while a sandbox is being entered or is in charge: in the real world at play, NEB's
-            // own receiver takes its wrapper apart as it always does, even when a sandbox is made ready.
-            if (session != null && listener == session.real && Neb.hear(session, listener, custom.payload())) {
-                return;
-            }
+        if (authority.source() != null && packet instanceof ClientboundCustomPayloadPacket custom
+                && Neb.isAggregation(custom.payload())) {
+            if (!installedPlay(listener) || Neb.hear(authority.source(), listener, custom.payload())) return;
         }
-        if (byConnection != null) {
-            boolean configuring = listener != byConnection.sandbox;
-            CONNECTIONS.handle(configuring, configuring ? show : () -> byConnection.fromSandbox(packet, show));
-            return;
+        forward(authority, packet, show);
+    }
+
+    private static InboundAuthority.Decision<SandboxSession> inbound(PacketListener listener) {
+        var binding = CONNECTIONS.binding(listener);
+        Connection bound = binding == null ? null : binding.get();
+        return InboundAuthority.choose(POOL.snapshot(), listener, bound,
+                binding != null && binding.local() || CONNECTIONS.isLocal(bound),
+                listener instanceof ClientPacketListener,
+                owner -> owner.localConnection, owner -> owner.sandbox,
+                owner -> owner.realConnection, owner -> owner.real, SandboxSession::admitLocalIngress);
+    }
+
+    private boolean admitLocalIngress() {
+        Minecraft mc = Minecraft.getInstance();
+        return !returning && (!mc.isSameThread() || active || stillWanted(mc));
+    }
+
+    /**
+     * A real NEB aggregation temporarily installs a proxy on its original wire to dispatch inner
+     * packets. Admit only the exact proxy of the already-proven outer source on that same wire,
+     * for the synchronous decoder call. Never turn another native play or local addon into the source.
+     */
+    static boolean decodeSourceAggregation(SandboxSession owner, PacketListener listener, Connection wire,
+                                           PacketListener proxy, Runnable decode) {
+        if (!(listener instanceof ClientPacketListener source) || owner == null || owner.real != source
+                || owner.realConnection != wire || source.getConnection() != wire || !installedPlay(source)
+                || proxy == null || proxy == source) return false;
+        var proof = new InboundAuthority.Unwrap<PacketListener,Connection>(source,wire,proxy);
+        SOURCE_UNWRAP.run(proof, () -> FabricNetworking.withUnwrappedSource(source,wire,decode));
+        return true;
+    }
+
+    static ClientPacketListener installedNativePlay(Connection wire) {
+        if (wire == null) return null;
+        PacketListener current = InboundAuthority.installed(wire.getPacketListener(),wire,SOURCE_UNWRAP.current());
+        return current instanceof ClientPacketListener play ? play : null;
+    }
+
+    private static boolean installedPlay(PacketListener listener) {
+        if (!(listener instanceof ClientPacketListener play)) return false;
+        Connection wire = play.getConnection();
+        return wire.isConnected() && installedNativePlay(wire) == play && CONNECTIONS.owner(play) == wire;
+    }
+
+    private static boolean nativeMetadata(InboundAuthority.Decision<SandboxSession> authority, PacketListener listener) {
+        Minecraft mc = Minecraft.getInstance();
+        var source = mc == null ? null : mc.getConnection();
+        return authority.route() == InboundAuthority.Route.NATIVE && source != null
+                && listener == source && installedPlay(listener);
+    }
+
+    private static void forward(InboundAuthority.Decision<SandboxSession> authority, Packet<?> packet, Runnable show) {
+        switch (authority.route()) {
+            case DROP -> { }
+            case LOCAL_CONFIG -> CONNECTIONS.handle(true, show);
+            case LOCAL_PLAY -> CONNECTIONS.handle(false, () -> authority.owner().fromSandbox(packet, show));
+            case REAL_SOURCE -> authority.owner().fromReal(packet, show);
+            case NATIVE -> { noteId(packet); show.run(); }
         }
-        SandboxSession session = POOL.active();
-        if (session != null && listener == session.real) {
-            session.fromReal(packet, show);
-            return;
+    }
+
+    /**
+     * Fabric/NEB may deliver an inner payload straight to an addon without a vanilla packet.
+     * FabricNetworking has proved the actual addon and installed listener; do not reassign
+     * the callback to the active world simply because that world is on the screen.
+     */
+    static void receiveFabricPayload(ClientPacketListener listener, CustomPacketPayload payload,
+                                     java.util.function.Consumer<CustomPacketPayload> deliver) {
+        var authority = inbound(listener);
+        if (authority.route() == InboundAuthority.Route.DROP
+                || authority.route() == InboundAuthority.Route.LOCAL_CONFIG) return;
+        if (authority.local() && (isXaeroPayload(payload) || Neb.isNebPayload(payload))) return;
+        Runnable handle = () -> {
+            if (payload instanceof Servux.Answered answered) {
+                if (Servux.hear(authority.source(), nativeMetadata(authority, listener), answered)
+                        || answered.theirs() instanceof DiscardedPayload) return;
+                deliver.accept(answered.theirs());
+            } else deliver.accept(payload);
+        };
+        if (authority.local()) {
+            CONNECTIONS.handle(false, () -> CONNECTIONS.replyFor(authority.owner(), handle));
+        } else {
+            CONNECTIONS.replyFor(null, authority.source() == null ? handle : () -> authority.source().showReal(handle));
         }
-        noteId(packet);
-        show.run();
     }
 
     /** Looks up an exact local connection in one atomically published ownership frame. */
@@ -4439,7 +4601,11 @@ public final class SandboxSession {
         if (!(packet instanceof ClientboundCustomPayloadPacket custom)) {
             return false;
         }
-        String namespace = custom.payload().type().id().getNamespace();
+        return isXaeroPayload(custom.payload());
+    }
+
+    private static boolean isXaeroPayload(CustomPacketPayload payload) {
+        String namespace = payload.type().id().getNamespace();
         return namespace.equals("xaeroworldmap")
                 || namespace.equals("xaerominimap")
                 || namespace.equals("xaerolib");
@@ -5544,7 +5710,7 @@ public final class SandboxSession {
         }
         SandboxServer started = session.server;
         if (started != null && started == server) started.viaBlocks.tick();
-        if (started == server && session.inCharge() && session.takingInFrozen
+        if (started == server && session.inCharge() && (session.takingInFrozen || session.awaitingInitialRefresh)
                 && session.takingInFreezeDeadlineNanos != 0L
                 && System.nanoTime() > session.takingInFreezeDeadlineNanos) {
             if(session.awaitingInitialRefresh){
@@ -5565,6 +5731,7 @@ public final class SandboxSession {
         if (session.handoff.loading() && !session.returning) {
             session.sayWhenSettled();
         }
+        if (started == server) session.sendInitialRefreshFence(started);
         ToldInFull asking = session.told;
         // Servux answers carry what the screen does not know (effects, offers, attributes, block
         // entity data). While the player is being taken in, the mirror refresh below would overwrite

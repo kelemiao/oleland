@@ -4,9 +4,9 @@ $output = Join-Path $PSScriptRoot ([guid]::NewGuid().ToString('N'))
 $classes = New-Item -Path $output -ItemType Directory
 try {
     $files = (Get-ChildItem -LiteralPath "$kernel/execution" -Filter '*.java').FullName
-    $tests = 'DisposableWorldStoreTest', 'SessionPoolTest', 'PlayAddonOwnershipTest', 'TerrainHandoffTest', 'CommandRouteTest', 'SessionArchiveTest', 'InitialPlaybackTest', 'RollbackJournalTest', 'ReturnJournalTest', 'EntryHandoffTest', 'InputEvidenceTest', 'KernelTest', 'BackendTest', 'ClockBridgeTest', 'PlatformWireTest', 'InstallationTest', 'ProcessFailureTest' |
+    $tests = 'DisposableWorldStoreTest', 'SessionPoolTest', 'PlayAddonOwnershipTest', 'InboundAuthorityTest', 'TerrainHandoffTest', 'CommandRouteTest', 'SessionArchiveTest', 'InitialPlaybackTest', 'RollbackJournalTest', 'ReturnJournalTest', 'EntryHandoffTest', 'InputEvidenceTest', 'KernelTest', 'BackendTest', 'ClockBridgeTest', 'PlatformWireTest', 'InstallationTest', 'ProcessFailureTest' |
         ForEach-Object { Join-Path $PSScriptRoot "$_.java" }
-    javac --release 21 -encoding UTF-8 -d $output "$kernel/DisposableWorldStore.java" "$kernel/SessionPool.java" "$kernel/PlayAddonOwnership.java" "$kernel/TerrainHandoff.java" "$kernel/CommandRoute.java" "$kernel/InitialPlayback.java" "$kernel/RollbackJournal.java" "$kernel/ReturnJournal.java" "$kernel/EntryHandoff.java" "$kernel/EntryOutbox.java" "$kernel/ServerLane.java" "$kernel/SessionLifecycle.java" "$kernel/InputEvidence.java" @tests @files
+    javac --release 21 -encoding UTF-8 -d $output "$kernel/DisposableWorldStore.java" "$kernel/SessionPool.java" "$kernel/PlayAddonOwnership.java" "$kernel/InboundAuthority.java" "$kernel/TerrainHandoff.java" "$kernel/CommandRoute.java" "$kernel/InitialPlayback.java" "$kernel/RollbackJournal.java" "$kernel/ReturnJournal.java" "$kernel/EntryHandoff.java" "$kernel/EntryOutbox.java" "$kernel/ServerLane.java" "$kernel/SessionLifecycle.java" "$kernel/InputEvidence.java" @tests @files
     if ($LASTEXITCODE -ne 0) { throw 'Kernel test compilation failed' }
     java -cp $output DisposableWorldStoreTest
     if ($LASTEXITCODE -ne 0) { throw 'Disposable world ownership test failed' }
@@ -14,6 +14,8 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Session pool ownership test failed' }
     java -cp $output PlayAddonOwnershipTest
     if ($LASTEXITCODE -ne 0) { throw 'Play addon ownership test failed' }
+    java -cp $output InboundAuthorityTest
+    if ($LASTEXITCODE -ne 0) { throw 'Native ingress authority test failed' }
     java -cp $output TerrainHandoffTest
     if ($LASTEXITCODE -ne 0) { throw 'Terrain ownership test failed' }
     java -cp $output CommandRouteTest

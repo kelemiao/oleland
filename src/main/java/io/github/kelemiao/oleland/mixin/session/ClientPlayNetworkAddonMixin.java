@@ -2,11 +2,10 @@ package io.github.kelemiao.oleland.mixin.session;
 
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
-import io.github.kelemiao.oleland.sandbox.Servux;
+import io.github.kelemiao.oleland.sandbox.FabricNetworking;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
 import net.fabricmc.fabric.impl.networking.client.ClientPlayNetworkAddon;
 import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
-import net.minecraft.network.protocol.common.custom.DiscardedPayload;
 import org.spongepowered.asm.mixin.Mixin;
 
 /**
@@ -22,13 +21,7 @@ public abstract class ClientPlayNetworkAddonMixin {
     @SuppressWarnings({"rawtypes", "unchecked"})
     private void oleland$servuxAnswer(ClientPlayNetworking.PlayPayloadHandler handler, CustomPacketPayload payload,
                                       Operation<Void> original) {
-        if (payload instanceof Servux.Answered answered) {
-            if (Servux.hearFromFabric(answered) || answered.theirs() instanceof DiscardedPayload) {
-                return;
-            }
-            original.call(handler, answered.theirs());
-            return;
-        }
-        original.call(handler, payload);
+        FabricNetworking.receive((ClientPlayNetworkAddon) (Object) this, payload,
+                admitted -> original.call(handler, admitted));
     }
 }

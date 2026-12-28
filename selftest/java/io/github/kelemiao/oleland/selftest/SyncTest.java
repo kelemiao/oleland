@@ -174,6 +174,8 @@ final class SyncTest implements Stage {
     private volatile boolean serverCow;
     private volatile boolean idsMatch;
     private boolean sentTeleport;
+    private boolean wrongIngressTested;
+    private net.fabricmc.fabric.impl.networking.client.ClientPlayNetworkAddon firstIngressAddon;
     private boolean farVoidPreloadRequested;
     private volatile boolean farVoidPreloaded;
     private boolean farItemDropped;
@@ -273,6 +275,12 @@ final class SyncTest implements Stage {
                 pretend.keepHeldThroughNextTick(probeChest);
             }
             pretend.answer();
+            if (!wrongIngressTested && sentTeleport && session != null && pretend.holding(probeChest)
+                    && session.blockEvidence(probeChest) == InputEvidence.Outcome.PENDING
+                    && IngressNativeChecks.pendingTicket(session,probeChest)!=null) {
+                IngressNativeChecks.wrongReply(run,session,probeChest,pretend.testAnswerOf(probeChest));
+                wrongIngressTested = true;
+            }
         }
         switch (part) {
             case READY -> {
@@ -285,6 +293,8 @@ final class SyncTest implements Stage {
                 }
                 SandboxSession ready = SandboxSession.parked();
                 if (ready != null && ready.isReady()) {
+                    IngressNativeChecks.routes(run,ready,mc.getConnection(),"warm");
+                    IngressNativeChecks.warmMetadata(run,ready);
                     stableRepeaterPos = mc.player.blockPosition().east(12).above(4);
                     mc.player.connection.sendCommand("setblock " + stableRepeaterPos.getX() + " " + stableRepeaterPos.getY()
                             + " " + stableRepeaterPos.getZ() + " minecraft:repeater[facing=east,delay=1,powered=false]");
@@ -517,6 +527,8 @@ final class SyncTest implements Stage {
                 }
                 if (inCharge) {
                     session = open;
+                    IngressNativeChecks.routes(run,session,realListener,"active");
+                    firstIngressAddon = IngressNativeChecks.addon(session.sandboxListener());
                     var inputs = session.kernelStatus().inputs();
                     run.check("client-capture-scope", inputs != null && inputs.scope().capture() > 0
                                     && inputs.scope().terrain() == InputEvidence.Terrain.CLIENT
@@ -1075,6 +1087,7 @@ final class SyncTest implements Stage {
                     // probe's chest is kept back, see PROBE_GATE.
                     pretend.dropNextQuestion(farChest);
                     pretend.hold(probeChest, PROBE_HELD_TICKS);
+                    pretend.directFixtureReply(probeChest);
                     int x = (int) Math.floor(farTarget.x);
                     int y = (int) Math.floor(farTarget.y);
                     int z = (int) Math.floor(farTarget.z);
@@ -1233,6 +1246,8 @@ final class SyncTest implements Stage {
                             "recovered=" + recovered + " after " + pretend.asksOf(ringChests[1])
                                     + ", unresolved=" + rejected + " after " + pretend.asksOf(ringChests[2])
                                     + ", TNT=" + session.entityEvidence(holdingTntId));
+                    run.check("ingress-wrong-source-test-ran",wrongIngressTested && pretend.directReplies()>=1 && pretend.directMatchedPending()>=1,
+                            "wrong origin tried during pending request; source direct replies="+pretend.directReplies()+", matched actual in-flight tickets="+pretend.directMatchedPending());
                     var reply = session.blockEvidence(probeChest);
                     run.check("servux-evidence-after-delayed-teleport", inputs != null && inputs.laterChunks() > 0
                                     && inputs.blocks().accepted() > 0 && (reply == InputEvidence.Outcome.APPLIED
@@ -1420,6 +1435,7 @@ final class SyncTest implements Stage {
                 if (SandboxManager.state() == SandboxManager.State.IDLE && SandboxSession.current() == null) {
                     // Exercise routing only. Never send a malformed packet onto either connection.
                     if (!sentDeopState) {
+                        IngressNativeChecks.retired(run,firstIngressAddon,realListener);
                         run.check("servux-evidence-reset-on-exit", session.kernelStatus().inputs() == null
                                         && session.blockEvidence(probeChest) == null,
                                 "no input evidence remains on the closed session");

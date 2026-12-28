@@ -20,6 +20,7 @@
     "session.HopperAccessor",
     "session.ToastManagerAccessor",
     "session.ChunkMapAccessor",
+    "session.TrackedEntityAccessor",
     "session.ChunkMapMixin",
     "session.ClientCommonListenerMixin",
     "session.ClientConfigurationListenerMixin",

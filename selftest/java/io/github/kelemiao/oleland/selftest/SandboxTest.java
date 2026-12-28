@@ -855,6 +855,10 @@ final class SandboxTest implements Stage {
     private ServerReading<String> wolfOnServer;
     private boolean crowdChangedAsked;
     private boolean crowdChanged;
+    private Entity retrackSource, retrackReplacement;
+    private volatile boolean retrackSent;
+    private volatile String retrackFailure;
+    private int retrackStarted;
     /** Where a command in the sandbox put every armour stand: a block east of where the player stood. */
     private Vec3 crowdStandsAt;
     /** Whether the return has been looked at, and how many more sweeps of what was summoned are to follow. */
@@ -2060,7 +2064,52 @@ final class SandboxTest implements Stage {
             }
             case ACT -> {
                 requireInSandbox(mc, run);
+                if (crowdIteration() && retrackSource != null) {
+                    Entity visible = mc.level.getEntity(retrackSource.getId());
+                    if (retrackFailure != null) run.check("native-tracker-retrack",false,retrackFailure);
+                    if (retrackSent && visible != null && visible != retrackSource && !visible.isRemoved()
+                            && retrackSource.isRemoved() && visible.getUUID().equals(retrackSource.getUUID())
+                            && visible.getType()==retrackSource.getType()) {
+                        retrackReplacement = visible;
+                        run.check("native-tracker-retrack",true,
+                                "native untrack/re-track produced exact vanilla replacement with same UUID/type");
+                        return advance(Part.LEAVING);
+                    }
+                    if (partTicks-retrackStarted>ACTION_WAIT_TICKS)
+                        run.check("native-tracker-retrack",false,"native sent="+retrackSent+", visible="+visible);
+                    return this;
+                }
                 if (act(mc, run)) {
+                    if (crowdIteration()) {
+                        retrackSource = crowd.stream().filter(e -> e instanceof ArmorStand && !e.isRemoved()
+                                && mc.level.getEntity(e.getId())==e).findFirst().orElseThrow();
+                        retrackStarted = partTicks;
+                        int id=retrackSource.getId();
+                        java.util.UUID uuid=retrackSource.getUUID();
+                        var owner=SandboxSession.current();
+                        var nativeServer=owner.server();
+                        nativeServer.execute(()->{
+                            try {
+                                var host=theSandboxPlayer(nativeServer);
+                                var nativeLevel=nativeServer.sandboxLevel();
+                                var trackerMap=((io.github.kelemiao.oleland.mixin.session.ChunkMapAccessor)
+                                        nativeLevel.getChunkSource().chunkMap).oleland$trackedEntities();
+                                var tracker=(io.github.kelemiao.oleland.mixin.session.TrackedEntityAccessor)trackerMap.get(id);
+                                if (tracker==null || tracker.oleland$entity()!=nativeLevel.getEntity(id)
+                                        || !tracker.oleland$entity().getUUID().equals(uuid)
+                                        || !tracker.oleland$seenBy().contains(host.connection))
+                                    throw new IllegalStateException("Expected actual native owner tracking mirror");
+                                tracker.oleland$removePlayer(host);
+                                if(tracker.oleland$seenBy().contains(host.connection))
+                                    throw new IllegalStateException("Native untrack did not remove host");
+                                tracker.oleland$updatePlayer(host);
+                                if(!tracker.oleland$seenBy().contains(host.connection))
+                                    throw new IllegalStateException("Native re-track did not restore host");
+                                retrackSent=true;
+                            } catch(RuntimeException|Error problem){retrackFailure=problem.toString();}
+                        });
+                        return this;
+                    }
                     return advance(Part.LEAVING);
                 }
                 if (partTicks > actWaitFrom + ACTION_WAIT_TICKS) {
@@ -2158,6 +2207,10 @@ final class SandboxTest implements Stage {
                     inspectReturned(mc, run);
                     returnLookedAt = true;
                     if (crowdIteration()) {
+                        run.check("native-tracker-retrack-return", retrackSource!=null && retrackReplacement!=null
+                                        && mc.level.getEntity(retrackSource.getId())==retrackSource
+                                        && !retrackSource.isRemoved() && retrackReplacement.isRemoved(),
+                                "only exact temporary native replacement removed; original borrowed source object restored");
                         takeTheCrowdDown(mc);
                     }
                     if (mobIteration() || ridingIteration() || crowdIteration() || toldIteration()) {

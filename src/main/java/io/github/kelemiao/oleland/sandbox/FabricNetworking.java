@@ -3,6 +3,7 @@ package io.github.kelemiao.oleland.sandbox;
 import io.github.kelemiao.oleland.OlelandClient;
 import io.github.kelemiao.oleland.kernel.ConnectionScope;
 import io.github.kelemiao.oleland.kernel.PlayAddonOwnership;
+import io.github.kelemiao.oleland.kernel.InboundAuthority;
 import io.github.kelemiao.oleland.mixin.session.FabricAddonAccessor;
 import net.minecraft.client.Minecraft;
 import net.fabricmc.fabric.impl.networking.AbstractChanneledNetworkAddon;
@@ -11,6 +12,8 @@ import net.fabricmc.fabric.impl.networking.client.ClientNetworkingImpl;
 import net.fabricmc.fabric.impl.networking.client.ClientPlayNetworkAddon;
 import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.network.Connection;
+import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
+import java.util.function.Consumer;
 
 /**
  * Fabric API's network addons are the client's to send and receive what mods have to say, and the
@@ -34,6 +37,31 @@ public final class FabricNetworking {
     /** Fabric API's class, which the mixin has say what it holds; its constructor does nothing. */
     private static final FabricCurrentAddons FABRIC = (FabricCurrentAddons) (Object) new ClientNetworkingImpl();
 
+    private record Ingress(ClientPacketListener listener, Connection connection, ClientPlayNetworkAddon addon) {
+        boolean current() {
+            return InboundAuthority.addon(listener, SandboxSession.installedNativePlay(connection),
+                    SandboxSession.ownerOf(listener), connection, addon,
+                    ClientNetworkingImpl.getAddon(listener), connection.isConnected());
+        }
+    }
+    private static final InboundAuthority.Scope<Ingress> INGRESS = new InboundAuthority.Scope<>();
+
+    /** Source of a direct Fabric callback, not the current screen or default Fabric addon slot. */
+    public static void receive(ClientPlayNetworkAddon addon, CustomPacketPayload payload,
+                               Consumer<CustomPacketPayload> deliver) {
+        Connection wire = owner(addon);
+        ClientPacketListener listener = SandboxSession.installedNativePlay(wire);
+        if (listener == null) return;
+        Ingress endpoint = new Ingress(listener, wire, addon);
+        if (!endpoint.current()) return;
+        INGRESS.run(endpoint, () -> SandboxSession.receiveFabricPayload(listener, payload, deliver));
+    }
+
+    /** Called only inside the exact proven outer-source decoder scope. */
+    static void withUnwrappedSource(ClientPacketListener listener, Connection wire, Runnable decode) {
+        INGRESS.run(new Ingress(listener,wire,ClientNetworkingImpl.getAddon(listener)),decode);
+    }
+
     private FabricNetworking() {
     }
 
@@ -46,6 +74,8 @@ public final class FabricNetworking {
      * which lost its connection intentionally yields null, not the global
      * last-logged-in addon (which could belong to the original server). */
     public static PlayAddonOwnership.Choice<ClientPlayNetworkAddon> currentAddon(){
+        Ingress ingress = INGRESS.current();
+        if (ingress != null) return new PlayAddonOwnership.Choice<>(true, ingress.current() ? ingress.addon() : null);
         SandboxSession scoped=SandboxSession.speakingForMods();
         SandboxSession active=SandboxSession.current();
         var mc=Minecraft.getInstance();

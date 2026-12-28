@@ -162,23 +162,22 @@ final class Neb {
         }
         PacketListener wireListener = wire.oleland$packetListener();
         PacketListener takingApart = takingApart(listener);
-        wire.oleland$packetListener(takingApart);
-        try {
-            handle.invoke(payload, connection);
-            return true;
-        } catch (InvocationTargetException failure) {
-            OlelandClient.LOGGER.error("Sandbox: a NEB aggregation payload of the real server could not be taken apart", failure.getCause());
-            return true;
-        } catch (ReflectiveOperationException | RuntimeException failure) {
-            OlelandClient.LOGGER.warn("Sandbox: a NEB aggregation payload of the real server was left alone", failure);
-            return true;
-        } finally {
-            // A packet in it may have started a configuration, which sets a listener of its own. Only
-            // put the real listener back if nothing changed it.
-            if (wire.oleland$packetListener() == takingApart) {
-                wire.oleland$packetListener(wireListener);
+        return SandboxSession.decodeSourceAggregation(session, listener, connection, takingApart, () -> {
+            wire.oleland$packetListener(takingApart);
+            try {
+                handle.invoke(payload, connection);
+            } catch (InvocationTargetException failure) {
+                OlelandClient.LOGGER.error("Sandbox: a NEB aggregation payload of the real server could not be taken apart", failure.getCause());
+            } catch (ReflectiveOperationException | RuntimeException failure) {
+                OlelandClient.LOGGER.warn("Sandbox: a NEB aggregation payload of the real server was left alone", failure);
+            } finally {
+                // A packet in it may have started a configuration, which sets a listener of its own.
+                // Only put the previous listener back if the EXACT scoped proxy is still installed.
+                if (wire.oleland$packetListener() == takingApart) {
+                    wire.oleland$packetListener(wireListener);
+                }
             }
-        }
+        });
     }
 
     /** A listener that hands each packet NEB takes out to {@code real} through the sandbox's dispatch. */

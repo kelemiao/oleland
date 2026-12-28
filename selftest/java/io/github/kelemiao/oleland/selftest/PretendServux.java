@@ -50,6 +50,13 @@ final class PretendServux {
     /** An entity that was never on the screen: an answer about it is to be made nothing of. */
     private static final int NEVER_THERE = 1_000_000;
 
+    private BlockPos directFixtureBlock;
+    private int directReplies;
+    private int directMatchedPending;
+    int directMatchedPending() { return directMatchedPending; }
+    void directFixtureReply(BlockPos block) { directFixtureBlock=block; }
+    int directReplies() { return directReplies; }
+
     private final int speaks;
     private final RegistryAccess registries;
     private final ClientPacketListener listener;
@@ -255,7 +262,11 @@ final class PretendServux {
         if (said != null) {
             answeredAtTick.put(block, ticks);
             for (CompoundTag of : said) {
-                say(SAYS_OF_A_BLOCK, block, of);
+                if (block.equals(directFixtureBlock)) {
+                    if (IngressNativeChecks.sourceReply(listener, block, decode(answerBytes(SAYS_OF_A_BLOCK,block,of)).payload()))
+                        directMatchedPending++;
+                    directReplies++;
+                } else say(SAYS_OF_A_BLOCK, block, of);
             }
         }
     }
@@ -323,7 +334,18 @@ final class PretendServux {
         }
     }
 
+    /** The exact normal fixture answer bytes, without delivering it or marking the real request answered. */
+    Servux.Answered testAnswerOf(BlockPos block) {
+        var tags = ofBlocks.get(block);
+        if (tags == null || tags.isEmpty()) throw new IllegalStateException("Missing controlled fixture answer");
+        return (Servux.Answered) decode(answerBytes(SAYS_OF_A_BLOCK, block, tags.getFirst())).payload();
+    }
+
     private void say(int type, Object about, CompoundTag of) {
+        say(answerBytes(type,about,of));
+    }
+
+    private byte[] answerBytes(int type, Object about, CompoundTag of) {
         FriendlyByteBuf buf = new FriendlyByteBuf(Unpooled.buffer());
         try {
             buf.writeVarInt(type);
@@ -341,7 +363,7 @@ final class PretendServux {
                 buf.writeInt(folded.length);
                 buf.writeBytes(folded);
             }
-            say(bytes(buf));
+            return bytes(buf);
         } finally {
             buf.release();
         }
@@ -366,6 +388,11 @@ final class PretendServux {
 
     /** The answer on its channel, read by the game's own reading, and handed to the listener as every packet is. */
     private void say(byte[] answer) {
+        var packet = decode(answer);
+        SandboxSession.dispatch(listener, packet, () -> ((Packet) packet).handle(listener));
+    }
+
+    private ClientboundCustomPayloadPacket decode(byte[] answer) {
         FriendlyByteBuf frame = new FriendlyByteBuf(Unpooled.buffer());
         ClientboundCustomPayloadPacket packet;
         try {
@@ -375,7 +402,7 @@ final class PretendServux {
         } finally {
             frame.release();
         }
-        SandboxSession.dispatch(listener, packet, () -> ((Packet) packet).handle(listener));
+        return packet;
     }
 
     /** Block entities asked of, the first time each, in the order the questions came. */

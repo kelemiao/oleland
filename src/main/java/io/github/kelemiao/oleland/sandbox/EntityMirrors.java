@@ -94,7 +94,12 @@ final class EntityMirrors {
     private final List<Mirror> mirrors;
     /** Taken down as the sandbox took over: what the real server made between the key and then, see {@link #catchUp}. Put back like the rest on leaving. */
     private final List<Mirror> late = new ArrayList<>();
-    private final IntSet ids;
+    // Original screen identity by native source id; null values are deliberately kept
+    // as tombstones for sources removed before takeover (late local spawns stay refused).
+    private final it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap<Entity> sourceById;
+    // Only actual replacements created by native re-tracking on the client, never source objects.
+    private final it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap<Entity> retracked =
+            new it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap<>();
     /** What the player rode at the key, if that is one of them, else {@link #NO_ENTITY}. */
     private int playersVehicle = NO_ENTITY;
     /** What was made on the sandbox server's thread, by id: only that thread touches it. */
@@ -115,9 +120,9 @@ final class EntityMirrors {
     private EntityMirrors(List<Mirror> mirrors, HolderLookup.Provider clientRegistries) {
         this.mirrors = mirrors;
         this.clientRegistries = clientRegistries;
-        this.ids = new IntOpenHashSet(mirrors.size());
+        this.sourceById = new it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap<>(mirrors.size());
         for (Mirror mirror : mirrors) {
-            ids.add(mirror.id());
+            sourceById.put(mirror.id(), mirror.onScreen());
         }
     }
 
@@ -165,7 +170,18 @@ final class EntityMirrors {
 
     /** Whether the entity with this id is one of them. */
     boolean has(int id) {
-        return ids.contains(id);
+        return sourceById.containsKey(id);
+    }
+
+    /** Client thread; the actual borrowed screen object, or null for a retired source ID. */
+    Entity originalScreen(int id) { return sourceById.get(id); }
+
+    boolean isKnownScreenObject(int id, Entity current) {
+        return current != null && (current == sourceById.get(id) || current == retracked.get(id));
+    }
+
+    void rememberRetracked(int id, Entity replacement) {
+        if (replacement != null && replacement != sourceById.get(id)) retracked.put(id,replacement);
     }
 
     /**
@@ -204,6 +220,7 @@ final class EntityMirrors {
             if (now == null) {
                 // The id stays among them: whatever the sandbox's server still says of it is of that entity, and counts for nothing.
                 gone.add(mirror.id());
+                sourceById.put(mirror.id(),null);
                 continue;
             }
             try {
@@ -213,16 +230,17 @@ final class EntityMirrors {
                         mirror.type(), mirror.id(), failure);
             }
             mirrors.set(kept++, mirror);
+            sourceById.put(mirror.id(),mirror.onScreen());
         }
         mirrors.subList(kept, mirrors.size()).clear();
         for (Entity entity : level.entitiesForRendering()) {
-            if (ids.contains(entity.getId()) || !canMirror(entity)) {
+            if (sourceById.containsKey(entity.getId()) || !canMirror(entity)) {
                 continue;
             }
             try {
                 Mirror mirror = Mirror.of(entity);
                 late.add(mirror);
-                ids.add(mirror.id());
+                sourceById.put(mirror.id(),mirror.onScreen());
             } catch (RuntimeException failure) {
                 OlelandClient.LOGGER.warn("Sandbox: the {} with id {} is left as the screen has it, and is not in the sandbox",
                         entity.getType(), entity.getId(), failure);
@@ -507,6 +525,12 @@ final class EntityMirrors {
         all.addAll(late);
         for (Mirror mirror : all) {
             Entity entity = mirror.onScreen();
+            Entity replacement = retracked.get(mirror.id());
+            if (replacement != null && replacement != entity && level.getEntity(mirror.id()) == replacement) {
+                // Roll back just the exact local native replacement before restoring the borrowed
+                // source entity. No source id is classified as a new sandbox-owned entity.
+                level.removeEntity(mirror.id(), Entity.RemovalReason.DISCARDED);
+            }
             if (entity.isRemoved()) {
                 ((EntityAccessor) entity).oleland$unsetRemoved();
                 level.addEntity(entity);
