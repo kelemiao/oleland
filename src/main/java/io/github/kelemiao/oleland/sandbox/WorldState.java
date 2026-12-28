@@ -104,10 +104,14 @@ record WorldState(long gameTime, long dayTime, boolean dayTimeGoes,
             level.setRainLevel(rain);
             level.setThunderLevel(thunder);
         }
+        applyDifficultyTo(server);
+        border.applyTo(level.getWorldBorder());
+    }
+
+    void applyDifficultyTo(MinecraftServer server) {
         WorldData world = server.getWorldData();
         world.setDifficulty(difficulty);
         world.setDifficultyLocked(difficultyLocked);
-        border.applyTo(level.getWorldBorder());
     }
 
     /**

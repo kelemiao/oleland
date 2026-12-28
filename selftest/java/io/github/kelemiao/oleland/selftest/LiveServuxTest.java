@@ -1,6 +1,7 @@
 package io.github.kelemiao.oleland.selftest;
 
 import io.github.kelemiao.oleland.OlelandConfig;
+import io.github.kelemiao.oleland.kernel.InputEvidence;
 import io.github.kelemiao.oleland.sandbox.SandboxManager;
 import io.github.kelemiao.oleland.sandbox.SandboxSession;
 import io.github.kelemiao.oleland.selftest.SelfTestRun.Stage;
@@ -116,6 +117,16 @@ final class LiveServuxTest implements Stage {
         if (sent != 0 && (reads >= 50 || tick - sent > 400)) {
             measuring = false;
             var status = session.inFull();
+            var inputs = session.kernelStatus().inputs();
+            var chest = session.blockEvidence(CHEST);
+            run.check("real-servux-input-sources", inputs != null && inputs.scope().terrain() == InputEvidence.Terrain.CLIENT
+                            && inputs.laterChunks() > 0 && inputs.blocks().accepted() == status.toldOfBlocks()
+                            && inputs.blocks().unresolved() == 0 && inputs.blocks().replayFailed() == 0
+                            && inputs.entities().accepted() == status.toldOfEntities()
+                            && inputs.entities().accepted() + inputs.entities().removed() + inputs.entities().noData()
+                                    == status.askedOfEntities()
+                            && (chest == InputEvidence.Outcome.APPLIED || chest == InputEvidence.Outcome.UNCHANGED),
+                    "landing chest=" + chest + ", " + inputs);
             run.check("real-servux-teleport", reads == 50 && wrong == 0 && session.teleportFollowedWhenTold()
                             && status.toldOfBlocks() >= blocksBefore + 2 && status.toldOfBlocks() == status.askedOfBlocks()
                             && status.waiting() == 0 && status.unanswered() == 0,

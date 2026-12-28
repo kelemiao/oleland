@@ -2,6 +2,8 @@ package io.github.kelemiao.oleland.sandbox;
 
 import io.github.kelemiao.oleland.OlelandClient;
 import io.github.kelemiao.oleland.kernel.ChunkReadiness;
+import io.github.kelemiao.oleland.kernel.InputEvidence;
+import io.github.kelemiao.oleland.kernel.InputEvidence.Outcome;
 import io.github.kelemiao.oleland.mixin.session.LevelChunkAccessor;
 import io.github.kelemiao.oleland.snapshot.WorldSnapshot;
 import io.netty.buffer.Unpooled;
@@ -150,7 +152,11 @@ final class ToldInFull {
      * A question on its way to the real server. {@code serial} is its place among all ever sent: an
      * answer to one of a later place says the server has passed this one over.
      */
-    private record Sent(byte[] question, int tries, long sentNanos, long serial) {
+    private record Sent(Unsent request, long sentNanos, long serial) {
+    }
+
+    /** Only an in-flight request can earn a retry if its payload cannot be decoded. */
+    private record Delivery(byte[] bytes, Unsent request) {
     }
 
     /** The questions of one chunk's block entities that are not sent yet, in the order they were found. The client's thread only. */
@@ -190,10 +196,9 @@ final class ToldInFull {
     private int blocksSinceAnEntity;
     /** The chunks of the screen that are not looked through yet, the nearest first. */
     private final Deque<ChunkPos> toLookThrough = new ArrayDeque<>();
-    /** Positions registered by the client and whether the server has accepted a matching answer. */
-    private final Map<Long, Boolean> blockAnswers = new ConcurrentHashMap<>();
-    /** Of which entities it has asked: what is answered of another was not asked for here. */
-    private final Set<Integer> asked = ConcurrentHashMap.newKeySet();
+    /** Reuse the request indexes for evidence. Chunk tick gates remain independent. */
+    private final InputEvidence.Replies<Long> blockAnswers;
+    private final InputEvidence.Replies<Integer> entityAnswers;
     /** What is on its way to the real server, by the key of what it asks of. */
     private final Map<Long, Sent> sentOfBlocks = new HashMap<>();
     private final Map<Integer, Sent> sentOfEntities = new HashMap<>();
@@ -219,7 +224,8 @@ final class ToldInFull {
     private final AtomicBoolean nearSaid = new AtomicBoolean();
     private volatile long nearToldNanos;
     /** What came and is not read yet; handed from the client's thread to the sandbox server's. */
-    private final ConcurrentLinkedQueue<byte[]> answers = new ConcurrentLinkedQueue<>();
+    private final ConcurrentLinkedQueue<Delivery> answers = new ConcurrentLinkedQueue<>();
+    private final ConcurrentLinkedQueue<Unsent> unreadable = new ConcurrentLinkedQueue<>();
     /** How many answers are in {@link #answers}, for the client's back-pressure. */
     private final AtomicInteger queuedAnswers = new AtomicInteger();
     /** Set on leaving: nothing more is asked, and nothing more is given. */
@@ -248,6 +254,9 @@ final class ToldInFull {
         this.screen = screen;
         this.mirrors = mirrors;
         this.session = session;
+        InputEvidence evidence = session.inputEvidence();
+        blockAnswers = evidence.blocks();
+        entityAnswers = evidence.entities();
         this.version = version;
         centreX = centre.getX() >> 4;
         centreZ = centre.getZ() >> 4;
@@ -314,7 +323,7 @@ final class ToldInFull {
         }
         for (Entity entity : entityList) {
             int id = entity.getId();
-            if (!asked.add(id)) {
+            if (!entityAnswers.request(id)) {
                 continue;
             }
             entitiesUnsent.add(new Unsent(id, Servux.ofAnEntity(id, version), 1));
@@ -406,6 +415,15 @@ final class ToldInFull {
         if (deaf) {
             return;
         }
+        // The server thread only decodes. Keep retry scheduling and the send window on the client.
+        for (int i = 0; i < MOST_IN_A_TICK; i++) {
+            Unsent failed = unreadable.poll();
+            if (failed == null) break;
+            if (failed.key() instanceof Long block) {
+                if (!outstandingBlocks.contains(block)) continue;
+            } else if (entityAnswers.status((Integer) failed.key()) != Outcome.REJECTED) continue;
+            retryOrRelease(failed);
+        }
         int onTheirWay = sentOfBlocks.size() + sentOfEntities.size();
         if (onTheirWay < WINDOW) {
             lookThrough(byNearness.isEmpty() && entitiesUnsent.isEmpty()
@@ -476,7 +494,7 @@ final class ToldInFull {
                         }
                         BlockPos pos = new BlockPos((chunkX << 4) + x, baseY + y, (chunkZ << 4) + z);
                         long block = pos.asLong();
-                        if (blockAnswers.putIfAbsent(block, false) != null) {
+                        if (!blockAnswers.request(block)) {
                             continue;
                         }
                         questions.unsent.add(new Unsent(block, Servux.ofABlock(pos, version), 1));
@@ -511,7 +529,7 @@ final class ToldInFull {
             ofAnEntity = false;
         }
         blocksSinceAnEntity = ofAnEntity ? 0 : blocksSinceAnEntity + 1;
-        Sent sent = new Sent(next.question(), next.tries(), System.nanoTime(), ++sentSerial);
+        Sent sent = new Sent(next, System.nanoTime(), ++sentSerial);
         if (ofAnEntity) {
             sentOfEntities.put((Integer) next.key(), sent);
         } else {
@@ -532,6 +550,7 @@ final class ToldInFull {
         rollTheSecond(now);
         int onTheirWay = sentOfBlocks.size() + sentOfEntities.size();
         if (onTheirWay == 0) {
+            sentOrder.clear();
             return;
         }
         boolean oldest = true;
@@ -575,31 +594,35 @@ final class ToldInFull {
             // Retry a small tail even during silence, but never release a chunk
             // early merely because a stalled server has not answered a retry.
             boolean retryTail = key instanceof Long && onTheirWay <= FEW_ON_THE_WAY
-                    && sent.tries() < MOST_TRIES && age >= ANSWER_WAIT_NANOS;
+                    && sent.request().tries() < MOST_TRIES && age >= ANSWER_WAIT_NANOS;
             if (!retryTail && !passedOver && waited < answerWait(onTheirWay)) {
                 continue;
             }
             it.remove();
             forget(key);
-            if (sent.tries() >= MOST_TRIES) {
-                unanswered.incrementAndGet();
-                if (key instanceof Long block) {
-                    givenUp(block);
-                }
-                continue;
+            retryOrRelease(sent.request());
+        }
+    }
+
+    private void retryOrRelease(Unsent previous) {
+        Object key = previous.key();
+        if (previous.tries() >= MOST_TRIES) {
+            unanswered.incrementAndGet();
+            if (key instanceof Long block) givenUp(block);
+            else entityAnswers.missing((Integer) key);
+            return;
+        }
+        Unsent again = new Unsent(key, previous.question(), previous.tries() + 1);
+        if (key instanceof Long block) {
+            ChunkQuestions questions = chunks.get(chunkOf(block));
+            if (questions == null) {
+                givenUp(block);
+                return;
             }
-            Unsent again = new Unsent(key, sent.question(), sent.tries() + 1);
-            if (key instanceof Long block) {
-                ChunkQuestions questions = chunks.get(chunkOf(block));
-                if (questions == null) {
-                    givenUp(block);
-                    continue;
-                }
-                questions.unsent.addFirst(again);
-                inOrder(questions);
-            } else {
-                entitiesUnsent.addFirst(again);
-            }
+            questions.unsent.addFirst(again);
+            inOrder(questions);
+        } else {
+            entitiesUnsent.addFirst(again);
         }
     }
 
@@ -646,6 +669,7 @@ final class ToldInFull {
 
     /** A block entity the real server never told of: its chunk is not to wait for it any longer. */
     private void givenUp(long block) {
+        blockAnswers.missing(block);
         if (outstandingBlocks.remove(block)) {
             given(chunkOf(block), 1);
         }
@@ -667,6 +691,8 @@ final class ToldInFull {
                     + "its block entities are taken as the screen has them", sentCount);
             unanswered.addAndGet(sentCount);
         }
+        blockAnswers.abandonPending();
+        entityAnswers.abandonPending();
         outstandingBlocks.clear();
         toLookThrough.clear();
         for (ChunkQuestions questions : chunks.values()) {
@@ -677,6 +703,7 @@ final class ToldInFull {
         sentOfBlocks.clear();
         sentOfEntities.clear();
         sentOrder.clear();
+        unreadable.clear();
         readiness.clear();
     }
 
@@ -721,10 +748,12 @@ final class ToldInFull {
         if (over || bytes.length > Servux.MOST_AN_ANSWER_IS) {
             return;
         }
+        Unsent request = null;
         Object key = keyOf(bytes);
         if (key != null) {
             Sent sent = sentOf(key);
             if (sent != null && forget(key)) {
+                request = sent.request();
                 heardCount++;
                 if (sent.serial() > answeredSerial) {
                     answeredSerial = sent.serial();
@@ -736,7 +765,7 @@ final class ToldInFull {
             }
         }
         queuedAnswers.incrementAndGet();
-        answers.add(bytes);
+        answers.add(new Delivery(bytes, request));
         if (over) {
             answers.clear();
             queuedAnswers.set(0);
@@ -769,16 +798,24 @@ final class ToldInFull {
         }
         long until = System.nanoTime() + ANSWERS_TIME_A_TICK_NANOS;
         int handled = 0;
-        byte[] bytes;
+        Delivery delivery;
         while (!over && handled < ANSWERS_A_TURN && System.nanoTime() < until
-                && (bytes = answers.poll()) != null) {
+                && (delivery = answers.poll()) != null) {
             queuedAnswers.updateAndGet(waiting -> Math.max(0, waiting - 1));
             handled++;
             Servux.Answer answer;
             try {
-                answer = Servux.read(bytes);
+                answer = Servux.read(delivery.bytes());
             } catch (IOException | RuntimeException failure) {
                 notRead.incrementAndGet();
+                // A readable key already freed its network slot in hear(). Without a retry the
+                // chunk could wait forever. Never schedule requests for unsolicited payloads.
+                Unsent request = delivery.request();
+                if (request != null && !over && !deaf) {
+                    if (request.key() instanceof Long block) blockAnswers.reject(block);
+                    else entityAnswers.reject((Integer) request.key());
+                    unreadable.add(request);
+                }
                 continue;
             }
             if (answer != null) {
@@ -813,13 +850,14 @@ final class ToldInFull {
     }
 
     /** Keeps an answer until what it was said of is there, if there is room among those that wait; else it is made nothing of. */
-    private <K> void keepWaiting(Map<K, List<Servux.Answer>> waitingFor, K saidOf, Servux.Answer answer) {
+    private boolean keepWaiting(int id, Servux.Answer answer) {
         if (waiting.incrementAndGet() > MOST_KEPT_WAITING) {
             waiting.decrementAndGet();
             notRead.incrementAndGet();
-            return;
+            return false;
         }
-        waitingFor.computeIfAbsent(saidOf, key -> new ArrayList<>()).add(answer);
+        waitingForAnEntity.computeIfAbsent(id, key -> new ArrayList<>()).add(answer);
+        return true;
     }
 
     private void give(Servux.Answer answer, ServerLevel level) {
@@ -828,12 +866,15 @@ final class ToldInFull {
                 tellOfEntity(level, answer.entityId(), answer.tag());
             } else if (answer.isOfABlock()) {
                 long key = answer.block().asLong();
-                if (Boolean.FALSE.equals(blockAnswers.get(key))) {
+                if (blockAnswers.mayAccept(key)) {
                     // Count the response once. Replaying it into a just-loaded chunk
                     // is part of the same answer. A mismatched type can precede the
                     // correct reply, even after the chunk has stopped waiting.
-                    if (tellOfBlock(level, answer.block(), answer.tag())) {
-                        blockAnswers.put(key, true);
+                    Outcome result = tellOfBlock(level, answer.block(), answer.tag());
+                    if (result == Outcome.NO_DATA) blockAnswers.noData(key);
+                    else if (result == Outcome.REJECTED) blockAnswers.reject(key);
+                    else {
+                        blockAnswers.accept(key, result);
                         toldOfBlocks.incrementAndGet();
                     }
                     blockQuestionDone(answer.block());
@@ -843,8 +884,9 @@ final class ToldInFull {
             // The sandbox's server is to go on whatever one answer does.
             notRead.incrementAndGet();
             if (answer.isOfABlock()) {
+                blockAnswers.reject(answer.block().asLong());
                 blockQuestionDone(answer.block());
-            }
+            } else if (answer.isOfAnEntity()) entityAnswers.reject(answer.entityId());
             OlelandClient.LOGGER.warn("Sandbox: what the real server said in full of {} could not be given to the sandbox",
                     answer.isOfAnEntity() ? "entity " + answer.entityId() : "the block entity at " + answer.block(), failure);
         }
@@ -863,25 +905,30 @@ final class ToldInFull {
     }
 
     private void tellOfEntity(ServerLevel level, int id, CompoundTag told) {
-        if (!asked.contains(id)) {
-            // Said of what was not asked for here.
-            notRead.incrementAndGet();
+        if (over) return;
+        if (!entityAnswers.mayAccept(id)) {
+            // A repeated response must not roll back a change to the sandbox entity.
+            if (entityAnswers.status(id) == null) notRead.incrementAndGet();
             return;
         }
-        if (over || told == null) {
+        if (told == null) {
+            entityAnswers.noData(id);
             return;
         }
         Entity entity = theMirror(level, id);
         if (entity == null) {
             // Not made yet, see giveWhatWaits; or the sandbox's server could not make it.
-            keepWaiting(waitingForAnEntity, id, new Servux.Answer(id, null, told));
+            if (keepWaiting(id, new Servux.Answer(id, null, told))) entityAnswers.buffer(id);
+            else entityAnswers.reject(id);
             return;
         }
         if (entity.isRemoved()) {
             // No longer the sandbox's: done away with since the key.
+            entityAnswers.removed(id);
             return;
         }
         if (!String.valueOf(EntityType.getKey(entity.getType())).equals(told.getStringOr("id", ""))) {
+            entityAnswers.reject(id);
             notRead.incrementAndGet();
             return;
         }
@@ -897,6 +944,7 @@ final class ToldInFull {
             entity.load(TagValueInput.create(collector, entity.registryAccess(), asItIs));
             entity.setUUID(uuid);
         }
+        entityAnswers.accept(id, Outcome.APPLIED);
         toldOfEntities.incrementAndGet();
     }
 
@@ -911,10 +959,9 @@ final class ToldInFull {
         return entity != null ? entity : mirrors.made(id);
     }
 
-    private boolean tellOfBlock(ServerLevel level, BlockPos pos, CompoundTag told) {
-        if (over || told == null) {
-            return false;
-        }
+    private Outcome tellOfBlock(ServerLevel level, BlockPos pos, CompoundTag told) {
+        if (over) return Outcome.REJECTED;
+        if (told == null) return Outcome.NO_DATA;
         CompoundTag full = told.copy();
         BlockEntityDataCompat.normalize(full, level.registryAccess());
         LevelChunk chunk = terrainChunk(level, pos.getX() >> 4, pos.getZ() >> 4);
@@ -942,9 +989,9 @@ final class ToldInFull {
      * Gives an answer to the block entity at {@code pos}, to the block entity itself if the sandbox's
      * server has its chunk, and to the snapshot for when it loads it. {@code fromTheScreen} is what
      * the snapshot had of the block entity before any answer was stored in it, or {@code null} to
-     * take the snapshot's now. Returns whether the answer was accepted.
+     * take the snapshot's now. Report snapshot storage separately from live application.
      */
-    private boolean tellOfBlock(ServerLevel level, BlockPos pos, LevelChunk chunk, CompoundTag full,
+    private Outcome tellOfBlock(ServerLevel level, BlockPos pos, LevelChunk chunk, CompoundTag full,
                                 CompoundTag fromTheScreen) {
         int chunkX = pos.getX() >> 4;
         int chunkZ = pos.getZ() >> 4;
@@ -960,7 +1007,7 @@ final class ToldInFull {
         // The moving piston belongs to the captured stroke. A reply for the same
         // position can describe a different half-stroke by the time it arrives.
         if ("minecraft:piston".equals(toldId)) {
-            return false;
+            return Outcome.REJECTED;
         }
         if (baseline != null) {
             String baselineId = baseline.getStringOr("id", "");
@@ -968,20 +1015,20 @@ final class ToldInFull {
                 // An answer of another kind of block entity for this position must not replace what the
                 // snapshot knows; doing so would also poison the baseline used below to keep sandbox edits.
                 notRead.incrementAndGet();
-                return false;
+                return Outcome.REJECTED;
             }
         }
         if (chunk != null) {
             BlockState stateNow = chunk.getBlockState(pos);
             if (!stateNow.hasBlockEntity()) {
                 notRead.incrementAndGet();
-                return false;
+                return Outcome.REJECTED;
             }
             BlockEntity current = chunk.getBlockEntity(pos);
             if (current != null
                     && !String.valueOf(BlockEntityType.getKey(current.getType())).equals(toldId)) {
                 notRead.incrementAndGet();
-                return false;
+                return Outcome.REJECTED;
             }
         }
         boolean stored = taken != null && taken.putBlockEntity(chunkX, chunkZ, pos, full);
@@ -1001,14 +1048,14 @@ final class ToldInFull {
                     return new HashMap<>();
                 }).put(pos, new Said(full, baseline == null ? null : baseline.copy()));
             }
-            return stored;
+            return stored ? Outcome.STORED : Outcome.REJECTED;
         }
         BlockEntity blockEntity = chunk.getBlockEntity(pos);
         if (blockEntity == null) {
             BlockState state = chunk.getBlockState(pos);
             if (!state.hasBlockEntity()) {
                 notRead.incrementAndGet();
-                return false;
+                return Outcome.REJECTED;
             }
             // A loaded chunk can be waiting for its real terrain to be patched. The snapshot now has
             // this answer, so either the patch uses it or a block entity made from it is put in now.
@@ -1017,14 +1064,14 @@ final class ToldInFull {
                     : taken.loadBlockEntity(new WorldSnapshot.BlockEntityData(pos, full), state, level.registryAccess());
             if (blockEntity == null) {
                 notRead.incrementAndGet();
-                return false;
+                return Outcome.REJECTED;
             }
             chunk.setBlockEntity(blockEntity);
             ((LevelChunkAccessor) (Object) chunk).oleland$updateBlockEntityTicker(blockEntity);
         }
         if (!String.valueOf(BlockEntityType.getKey(blockEntity.getType())).equals(full.getStringOr("id", ""))) {
             notRead.incrementAndGet();
-            return false;
+            return Outcome.REJECTED;
         }
         CompoundTag asItIs = blockEntity.saveWithFullMetadata(level.registryAccess());
         CompoundTag initial = initiallyLoaded(level, pos, chunk.getBlockState(pos), baseline,
@@ -1049,7 +1096,7 @@ final class ToldInFull {
             }
         }
         if (!changed) {
-            return true;
+            return Outcome.UNCHANGED;
         }
         BlockEntityDataCompat.normalize(asItIs, level.registryAccess());
         // As the game gives a block entity what is saved of it, without the word to its neighbours: what
@@ -1061,7 +1108,7 @@ final class ToldInFull {
         // A comparator reading this container was told the snapshot's empty copy before. Tell it the
         // real contents have come, so it updates once instead of firing on the empty copy at entry.
         level.updateNeighbourForOutputSignal(pos, blockEntity.getBlockState().getBlock());
-        return true;
+        return Outcome.APPLIED;
     }
 
     /**
@@ -1090,9 +1137,10 @@ final class ToldInFull {
                 BlockPos pos = of.getKey();
                 Said answer = of.getValue();
                 try {
-                    tellOfBlock(level, pos, chunk, answer.full().copy(), answer.fromTheScreen());
+                    blockAnswers.replay(pos.asLong(), tellOfBlock(level, pos, chunk, answer.full().copy(), answer.fromTheScreen()));
                 } catch (RuntimeException | Error failure) {
                     // The sandbox's server is to go on whatever one answer does.
+                    blockAnswers.replay(pos.asLong(), Outcome.REJECTED);
                     notRead.incrementAndGet();
                     OlelandClient.LOGGER.warn("Sandbox: what the real server said in full of the block entity at " + pos
                             + " could not be given to the sandbox as its chunk " + ChunkPos.getX(chunkKey) + ", "
@@ -1132,6 +1180,8 @@ final class ToldInFull {
     void releaseAfterDisconnect() {
         if (!deaf && queuedAnswers.get() == 0) {
             unanswered.addAndGet(outstandingBlocks.size());
+            blockAnswers.abandonPending();
+            entityAnswers.abandonPending();
             deaf = true;
         }
     }
@@ -1139,6 +1189,7 @@ final class ToldInFull {
     /** On leaving: nothing more is asked or given. */
     void end() {
         over = true;
+        unreadable.clear();
         answers.clear();
         queuedAnswers.set(0);
         sentOfBlocks.clear();

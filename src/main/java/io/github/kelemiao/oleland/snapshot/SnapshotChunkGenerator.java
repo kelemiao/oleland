@@ -94,7 +94,12 @@ public final class SnapshotChunkGenerator extends SandboxFlatGenerator {
      */
     private final MachineWakeQueue toWake = new MachineWakeQueue();
 
+    // Count only ticks reconstructed here, never the native updates that follow them.
+    private volatile int inferredBlockTicks;
+
     public int pendingWakeups() { return toWake.size(); }
+    public int inferredBlockTicks() { return inferredBlockTicks; }
+
     /**
      * Chunks generated before their new real terrain reached the snapshot. Only these need to be
      * patched after the player is moved; chunks generated after publication already contain the
@@ -111,6 +116,7 @@ public final class SnapshotChunkGenerator extends SandboxFlatGenerator {
      * to say before a player is placed; a generation worker may read it from then on.
      */
     public void retarget(WorldSnapshot snapshot) {
+        inferredBlockTicks = 0;
         this.snapshot = snapshot;
     }
 
@@ -528,6 +534,7 @@ public final class SnapshotChunkGenerator extends SandboxFlatGenerator {
                     } else {
                         level.scheduleTick(pos, block, remaining);
                     }
+                    inferredBlockTicks++;
                     woke = true;
                 }
             }

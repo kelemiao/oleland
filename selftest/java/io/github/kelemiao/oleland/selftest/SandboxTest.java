@@ -1,6 +1,7 @@
 package io.github.kelemiao.oleland.selftest;
 
 import io.github.kelemiao.oleland.OlelandClient;
+import io.github.kelemiao.oleland.kernel.InputEvidence;
 import io.github.kelemiao.oleland.compat.OlelandExitScreen;
 import io.github.kelemiao.oleland.mixin.session.ChatComponentAccessor;
 import io.github.kelemiao.oleland.mixin.session.ClientLevelAccessor;
@@ -26,6 +27,7 @@ import io.github.kelemiao.oleland.selftest.SelfTestRun.Stage;
 import com.mojang.brigadier.CommandDispatcher;
 import net.fabricmc.fabric.impl.networking.client.ClientConfigurationNetworkAddon;
 import net.fabricmc.fabric.impl.networking.client.ClientNetworkingImpl;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerEntityEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.fabricmc.fabric.api.networking.v1.ServerConfigurationConnectionEvents;
@@ -770,6 +772,7 @@ final class SandboxTest implements Stage {
     /** The crowd as the client has it when the key is pressed, and where each stood. */
     private List<Entity> crowd = List.of();
     private List<Vec3> crowdWhere = List.of();
+    private final Map<Integer, Difficulty> firstCrowdDifficulty = new ConcurrentHashMap<>();
     private ServerReading<CrowdOnServer> crowdOnServer;
     /** The last answer of the sandbox's server about the crowd: the one taken in the tick that gives up is of a reading just asked for. */
     private CrowdOnServer crowdLastAnswer;
@@ -1647,6 +1650,12 @@ final class SandboxTest implements Stage {
                     CrowdOnServer there = crowdOnServer.take();
                     if (there != null) {
                         crowdLastAnswer = there;
+                    }
+                    if ((there != null && there.isAllThere()) || partTicks > ACTION_WAIT_TICKS) {
+                        long matching = firstCrowdDifficulty.values().stream().filter(d -> d == difficultyAtKey).count();
+                        run.check("crowd-difficulty-at-first-load#" + iteration, matching == crowd.size(),
+                                matching + " of " + crowd.size() + " loaded with " + difficultyAtKey
+                                        + " on the first load, observed " + new java.util.HashSet<>(firstCrowdDifficulty.values()));
                     }
                     if (there != null && there.isAllThere()) {
                         crowdAnswered = true;
@@ -3116,6 +3125,12 @@ final class SandboxTest implements Stage {
             // Every one of them as the client has it now, by id: what is to be the same after the sandbox took over, and after leaving.
             crowd = theCrowd(mc);
             crowdWhere = crowd.stream().map(Entity::position).toList();
+            var crowdIds = crowd.stream().map(Entity::getId).collect(java.util.stream.Collectors.toUnmodifiableSet());
+            ServerEntityEvents.ENTITY_LOAD.register((entity, level) -> {
+                if (level.getServer() instanceof SandboxServer && crowdIds.contains(entity.getId())) {
+                    firstCrowdDifficulty.putIfAbsent(entity.getId(), level.getDifficulty());
+                }
+            });
             steed = theOneOf(crowd, EntityType.HORSE);
             helmeted = theOneOf(crowd, EntityType.ZOMBIE);
             // The two tamed ones of the crowd. As the game does when the player uses their pet, the wolf's owner is looked up on the client here:
@@ -3404,6 +3419,12 @@ final class SandboxTest implements Stage {
             wolfOnServer = new ServerReading<>();
         }
         SandboxSession.InFull inFull = session.inFull();
+        if (!toldIteration()) {
+            var inputs = session.kernelStatus().inputs();
+            run.check("no-servux-evidence" + tag(), inputs != null && inputs.blocks().accepted() == 0
+                            && inputs.entities().accepted() == 0 && inputs.blocks().unresolved() == 0
+                            && inputs.entities().unresolved() == 0, "capture without Servux " + inputs);
+        }
         // Of a server that does not tell: nothing was asked of it, and it was asked whether it tells at all. From the second iteration
         // on it has been asked twice over: once, and once more a second later. The first may come too soon after the join for that.
         boolean askedAright = toldIteration() ? inFull.askedOfEntities() >= 3
@@ -3520,6 +3541,11 @@ final class SandboxTest implements Stage {
                 + " chunks changed, " + session.missingChunks() + " of them not loaded");
         if (toldIteration()) {
             SandboxSession.InFull inFull = session.inFull();
+            var evidence = session.kernelStatus().inputs();
+            run.check("servux-replies-counted-once#" + iteration, evidence != null
+                            && evidence.entities().accepted() == 3 && evidence.blocks().accepted() == 1
+                            && session.entityEvidence(toldCow.getId()) == InputEvidence.Outcome.APPLIED,
+                    "corrected and repeated replies " + evidence);
             run.check("answers-are-the-sandboxs#" + iteration, inFull.toldOfEntities() == 3 && inFull.toldOfBlocks() == 1 && inFull.notRead() == NOT_THE_SANDBOXS
                             && inFull.waiting() == 0,
                     "asked of " + inFull.askedOfEntities() + " entities and " + inFull.askedOfBlocks() + " block entities; the sandbox was given what was said of "
@@ -3579,7 +3605,8 @@ final class SandboxTest implements Stage {
         pretend = new PretendServux(spoken, mc.level.registryAccess(), realListener);
         pretend.of(trader.getId(), traderTold());
         // Of the cow it says first what is true of another kind, which is not the sandbox's to make anything of.
-        pretend.of(toldCow.getId(), cowAsAnotherKind(), cowTold());
+        // A second valid reply for the same key must neither reload the cow nor count twice.
+        pretend.of(toldCow.getId(), cowAsAnotherKind(), cowTold(), cowTold());
         pretend.of(hitter.getId(), hitterTold());
         // Of the chest too it says first what is true of another kind of block entity.
         pretend.of(chest, chestAsAnotherKind(), chestTold());

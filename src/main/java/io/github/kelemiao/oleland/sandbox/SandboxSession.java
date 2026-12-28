@@ -5,6 +5,7 @@ import io.github.kelemiao.oleland.OlelandConfig;
 import io.github.kelemiao.oleland.compat.OlelandHurtScreen;
 import io.github.kelemiao.oleland.kernel.ConnectionScope;
 import io.github.kelemiao.oleland.kernel.PistonHandoff;
+import io.github.kelemiao.oleland.kernel.InputEvidence;
 import io.github.kelemiao.oleland.kernel.execution.BackendRun;
 import io.github.kelemiao.oleland.kernel.execution.ExecutionBackend;
 import io.github.kelemiao.oleland.mixin.session.ClientPacketListenerAccessor;
@@ -462,6 +463,7 @@ public final class SandboxSession {
                 ? advancementCopy.materialize(sandbox.getAdvancements()) : null;
     }
     private volatile WorldSnapshot snapshot;
+    private volatile InputEvidence inputs;
     private ChunkPos entryCenter;
     /** The world as the screen had it at the key: what the sandbox's server is given as it takes the player in. */
     private volatile WorldState worldState;
@@ -1103,16 +1105,22 @@ public final class SandboxSession {
                 screenRainMoved ? screenRainGoesUp : mc.level.getLevelData().isRaining(),
                 screenThunderMoved ? screenThunderGoesUp : ((LevelAccessor) mc.level).oleland$thunderLevel() >= 1.0F);
         long beforeWorld = System.nanoTime();
+        long captureTick = mc.level.getGameTime();
         if (OlelandConfig.contentSource() == OlelandConfig.ContentSource.LITEMATICA) {
             // The content of the sandbox is the schematic placement Litematica shows, not the world
             // around the player: nothing of the real world's entities goes in with it.
             snapshot = LitematicaSource.capture(mc.level);
+            inputs = new InputEvidence(snapshot.dimension().identifier().toString(), captureTick,
+                    InputEvidence.Terrain.PROJECTION, snapshot.missingChunkCount());
             snapshotNanos = System.nanoTime() - beforeWorld;
             server.generator().retarget(snapshot);
             mirrors = null;
             told = null;
         } else {
             snapshot = WorldSnapshot.capture(mc.level, player.chunkPosition(), loadedRadius(mc));
+            // Even in singleplayer this path copies the client cache, not the integrated server's queues.
+            inputs = new InputEvidence(snapshot.dimension().identifier().toString(), captureTick,
+                    InputEvidence.Terrain.CLIENT, snapshot.missingChunkCount());
             snapshotNanos = System.nanoTime() - beforeWorld;
             server.generator().retarget(snapshot);
             // Taken down before anything is kept, so that it is what the screen shows until the sandbox is in charge.
@@ -1132,6 +1140,9 @@ public final class SandboxSession {
         ChunkPos target = player.chunkPosition();
         started.execute(() -> {
             if (returning || wordSaid || server != started || !takingInFrozen) return;
+            // The parked world is peaceful. Vanilla checks despawning before tickNonPassenger,
+            // even while that tick is held. Set the captured difficulty before any mirror batch.
+            worldState.applyDifficultyTo(started);
             landing = target;
             started.sandboxLevel().getChunkSource().addTicketWithRadius(LANDING, target, SETTLED_RADIUS + 2);
             started.beginEntryTicks();
@@ -2260,6 +2271,22 @@ public final class SandboxSession {
                 OlelandClient.LOGGER.warn("Sandbox: no route for a packet of the sandbox: {}", packet.getClass().getName());
             }
             return;
+        }
+        if (takingInFrozen && mirrors != null && packet instanceof ClientboundRemoveEntitiesPacket removed) {
+            // Tracking can drop and re-add a whole batch while the local player moves out of
+            // the waiting dimension. catchUp already chose the surviving screen objects.
+            // Their replacement spawns are suppressed below, so ignore the matching untrack.
+            var ids = removed.getEntityIds();
+            if (ids.size() == 1) {
+                int id = ids.getInt(0);
+                if (entitiesBefore.contains(id) && mirrors.has(id)) return;
+            } else {
+                int[] forward = ids.intStream().filter(id -> !entitiesBefore.contains(id) || !mirrors.has(id)).toArray();
+                if (forward.length != ids.size()) {
+                    if (forward.length > 0) sandbox.handleRemoveEntities(new ClientboundRemoveEntitiesPacket(forward));
+                    return;
+                }
+            }
         }
         if (packet instanceof ClientboundAddEntityPacket added) {
             if (mirrors != null && mirrors.has(added.getId())) {
@@ -3756,16 +3783,32 @@ public final class SandboxSession {
 
     /** A read-only sample for tools. Does not touch live chunk or entity data. */
     public record KernelStatus(String logic, boolean frozen, int chunks, int heldMachineChunks,
-                               int queuedWakeups, boolean servux, InFull synchronization) {}
+                               int queuedWakeups, boolean servux, InFull synchronization, InputEvidence.Report inputs) {}
+
+    InputEvidence inputEvidence() { return inputs; }
+
+    /** Null means no Servux request was registered for this position in this capture. */
+    public InputEvidence.Outcome blockEvidence(BlockPos pos) {
+        InputEvidence current = inputs;
+        return current == null ? null : current.blocks().status(pos.asLong());
+    }
+
+    public InputEvidence.Outcome entityEvidence(int realId) {
+        InputEvidence current = inputs;
+        return current == null ? null : current.entities().status(realId);
+    }
 
     public KernelStatus kernelStatus() {
         SandboxServer local = server;
         WorldSnapshot captured = snapshot;
         ToldInFull pendingData = told;
+        InputEvidence evidence = inputs;
         return new KernelStatus(io.github.kelemiao.oleland.kernel.ServerLogicHost.selected(),
                 takingInFrozen, captured == null ? 0 : captured.chunkCount(), machines.heldChunks(),
                 local == null ? 0 : local.generator().pendingWakeups(), pendingData != null,
-                pendingData == null ? new InFull(0, 0, 0, 0, 0, 0, 0) : pendingData.count());
+                pendingData == null ? new InFull(0, 0, 0, 0, 0, 0, 0) : pendingData.count(),
+                evidence == null || captured == null ? null : evidence.report(captured.addedChunkCount(),
+                        local == null ? 0 : local.generator().inferredBlockTicks()));
     }
 
     /** Whether takeover refresh still holds simulation; for the self-test and diagnostics. */
@@ -6042,6 +6085,9 @@ public final class SandboxSession {
                     count.waiting() == 0 ? "" : ", " + count.waiting() + " waiting still for what they were said of", millisSince(openedNanos));
             asking.end();
         }
+        InputEvidence evidence = inputs;
+        inputs = null;
+        if (evidence != null) evidence.close();
     }
 
     /** Stops one sandbox, open or made ready, as fast as can be; whether nothing is left behind. */

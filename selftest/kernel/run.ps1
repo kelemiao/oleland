@@ -4,10 +4,12 @@ $output = Join-Path $PSScriptRoot ([guid]::NewGuid().ToString('N'))
 $classes = New-Item -Path $output -ItemType Directory
 try {
     $files = (Get-ChildItem -LiteralPath "$kernel/execution" -Filter '*.java').FullName
-    $tests = 'KernelTest', 'BackendTest', 'ClockBridgeTest', 'InstallationTest', 'ProcessFailureTest' |
+    $tests = 'InputEvidenceTest', 'KernelTest', 'BackendTest', 'ClockBridgeTest', 'InstallationTest', 'ProcessFailureTest' |
         ForEach-Object { Join-Path $PSScriptRoot "$_.java" }
-    javac --release 21 -encoding UTF-8 -d $output "$kernel/ServerLane.java" "$kernel/SessionLifecycle.java" @tests @files
+    javac --release 21 -encoding UTF-8 -d $output "$kernel/ServerLane.java" "$kernel/SessionLifecycle.java" "$kernel/InputEvidence.java" @tests @files
     if ($LASTEXITCODE -ne 0) { throw 'Kernel test compilation failed' }
+    java -cp $output InputEvidenceTest
+    if ($LASTEXITCODE -ne 0) { throw 'Input evidence test failed' }
     java -cp $output KernelTest
     if ($LASTEXITCODE -ne 0) { throw 'Kernel test failed' }
     java -cp $output BackendTest

@@ -80,6 +80,11 @@ final class PretendServux {
     /** Questions dropped on purpose, see {@link #dropNextQuestion}. */
     private int dropped;
     private int malformed;
+    private final Map<BlockPos, Integer> truncatedReplies = new HashMap<>();
+
+    void truncateReplies(BlockPos block, int count) {
+        truncatedReplies.put(block, count);
+    }
     private boolean saidWhatIsNotTheirs;
     /** How many questions were written when last looked, and how many ticks since one more was. */
     private int seenWritten;
@@ -104,6 +109,11 @@ final class PretendServux {
 
     void of(BlockPos block, CompoundTag... said) {
         ofBlocks.put(block, List.of(said));
+    }
+
+    void sendLateReply(BlockPos block) {
+        truncatedReplies.remove(block);
+        answerOf(block);
     }
 
     /** Drops the next question of this block entity, as a packet lost on the way would be. */
@@ -215,6 +225,19 @@ final class PretendServux {
      * a question that is to be dropped on the way is not answered.
      */
     private void answerOf(BlockPos block) {
+        if (truncatedReplies.getOrDefault(block, 0) > 0) {
+            truncatedReplies.merge(block, -1, Integer::sum);
+            FriendlyByteBuf buf = new FriendlyByteBuf(Unpooled.buffer());
+            try {
+                buf.writeVarInt(SAYS_OF_A_BLOCK);
+                buf.writeBlockPos(block);
+                buf.writeInt(16);
+                say(bytes(buf));
+            } finally {
+                buf.release();
+            }
+            return;
+        }
         if (dropOnce.remove(block)) {
             dropped++;
             return;

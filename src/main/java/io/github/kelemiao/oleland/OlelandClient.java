@@ -114,6 +114,24 @@ public final class OlelandClient implements ClientModInitializer {
                                         + "   wake=" + info.queuedWakeups() + "   frozen=" + info.frozen()
                                         + "   Servux=" + (info.servux() ? "waiting " + sync.waiting()
                                         + ", unanswered " + sync.unanswered() : "off");
+                                var inputs = info.inputs();
+                                if (inputs != null) {
+                                    var scope = inputs.scope();
+                                    report += "\n#" + scope.capture() + " " + scope.dimension() + " " + scope.terrain()
+                                            + " @clientGT " + scope.clientTick() + "   missingAtKey=" + scope.missingAtCapture()
+                                            + "   added=" + inputs.laterChunks() + "   inferredBlockTicks=" + inputs.inferredBlockTicks();
+                                    if (info.servux()) {
+                                        var blocks = inputs.blocks();
+                                        var entities = inputs.entities();
+                                        report += "\nServux blocks=" + blocks.accepted() + " entities=" + entities.accepted()
+                                                + " pending=" + (blocks.pending() + entities.pending() + entities.buffered())
+                                                + " missing=" + (blocks.missing() + entities.missing())
+                                                + " noData=" + (blocks.noData() + entities.noData())
+                                                + " removed=" + entities.removed()
+                                                + " rejected=" + (blocks.rejected() + entities.rejected())
+                                                + " stored=" + blocks.stored() + " replayFailed=" + blocks.replayFailed();
+                                    }
+                                }
                             }
                             context.getSource().sendFeedback(Component.literal(report));
                             return 1;

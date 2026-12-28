@@ -3,6 +3,7 @@ package io.github.kelemiao.oleland.selftest;
 import io.github.kelemiao.oleland.OlelandConfig;
 import io.github.kelemiao.oleland.mixin.session.ChatComponentAccessor;
 import io.github.kelemiao.oleland.mixin.session.LevelRendererAccessor;
+import io.github.kelemiao.oleland.kernel.InputEvidence;
 import io.github.kelemiao.oleland.sandbox.SandboxManager;
 import io.github.kelemiao.oleland.sandbox.SandboxServer;
 import io.github.kelemiao.oleland.sandbox.SandboxSession;
@@ -207,6 +208,8 @@ final class SyncTest implements Stage {
     private int holdingTntId = -1;
     private boolean holdingBlockSent;
     private boolean holdingEntityTweaked;
+    private Entity initialCharge;
+    private boolean removalForwarded;
     private boolean holdingLateTntSent;
     private boolean holdingReadRequested;
     private volatile boolean holdingReadComplete;
@@ -467,6 +470,9 @@ final class SyncTest implements Stage {
                     for (BlockPos chest : ringChests) {
                         pretend.of(chest, blockTold("minecraft:chest"));
                     }
+                    // Real request keys, but an unreadable payload. One key recovers, one never does.
+                    pretend.truncateReplies(ringChests[1], 1);
+                    pretend.truncateReplies(ringChests[2], 10);
                     pretend.of(probeChest, chestFullOfDiamonds(mc.level.registryAccess()));
                     // The comparator beside it is a block entity too, and asked of: a real server answers of it,
                     // and the chunk is not told in full before every answer of it is given.
@@ -509,6 +515,14 @@ final class SyncTest implements Stage {
                 }
                 if (inCharge) {
                     session = open;
+                    var inputs = session.kernelStatus().inputs();
+                    run.check("client-capture-scope", inputs != null && inputs.scope().capture() > 0
+                                    && inputs.scope().terrain() == InputEvidence.Terrain.CLIENT
+                                    && inputs.scope().dimension().equals(session.snapshot().dimension().identifier().toString()),
+                            "initial capture " + inputs);
+                    run.check("frozen-tracker-keeps-real-entity", initialCharge != null && !initialCharge.isRemoved()
+                                    && mc.level.getEntity(holdingTntId) == initialCharge,
+                            "the queued local untrack preserved the original charge");
                     checkTheCommandTree(mc, run, "merged-command-tree");
                     run.check("no-extra-movement-on-entry", open.idleMovesToTheRealServer() == 0,
                             "real body updates at takeover: " + open.idleMovesToTheRealServer());
@@ -522,6 +536,11 @@ final class SyncTest implements Stage {
                         Entity entity = mc.level.getEntity(holdingTntId);
                         if (entity instanceof PrimedTnt tnt) {
                             holdingEntityTweaked = true;
+                            initialCharge = tnt;
+                            // Simulate local tracking dropping an existing entity before takeover.
+                            var listener = open.sandboxListener();
+                            var untrack = new ClientboundRemoveEntitiesPacket(holdingTntId);
+                            SandboxSession.dispatch(listener, untrack, () -> listener.handleRemoveEntities(untrack));
                             tnt.setBlockState(Blocks.STONE.defaultBlockState());
                         }
                     }
@@ -1200,6 +1219,23 @@ final class SyncTest implements Stage {
                     // given it ran, and read the full chest.
                     boolean stoodStill = probeTicksBeforeTheAnswer >= 3 && probeOutputWasChanged
                             && probeOutputBeforeTheAnswer == PROBE_OUTPUT_SET;
+                    var inputs = session.kernelStatus().inputs();
+                    var recovered = session.blockEvidence(ringChests[1]);
+                    var rejected = session.blockEvidence(ringChests[2]);
+                    run.check("servux-truncated-retry-and-release", pretend.asksOf(ringChests[1]) == 2
+                                    && (recovered == InputEvidence.Outcome.UNCHANGED || recovered == InputEvidence.Outcome.APPLIED
+                                    || recovered == InputEvidence.Outcome.STORED)
+                                    && pretend.asksOf(ringChests[2]) == 3 && rejected == InputEvidence.Outcome.REJECTED
+                                    && !session.waitingForChunk(ringChests[2].getX() >> 4, ringChests[2].getZ() >> 4)
+                                    && session.entityEvidence(holdingTntId) == InputEvidence.Outcome.APPLIED,
+                            "recovered=" + recovered + " after " + pretend.asksOf(ringChests[1])
+                                    + ", unresolved=" + rejected + " after " + pretend.asksOf(ringChests[2])
+                                    + ", TNT=" + session.entityEvidence(holdingTntId));
+                    var reply = session.blockEvidence(probeChest);
+                    run.check("servux-evidence-after-delayed-teleport", inputs != null && inputs.laterChunks() > 0
+                                    && inputs.blocks().accepted() > 0 && (reply == InputEvidence.Outcome.APPLIED
+                                    || reply == InputEvidence.Outcome.UNCHANGED),
+                            "delayed chest " + reply + ", " + inputs);
                     run.check("chunk-waits-to-be-told-in-full-before-it-simulates",
                             stoodStill && probeTicksAfterTheAnswer >= 5 && probeOutputAfterTheAnswer == 15
                                     && session.heldUntilTold() > 0,
@@ -1217,6 +1253,9 @@ final class SyncTest implements Stage {
                                     + pretend.answeredAtTick(probeChest) + "; the sandbox followed the teleport on tick "
                                     + probeFollowedAtTick + "; asked of " + pretend.blocksAskedInOrder() + ", of which not answered "
                                     + pretend.neverAnswered());
+                    // A valid reply can arrive after the final retry. Duplicates must be harmless.
+                    pretend.sendLateReply(ringChests[2]);
+                    pretend.sendLateReply(ringChests[2]);
                     go(Part.PATCHED_HOPPER);
                 }
             }
@@ -1285,6 +1324,17 @@ final class SyncTest implements Stage {
                 });
                 if (loaderTicks > 0 && firstLoaderTick < 0) firstLoaderTick = loaderTicks;
                 if (firstLoaderTick > 0 && loaderTicks - firstLoaderTick >= 50) {
+                    var late = session.blockEvidence(ringChests[2]);
+                    var summary = session.kernelStatus().inputs().blocks();
+                    run.check("late-reply-after-release", (late == InputEvidence.Outcome.APPLIED
+                                    || late == InputEvidence.Outcome.UNCHANGED || late == InputEvidence.Outcome.STORED)
+                                    && summary.accepted() == session.inFull().toldOfBlocks()
+                                    && !session.waitingForChunk(ringChests[2].getX() >> 4, ringChests[2].getZ() >> 4),
+                            "late answer " + late + ", " + summary);
+                    // Verify normal removal routing resumes, without deleting the test's charge.
+                    var untrack = new ClientboundRemoveEntitiesPacket(holdingTntId);
+                    SandboxSession.dispatch(session.sandboxListener(), untrack, () -> removalForwarded = true);
+                    run.check("active-tracker-removal-forwarded", removalForwarded, "local removal routed after thaw");
                     run.check("carpet-keeps-origin-ticking", true, "old chunk ticking with Carpet only, TNT ticks="
                             + (loaderTicks - firstLoaderTick));
                     OlelandConfig.setForceLoadSandbox(true);
@@ -1368,6 +1418,9 @@ final class SyncTest implements Stage {
                 if (SandboxManager.state() == SandboxManager.State.IDLE && SandboxSession.current() == null) {
                     // Exercise routing only. Never send a malformed packet onto either connection.
                     if (!sentDeopState) {
+                        run.check("servux-evidence-reset-on-exit", session.kernelStatus().inputs() == null
+                                        && session.blockEvidence(probeChest) == null,
+                                "no input evidence remains on the closed session");
                         var wire = realListener.getConnection();
                         run.check("reject-invalid-return-movement",
                                 SandboxSession.toTheSandbox(wire, new ServerboundMovePlayerPacket.Pos(

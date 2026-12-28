@@ -82,6 +82,14 @@ python -I selftest/audit-mixins.py <游戏 jar> <解包后的 Fabric API 类目�
 
 前者检查会话转换、服务启动互斥、准备与排队取消、启动时重复取消、执行器拒绝任务、异常退出、桥接协议与能力约束。后者检查不同线程和嵌套回调的连接归属、清理条件、机器成组放行、Servux 就绪索引、唤醒队列次序和并发去重。活塞检查覆盖六个方向的伸出与回缩、负载丢失、进度不同、方向冲突、落地状态不一致和特殊方块。
 
+### 内嵌输入与接管回归
+
+`run.ps1` 中的 `InputEvidenceTest` 验证采集编号、未登记键、乱序、暂存和回放、退出清理，以及超时与有效回复的 500 次竞争。游戏测试在独立客户端副本和已有许可记录的本机测试服中串行运行。不要使用玩家存档。
+
+- `sync` 用 `PretendServux` 对两个确实问过的箱子返回截断数据。一个第二次收到有效答复，另一个三次后解除区块等待，随后收到两份有效答复，只能接收一次。传送落点附近另一只箱子的回复至少延迟 40 刻，比较器应从 7 变为 15。另查接管冻结期间本地取消跟踪不会移除原有 TNT，解冻后恢复正常移除路由。退出后按键和报告都不可再查到旧会话。
+- `sandbox -Iterations 9` 第 7 轮在服务端首次加载每个镜像时检查难度与按键时一致，并验证 91 个实体在本地服可见，客户端对象在接管、返回时保持一致。第 8、9 轮分别用 Servux 第二代和第一代协议回复错误类型、正确类型和重复数据，核对实际实体状态与接收数。无 Servux 的轮次不应出现请求记录。
+- `realservux` 使用下面的[发行测试](#真实-servux-与运行中造石机)。核对传送落点箱子的应用状态、后补区块数和实际收包计数。它与上面的可控故障测试分开运行。
+
 ### 连续活塞接管
 
 ```powershell
@@ -107,9 +115,9 @@ if ($results[0] -ne 'PASS' -or $ms.Count -ne 24) { throw 'incomplete run' }
 ```powershell
 ./gradlew.bat :1.21.11:buildAndCollect :1.21.11:fabricBridge
 $java = (Get-Command java.exe).Source
-$client = 'build/libs/0.3.87/oleland-0.3.87+1.21.11.jar'
+$client = 'build/libs/0.3.88/oleland-0.3.88+1.21.11.jar'
 $main = 'io.github.kelemiao.oleland.kernel.execution.ServerDiagnostics'
-$bridge = 'build/libs/0.3.87/bridge/oleland-fabric-bridge-0.3.87+1.21.11.jar'
+$bridge = 'build/libs/0.3.88/bridge/oleland-fabric-bridge-0.3.88+1.21.11.jar'
 $template = 'run-selftest/server-combined054'
 & $java -cp $client $main inspect fabric $template 1536 $bridge
 ```
@@ -153,8 +161,8 @@ $template = 'run-selftest/server-combined054'
 
 ```powershell
 ./gradlew.bat :1.21.11:fabricBridge :1.21.11:bridgeFixture
-$bridge = 'build/libs/0.3.87/bridge/oleland-fabric-bridge-0.3.87+1.21.11.jar'
-$fixture = 'versions/1.21.11/build/bridge-test/oleland-bridge-fixture-0.3.87+1.21.11.jar'
+$bridge = 'build/libs/0.3.88/bridge/oleland-fabric-bridge-0.3.88+1.21.11.jar'
+$fixture = 'versions/1.21.11/build/bridge-test/oleland-bridge-fixture-0.3.88+1.21.11.jar'
 ./selftest/kernel/dedicated.ps1 -Template $template -Java $java -BridgeJar $bridge
 ./selftest/kernel/dedicated.ps1 -Template $template -Java $java -BridgeJar $bridge -FixtureJar $fixture -SnapshotTest
 ```
@@ -221,7 +229,7 @@ try {
 
 ```powershell
 ./gradlew.bat :1.21.11:build '-Poleland.selftest=release'
-$testJar = (Resolve-Path 'versions/1.21.11/build/libs/oleland-0.3.87+1.21.11.jar').Path
+$testJar = (Resolve-Path 'versions/1.21.11/build/libs/oleland-0.3.88+1.21.11.jar').Path
 ./selftest/release/launch.ps1 -Scenario realservux -Dest $copy -ServerProperties $properties -Jar $testJar -Run 1 -Xmx 5G
 ```
 
