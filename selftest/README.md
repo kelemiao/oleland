@@ -18,6 +18,7 @@ Oleland 用全自动自测代替手工试玩。每次运行一个“场景”，
 | `java/.../selftest/RouteProtectionTest.java` | 场景 `routeprotection`：实际原服命令同步开启，沙盒内原生嵌套进度与停止指令不外泄；原服连接原样且原服实际回应进度不变 |
 | `java/.../selftest/IntegratedArchiveTest.java` | 场景 `integratedarchive`：无作弊单人原始世界直接命令读取 V2 同刻档案，核对实际原生规则、容器/计划刻/玩家；继续运行并正常保存重开 |
 | `java/.../selftest/PlatformTerrainUiTest.java` | 场景 `platformterrainui`：实际原单人 V2 静态档案、暂停菜单实验库、官方双核心实际地形证明、取消退役及原版计划刻拒绝，脚本 `kernel/static-terrain-ui.ps1` 使用独立审核测试模板；不进行在线账号登录 |
+| `kernel/static-terrain.ps1 -OfflineSyntheticLogin` | 可选真实合成离线玩家原版初次登录控件，复制已审核平台和严格 region 到全新的回环单身份测试实例；核对明确新出生点及空背包，生产审核实例仍在线模式且不登录账号 |
 | `kernel/static-terrain.ps1` | 独立 Fabric 原生静态档案到两个官方核心的完整区块证据、拒绝及退出 |
 | `kernel/acceptance-matrix.ps1` | 同一隔离源码候选按实际场景依次验收，保留源码/构建/模组摘要及逐项报告；多个不同配置各自运行，不能冒称任意组合 |
 | `java/.../selftest/HeavyTest.java` | 场景 `heavy`：先 `/summon` 3800 个盔甲架再进沙盒，检查沙盒服务端收齐全部实体，并量进入/退出掉帧 |

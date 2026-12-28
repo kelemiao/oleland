@@ -12,6 +12,7 @@ public final class PlatformProcessBackend implements ExecutionBackend<PlatformPr
     private final DedicatedBackend process;
     private final PlatformWire.Kind kind;
     private final java.util.List<StaticTerrainPlan.ChunkProof> terrain;
+    private final StaticTerrainPlan.Landing landing;
     private final Consumer<String> log;
     private ServerSocket listener;
     private PlatformWire wire;
@@ -24,8 +25,10 @@ public final class PlatformProcessBackend implements ExecutionBackend<PlatformPr
             default -> throw new IllegalArgumentException("Paper or Folia installation required");
         };
         process=DedicatedBackend.platformChild(stage, log);
-        terrain=stage.terrain();this.log=Objects.requireNonNull(log);
+        terrain=stage.terrain();landing=stage.landing();this.log=Objects.requireNonNull(log);
     }
+
+    public StaticTerrainPlan.Landing freshLanding(){return landing;}
 
     public java.util.List<StaticTerrainPlan.ChunkProof> terrainProofs(){return java.util.List.copyOf(terrain);}
 
@@ -41,7 +44,7 @@ public final class PlatformProcessBackend implements ExecutionBackend<PlatformPr
     }
 
     public void prepare() throws IOException {
-        process.prepare(); wire=PlatformWire.fresh(kind,!terrain.isEmpty());
+        process.prepare(); wire=PlatformWire.fresh(kind,!terrain.isEmpty(),landing!=null);
         listener=new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"));
         listener.setSoTimeout(120000);
     }
@@ -49,7 +52,7 @@ public final class PlatformProcessBackend implements ExecutionBackend<PlatformPr
     public Link launch() throws IOException {
         var child=process.launch(PlatformWire.ENV, wire.ticket(listener.getLocalPort()));
         try {
-            link=new Link(child, listener, wire, kind,terrain,log);
+            link=new Link(child, listener, wire, kind,terrain,landing,log);
             link.start();
             return link;
         } catch (RuntimeException | Error failure) {
@@ -78,14 +81,15 @@ public final class PlatformProcessBackend implements ExecutionBackend<PlatformPr
         private final PlatformWire wire;
         private final PlatformWire.Kind kind;
         private final java.util.List<StaticTerrainPlan.ChunkProof> terrain;
+        private final StaticTerrainPlan.Landing landing;
         private final Consumer<String> log;
         private final ArrayBlockingQueue<Request<?>> requests=new ArrayBlockingQueue<>(32);
         private volatile Socket socket;
         private volatile boolean ready, closing;
         private volatile Throwable failure;
 
-        Link(DedicatedBackend.ConsoleHost child, ServerSocket listener, PlatformWire wire, PlatformWire.Kind kind,java.util.List<StaticTerrainPlan.ChunkProof> terrain,Consumer<String> log) {
-            this.terrain=terrain;this.log=log;
+        Link(DedicatedBackend.ConsoleHost child, ServerSocket listener, PlatformWire wire, PlatformWire.Kind kind,java.util.List<StaticTerrainPlan.ChunkProof> terrain,StaticTerrainPlan.Landing landing,Consumer<String> log) {
+            this.terrain=terrain;this.landing=landing;this.log=log;
             this.child=child; this.listener=listener; this.wire=wire; this.kind=kind;
             exit=child.termination().whenComplete((value,error)->{
                 if (!closing) stop(error!=null?error:new IOException("Platform server exited before retirement"));
@@ -111,6 +115,10 @@ public final class PlatformProcessBackend implements ExecutionBackend<PlatformPr
                         if(!actual.sha256().equals(proof.sha256()))throw new IOException("Native terrain proof mismatch "+proof.x()+","+proof.z()
                                 +" expected="+proof.sha256()+" actual="+actual.sha256());
                         log.accept("VERIFIED owned static terrain "+proof.x()+","+proof.z()+" at native point time "+actual.gameTime()+" sha256="+actual.sha256());
+                    }
+                    if(landing!=null){
+                        if(!wire.configureLanding(in,out,landing))throw new IOException("Native fresh landing refused");
+                        log.accept("VERIFIED native fresh spawn with radius zero at "+landing+"; no source player state imported");
                     }
                     if(!wire.confirmTerrain(in,out))throw new IOException("Platform static terrain admission refused");
                     accepted.setSoTimeout(10000);

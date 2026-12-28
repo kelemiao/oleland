@@ -49,6 +49,21 @@ public final class PlatformWireTest {
         rd.writeLong(terrainId);rd.writeLong(1);rd.writeInt(3);rd.writeInt(-4);rd.writeLong(42);rd.writeBoolean(true);rd.writeUTF(expected.sha256());
         var verified=terrain.verifyTerrain(new DataInputStream(new ByteArrayInputStream(bytes.toByteArray())),out,expected);
         if(!verified.owned()||!verified.sha256().equals(expected.sha256()))throw new AssertionError("Terrain digest receipt");
-        System.out.println("PASS platform wire kind, token, Folia clock rejection, stale/wrong point, unowned reading, explicit terrain version and old peer refusal");
+        var landing=PlatformWire.fresh(PlatformWire.Kind.PAPER,true,true);
+        String[] landingTicket=landing.ticket(1).split(":");
+        if(!landingTicket[3].equals("terrain3"))throw new AssertionError("Landing wire downgrade");
+        long landingId=Long.parseLong(landingTicket[1]);byte[] landingKey=Base64.getUrlDecoder().decode(landingTicket[2]);
+        rejects(()->landing.accept(hello(landingId,landingKey,0,2),out));
+        rejects(()->terrain.accept(hello(terrainId,terrainKey,0,3),out));
+        landing.accept(hello(landingId,landingKey,0,3),out);
+        var freshPoint=new StaticTerrainPlan.Landing(3,64,4);
+        var landingFrame=new ByteArrayOutputStream();var landingResponse=new DataOutputStream(landingFrame);
+        landingResponse.writeLong(landingId);landingResponse.writeLong(1);landingResponse.writeBoolean(true);
+        landingResponse.writeInt(3);landingResponse.writeInt(64);landingResponse.writeInt(4);
+        if(!landing.configureLanding(new DataInputStream(new ByteArrayInputStream(landingFrame.toByteArray())),out,freshPoint))
+            throw new AssertionError("Landing acknowledgement refused");
+        rejects(()->terrain.configureLanding(new DataInputStream(InputStream.nullInputStream()),out,freshPoint));
+        try{new StaticTerrainPlan.Landing(3,Integer.MAX_VALUE,4);throw new AssertionError("Landing y overflow");}catch(IllegalArgumentException expectedFailure){}
+        System.out.println("PASS platform wire kind, token, Folia clock rejection, stale/wrong point, unowned reading, exact terrain/landing versions and old peer refusal");
     }
 }

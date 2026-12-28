@@ -48,9 +48,11 @@ public abstract class FabricNetworkingMixin implements FabricCurrentAddons {
      */
     @Inject(method = "getClientPlayAddon", at = @At("HEAD"), cancellable = true)
     private static void oleland$sandboxAddon(CallbackInfoReturnable<ClientPlayNetworkAddon> cir) {
-        ClientPlayNetworkAddon addon = FabricNetworking.currentAddon();
-        if (addon != null) {
-            cir.setReturnValue(addon);
+        var choice=FabricNetworking.currentAddon();
+        if(choice.authoritative()){
+            // An explicitly owned but unavailable addon is deliberately null.
+            // Letting Fabric fall through here can send on the last unrelated login.
+            cir.setReturnValue(choice.addon());
         }
     }
 

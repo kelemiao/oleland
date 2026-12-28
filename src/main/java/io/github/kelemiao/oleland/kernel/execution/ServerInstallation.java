@@ -311,7 +311,7 @@ public final class ServerInstallation {
                 generated.put("world/region/"+region.name(),new Entry(path,Files.size(path),digest(path)));
             }
         }
-        return new Stage(root, port, digest(settings),admission,terrain==null?List.of():terrain.chunks(),generated);
+        return new Stage(root, port, digest(settings),admission,terrain==null?List.of():terrain.chunks(),terrain==null?null:terrain.landing(),generated);
     }
 
     /** Opaque per-run handle. Never point a launch at the original template. */
@@ -320,21 +320,23 @@ public final class ServerInstallation {
         private final int port;
         private final String settings, whitelist;
         private final List<StaticTerrainPlan.ChunkProof> terrain;
+        private final StaticTerrainPlan.Landing landing;
         private final Map<String,Entry> generated;
         private boolean claimed;
 
-        private Stage(Path root, int port, String settings,String whitelist,List<StaticTerrainPlan.ChunkProof> terrain,Map<String,Entry> generated) {
+        private Stage(Path root, int port, String settings,String whitelist,List<StaticTerrainPlan.ChunkProof> terrain,StaticTerrainPlan.Landing landing,Map<String,Entry> generated) {
             this.root = root;
             this.port = port;
             this.settings = settings;
             this.whitelist=whitelist;
-            this.terrain=List.copyOf(terrain);this.generated=Map.copyOf(generated);
+            this.terrain=List.copyOf(terrain);this.landing=landing;this.generated=Map.copyOf(generated);
         }
 
         public Summary profile() { return summary; }
         public int port() { return port; }
         public Path directory() { return root; }
         public List<StaticTerrainPlan.ChunkProof> terrain(){return terrain;}
+        public StaticTerrainPlan.Landing landing(){return landing;}
 
         synchronized void claimForLaunch() throws IOException {
             if (claimed) throw new IOException("Staged installation already used");

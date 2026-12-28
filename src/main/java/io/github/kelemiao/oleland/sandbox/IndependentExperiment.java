@@ -246,7 +246,12 @@ public final class IndependentExperiment {
                 &&profileExists(mc,ServerInstallation.Kind.FABRIC);
     }
 
-    public static int terrain(String requested,String kindName){
+    public static int terrain(String requested,String kindName){return terrain(requested,kindName,null);}
+    public static int terrainAt(String requested,String kindName,int x,int y,int z){
+        try{return terrain(requested,kindName,new StaticTerrainPlan.Landing(x,y,z));}
+        catch(IllegalArgumentException invalid){message(invalid.getMessage());return 0;}
+    }
+    private static int terrain(String requested,String kindName,StaticTerrainPlan.Landing landing){
         Minecraft mc=Minecraft.getInstance();
         final String archive;final ServerInstallation.Kind kind;
         try{archive=name(requested);kind=platform(kindName);}
@@ -257,9 +262,10 @@ public final class IndependentExperiment {
         var prior=mc.screen;var source=mc.getConnection();var level=mc.level;
         mc.setScreen(new ConfirmScreen(accepted->{
             mc.setScreen(prior);
-            if(accepted&&mc.getConnection()==source&&mc.level==level&&canReviewTerrain(mc))begin(mc,archive,kind);
+            if(accepted&&mc.getConnection()==source&&mc.level==level&&canReviewTerrain(mc))begin(mc,archive,kind,landing);
         },Component.translatable("oleland.independent.terrain.title",kind.name()),
-                Component.translatable("oleland.independent.terrain.body",archive,kind.name())));
+                landing==null?Component.translatable("oleland.independent.terrain.body",archive,kind.name()):
+                        Component.translatable("oleland.independent.terrain.landing.body",archive,kind.name(),landing.x(),landing.y(),landing.z())));
         return 1;
     }
 
@@ -299,7 +305,8 @@ public final class IndependentExperiment {
         terrainBack=mc.screen;
         Screen back=terrainBack;
         var owner=host;
-        var proofs=((PlatformProcessBackend)plan.backend()).terrainProofs();
+        var platform=(PlatformProcessBackend)plan.backend();
+        var proofs=platform.terrainProofs();var landing=platform.freshLanding();
         long minX=proofs.stream().mapToLong(v->(long)v.x()*16).min().orElseThrow(),maxX=proofs.stream().mapToLong(v->(long)v.x()*16+15).max().orElseThrow();
         long minZ=proofs.stream().mapToLong(v->(long)v.z()*16).min().orElseThrow(),maxZ=proofs.stream().mapToLong(v->(long)v.z()*16+15).max().orElseThrow();
         var prompt=new ConfirmScreen(accepted->{
@@ -311,7 +318,8 @@ public final class IndependentExperiment {
                 connectPrepared(mc);
             }catch(Exception failure){message("实验未能完成: "+failure.getMessage());stop(mc,false);}
         },Component.translatable("oleland.independent.terrain.verified.title",plan.kind().name()),
-                Component.translatable("oleland.independent.terrain.verified.body",proofs.size(),minX,maxX,minZ,maxZ));
+                landing==null?Component.translatable("oleland.independent.terrain.verified.body",proofs.size(),minX,maxX,minZ,maxZ):
+                        Component.translatable("oleland.independent.terrain.landing.verified",proofs.size(),landing.x(),landing.y(),landing.z()));
         terrainPrompt=prompt;mc.setScreen(prompt);
         message("目标核心已实际验证全部约定地形；尚未断开原连接或登录。");
     }
@@ -327,10 +335,11 @@ public final class IndependentExperiment {
                 new ServerData("Oleland Independent "+plan.kind(),address,ServerData.Type.OTHER),false,null);
     }
 
-    private static void begin(Minecraft mc,String archive,ServerInstallation.Kind kind){
+    private static void begin(Minecraft mc,String archive,ServerInstallation.Kind kind){begin(mc,archive,kind,null);}
+    private static void begin(Minecraft mc,String archive,ServerInstallation.Kind kind,StaticTerrainPlan.Landing landing){
         if(busy()||SandboxManager.isActive())return;
         boolean terrain=archive!=null&&kind!=ServerInstallation.Kind.FABRIC;
-        if(terrain&&!canReviewTerrain(mc))return;
+        if(terrain&&!canReviewTerrain(mc)||landing!=null&&!terrain)return;
         var access=terrain?mc.level.registryAccess():null;
         var dir=directory(mc);var game=mc.gameDirectory.toPath();var player=mc.getUser().getProfileId();var playerName=mc.getUser().getName();
         // While preparing, retain the original connection. Only a confirmed ready
@@ -354,7 +363,7 @@ public final class IndependentExperiment {
                     var scratch=Files.createDirectories(dir.resolve("terrain-preflight"));
                     if(Files.isSymbolicLink(scratch))throw new IOException("静态校验临时目录不能为链接");
                     var staticPlan=NativeStaticTerrain.prepareArchive(dir.resolve(archive+".oleland"),sourceSha,player,access,scratch,
-                            StaticTerrainPlan.Scope.TERRAIN_ONLY_DISCARD_PLAYER_AND_WORLD_PHASE);
+                            StaticTerrainPlan.Scope.TERRAIN_ONLY_DISCARD_PLAYER_AND_WORLD_PHASE,landing);
                     stage=profile.stageStaticTerrain(dir.resolve("runs"),sha,staticPlan,player,playerName);
                 }else stage=frame==null?profile.stageForProfile(dir.resolve("runs"),sha,player,playerName):profile.stage(dir.resolve("runs"),sha);
                 java.util.function.Consumer<String> log=line->OlelandClient.LOGGER.debug("Independent local: {}",line);

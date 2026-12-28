@@ -72,7 +72,7 @@ public final class PlatformTerrainTest {
         }
     }
     public static void main(String[]args)throws Exception{
-        if(args.length!=11)throw new IllegalArgumentException("JAVA SOURCE PORT SOURCE_TEMPLATE SOURCE_BRIDGE PAPER_TEMPLATE FOLIA_TEMPLATE PLATFORM_BRIDGE WORK ACTIVE_ARCHIVE ACTIVE_REVIEW");
+        if(args.length!=11&&args.length!=12)throw new IllegalArgumentException("JAVA SOURCE PORT SOURCE_TEMPLATE SOURCE_BRIDGE PAPER_TEMPLATE FOLIA_TEMPLATE PLATFORM_BRIDGE WORK ACTIVE_ARCHIVE ACTIVE_REVIEW");
         net.minecraft.SharedConstants.tryDetectVersion();net.minecraft.server.Bootstrap.bootStrap();
         var java=Path.of(args[0]);var source=Path.of(args[1]);int port=Integer.parseInt(args[2]);
         var review=ServerInstallation.inspect(ServerInstallation.Kind.FABRIC,java,Path.of(args[3]),Path.of(args[4]),2048).summary().digest();
@@ -87,7 +87,12 @@ public final class PlatformTerrainTest {
         try{NativeStaticTerrain.prepareArchive(Path.of(args[9]),args[10],SYNTHETIC,captured.registries(),scratch,SCOPE);
             throw new AssertionError("Active actual terrain archive accepted");}
         catch(IOException expected){System.out.println("PASS actual prior active machine archive refused: "+expected.getMessage());}
-        var plan=NativeStaticTerrain.prepareArchive(archive,review,SYNTHETIC,captured.registries(),scratch,SCOPE);
+        var landing=new StaticTerrainPlan.Landing(-520,-60,680);
+        try{NativeStaticTerrain.prepareArchive(archive,review,SYNTHETIC,captured.registries(),scratch,SCOPE,new StaticTerrainPlan.Landing(-520,65,680));
+            throw new AssertionError("Unsafe native landing accepted");}
+        catch(IOException expected){System.out.println("PASS missing source floor rejected");}
+        var plan=NativeStaticTerrain.prepareArchive(archive,review,SYNTHETIC,captured.registries(),scratch,SCOPE,landing);
+        check(landing.equals(plan.landing()),"Lost explicit landing");
         check(plan.chunks().size()==2&&plan.sourceHadContext(),"Missing static plan");
         System.out.println("TERRAIN-ONLY source player/world phase explicitly not imported, chunk proofs="+plan.chunks());
         var bridge=Path.of(args[7]);
@@ -96,6 +101,8 @@ public final class PlatformTerrainTest {
             var reviewed=ServerInstallation.inspect(kind,java,template,bridge,2048);
             System.out.println("Reviewed target "+kind+" "+reviewed.summary().digest()+" files "+reviewed.fileDigests());
             checkTarget(reviewed,work.resolve(kind.name()),plan);
+            if(args.length==12&&args[11].equals("offline-synthetic"))
+                PlatformOfflineLandingTest.run(reviewed,work.resolve(kind.name()+"-offline-controls"),plan,java.toString());
         }
         System.out.println("PASS actual Fabric static archive to two official independent platforms (not player/world-phase continuation)");
     }

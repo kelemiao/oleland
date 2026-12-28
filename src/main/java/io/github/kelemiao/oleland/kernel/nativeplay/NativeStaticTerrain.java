@@ -74,7 +74,7 @@ public final class NativeStaticTerrain {
 
     private record Validated(ChunkSnapshot source,CompoundTag nativeTag,StaticTerrainPlan.ChunkProof proof){}
 
-    private static Validated validate(ChunkSnapshot snapshot,RegistryAccess access)throws IOException{
+    private static Validated validate(ChunkSnapshot snapshot,RegistryAccess access,StaticTerrainPlan.Landing landing)throws IOException{
         var in=new DataInputStream(new ByteArrayInputStream(snapshot.nbt()));
         var source=NbtIo.read(in,NbtAccounter.create(16L<<20));
         require(in.read()==-1&&source.getIntOr("DataVersion",-1)==SharedConstants.getCurrentVersion().dataVersion().version()
@@ -130,6 +130,14 @@ public final class NativeStaticTerrain {
 
         var sections=new HashMap<Integer,LevelChunkSection>();for(var section:data.sectionData())
             if(section.chunkSection()!=null)sections.put(section.y(),section.chunkSection());
+        if(landing!=null&&(landing.x()>>4)==snapshot.x()&&(landing.z()>>4)==snapshot.z()){
+            int lx=landing.x()&15,lz=landing.z()&15,y=landing.y();
+            for(int z=lz-1;z<=lz+1;z++)for(int x=lx-1;x<=lx+1;x++){
+                require(StaticTerrainDigest.landingFloor(BuiltInRegistries.BLOCK.getKey(sections.get((y-1)>>4).getBlockState(x,(y-1)&15,z).getBlock()).toString()),"Unsafe archived landing support");
+                for(int h=y;h<=height.getMaxY();h++)
+                    require(sections.get(h>>4).getBlockState(x,h&15,z).isAir(),"Archived landing not open to sky");
+            }
+        }
         var blockEntities=new HashMap<BlockPos,CompoundTag>();
         for(var saved:data.blockEntities()){
             var p=new BlockPos(saved.getInt("x").orElseThrow(),saved.getInt("y").orElseThrow(),saved.getInt("z").orElseThrow());
@@ -179,16 +187,21 @@ public final class NativeStaticTerrain {
 
     public static StaticTerrainPlan prepareArchive(Path archive,String approvedSourceReview,UUID expectedSourceProfile,
                                                   RegistryAccess access,Path scratch,StaticTerrainPlan.Scope scope)throws IOException{
+        return prepareArchive(archive,approvedSourceReview,expectedSourceProfile,access,scratch,scope,null);
+    }
+    public static StaticTerrainPlan prepareArchive(Path archive,String approvedSourceReview,UUID expectedSourceProfile,
+                                                  RegistryAccess access,Path scratch,StaticTerrainPlan.Scope scope,StaticTerrainPlan.Landing landing)throws IOException{
         require(scope==StaticTerrainPlan.Scope.TERRAIN_ONLY_DISCARD_PLAYER_AND_WORLD_PHASE,"Explicit terrain-only scope required");
         var source=SessionArchive.read(archive,approvedSourceReview,expectedSourceProfile);
-        return prepare(source,approvedSourceReview,access,scratch,scope);
+        return prepare(source,approvedSourceReview,access,scratch,scope,landing);
     }
 
-    private static StaticTerrainPlan prepare(FrozenSession source,String sourceReview,RegistryAccess access,Path scratch,StaticTerrainPlan.Scope scope)throws IOException{
+    private static StaticTerrainPlan prepare(FrozenSession source,String sourceReview,RegistryAccess access,Path scratch,StaticTerrainPlan.Scope scope,StaticTerrainPlan.Landing landing)throws IOException{
         require(source!=null&&scope==StaticTerrainPlan.Scope.TERRAIN_ONLY_DISCARD_PLAYER_AND_WORLD_PHASE
                 &&source.chunks().frames().size()<=StaticTerrainPlan.MAX_CHUNKS,"Explicit bounded terrain-only scope required");
+        if(landing!=null)require(source.chunks().frames().stream().anyMatch(c->c.x()==landing.x()>>4&&c.z()==landing.z()>>4),"Explicit landing outside archived chunks");
         var validated=new ArrayList<Validated>();
-        try{for(var frame:source.chunks().frames())validated.add(validate(frame,access));}
+        try{for(var frame:source.chunks().frames())validated.add(validate(frame,access,landing));}
         catch(RuntimeException invalid){throw new IOException("Native static chunk validation rejected",invalid);}
         require(Files.isDirectory(scratch,LinkOption.NOFOLLOW_LINKS),"Owned static terrain scratch directory required");
         var dir=Files.createTempDirectory(scratch,"oleland-static-region-");
@@ -215,7 +228,7 @@ public final class NativeStaticTerrain {
             }
         }
         return new StaticTerrainPlan(scope,sourceReview,source.player().gameTime(),source.context()!=null,
-                validated.stream().map(Validated::proof).toList(),regions);
+                validated.stream().map(Validated::proof).toList(),regions,landing);
         }finally{
             // Region bytes have been defensively copied. Clean only this exact
             // native helper-owned direct child, never the caller scratch parent.

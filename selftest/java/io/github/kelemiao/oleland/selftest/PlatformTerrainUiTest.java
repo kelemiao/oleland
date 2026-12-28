@@ -36,7 +36,8 @@ import static org.lwjgl.glfw.GLFW.*;
  * is intentionally declined and the original source remains connected. */
 final class PlatformTerrainUiTest implements SelfTestRun.Stage {
     private enum Part{TITLE,LOAD,CONFIG,STATIC_FILE,ACTIVE_SETUP,ACTIVE_FILE,LIBRARY,PAPER_CONFIRM,PAPER_PROOF,
-        PAPER_RETIRE,FOLIA_CONFIRM,FOLIA_PROOF,FOLIA_RETIRE,NEGATIVE_CONFIRM,NEGATIVE_RESULT,FINISH}
+        PAPER_RETIRE,FOLIA_CONFIRM,FOLIA_PROOF,FOLIA_RETIRE,PAPER_AT_CONFIRM,PAPER_AT_PROOF,PAPER_AT_RETIRE,
+        UNSAFE_CONFIRM,UNSAFE_RESULT,NEGATIVE_CONFIRM,NEGATIVE_RESULT,FINISH}
     private Part part=Part.TITLE;
     private int ticks,reviewTicks;
     private final String id=UUID.randomUUID().toString().replace("-","");
@@ -45,6 +46,7 @@ final class PlatformTerrainUiTest implements SelfTestRun.Stage {
     private ClientPacketListener original;
     private UUID profile;
     private BlockPos gold,chest,scheduled;
+    private StaticTerrainPlan.Landing landing;
     private CompletableFuture<List<ServerInstallation.Summary>> config;
     private CompletableFuture<Boolean> setup;
     private CompletableFuture<?> retired;
@@ -88,19 +90,23 @@ final class PlatformTerrainUiTest implements SelfTestRun.Stage {
             catch(IOException failure){throw new UncheckedIOException(failure);}
         });
     }
-    private void proof(Minecraft mc,SelfTestRun run,String kind)throws Exception{
-        run.check(kind+"-source-connected",sourceUnchanged(mc),"same original native integrated server still connected");
+    private void proof(Minecraft mc,SelfTestRun run,String kind,String label,StaticTerrainPlan.Landing expected)throws Exception{
+        run.check(label+"-source-connected",sourceUnchanged(mc),"same original native integrated server still connected");
+        var plan=field("plan");var accessor=plan.getClass().getDeclaredMethod("backend");accessor.setAccessible(true);
+        var platform=(PlatformProcessBackend)accessor.invoke(plan);
+        run.check(label+"-fresh-spawn-scope",Objects.equals(expected,platform.freshLanding()),
+                expected==null?"preview only; no spawn promise":"actual native target proof and explicit fresh spawn "+expected);
         var host=(PlatformProcessBackend.Link)field("host");
         var backendRun=(BackendRun<?>)field("run");
         port=(Integer)field("port");
         retired=host.termination().toCompletableFuture();
-        run.check(kind+"-target-native-proof",host.readyForLogin()&&backendRun.profile().capabilities()
+        run.check(label+"-target-native-proof",host.readyForLogin()&&backendRun.profile().capabilities()
                 .contains(ExecutionBackend.Capability.STATIC_TERRAIN_IMPORT),
                 "actual isolated authenticated target verified all native terrain before second modal; no login yet");
-        run.check(kind+"-second-modal",mc.screen.getTitle().getString().contains(kind.toUpperCase(Locale.ROOT)),
+        run.check(label+"-second-modal",mc.screen.getTitle().getString().contains(kind.toUpperCase(Locale.ROOT)),
                 "actual verified "+kind+" confirmation is distinct from preparation");
-        capture(mc,"static-"+kind+"-verified");
-        press(mc,false,run,kind+"-decline-native-login");
+        capture(mc,"static-"+label+"-verified");
+        press(mc,false,run,label+"-decline-native-login");
     }
     private void checkRetired(Minecraft mc,SelfTestRun run,String kind)throws Exception{
         var value=retired.join();
@@ -134,6 +140,13 @@ final class PlatformTerrainUiTest implements SelfTestRun.Stage {
                     source=mc.getSingleplayerServer();original=mc.getConnection();profile=mc.player.getUUID();
                     run.check("static-source-actual-profile",profile.equals(mc.getUser().getProfileId()),"current native integrated synthetic test profile");
                     gold=mc.player.blockPosition().offset(3,3,0);chest=gold.west();scheduled=gold.east();
+                    int bx=(mc.player.blockPosition().getX()>>4)*16,bz=(mc.player.blockPosition().getZ()>>4)*16,y=mc.player.blockPosition().getY();
+                    for(int lx:new int[]{3,12})for(int lz:new int[]{3,12}){
+                        if(landing==null&&Math.max(Math.abs(bx+lx-gold.getX()),Math.abs(bz+lz-gold.getZ()))>2
+                                &&Math.max(Math.abs(bx+lx-chest.getX()),Math.abs(bz+lz-chest.getZ()))>2)
+                            landing=new StaticTerrainPlan.Landing(bx+lx,y,bz+lz);
+                    }
+                    if(landing==null)throw new IllegalStateException("Fixture safe spawn selection failed");
                     setup=source.submit(()->{
                         var level=source.overworld();
                         level.getGameRules().set(GameRules.SPAWN_MOBS,false,source);
@@ -217,13 +230,13 @@ final class PlatformTerrainUiTest implements SelfTestRun.Stage {
                 }
                 case PAPER_PROOF -> {
                     if("AWAITING_TERRAIN_LOGIN".equals(IndependentExperiment.status())&&mc.screen instanceof ConfirmScreen){
-                        if(++reviewTicks>=14){proof(mc,run,"paper");next(Part.PAPER_RETIRE);}
+                        if(++reviewTicks>=14){proof(mc,run,"paper","paper-preview",null);next(Part.PAPER_RETIRE);}
                     }else if(!IndependentExperiment.busy()&&ticks>20)run.check("paper-native-proof",false,IndependentExperiment.lastMessage());
                 }
                 case PAPER_RETIRE -> {
                     if(IndependentExperiment.busy()||!retired.isDone())break;
-                    checkRetired(mc,run,"paper");mc.setScreen(null);
-                    mc.player.connection.sendCommand("oleland independent terrain "+archive+" folia");next(Part.FOLIA_CONFIRM);
+                    checkRetired(mc,run,"paper-preview");mc.setScreen(null);
+                    mc.player.connection.sendCommand("oleland independent terrain "+archive+" folia at "+landing.x()+" "+landing.y()+" "+landing.z());next(Part.FOLIA_CONFIRM);
                 }
                 case FOLIA_CONFIRM -> {
                     if(!(mc.screen instanceof ConfirmScreen))break;
@@ -231,13 +244,43 @@ final class PlatformTerrainUiTest implements SelfTestRun.Stage {
                 }
                 case FOLIA_PROOF -> {
                     if("AWAITING_TERRAIN_LOGIN".equals(IndependentExperiment.status())&&mc.screen instanceof ConfirmScreen){
-                        if(++reviewTicks>=14){proof(mc,run,"folia");next(Part.FOLIA_RETIRE);}
+                        if(++reviewTicks>=14){proof(mc,run,"folia","folia-landing",landing);next(Part.FOLIA_RETIRE);}
                     }else if(!IndependentExperiment.busy()&&ticks>20)run.check("folia-native-proof",false,IndependentExperiment.lastMessage());
                 }
                 case FOLIA_RETIRE -> {
                     if(IndependentExperiment.busy()||!retired.isDone())break;
-                    checkRetired(mc,run,"folia");mc.setScreen(null);
-                    mc.player.connection.sendCommand("oleland independent terrain "+active+" paper");next(Part.NEGATIVE_CONFIRM);
+                    checkRetired(mc,run,"folia-landing");mc.setScreen(null);
+                    mc.player.connection.sendCommand("oleland independent terrain "+archive+" paper at "+landing.x()+" "+landing.y()+" "+landing.z());
+                    next(Part.PAPER_AT_CONFIRM);
+                }
+                case PAPER_AT_CONFIRM -> {
+                    if(!(mc.screen instanceof ConfirmScreen))break;
+                    press(mc,true,run,"paper-landing-prepare");next(Part.PAPER_AT_PROOF);
+                }
+                case PAPER_AT_PROOF -> {
+                    if("AWAITING_TERRAIN_LOGIN".equals(IndependentExperiment.status())&&mc.screen instanceof ConfirmScreen){
+                        if(++reviewTicks>=14){proof(mc,run,"paper","paper-landing",landing);next(Part.PAPER_AT_RETIRE);}
+                    }else if(!IndependentExperiment.busy()&&ticks>20)run.check("paper-landing-native-proof",false,IndependentExperiment.lastMessage());
+                }
+                case PAPER_AT_RETIRE -> {
+                    if(IndependentExperiment.busy()||!retired.isDone())break;
+                    checkRetired(mc,run,"paper-landing");mc.setScreen(null);
+                    mc.player.connection.sendCommand("oleland independent terrain "+archive+" paper at "+landing.x()+" 65 "+landing.z());
+                    next(Part.UNSAFE_CONFIRM);
+                }
+                case UNSAFE_CONFIRM -> {
+                    if(!(mc.screen instanceof ConfirmScreen))break;
+                    press(mc,true,run,"unsafe-landing-prepare");next(Part.UNSAFE_RESULT);
+                }
+                case UNSAFE_RESULT -> {
+                    if("AWAITING_TERRAIN_LOGIN".equals(IndependentExperiment.status()))
+                        run.check("unsafe-landing-refusal",false,"unsafe source landing admitted");
+                    if(!IndependentExperiment.busy()&&ticks>10){
+                        run.check("unsafe-landing-refusal",IndependentExperiment.lastMessage().contains("Unsafe archived landing support"),
+                                IndependentExperiment.lastMessage());
+                        run.check("unsafe-original-intact",sourceUnchanged(mc),"unsafe source landing did not disconnect original");
+                        mc.setScreen(null);mc.player.connection.sendCommand("oleland independent terrain "+active+" paper");next(Part.NEGATIVE_CONFIRM);
+                    }
                 }
                 case NEGATIVE_CONFIRM -> {
                     if(!(mc.screen instanceof ConfirmScreen))break;

@@ -75,6 +75,8 @@
   "oleland.independent.active": "请先离开独立 Fabric 实验，再使用内嵌沙盒。",
   "oleland.independent.terrain.title": "为 %s 准备静态地形？",
   "oleland.independent.terrain.body": "档案 %s：只将严格支持的静态方块、生物群系和简单容器复制到全新的 %s 世界。不导入玩家状态、时钟、活动机器或原世界相位；不支持的内容直接拒绝。在单独通过原生核验并选择登录前，不关闭当前连接。",
+  "oleland.independent.terrain.landing.body": "档案 %s → %s，仅静态地形。请求全新玩家出生方块 X %s，Y %s，Z %s。源与目标原生核验必须确认完整安全地面和露天空间；不安全或活动地形拒绝。不迁移玩家或世界相位；第二次确认前原连接保留。",
+  "oleland.independent.terrain.landing.verified": "隔离核心实际核验 %s 区块与全新原版出生点 X %s、Y %s、Z %s（重生半径0）。是否以全新原版在线玩家进入？只在明确同意后关闭原连接。不恢复原玩家状态、时钟或世界相位。",
   "oleland.independent.terrain.verified.title": "%s 原生静态地形核验通过",
   "oleland.independent.terrain.verified.body": "隔离核心在启动时实际核验了 %s 区块（X %s 至 %s，Z %s 至 %s；外框可能有空缺）。是否以全新原生在线玩家进入？这将关闭原连接。不会恢复原玩家状态或世界相位，导入区块可能距离新出生点较远；退出不自动回原服。",
   "oleland.independent.platform.title": "启动全新的 %s 实验？",

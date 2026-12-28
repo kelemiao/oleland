@@ -4,6 +4,7 @@ import io.github.kelemiao.oleland.kernel.execution.PlatformWire;
 import io.github.kelemiao.oleland.kernel.execution.SignalTrace;
 import io.github.kelemiao.oleland.kernel.execution.TickCommand;
 import io.github.kelemiao.oleland.kernel.execution.StaticTerrainDigest;
+import io.github.kelemiao.oleland.kernel.execution.StaticTerrainPlan;
 import org.bukkit.Chunk;
 import org.bukkit.block.Container;
 import org.bukkit.event.player.AsyncPlayerPreLoginEvent;
@@ -30,8 +31,9 @@ public final class PlatformBridgePlugin extends JavaPlugin implements Listener, 
     private volatile PlatformWire.Peer peer;
     private volatile boolean stopping;
     private String ticket;
-    private boolean terrainMode;
+    private boolean terrainMode,landingMode;
     private volatile boolean terrainConfirmed;
+    private volatile org.bukkit.Location confirmedLanding;
     private PlatformWire.Kind kind;
     private record ClockTask(TickCommand command, CompletableFuture<PlatformWire.Clock> result) {}
     private final ArrayBlockingQueue<ClockTask> clockTasks = new ArrayBlockingQueue<>(32);
@@ -42,7 +44,8 @@ public final class PlatformBridgePlugin extends JavaPlugin implements Listener, 
         if(!"1.21.11".equals(getServer().getMinecraftVersion()) || !"127.0.0.1".equals(getServer().getIp()))
             throw new IllegalStateException("Expected Oleland 1.21.11 loopback server");
         kind=isFolia()?PlatformWire.Kind.FOLIA:PlatformWire.Kind.PAPER;
-        terrainMode=ticket.endsWith(":terrain2");
+        landingMode=ticket.endsWith(":terrain3");
+        terrainMode=landingMode||ticket.endsWith(":terrain2");
         getServer().getPluginManager().registerEvents(this,this);
     }
 
@@ -158,6 +161,53 @@ public final class PlatformBridgePlugin extends JavaPlugin implements Listener, 
     @EventHandler public void beforeLogin(AsyncPlayerPreLoginEvent event){
         if(terrainMode&&!terrainConfirmed)
             event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_OTHER,net.kyori.adventure.text.Component.text("Static terrain is not verified"));
+    }
+
+    @Override public boolean configureLanding(StaticTerrainPlan.Landing landing)throws Exception{
+        if(!terrainMode||!landingMode||terrainConfirmed||stopping)return false;
+        World world=global(()->getServer().getWorld("world"));
+        if(world==null)return false;
+        int cx=landing.x()>>4,cz=landing.z()>>4;
+        if(!global(()->world.isChunkLoaded(cx,cz)))return false;
+        var verified=new CompletableFuture<Boolean>();
+        Runnable check=()->{
+            if(verified.isDone()||stopping)return;
+            try{
+                if(!getServer().isOwnedByCurrentRegion(world,cx,cz)||!world.isChunkLoaded(cx,cz)){verified.complete(false);return;}
+                var snapshot=world.getChunkAt(cx,cz).getChunkSnapshot(false,false,false);
+                int lx=landing.x()&15,lz=landing.z()&15,y=landing.y();
+                for(int z=lz-1;z<=lz+1;z++)for(int x=lx-1;x<=lx+1;x++){
+                    if(!StaticTerrainDigest.landingFloor(snapshot.getBlockType(x,y-1,z).getKey().toString())){verified.complete(false);return;}
+                    for(int h=y;h<world.getMaxHeight();h++)
+                        if(!StaticTerrainDigest.landingAir(snapshot.getBlockType(x,h,z).getKey().toString())){verified.complete(false);return;}
+                }
+                verified.complete(true);
+            }catch(Throwable failure){verified.completeExceptionally(failure);}
+        };
+        if(kind==PlatformWire.Kind.PAPER)getServer().getGlobalRegionScheduler().execute(this,check);
+        else getServer().getRegionScheduler().run(this,world,cx,cz,scheduled->check.run());
+        if(!verified.get(10,TimeUnit.SECONDS))return false;
+        return global(()->{
+            if(!world.setGameRule(org.bukkit.GameRule.SPAWN_RADIUS,0)
+                    ||!world.setSpawnLocation(landing.x(),landing.y(),landing.z(),0f))return false;
+            var nativeSpawn=world.getSpawnLocation();
+            boolean exact=nativeSpawn.getBlockX()==landing.x()&&nativeSpawn.getBlockY()==landing.y()&&nativeSpawn.getBlockZ()==landing.z()
+                    &&Integer.valueOf(0).equals(world.getGameRuleValue(org.bukkit.GameRule.SPAWN_RADIUS));
+            if(exact){
+                confirmedLanding=new org.bukkit.Location(world,landing.x()+0.5,landing.y(),landing.z()+0.5,0f,0f);
+                getLogger().info("OLELAND fresh native spawn confirmed "+landing+" radius=0; no player data imported");
+            }
+            return exact;
+        });
+    }
+
+    // Native configuration-phase selection, not a cross-region or live player teleport.
+    @EventHandler public void freshLanding(io.papermc.paper.event.player.AsyncPlayerSpawnLocationEvent event){
+        var location=confirmedLanding;
+        if(terrainMode&&landingMode&&terrainConfirmed&&!stopping&&location!=null&&event.isNewPlayer()){
+            event.setSpawnLocation(location.clone());
+            getLogger().info("OLELAND explicit fresh native login landing supplied");
+        }
     }
 
     @Override public boolean confirmTerrain() {

@@ -2,6 +2,7 @@ package io.github.kelemiao.oleland.sandbox;
 
 import io.github.kelemiao.oleland.OlelandClient;
 import io.github.kelemiao.oleland.kernel.ConnectionScope;
+import io.github.kelemiao.oleland.kernel.PlayAddonOwnership;
 import io.github.kelemiao.oleland.mixin.session.FabricAddonAccessor;
 import net.minecraft.client.Minecraft;
 import net.fabricmc.fabric.impl.networking.AbstractChanneledNetworkAddon;
@@ -41,34 +42,33 @@ public final class FabricNetworking {
         return setters;
     }
 
-    /**
-     * The addon Fabric API is to hand out for the client now: the sandbox's own while the sandbox is
-     * in charge, and {@code null} otherwise, which leaves it to Fabric API.
-     */
-    public static ClientPlayNetworkAddon currentAddon() {
-        SandboxSession speaking = SandboxSession.speakingForMods();
-        if (speaking != null) {
-            // The sandbox's own connection is having its say to the mods before it is in charge: what
-            // they send in answer goes by the sandbox's addon, as it will once the sandbox is in charge.
-            ClientPacketListener listener = speaking.sandboxListener();
-            return listener == null ? null : ClientNetworkingImpl.getAddon(listener);
+    /** Publish an explicit native endpoint choice. A scoped/active endpoint
+     * which lost its connection intentionally yields null, not the global
+     * last-logged-in addon (which could belong to the original server). */
+    public static PlayAddonOwnership.Choice<ClientPlayNetworkAddon> currentAddon(){
+        SandboxSession scoped=SandboxSession.speakingForMods();
+        SandboxSession active=SandboxSession.current();
+        var mc=Minecraft.getInstance();
+        var listener=mc==null?null:mc.getConnection();
+        var source=new PlayAddonOwnership.Endpoint<>(listener,live(listener));
+        boolean disposableDefault;
+        synchronized(setters){
+            Connection held=owner(FABRIC.oleland$playAddon());
+            disposableDefault=held!=null&&SandboxSession.retired(held);
         }
-        SandboxSession session = SandboxSession.current();
-        ClientPacketListener listener = null;
-        if (session == null || !session.inCharge()) {
-            // Nobody is in the sandbox, so the addon is the player's own listener's. Fabric API's is
-            // whichever play listener was made last, and a sandbox made ready in the background makes
-            // one: left alone, what mods have to say on the real server's connection would be handed
-            // to the sandbox's addon, and go missing.
-            Minecraft minecraft = Minecraft.getInstance();
-            listener = minecraft.getConnection();
-        } else {
-            listener = session.sandboxListener();
-            if (listener == null || !session.ownsLocal(listener.getConnection())) {
-                return null;
-            }
-        }
-        return listener == null ? null : ClientNetworkingImpl.getAddon(listener);
+        return PlayAddonOwnership.choose(scoped!=null,endpoint(scoped),
+                active!=null&&active.inCharge(),endpoint(active),source,disposableDefault,
+                ClientNetworkingImpl::getAddon);
+    }
+
+    private static boolean live(ClientPacketListener listener){
+        return listener!=null&&listener.getConnection().isConnected()
+                &&listener.getConnection().getPacketListener()==listener;
+    }
+    private static PlayAddonOwnership.Endpoint<ClientPacketListener> endpoint(SandboxSession owner){
+        if(owner==null)return null;
+        var listener=owner.sandboxListener();
+        return new PlayAddonOwnership.Endpoint<>(listener,live(listener)&&owner.ownsLocal(listener.getConnection()));
     }
 
     /**

@@ -125,6 +125,24 @@ public final class OlelandClient implements ClientModInitializer {
 
     private static final CommandDispatcher<FabricClientCommandSource> LOCAL_COMMANDS=new CommandDispatcher<>();
 
+    private static com.mojang.brigadier.builder.LiteralArgumentBuilder<FabricClientCommandSource> terrainCommand(){
+        return ClientCommandManager.literal("terrain")
+                .then(ClientCommandManager.argument("archive",com.mojang.brigadier.arguments.StringArgumentType.word())
+                        .then(ClientCommandManager.argument("kind",com.mojang.brigadier.arguments.StringArgumentType.word())
+                                .executes(c->io.github.kelemiao.oleland.sandbox.IndependentExperiment.terrain(
+                                        com.mojang.brigadier.arguments.StringArgumentType.getString(c,"archive"),
+                                        com.mojang.brigadier.arguments.StringArgumentType.getString(c,"kind")))
+                                .then(ClientCommandManager.literal("at")
+                                        .then(ClientCommandManager.argument("x",com.mojang.brigadier.arguments.IntegerArgumentType.integer())
+                                                .then(ClientCommandManager.argument("y",com.mojang.brigadier.arguments.IntegerArgumentType.integer())
+                                                        .then(ClientCommandManager.argument("z",com.mojang.brigadier.arguments.IntegerArgumentType.integer())
+                                                                .executes(c->io.github.kelemiao.oleland.sandbox.IndependentExperiment.terrainAt(
+                                                                        com.mojang.brigadier.arguments.StringArgumentType.getString(c,"archive"),
+                                                                        com.mojang.brigadier.arguments.StringArgumentType.getString(c,"kind"),
+                                                                        com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(c,"x"),
+                                                                        com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(c,"y"),
+                                                                        com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(c,"z")))))))));
+    }
     private static void registerOlelandCommands(CommandDispatcher<FabricClientCommandSource> dispatcher){
         dispatcher.register(ClientCommandManager.literal("oleland")
                         .executes(context -> {
@@ -178,12 +196,7 @@ public final class OlelandClient implements ClientModInitializer {
                                                                                         com.mojang.brigadier.arguments.StringArgumentType.getString(c,"bridge"),
                                                                                         com.mojang.brigadier.arguments.StringArgumentType.getString(c,"sha256"),
                                                                                         com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(c,"heap")))))))))
-                                .then(ClientCommandManager.literal("terrain")
-                                        .then(ClientCommandManager.argument("archive",com.mojang.brigadier.arguments.StringArgumentType.word())
-                                                .then(ClientCommandManager.argument("kind",com.mojang.brigadier.arguments.StringArgumentType.word())
-                                                        .executes(c->io.github.kelemiao.oleland.sandbox.IndependentExperiment.terrain(
-                                                                com.mojang.brigadier.arguments.StringArgumentType.getString(c,"archive"),
-                                                                com.mojang.brigadier.arguments.StringArgumentType.getString(c,"kind"))))))
+                                .then(terrainCommand())
                                 .then(ClientCommandManager.literal("fresh")
                                         .then(ClientCommandManager.argument("kind", com.mojang.brigadier.arguments.StringArgumentType.word())
                                                 .executes(c -> io.github.kelemiao.oleland.sandbox.IndependentExperiment.fresh(

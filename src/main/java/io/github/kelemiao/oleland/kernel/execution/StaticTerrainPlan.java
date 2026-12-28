@@ -23,6 +23,15 @@ public final class StaticTerrainPlan {
         }
         @Override public byte[] bytes(){return bytes.clone();}
     }
+    /** Explicit fresh landing only; never copied from source player state. */
+    public record Landing(int x,int y,int z){
+        public Landing{
+            if(!ChunkSnapshot.valid(x>>4,z>>4)||y<=StaticTerrainDigest.MIN_Y||y>=StaticTerrainDigest.MAX_Y-1
+                    ||(x&15)==0||(x&15)==15||(z&15)==0||(z&15)==15)
+                throw new IllegalArgumentException("Landing must be inside one archived chunk");
+        }
+    }
+    private final Landing landing;
     private final Scope scope;
     private final String sourceReview;
     private final long sourceGameTime;
@@ -31,6 +40,9 @@ public final class StaticTerrainPlan {
     private final List<Region> regions;
 
     public StaticTerrainPlan(Scope scope,String sourceReview,long sourceGameTime,boolean sourceHadContext,List<ChunkProof> chunks,List<Region> regions){
+        this(scope,sourceReview,sourceGameTime,sourceHadContext,chunks,regions,null);
+    }
+    public StaticTerrainPlan(Scope scope,String sourceReview,long sourceGameTime,boolean sourceHadContext,List<ChunkProof> chunks,List<Region> regions,Landing landing){
         if(scope!=Scope.TERRAIN_ONLY_DISCARD_PLAYER_AND_WORLD_PHASE||sourceReview==null||!sourceReview.matches("[0-9a-f]{64}")||sourceGameTime<0||chunks==null||chunks.isEmpty()
                 ||chunks.size()>MAX_CHUNKS||regions==null||regions.isEmpty()||regions.size()>MAX_CHUNKS)
             throw new IllegalArgumentException("Explicit bounded terrain-only plan required");
@@ -45,8 +57,11 @@ public final class StaticTerrainPlan {
         }
         if(!actual.equals(regionNames))throw new IllegalArgumentException("Region file ownership differs from static chunks");
         this.scope=scope;this.sourceReview=sourceReview;this.sourceGameTime=sourceGameTime;this.sourceHadContext=sourceHadContext;
+        if(landing!=null&&!seen.contains((landing.x>>4)+","+(landing.z>>4)))throw new IllegalArgumentException("Landing outside imported chunks");
+        this.landing=landing;
         this.chunks=List.copyOf(chunks);this.regions=List.copyOf(regions);
     }
+    public Landing landing(){return landing;}
     public Scope scope(){return scope;}
     public String sourceReview(){return sourceReview;}
     public long sourceGameTime(){return sourceGameTime;}

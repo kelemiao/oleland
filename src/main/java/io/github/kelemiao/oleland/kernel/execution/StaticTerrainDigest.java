@@ -27,6 +27,9 @@ public final class StaticTerrainDigest {
     }
     public static boolean vanilla(String id){return id!=null&&id.matches("minecraft:[a-z0-9_./-]{1,96}");}
 
+    /** Deliberately narrow known full, nonhazardous, nonfalling landing support. */
+    public static boolean landingFloor(String id){return Set.of("minecraft:bedrock","minecraft:dirt","minecraft:grass_block","minecraft:stone","minecraft:cobblestone","minecraft:smooth_stone","minecraft:gold_block","minecraft:iron_block","minecraft:deepslate","minecraft:bricks").contains(id);}
+    public static boolean landingAir(String id){return "minecraft:air".equals(id)||"minecraft:cave_air".equals(id)||"minecraft:void_air".equals(id);}
     /** Bukkit may emit property names in a different order from Mojang. Include all values, canonicalize only order. */
     public static String canonicalBlock(String data){
         if(data==null||data.length()>1024)throw new IllegalArgumentException("Invalid block data");

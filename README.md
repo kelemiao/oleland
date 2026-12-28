@@ -106,6 +106,8 @@
 
 ## 当前进度
 
+**0.3.100** 严格静态 Paper/Folia 地形还可用 `/oleland independent terrain NAME paper|folia at X Y Z` 明确指定全新玩家的安全出生方块，源/目标必须分别核验完整安全地面与露天范围，原版新玩家事件使用该点，不迁移源玩家/库存/世界相位。两个官方核心均通过真实合成离线新玩家的原生初次传送包及空背包验收，并继续支持生产在线单人白名单；真实在线账号未测试。[验收与边界](docs/execution-backends.md)
+
 **0.3.99** 当前同版世界内打开实验库，P/F 或 `/oleland independent terrain NAME paper|folia` 可将明确支持的静态原版地形导入已审核官方 Paper/Folia 的全新独立世界。实际目标原生核验成功后另一次确认，取消保留原连接并退休子进程。活动机器/计划刻/其他非便携区域拒绝，不是玩家或世界相位迁移，独立本机原版登录仍需明确同意。[支持范围/实测](docs/execution-backends.md)
 
 **0.3.98** 直接在未共享的原版单人主世界执行 `/oleland independent export-integrated NAME SHA256 1`，从所有者线程读取限定的同刻玩家、活跃区块及世界上下文，原存档无需进入内嵌沙盒或额外保存，不写回原世界。新版帧携带显式支持的原版规则、天气、时间、困难度、静态边界；旧档保持原义，旧桥不降级。真实独立接收及原版十刻回归通过。[边界及验收](docs/execution-backends.md)

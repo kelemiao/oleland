@@ -614,6 +614,11 @@ final class SandboxTest implements Stage {
     private Map<String, Integer> threadsBefore;
     /** Taken after the first return: the first sandbox starts threads that are shared from then on. */
     private Map<String, Integer> threadsSettled;
+    // Actual pools that already had live workers before the first sandbox.
+    // Never exempt a new pool merely because a thread name resembles one.
+    private final java.util.Set<java.util.concurrent.ForkJoinPool> preexistingJoinPools=
+            java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+    private int settledPreexistingWorkers;
     private SandboxServer server;
     private Path serverDirectory;
     /**
@@ -2462,19 +2467,45 @@ final class SandboxTest implements Stage {
      * left are to be gone by then, and the one made ready has the same few as any other.
      */
     private void countThreads(Minecraft mc, SelfTestRun run, int sandboxes) {
-        Map<String, Integer> threads = threadNames();
+        var live=Thread.getAllStackTraces();
+        Map<String,Integer> threads=new TreeMap<>();
+        int knownWorkers=0;
+        for(Thread thread:live.keySet()){
+            threads.merge(thread.getName(),1,Integer::sum);
+            if(thread instanceof java.util.concurrent.ForkJoinWorkerThread worker
+                    &&preexistingJoinPools.contains(worker.getPool())
+                    &&POOL_THREAD_PREFIXES.stream().noneMatch(thread.getName()::startsWith))knownWorkers++;
+        }
+        // Existing actual object identity, not a name pattern, is the evidence
+        // these are not newly created sandbox-owned pools. Verify their native
+        // configured bound independently instead of enlarging THREAD_SLACK.
+        boolean poolsBounded=preexistingJoinPools.stream().allMatch(pool->pool.getPoolSize()<=pool.getParallelism());
+        run.check("preexisting-forkjoin-pools-bounded#"+sandboxes,poolsBounded,
+                preexistingJoinPools.stream().map(pool->System.identityHashCode(pool)+": "+pool.getPoolSize()+"/"+pool.getParallelism()).toList()
+                        +"; "+knownWorkers+" actual pre-entry workers excluded");
         if (threadsSettled == null) {
             threadsSettled = threads;
+            settledPreexistingWorkers=knownWorkers;
             run.note("threads: " + count(threadsBefore) + " before the first sandbox, " + count(threadsSettled)
                     + " after leaving it with another made ready. New since the baseline: " + difference(threadsSettled, threadsBefore));
             return;
         }
         run.note("threads after " + sandboxes + " sandboxes, with another made ready: " + difference(threads, threadsSettled));
         // Threads of the shared pools are left out: the bounded check at the end covers them.
-        int own = count(threads) - countNamed(threads, POOL_THREAD_PREFIXES);
-        int settled = count(threadsSettled) - countNamed(threadsSettled, POOL_THREAD_PREFIXES);
-        run.check("threads-settled#" + sandboxes, own <= settled + THREAD_SLACK,
-                own + " threads after " + sandboxes + " sandboxes, " + settled + " after the first (threads of shared pools not counted)");
+        int own = count(threads)-countNamed(threads,POOL_THREAD_PREFIXES)-knownWorkers;
+        int settled = count(threadsSettled)-countNamed(threadsSettled,POOL_THREAD_PREFIXES)-settledPreexistingWorkers;
+        if(own>settled+THREAD_SLACK){
+            for(var entry:live.entrySet()){
+                Thread thread=entry.getKey();
+                if(!threadsSettled.containsKey(thread.getName())
+                        &&POOL_THREAD_PREFIXES.stream().noneMatch(thread.getName()::startsWith)
+                        &&!(thread instanceof java.util.concurrent.ForkJoinWorkerThread worker&&preexistingJoinPools.contains(worker.getPool())))
+                    run.note("unclassified new thread "+thread.getName()+" "+java.util.Arrays.stream(entry.getValue()).limit(8).toList());
+            }
+        }
+        run.check("threads-settled#" + sandboxes, own <= settled+THREAD_SLACK,
+                own + " threads after " + sandboxes + " sandboxes, " + settled
+                        + " after the first (native shared + proven bounded pre-entry ForkJoin workers excluded; unchanged slack)");
     }
 
     /** What the sandbox's server has at {@code pos}, or {@code null} while it has not loaded that chunk. */
@@ -5460,6 +5491,13 @@ final class SandboxTest implements Stage {
         dimensionTypeBefore = mc.level.dimensionType();
         registriesBefore = mc.level.registryAccess();
         threadsBefore = threadNames();
+        for(Thread thread:Thread.getAllStackTraces().keySet()){
+            if(thread instanceof java.util.concurrent.ForkJoinWorkerThread worker
+                    &&worker.getPool()!=java.util.concurrent.ForkJoinPool.commonPool()
+                    &&!worker.getPool().isShutdown())preexistingJoinPools.add(worker.getPool());
+        }
+        run.note("actual pre-entry ForkJoin pools: "+preexistingJoinPools.stream()
+                .map(pool->System.identityHashCode(pool)+": parallelism "+pool.getParallelism()).toList());
         run.note("baseline: position " + mc.player.position() + " in " + mc.player.blockPosition() + ", " + count(threadsBefore) + " threads, game mode "
                 + realModeType);
         checkInputOut(mc, run, "at the start");
