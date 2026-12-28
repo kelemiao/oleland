@@ -36,6 +36,12 @@ import net.minecraft.world.ticks.TickPriority;
 /** Opt-in fixture in a disposable installation. Only the source is populated. */
 public final class FabricSnapshotFixture implements DedicatedServerModInitializer {
     @Override public void onInitializeServer() {
+        if(java.nio.file.Files.isRegularFile(java.nio.file.Path.of("oleland-static-terrain.fixture"))){
+            if(System.getenv(ClockBridge.ENV)==null)return;
+            FabricPlayerFixture.register(true);
+            staticTerrain();
+            return;
+        }
         if (java.nio.file.Files.isRegularFile(java.nio.file.Path.of("oleland-context-drift.fixture"))) {
             if(System.getenv(ClockBridge.ENV)==null)return;
             net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents.JOIN.register((handler,sender,host)->{
@@ -58,6 +64,34 @@ public final class FabricSnapshotFixture implements DedicatedServerModInitialize
         boolean player = java.nio.file.Files.isRegularFile(java.nio.file.Path.of("oleland-player.fixture"));
         if (player) FabricPlayerFixture.register(grouped);
         if (!player || grouped) register(grouped);
+    }
+
+    private static void staticTerrain(){
+        var first=new ChunkPos(-33,42);var distant=new ChunkPos(31,42);
+        ServerLifecycleEvents.SERVER_STARTING.register(server->{
+            if(FabricBridge.awaited.isEmpty())FabricBridge.awaited=List.of(first,distant);
+        });
+        ServerLifecycleEvents.SERVER_STARTED.register(server->{
+            if(FabricBridge.rejected)return;
+            var level=server.overworld();
+            server.tickRateManager().setFrozen(true);
+            level.getGameRules().set(GameRules.SPAWN_MOBS,false,server);
+            for(var chunk:List.of(first,distant)){level.setChunkForced(chunk.x,chunk.z,true);level.getChunk(chunk.x,chunk.z);}
+            var a=first.getBlockAt(2,64,2);var b=distant.getBlockAt(2,64,2);
+            // Real static vanilla blocks and two independently located closed containers.
+            for(var pos:List.of(a,b,first.getBlockAt(4,64,4),distant.getBlockAt(4,64,4)))
+                level.setBlock(pos.below(),Blocks.STONE.defaultBlockState(),Block.UPDATE_CLIENTS);
+            level.setBlock(a,Blocks.CHEST.defaultBlockState().setValue(ChestBlock.FACING,Direction.WEST),Block.UPDATE_CLIENTS);
+            level.setBlock(b,Blocks.BARREL.defaultBlockState(),Block.UPDATE_CLIENTS);
+            var chest=(net.minecraft.world.Container)level.getBlockEntity(a);
+            var barrel=(net.minecraft.world.Container)level.getBlockEntity(b);
+            chest.setItem(3,new ItemStack(Items.IRON_INGOT,17));chest.setItem(21,new ItemStack(Items.LAPIS_LAZULI,9));
+            barrel.setItem(0,new ItemStack(Items.COPPER_INGOT,12));barrel.setItem(26,new ItemStack(Items.QUARTZ,23));
+            chest.setChanged();barrel.setChanged();
+            level.setBlock(first.getBlockAt(4,64,4),Blocks.GOLD_BLOCK.defaultBlockState(),Block.UPDATE_CLIENTS);
+            level.setBlock(distant.getBlockAt(4,64,4),Blocks.REDSTONE_BLOCK.defaultBlockState(),Block.UPDATE_CLIENTS);
+            System.out.println("FIXTURE actual static terrain, chest/barrel, gold/redstone in distant chunks");
+        });
     }
 
     private static void register(boolean grouped) {

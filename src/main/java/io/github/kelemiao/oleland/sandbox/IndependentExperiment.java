@@ -9,6 +9,8 @@ import java.util.*;
 import java.util.concurrent.*;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.ConfirmScreen;
+import net.minecraft.client.gui.screens.Screen;
+import io.github.kelemiao.oleland.kernel.nativeplay.NativeStaticTerrain;
 import net.minecraft.client.gui.screens.TitleScreen;
 import net.minecraft.client.gui.screens.ConnectScreen;
 import net.minecraft.client.multiplayer.ServerData;
@@ -24,10 +26,11 @@ import net.minecraft.network.chat.Component;
  * The existing embedded engine remains the default and cannot nest in this host.
  */
 public final class IndependentExperiment {
-    private enum Phase { IDLE, PREPARING, STARTING, CONNECTING, VERIFYING, RESUMING, RUNNING, STOPPING }
+    private enum Phase { IDLE, PREPARING, STARTING, AWAITING_TERRAIN_LOGIN, CONNECTING, VERIFYING, RESUMING, RUNNING, STOPPING }
     private static Phase phase=Phase.IDLE;
     private static final long START_TIMEOUT=TimeUnit.SECONDS.toNanos(135);
     private static final long LOGIN_TIMEOUT=TimeUnit.SECONDS.toNanos(45);
+    private static final long TERRAIN_REVIEW_TIMEOUT=TimeUnit.MINUTES.toNanos(3);
     private record Plan(ExecutionBackend<? extends ExecutionBackend.Host> backend,FrozenSession frame,int port,
                         ServerInstallation.Kind kind,String review){}
     private static ExecutorService worker;
@@ -40,6 +43,7 @@ public final class IndependentExperiment {
     private static int port;
     private static ClientPacketListener departingConnection;
     private static ClientLevel departingLevel;
+    private static Screen terrainPrompt,terrainBack;
     // All requests are scoped to the same native process host; late replies
     // from a retired process cannot publish into its successor's UI.
     private static volatile SignalTrace lastTrace;
@@ -69,8 +73,8 @@ public final class IndependentExperiment {
         Minecraft mc=Minecraft.getInstance();
         mc.execute(()->{
             lastMessage=text;
-            OlelandClient.LOGGER.info("Independent Fabric: {}",text);
-            if(mc.gui!=null)mc.gui.getChat().addMessage(Component.literal("独立 Fabric: "+text));
+            OlelandClient.LOGGER.info("Independent experiment: {}",text);
+            if(mc.gui!=null)mc.gui.getChat().addMessage(Component.literal("独立实验: "+text));
         });
     }
 
@@ -234,8 +238,100 @@ public final class IndependentExperiment {
         return 1;
     }
 
+    /** Native static terrain is an explicitly narrower operation than restoring
+     * a Fabric session. A live same-version registry is required for codec
+     * validation; the source player, world phase and rules are never applied. */
+    public static boolean canReviewTerrain(Minecraft mc){
+        return mc.level!=null&&mc.player!=null&&!busy()&&!SandboxManager.isActive()&&SandboxSession.current()==null
+                &&profileExists(mc,ServerInstallation.Kind.FABRIC);
+    }
+
+    public static int terrain(String requested,String kindName){
+        Minecraft mc=Minecraft.getInstance();
+        final String archive;final ServerInstallation.Kind kind;
+        try{archive=name(requested);kind=platform(kindName);}
+        catch(RuntimeException invalid){message(invalid.getMessage());return 0;}
+        if(!canReviewTerrain(mc)||!profileExists(mc,kind)){
+            message("静态地形需要当前同版原版世界的注册表、已审核的源 Fabric 和目标核心，且未进入其他实验");return 0;
+        }
+        var prior=mc.screen;var source=mc.getConnection();var level=mc.level;
+        mc.setScreen(new ConfirmScreen(accepted->{
+            mc.setScreen(prior);
+            if(accepted&&mc.getConnection()==source&&mc.level==level&&canReviewTerrain(mc))begin(mc,archive,kind);
+        },Component.translatable("oleland.independent.terrain.title",kind.name()),
+                Component.translatable("oleland.independent.terrain.body",archive,kind.name())));
+        return 1;
+    }
+
+    private static Properties reviewedConfig(Path dir,ServerInstallation.Kind kind)throws IOException{
+        var file=dir.resolve(configName(kind));
+        if(!Files.isRegularFile(file,LinkOption.NOFOLLOW_LINKS))throw new IOException("缺少已审核 "+configName(kind));
+        var cfg=new Properties();
+        try(var in=Files.newInputStream(file,LinkOption.NOFOLLOW_LINKS)){cfg.load(in);}
+        digest(cfg.getProperty("sha256"));
+        if(!kind.name().equals(cfg.getProperty("kind",ServerInstallation.Kind.FABRIC.name())))
+            throw new IOException("审核模板核心不匹配");
+        return cfg;
+    }
+
+    private static ServerInstallation reviewedInstallation(ServerInstallation.Kind kind,Path game,Properties cfg)throws IOException{
+        return inspect(kind,game,Path.of(cfg.getProperty("template")),Path.of(cfg.getProperty("bridge")),
+                Integer.parseInt(cfg.getProperty("heap")),cfg.getProperty("sha256"));
+    }
+
+    private static boolean staticTerrain(){
+        return plan!=null&&plan.backend().profile().capabilities().contains(ExecutionBackend.Capability.STATIC_TERRAIN_IMPORT);
+    }
+
+    private static void requireUnchangedSource(Minecraft mc)throws IOException{
+        boolean fromWorld=departingLevel!=null||departingConnection!=null;
+        if(mc.getConnection()!=departingConnection||mc.level!=departingLevel
+                ||(fromWorld&&mc.player==null)||(!fromWorld&&mc.player!=null))
+            throw new IOException("原连接已变化；不会断开新世界");
+    }
+
+    /** Second explicit decision only after actual owner-scheduler native proof.
+     * Rejecting preserves the original connection and retires the child. */
+    private static void confirmTerrainLogin(Minecraft mc)throws IOException{
+        requireUnchangedSource(mc);
+        phase=Phase.AWAITING_TERRAIN_LOGIN;
+        deadline=System.nanoTime()+TERRAIN_REVIEW_TIMEOUT;
+        terrainBack=mc.screen;
+        Screen back=terrainBack;
+        var owner=host;
+        var proofs=((PlatformProcessBackend)plan.backend()).terrainProofs();
+        long minX=proofs.stream().mapToLong(v->(long)v.x()*16).min().orElseThrow(),maxX=proofs.stream().mapToLong(v->(long)v.x()*16+15).max().orElseThrow();
+        long minZ=proofs.stream().mapToLong(v->(long)v.z()*16).min().orElseThrow(),maxZ=proofs.stream().mapToLong(v->(long)v.z()*16+15).max().orElseThrow();
+        var prompt=new ConfirmScreen(accepted->{
+            if(phase!=Phase.AWAITING_TERRAIN_LOGIN||host!=owner)return;
+            terrainPrompt=null;terrainBack=null;mc.setScreen(back);
+            if(!accepted){message("静态地形原生核验完成；本次不登录，原连接保留。");stop(mc,false);return;}
+            try{
+                if(!owner.readyForLogin()||run.isRetired())throw new IOException("已核验服务不再就绪");
+                connectPrepared(mc);
+            }catch(Exception failure){message("实验未能完成: "+failure.getMessage());stop(mc,false);}
+        },Component.translatable("oleland.independent.terrain.verified.title",plan.kind().name()),
+                Component.translatable("oleland.independent.terrain.verified.body",proofs.size(),minX,maxX,minZ,maxZ));
+        terrainPrompt=prompt;mc.setScreen(prompt);
+        message("目标核心已实际验证全部约定地形；尚未断开原连接或登录。");
+    }
+
+    private static void connectPrepared(Minecraft mc)throws IOException{
+        requireUnchangedSource(mc);
+        if(host==null||!host.readyForLogin()||run.isRetired())throw new IOException("独立核心不再就绪");
+        boolean fromWorld=departingLevel!=null||departingConnection!=null;
+        phase=Phase.CONNECTING;deadline=System.nanoTime()+LOGIN_TIMEOUT;nextPoll=0;
+        var address="127.0.0.1:"+port;
+        if(fromWorld)mc.disconnectFromWorld(Component.literal("Starting a separate Oleland experiment"));
+        ConnectScreen.startConnecting(new TitleScreen(),mc,ServerAddress.parseString(address),
+                new ServerData("Oleland Independent "+plan.kind(),address,ServerData.Type.OTHER),false,null);
+    }
+
     private static void begin(Minecraft mc,String archive,ServerInstallation.Kind kind){
         if(busy()||SandboxManager.isActive())return;
+        boolean terrain=archive!=null&&kind!=ServerInstallation.Kind.FABRIC;
+        if(terrain&&!canReviewTerrain(mc))return;
+        var access=terrain?mc.level.registryAccess():null;
         var dir=directory(mc);var game=mc.gameDirectory.toPath();var player=mc.getUser().getProfileId();var playerName=mc.getUser().getName();
         // While preparing, retain the original connection. Only a confirmed ready
         // independent local endpoint may initiate a new vanilla client connection.
@@ -246,17 +342,21 @@ public final class IndependentExperiment {
         SandboxSession.giveUpTheReadyOne();
         preparation=CompletableFuture.supplyAsync(()->{
             try{
-                var file=dir.resolve(configName(kind));
-                if(!Files.isRegularFile(file,LinkOption.NOFOLLOW_LINKS))throw new IOException("缺少已审核 "+configName(kind));
-                var cfg=new Properties();
-                try(var in=Files.newInputStream(file,LinkOption.NOFOLLOW_LINKS)){cfg.load(in);}
-                String sha=cfg.getProperty("sha256");digest(sha);
-                if(!kind.name().equals(cfg.getProperty("kind",ServerInstallation.Kind.FABRIC.name())))
-                    throw new IOException("审核模板核心不匹配");
-                FrozenSession frame=archive==null?null:SessionArchive.read(dir.resolve(archive+".oleland"),sha,player);
-                var profile=inspect(kind,game,Path.of(cfg.getProperty("template")),Path.of(cfg.getProperty("bridge")),
-                        Integer.parseInt(cfg.getProperty("heap")),sha);
-                var stage=frame==null?profile.stageForProfile(dir.resolve("runs"),sha,player,playerName):profile.stage(dir.resolve("runs"),sha);
+                var cfg=reviewedConfig(dir,kind);String sha=cfg.getProperty("sha256");
+                FrozenSession frame=archive==null||terrain?null:SessionArchive.read(dir.resolve(archive+".oleland"),sha,player);
+                var profile=reviewedInstallation(kind,game,cfg);
+                ServerInstallation.Stage stage;
+                if(terrain){
+                    var source=reviewedConfig(dir,ServerInstallation.Kind.FABRIC);
+                    String sourceSha=source.getProperty("sha256");
+                    // Check the original reviewed Fabric installation independently of the target.
+                    reviewedInstallation(ServerInstallation.Kind.FABRIC,game,source);
+                    var scratch=Files.createDirectories(dir.resolve("terrain-preflight"));
+                    if(Files.isSymbolicLink(scratch))throw new IOException("静态校验临时目录不能为链接");
+                    var staticPlan=NativeStaticTerrain.prepareArchive(dir.resolve(archive+".oleland"),sourceSha,player,access,scratch,
+                            StaticTerrainPlan.Scope.TERRAIN_ONLY_DISCARD_PLAYER_AND_WORLD_PHASE);
+                    stage=profile.stageStaticTerrain(dir.resolve("runs"),sha,staticPlan,player,playerName);
+                }else stage=frame==null?profile.stageForProfile(dir.resolve("runs"),sha,player,playerName):profile.stage(dir.resolve("runs"),sha);
                 java.util.function.Consumer<String> log=line->OlelandClient.LOGGER.debug("Independent local: {}",line);
                 ExecutionBackend<? extends ExecutionBackend.Host> backend=frame!=null
                         ?FabricProcessBackend.sessionInstrumented(stage,log,frame.player().id(),frame)
@@ -266,7 +366,7 @@ public final class IndependentExperiment {
                     backend.profile().require(ExecutionBackend.Capability.SIGNAL_RECORDER);
                     if(frame.context()!=null)backend.profile().require(ExecutionBackend.Capability.WORLD_CONTEXT);
                 }
-                else backend.profile().require(ExecutionBackend.Capability.REGION_OBSERVATION);
+                else backend.profile().require(terrain?ExecutionBackend.Capability.STATIC_TERRAIN_IMPORT:ExecutionBackend.Capability.REGION_OBSERVATION);
                 return new Plan(backend,frame,stage.port(),kind,sha);
             }catch(Exception failure){throw new CompletionException(failure);}
         },worker);
@@ -289,7 +389,8 @@ public final class IndependentExperiment {
                         return;
                     }
                     plan=preparation.join();
-                    var needed=plan.frame()!=null?ExecutionBackend.Capability.FROZEN_SESSION:ExecutionBackend.Capability.REGION_OBSERVATION;
+                    var needed=plan.frame()!=null?ExecutionBackend.Capability.FROZEN_SESSION:
+                            staticTerrain()?ExecutionBackend.Capability.STATIC_TERRAIN_IMPORT:ExecutionBackend.Capability.REGION_OBSERVATION;
                     run=BackendRun.start(plan.backend(),worker,needed);
                     phase=Phase.STARTING;deadline=System.nanoTime()+START_TIMEOUT;
                 }
@@ -309,28 +410,20 @@ public final class IndependentExperiment {
                     port=plan.port();
                     if(host instanceof FabricProcessBackend.Link fabric&&fabric.playerPort()!=port)
                         throw new IOException("独立回环端点不匹配");
-                    boolean fromWorld=departingLevel!=null||departingConnection!=null;
-                    if(mc.getConnection()!=departingConnection||mc.level!=departingLevel
-                            ||(fromWorld&&mc.player==null)||(!fromWorld&&mc.player!=null))
-                        throw new IOException("原连接已变化；不会断开新世界");
-                    phase=Phase.CONNECTING;deadline=System.nanoTime()+LOGIN_TIMEOUT;nextPoll=0;
-                    // Native Minecraft login. This confirmed opt-in path is intentionally
-                    // a separate experiment, not a claim to preserve the source socket.
-                    var address="127.0.0.1:"+port;
-                    // The vanilla ConnectScreen alone tears down the display but assumes
-                    // the old network channel was already closed by its caller. Invoke
-                    // the normal world-leave path first so the original server cannot
-                    // keep a ghost player until its keepalive expires.
-                    if(fromWorld)mc.disconnectFromWorld(Component.literal("Starting a separate Oleland experiment"));
-                    ConnectScreen.startConnecting(new TitleScreen(),mc,ServerAddress.parseString(address),
-                            new ServerData("Oleland Independent Fabric",address,ServerData.Type.OTHER),false,null);
+                    if(staticTerrain())confirmTerrainLogin(mc);
+                    else connectPrepared(mc);
+                }
+                case AWAITING_TERRAIN_LOGIN -> {
+                    requireUnchangedSource(mc);
+                    if(expired()||run.isRetired()||!host.readyForLogin()||mc.screen!=terrainPrompt)
+                        throw new IOException("已核验静态地形的登录确认取消或失效");
                 }
                 case CONNECTING -> {
                     if(run.isRetired()||expired())throw new IOException("独立玩家登录未完成");
                     if(plan.frame()==null){
                         if(connected(mc)&&mc.level!=null&&mc.player!=null){
                             phase=Phase.RUNNING;
-                            message(plan.kind()+" 新建原版实验已连接；不导入原世界。Folia 不提供全局暂停/单步。");
+                            message(plan.kind()+(staticTerrain()?" 静态地形实验已连接；新玩家，无原世界相位。":" 新建原版实验已连接；不导入原世界。")+" Folia 不提供全局暂停/单步。");
                         }
                         return;
                     }
@@ -373,7 +466,7 @@ public final class IndependentExperiment {
                 case STOPPING -> {
                     if((preparation==null||preparation.isDone())&&(run==null||run.isRetired())){
                         if(worker!=null)worker.shutdown();
-                        worker=null;preparation=null;run=null;host=null;plan=null;request=null;port=0;departingConnection=null;departingLevel=null;
+                        worker=null;preparation=null;run=null;host=null;plan=null;request=null;port=0;departingConnection=null;departingLevel=null;terrainPrompt=null;terrainBack=null;
                         lastTrace=null;lastClock=null;signalPoints=List.of();readingSignals=readingSignalExplicit=readingClock=false;pendingSignal=null;savingArchive=false;
                         phase=Phase.IDLE;
                     }
@@ -581,6 +674,10 @@ public final class IndependentExperiment {
     }
     private static void stop(Minecraft mc,boolean disconnect){
         if(phase==Phase.IDLE||phase==Phase.STOPPING)return;
+        if(terrainPrompt!=null){
+            if(mc.screen==terrainPrompt)mc.setScreen(mc.level==departingLevel&&mc.getConnection()==departingConnection?terrainBack:null);
+            terrainPrompt=null;terrainBack=null;
+        }
         phase=Phase.STOPPING;
         if(run!=null)run.close();
         else if(preparation!=null&&!preparation.isDone())preparation.cancel(true);

@@ -7,6 +7,7 @@ import io.github.kelemiao.oleland.kernel.ConnectionScope;
 import io.github.kelemiao.oleland.kernel.EntryHandoff;
 import io.github.kelemiao.oleland.kernel.EntryOutbox;
 import io.github.kelemiao.oleland.kernel.CommandRoute;
+import io.github.kelemiao.oleland.kernel.TerrainHandoff;
 import io.github.kelemiao.oleland.kernel.EntryHandoff.ChargePhase;
 import io.github.kelemiao.oleland.kernel.IntegratedInputs;
 import io.github.kelemiao.oleland.kernel.PistonHandoff;
@@ -601,18 +602,8 @@ public final class SandboxSession {
     private volatile long commandFeedbackUntilNanos;
     /** A teleport of the real server that moved the body out of the snapshot, waiting for its terrain before the sandbox player follows. Used on the client thread only. */
     private RealTeleport pendingRealTeleport;
-    /** Real terrain chunks copied into the snapshot since the key, and which of them still need their loaded sandbox chunk patched. */
-    private final Set<Long> realTerrainChunkKeys = ConcurrentHashMap.newKeySet();
-    /** Set once a mapped teleport can need sandbox chunks again, including old snapshot chunks. */
-    private volatile boolean realTeleportOpenedTerrain;
-    /**
-     * Terrain arriving from the real server is only taken into the snapshot around a real teleport, and
-     * only for a short while. The server may still be streaming the chunks of the ordinary view when the
-     * sandbox is entered; taking those would patch chunks the sandbox already has and set off machines.
-     */
-    private long realTerrainWindowUntilNanos;
-    private int realTerrainCentreChunkX;
-    private int realTerrainCentreChunkZ;
+    private final TerrainHandoff terrainHandoff=new TerrainHandoff(REAL_TERRAIN_RADIUS_CHUNKS,
+            REAL_TERRAIN_WINDOW_NANOS,TELEPORT_TERRAIN_WAIT_NANOS,TELEPORT_TOLD_WAIT_NANOS);
     private final Map<Long, WorldSnapshot.Chunk> terrainPatches = new ConcurrentHashMap<>();
     /**
      * Snapshot chunks whose copied blocks still need their points of interest registered. Filled
@@ -648,18 +639,8 @@ public final class SandboxSession {
      * Such a copy is not a change the sandbox made and must not mark the position as sandbox-owned.
      */
     private static final ThreadLocal<Integer> REPLAYING_REAL_BLOCK = ThreadLocal.withInitial(() -> 0);
-    private int realTerrainChunks;
-    private int realTerrainChunksAtTeleport;
-    private volatile long teleportSerial;
     private final SandboxChunkTickets chunkTickets = new SandboxChunkTickets();
     private final TeleportMobs teleportMobs = new TeleportMobs();
-    /**
-     * When the terrain of the nine chunks round a real teleport's target was all in the snapshot, and
-     * whether they were told in full when the sandbox followed. For the log and the self-test.
-     */
-    private long teleportTerrainReadyNanos;
-    private long teleportFollowedNanos;
-    private boolean teleportFollowedWhenTold;
     private volatile double lastServerTeleportErrorSqr = Double.NaN;
     private int patchedTerrainChunks;
     private volatile long lastPatchedTerrainChunkKey = Long.MIN_VALUE;
@@ -675,7 +656,7 @@ public final class SandboxSession {
     }
 
     /** Where a command of the real server sent the body, and when it was heard. */
-    private record RealTeleport(double x, double y, double z, float yRot, float xRot, long sinceNanos, long serial) {
+    private record RealTeleport(double x, double y, double z, float yRot, float xRot, long serial) {
     }
 
     /** How long after a mapped command feedback of the real server is still shown. */
@@ -2286,7 +2267,7 @@ public final class SandboxSession {
         if (packet instanceof ClientboundLevelChunkWithLightPacket chunk) {
             Minecraft mc = Minecraft.getInstance();
             boolean projection = OlelandConfig.contentSource() == OlelandConfig.ContentSource.LITEMATICA;
-            boolean replacement = projection || realTerrainChunkKeys.contains(ChunkPos.asLong(chunk.getX(), chunk.getZ()));
+            boolean replacement = projection || terrainHandoff.added(ChunkPos.asLong(chunk.getX(), chunk.getZ()));
             if (replacement || mc.level == null || mc.level.getChunkSource().getChunk(chunk.getX(), chunk.getZ(),
                     net.minecraft.world.level.chunk.status.ChunkStatus.FULL, false) == null) {
                 if (projection) {
@@ -2536,8 +2517,9 @@ public final class SandboxSession {
                 handleRealTeleport(position);
                 return;
             }
-            if (realTeleportOpenedTerrain && System.nanoTime() <= realTerrainWindowUntilNanos) {
-                teleportMobs.observe(packet, realTerrainCentreChunkX, realTerrainCentreChunkZ, REAL_TERRAIN_RADIUS_CHUNKS);
+            var window=terrainHandoff.activeWindow(System.nanoTime());
+            if (window!=null) {
+                teleportMobs.observe(packet, window.x(),window.z(),REAL_TERRAIN_RADIUS_CHUNKS);
             }
             if (packet instanceof ClientboundChunkBatchStartPacket || packet instanceof ClientboundChunkBatchFinishedPacket) {
                 // Around the chunks the real server sends after a teleport: shown so the client sends
@@ -3764,11 +3746,8 @@ public final class SandboxSession {
         // Only a real-server teleport opens new terrain. Chunks the real server keeps streaming for the
         // ordinary view after the key are deferred like every other real-world packet; patching them into
         // the snapshot later would overwrite sandbox chunks and wake their machines.
-        if (System.nanoTime() > realTerrainWindowUntilNanos
-                || Math.abs(packet.getX() - realTerrainCentreChunkX) > REAL_TERRAIN_RADIUS_CHUNKS
-                || Math.abs(packet.getZ() - realTerrainCentreChunkZ) > REAL_TERRAIN_RADIUS_CHUNKS) {
-            return;
-        }
+        var permit=terrainHandoff.admit(packet.getX(),packet.getZ(),System.nanoTime());
+        if(permit==null)return;
         WorldSnapshot taken = snapshot;
         if (taken == null) {
             return;
@@ -3787,8 +3766,6 @@ public final class SandboxSession {
         if (added == null) {
             return;
         }
-        realTerrainWindowUntilNanos = Math.max(realTerrainWindowUntilNanos,
-                System.nanoTime() + REAL_TERRAIN_WINDOW_NANOS);
         ToldInFull asking = told;
         if (asking == null && Servux.tells() && mirrors != null && mc.player != null) {
             asking = ToldInFull.startNow(mirrors, mc.level, mc.player, loadedRadius(mc), this);
@@ -3801,7 +3778,7 @@ public final class SandboxSession {
         if (asking != null) {
             asking.coverNewTerrain(added, chunkX, chunkZ);
         }
-        publishNewRealTerrain(key, chunkX, chunkZ, added);
+        publishNewRealTerrain(permit, key, chunkX,chunkZ,added);
     }
 
     /** Drops takeover freeze flags when a session is abandoned or returned from. */
@@ -3815,22 +3792,17 @@ public final class SandboxSession {
         pendingPointsOfInterest.clear();
     }
 
-    private void publishNewRealTerrain(long key, int chunkX, int chunkZ, WorldSnapshot.Chunk added) {
+    private void publishNewRealTerrain(TerrainHandoff.Permit permit,long key,int chunkX,int chunkZ,WorldSnapshot.Chunk added) {
         WorldSnapshot taken = snapshot;
-        if (taken == null || !taken.putNewChunk(chunkX, chunkZ, added)) {
+        if (!terrainHandoff.owns(permit)||taken==null||!taken.putNewChunk(chunkX,chunkZ,added)) {
             return;
         }
-        boolean wasNew = realTerrainChunkKeys.add(key);
-        if (wasNew) {
-            realTerrainChunks++;
-            terrainPatches.put(key, added);
-            realTerrainWindowUntilNanos = Math.max(realTerrainWindowUntilNanos,
-                    System.nanoTime() + REAL_TERRAIN_WINDOW_NANOS);
-            if (realTerrainChunks <= 3 || realTerrainChunks % 50 == 0) {
-                OlelandClient.LOGGER.info("Sandbox: real-server terrain chunk {}, {} loaded into the snapshot "
-                                + "({} added since the key, {} chunks in it)",
-                        chunkX, chunkZ, realTerrainChunks, taken.chunkCount());
-            }
+        if(terrainHandoff.publish(permit,System.nanoTime())){
+            terrainPatches.put(key,added);
+            int count=terrainHandoff.count();
+            if(count<=3||count%50==0)OlelandClient.LOGGER.info(
+                    "Sandbox: real-server terrain chunk {}, {} loaded into the snapshot ({} added since the key, {} chunks in it)",
+                    chunkX,chunkZ,count,taken.chunkCount());
         }
         maybeFinishRealTeleport();
     }
@@ -3908,7 +3880,7 @@ public final class SandboxSession {
 
     /** For the self-test: whether the nine chunks round the place were told in full when the sandbox last followed a real teleport. */
     public boolean teleportFollowedWhenTold() {
-        return teleportFollowedWhenTold;
+        return terrainHandoff.followedWhenReady();
     }
 
     /**
@@ -3916,8 +3888,8 @@ public final class SandboxSession {
      * the sandbox followed it, in milliseconds; {@code -1} until it did.
      */
     public long teleportFollowDelayMillis() {
-        return teleportFollowedNanos == 0L || teleportTerrainReadyNanos == 0L
-                ? -1L : (teleportFollowedNanos - teleportTerrainReadyNanos) / 1_000_000L;
+        long delay=terrainHandoff.followDelayNanos();
+        return delay<0?-1L:delay/1_000_000L;
     }
 
     /** Squared error of the sandbox server's most recent mapped teleport, or NaN before one. */
@@ -3928,16 +3900,16 @@ public final class SandboxSession {
     private void importTeleportMobs() {
         SandboxServer started = server;
         if (returning || started == null || pendingRealTeleport != null || snapshot == null || teleportMobs.empty()) return;
-        if (System.nanoTime() > realTerrainWindowUntilNanos) {
+        if (terrainHandoff.activeWindow(System.nanoTime())==null) {
             teleportMobs.reset();
             return;
         }
         var batch = teleportMobs.ready(snapshot);
         if (batch.isEmpty()) return;
-        long serial = teleportSerial;
+        long serial=terrainHandoff.serial();
         var registries = levelAtSnapshot.registryAccess();
         started.execute(() -> {
-            if (!returning && started == server && serial == teleportSerial) {
+            if (!returning && started == server && terrainHandoff.owns(serial)) {
                 teleportMobs.spawn(batch, started.sandboxLevel(), registries);
             }
         });
@@ -3988,23 +3960,15 @@ public final class SandboxSession {
             realTraffic--;
         }
         mappedRealTeleports++;
-        realTeleportOpenedTerrain = true;
-        realTerrainWindowUntilNanos = System.nanoTime() + REAL_TERRAIN_WINDOW_NANOS;
-        realTerrainCentreChunkX = ((int) Math.floor(pos.x)) >> 4;
-        realTerrainCentreChunkZ = ((int) Math.floor(pos.z)) >> 4;
-        teleportSerial++;
+        var window=terrainHandoff.open(((int)Math.floor(pos.x))>>4,((int)Math.floor(pos.z))>>4,System.nanoTime());
         teleportMobs.reset();
-        realTerrainChunksAtTeleport = realTerrainChunks;
-        teleportTerrainReadyNanos = 0L;
-        teleportFollowedNanos = 0L;
-        teleportFollowedWhenTold = false;
         OlelandClient.LOGGER.info("Sandbox: the real server teleported the body to {} {} {} (looking {} / {}); the sandbox follows when the terrain round the target is at hand",
                 pos.x, pos.y, pos.z, yRot, xRot);
-        pendingRealTeleport = new RealTeleport(pos.x, pos.y, pos.z, yRot, xRot, System.nanoTime(), teleportSerial);
+        pendingRealTeleport = new RealTeleport(pos.x,pos.y,pos.z,yRot,xRot,window.serial());
         ToldInFull asking = told;
         if (asking != null) {
             // The block entities nearest the target are the ones asked of first from now on.
-            asking.retarget(realTerrainCentreChunkX, realTerrainCentreChunkZ);
+            asking.retarget(window.x(),window.z());
         }
         maybeFinishRealTeleport();
     }
@@ -4025,56 +3989,35 @@ public final class SandboxSession {
         int chunkX = ((int) Math.floor(pending.x())) >> 4;
         int chunkZ = ((int) Math.floor(pending.z())) >> 4;
         boolean targetReady = taken != null && taken.hasChunk(chunkX, chunkZ);
-        boolean openedNewTerrain = realTerrainChunks > realTerrainChunksAtTeleport;
-        boolean neighboursReady = true;
-        if (targetReady && openedNewTerrain) {
-            // Once real terrain was loaded for this teleport, wait for the immediate neighbourhood as
-            // well. The sandbox's server then has the same solid ground around the player as an entry
-            // made in place, instead of a centre chunk surrounded by still-void neighbours.
-            for (int dx = -1; dx <= 1 && neighboursReady; dx++) {
-                for (int dz = -1; dz <= 1; dz++) {
-                    if (!taken.hasChunk(chunkX + dx, chunkZ + dz)) {
-                        neighboursReady = false;
-                        break;
-                    }
-                }
-            }
+        boolean neighboursReady=targetReady;
+        if(targetReady){
+            for(int dx=-1;dx<=1&&neighboursReady;dx++)for(int dz=-1;dz<=1;dz++)
+                if(!taken.hasChunk(chunkX+dx,chunkZ+dz)){neighboursReady=false;break;}
         }
-        long now = System.nanoTime();
-        boolean terrainReady = targetReady && neighboursReady;
-        if (terrainReady && teleportTerrainReadyNanos == 0L) {
-            teleportTerrainReadyNanos = now;
+        ToldInFull asking=told;
+        boolean toldRound=asking==null||asking.toldRound(chunkX,chunkZ);
+        var decision=terrainHandoff.consider(pending.serial(),System.nanoTime(),targetReady,neighboursReady,toldRound);
+        if(!decision.follows())return;
+        if(decision.action()==TerrainHandoff.Action.FOLLOW_MISSING_TERRAIN){
+            OlelandClient.LOGGER.warn("Sandbox: the real server did not send the terrain around teleport target {}, {} in {} ms; "
+                            +"the sandbox follows with targetReady={} neighboursReady={}",
+                    chunkX,chunkZ,TELEPORT_TERRAIN_WAIT_NANOS/1_000_000L,decision.centrePresent(),decision.neighboursPresent());
+        }else if(decision.action()==TerrainHandoff.Action.FOLLOW_MISSING_DATA){
+            OlelandClient.LOGGER.warn("Sandbox: block entities around teleport target {}, {} were not all told within {} ms; "
+                            +"the sandbox follows, and nothing simulates in them until they are",
+                    chunkX,chunkZ,TELEPORT_TOLD_WAIT_NANOS/1_000_000L);
         }
-        ToldInFull asking = told;
-        boolean toldRound = asking == null || asking.toldRound(chunkX, chunkZ);
-        if (!terrainReady) {
-            if (now - pending.sinceNanos() < TELEPORT_TERRAIN_WAIT_NANOS) {
-                return;
-            }
-            OlelandClient.LOGGER.warn("Sandbox: the real server did not send the terrain around the teleport target {}, {} in {} ms; "
-                            + "the sandbox follows with targetReady={} neighboursReady={}",
-                    chunkX, chunkZ, TELEPORT_TERRAIN_WAIT_NANOS / 1_000_000L, targetReady, neighboursReady);
-        } else if (!toldRound) {
-            if (now - teleportTerrainReadyNanos < TELEPORT_TOLD_WAIT_NANOS) {
-                return;
-            }
-            OlelandClient.LOGGER.warn("Sandbox: the block entities round the teleport target {}, {} were not all told in full "
-                            + "within {} ms of their terrain; the sandbox follows, and nothing simulates in them until they are",
-                    chunkX, chunkZ, TELEPORT_TOLD_WAIT_NANOS / 1_000_000L);
-        }
-        teleportFollowedWhenTold = terrainReady && toldRound;
-        teleportFollowedNanos = now;
         pendingRealTeleport = null;
         SandboxServer started = server;
         if (started == null) {
             return;
         }
         OlelandClient.LOGGER.info("Sandbox: the terrain round the teleport target took {} ms to be at hand, and its block entities {}",
-                (teleportTerrainReadyNanos - pending.sinceNanos()) / 1_000_000L,
+                decision.terrainWaitNanos()<0?-1L:decision.terrainWaitNanos()/1_000_000L,
                 toldRound ? "were told in full before the sandbox follows" : "were not all told in full");
         long serial = pending.serial();
         started.execute(() -> {
-            if (returning || server != started || teleportSerial != serial) {
+            if (returning || server != started || !terrainHandoff.owns(serial)) {
                 return;
             }
             try {
@@ -4201,11 +4144,11 @@ public final class SandboxSession {
             // is sent to the client in its place.
             return true;
         }
-        if (session.realTerrainChunkKeys.contains(pos.toLong())) {
+        if (session.terrainHandoff.added(pos.toLong())) {
             return true;
         }
         WorldSnapshot taken = session.snapshot;
-        return session.realTeleportOpenedTerrain && taken != null && taken.hasChunk(pos.x, pos.z);
+        return session.terrainHandoff.opened()&&taken!=null&&taken.hasChunk(pos.x,pos.z);
     }
 
     /** On the sandbox server's thread: patches sandbox chunks that were loaded as void before real terrain came. */
@@ -5400,12 +5343,10 @@ public final class SandboxSession {
             makingLateMirrors = false;
             standingWord = null;
             pendingRealTeleport = null;
-            realTeleportOpenedTerrain = false;
-            realTerrainWindowUntilNanos = 0L;
+            terrainHandoff.close();
             commandFeedbackUntilNanos = 0L;
             realTraffic = 0;
             terrainPatches.clear();
-            realTerrainChunkKeys.clear();
             caughtUpBlocksOnTheWayIn.clear();
             caughtUpBlockEntitiesOnTheWayIn.clear();
             afterTakeOver.clear();
@@ -6283,7 +6224,7 @@ public final class SandboxSession {
 
     /** How many real-server terrain chunks were copied into the snapshot after the key. */
     public int realTerrainChunks() {
-        return realTerrainChunks;
+        return terrainHandoff.count();
     }
 
     /** How many already-loaded sandbox chunks were patched with real terrain after a teleport. */

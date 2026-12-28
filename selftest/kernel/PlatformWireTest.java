@@ -9,9 +9,10 @@ public final class PlatformWireTest {
         try{a.run();throw new AssertionError("malformed frame accepted");}
         catch(IOException expected){}
     }
-    static DataInputStream hello(long session,byte[] secret,int kind)throws IOException{
+    static DataInputStream hello(long session,byte[] secret,int kind)throws IOException{return hello(session,secret,kind,1);}
+    static DataInputStream hello(long session,byte[] secret,int kind,int version)throws IOException{
         var b=new ByteArrayOutputStream();var o=new DataOutputStream(b);
-        o.writeInt(0x4f4c5042);o.writeInt(1);o.writeLong(session);o.write(secret);o.writeByte(kind);
+        o.writeInt(0x4f4c5042);o.writeInt(version);o.writeLong(session);o.write(secret);o.writeByte(kind);
         return new DataInputStream(new ByteArrayInputStream(b.toByteArray()));
     }
     static DataInputStream sample(long session,long seq,int x,boolean owned)throws IOException{
@@ -35,6 +36,19 @@ public final class PlatformWireTest {
         rejects(()->protocol.observe(sample(id,1,1,true),out,point));
         rejects(()->protocol.observe(sample(id,3,2,true),out,point));
         rejects(()->protocol.observe(sample(id,4,1,false),out,point));
-        System.out.println("PASS platform wire kind, token, Folia clock rejection, stale/wrong point and unowned reading");
+        var terrain=PlatformWire.fresh(PlatformWire.Kind.PAPER,true);
+        String[] terrainTicket=terrain.ticket(1).split(":");
+        if(terrainTicket.length!=4||!terrainTicket[3].equals("terrain2"))throw new AssertionError("Terrain wire not explicitly tagged");
+        long terrainId=Long.parseLong(terrainTicket[1]);byte[] terrainKey=Base64.getUrlDecoder().decode(terrainTicket[2]);
+        rejects(()->terrain.accept(hello(terrainId,terrainKey,0,1),out));
+        rejects(()->protocol.accept(hello(id,key,1,2),out));
+        terrain.accept(hello(terrainId,terrainKey,0,2),out);
+        var expected=new StaticTerrainPlan.ChunkProof(3,-4,"a".repeat(64));
+        rejects(()->protocol.verifyTerrain(new DataInputStream(InputStream.nullInputStream()),out,expected));
+        var bytes=new ByteArrayOutputStream();var rd=new DataOutputStream(bytes);
+        rd.writeLong(terrainId);rd.writeLong(1);rd.writeInt(3);rd.writeInt(-4);rd.writeLong(42);rd.writeBoolean(true);rd.writeUTF(expected.sha256());
+        var verified=terrain.verifyTerrain(new DataInputStream(new ByteArrayInputStream(bytes.toByteArray())),out,expected);
+        if(!verified.owned()||!verified.sha256().equals(expected.sha256()))throw new AssertionError("Terrain digest receipt");
+        System.out.println("PASS platform wire kind, token, Folia clock rejection, stale/wrong point, unowned reading, explicit terrain version and old peer refusal");
     }
 }

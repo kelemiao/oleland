@@ -41,7 +41,7 @@ foreach($kind in 'platform','platformFixture'){
     $classes=Join-Path $work $kind
     New-Item -ItemType Directory -Path $classes | Out-Null
     $sources=@((Get-ChildItem -LiteralPath (Join-Path $root "bridge/src/$kind/java") -Recurse -Filter '*.java').FullName)
-    if($kind -eq 'platform'){$sources+=@("$kernel/PlatformWire.java","$kernel/SignalTrace.java","$kernel/TickCommand.java")}
+    if($kind -eq 'platform'){$sources+=@("$kernel/PlatformWire.java","$kernel/SignalTrace.java","$kernel/TickCommand.java","$kernel/ChunkSnapshot.java","$kernel/StaticTerrainPlan.java","$kernel/StaticTerrainDigest.java")}
     & $javac --release 21 -encoding UTF-8 -proc:none -cp $cp -d $classes @sources
     if($LASTEXITCODE -ne 0){throw "Platform compilation failed: $kind"}
     $yaml=(Get-Content -Raw -LiteralPath (Join-Path $root "bridge/src/$kind/resources/plugin.yml")).Replace('%VERSION%',$version)

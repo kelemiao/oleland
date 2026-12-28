@@ -1,0 +1,102 @@
+import io.github.kelemiao.oleland.kernel.execution.*;
+import io.github.kelemiao.oleland.kernel.nativeplay.NativeStaticTerrain;
+import java.io.IOException;
+import java.nio.file.*;
+import java.security.*;
+import java.util.*;
+import java.util.concurrent.*;
+
+/** Actual Fabric archive to independent official Paper and Folia terrain-only import. */
+public final class PlatformTerrainTest {
+    private static final UUID SYNTHETIC=UUID.fromString("001b8ef6-daa3-3fb1-9553-fbabe7f0e75d");
+    private static final StaticTerrainPlan.Scope SCOPE=StaticTerrainPlan.Scope.TERRAIN_ONLY_DISCARD_PLAYER_AND_WORLD_PHASE;
+    private static void check(boolean ok,String why){if(!ok)throw new AssertionError(why);}
+    private static <T>T get(CompletionStage<T> stage)throws Exception{return stage.toCompletableFuture().get(20,TimeUnit.SECONDS);}
+    private static void assertRecipe(ServerInstallation.Stage stage)throws Exception{
+        var file=stage.directory().resolve("server.properties");var p=new Properties();
+        try(var input=Files.newInputStream(file)){p.load(input);}
+        check("true".equals(p.getProperty("online-mode"))&&"127.0.0.1".equals(p.getProperty("server-ip"))
+                &&"true".equals(p.getProperty("white-list"))&&"true".equals(p.getProperty("enforce-whitelist")),
+                "Unexpected network/login settings");
+        check(Files.readString(stage.directory().resolve("whitelist.json")).equals("[]"),"Default terrain scope allowed login");
+        check(!Files.exists(stage.directory().resolve("world/level.dat"))&&!Files.exists(stage.directory().resolve("world/playerdata"))
+                &&!Files.exists(stage.directory().resolve("world/entities"))&&!stage.terrain().isEmpty(),"Not a fresh static region stage");
+    }
+    private static void checkTarget(ServerInstallation installation,Path pool,StaticTerrainPlan plan)throws Exception{
+        var digest=installation.summary().digest();
+        check(!digest.equals(plan.sourceReview()),"Source/target review conflated");
+        // Source review cannot authorize a different target installation.
+        try{installation.stageStaticTerrain(pool,plan.sourceReview(),plan);throw new AssertionError("Source digest admitted target");}
+        catch(IOException expected){}
+        var tampered=installation.stageStaticTerrain(pool,digest,plan);
+        assertRecipe(tampered);
+        Path region=Files.list(tampered.directory().resolve("world/region")).findFirst().orElseThrow();
+        Files.write(region,new byte[]{1},StandardOpenOption.APPEND);
+        var bad=new PlatformProcessBackend(tampered,System.out::println);
+        try(var executor=Executors.newVirtualThreadPerTaskExecutor()){
+            var run=BackendRun.start(bad,executor,ExecutionBackend.Capability.STATIC_TERRAIN_IMPORT);
+            try(run){try{run.host();throw new AssertionError("Tampered region launched");}
+                catch(CompletionException expected){check(expected.getCause()!=null,"No launch failure");}}
+            finally{check(run.awaitRetired(30000),"Tampered stage did not retire");}
+        }
+        check(!Files.exists(tampered.directory().resolve("world/level.dat")),"Tampered stage created a world");
+        System.out.println("PASS pinned region tamper refused before launch "+installation.summary().kind());
+        var stage=installation.stageStaticTerrain(pool,digest,plan);
+        assertRecipe(stage);System.out.println("stage="+stage.directory()+" targetReview="+digest);
+        var backend=new PlatformProcessBackend(stage,System.out::println);
+        check(backend.profile().capabilities().contains(ExecutionBackend.Capability.STATIC_TERRAIN_IMPORT),"Missing static terrain capability");
+        check(backend.profile().capabilities().contains(ExecutionBackend.Capability.GLOBAL_CLOCK)==(installation.summary().kind()==ServerInstallation.Kind.PAPER),
+                "False global clock capability");
+        try(var executor=Executors.newVirtualThreadPerTaskExecutor()){
+            var run=BackendRun.start(backend,executor,ExecutionBackend.Capability.STATIC_TERRAIN_IMPORT);
+            PlatformProcessBackend.Link link;
+            try(run){
+                link=run.host();long until=System.nanoTime()+TimeUnit.SECONDS.toNanos(180);
+                while(!link.readyForLogin()){
+                    if(link.failure()!=null||run.isRetired()||System.nanoTime()>until)
+                        throw new AssertionError("Native static terrain proof/boot failed",link.failure());
+                    Thread.sleep(50);
+                }
+                var a=get(link.observe(new SignalTrace.Point(-524,64,676)));
+                var b=get(link.observe(new SignalTrace.Point(500,64,676)));
+                check(a.owned()&&a.sample().block().equals("minecraft:gold_block")&&b.owned()
+                        &&b.sample().block().equals("minecraft:redstone_block")&&b.sample().power()==15,"Actual imported marker missing "+a+" "+b);
+                System.out.println("PASS "+installation.summary().kind()+" exact native section/biome/container proof and actual marker observations "+a+" "+b);
+                if(installation.summary().kind()==ServerInstallation.Kind.FOLIA){
+                    check(!link.control(TickCommand.PAUSE),"Folia global clock admitted");
+                    try{link.readClock();throw new AssertionError("Folia global clock read admitted");}catch(UnsupportedOperationException expected){}
+                }
+            }finally{check(run.awaitRetired(30000),"Static platform process not retired");}
+            check(get(link.termination()) instanceof Process process&&!process.isAlive()&&process.exitValue()==0,"Static platform exit");
+            System.out.println("PASS "+installation.summary().kind()+" terrain-only child retired, no native login");
+        }
+    }
+    public static void main(String[]args)throws Exception{
+        if(args.length!=11)throw new IllegalArgumentException("JAVA SOURCE PORT SOURCE_TEMPLATE SOURCE_BRIDGE PAPER_TEMPLATE FOLIA_TEMPLATE PLATFORM_BRIDGE WORK ACTIVE_ARCHIVE ACTIVE_REVIEW");
+        net.minecraft.SharedConstants.tryDetectVersion();net.minecraft.server.Bootstrap.bootStrap();
+        var java=Path.of(args[0]);var source=Path.of(args[1]);int port=Integer.parseInt(args[2]);
+        var review=ServerInstallation.inspect(ServerInstallation.Kind.FABRIC,java,Path.of(args[3]),Path.of(args[4]),2048).summary().digest();
+        var work=Path.of(args[8]);var scratch=Files.createDirectories(work.resolve("regions-scratch"));
+        var captured=PlayerProcessTest.staticTerrain(java,source,port);
+        var archive=work.resolve("actual-static-native.oleland");
+        SessionArchive.writeNew(archive,review,captured.frame());
+        System.out.println("Actual native source archive review="+review+" path="+archive);
+        try{NativeStaticTerrain.prepareArchive(archive,"0".repeat(64),SYNTHETIC,captured.registries(),scratch,SCOPE);
+            throw new AssertionError("Incorrect source review accepted");}
+        catch(IOException expected){System.out.println("PASS wrong source archive review rejected");}
+        try{NativeStaticTerrain.prepareArchive(Path.of(args[9]),args[10],SYNTHETIC,captured.registries(),scratch,SCOPE);
+            throw new AssertionError("Active actual terrain archive accepted");}
+        catch(IOException expected){System.out.println("PASS actual prior active machine archive refused: "+expected.getMessage());}
+        var plan=NativeStaticTerrain.prepareArchive(archive,review,SYNTHETIC,captured.registries(),scratch,SCOPE);
+        check(plan.chunks().size()==2&&plan.sourceHadContext(),"Missing static plan");
+        System.out.println("TERRAIN-ONLY source player/world phase explicitly not imported, chunk proofs="+plan.chunks());
+        var bridge=Path.of(args[7]);
+        for(var kind:List.of(ServerInstallation.Kind.PAPER,ServerInstallation.Kind.FOLIA)){
+            var template=Path.of(kind==ServerInstallation.Kind.PAPER?args[5]:args[6]);
+            var reviewed=ServerInstallation.inspect(kind,java,template,bridge,2048);
+            System.out.println("Reviewed target "+kind+" "+reviewed.summary().digest()+" files "+reviewed.fileDigests());
+            checkTarget(reviewed,work.resolve(kind.name()),plan);
+        }
+        System.out.println("PASS actual Fabric static archive to two official independent platforms (not player/world-phase continuation)");
+    }
+}

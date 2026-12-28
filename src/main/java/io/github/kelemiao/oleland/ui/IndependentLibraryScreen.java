@@ -57,11 +57,18 @@ public final class IndependentLibraryScreen extends FieldScreen {
         var name=selectedArchive();
         if(name!=null&&!IndependentExperiment.busy())IndependentExperiment.launch(name);
     }
+    private void terrain(String kind){
+        var name=selectedArchive();
+        if(name!=null&&IndependentExperiment.canReviewTerrain(Minecraft.getInstance()))
+            IndependentExperiment.terrain(name,kind);
+    }
     @Override protected boolean wheel(int direction){select(index+direction);return true;}
     @Override protected boolean key(int code){
         if(code==GLFW_KEY_DOWN){select(index+1);return true;}
         if(code==GLFW_KEY_UP){select(index-1);return true;}
         if(code==GLFW_KEY_ENTER){launch();return true;}
+        if(code==GLFW_KEY_P){if(paper)terrain("paper");return true;}
+        if(code==GLFW_KEY_F){if(folia)terrain("folia");return true;}
         return false;
     }
     @Override protected void draw(FieldCanvas c){
@@ -80,9 +87,10 @@ public final class IndependentLibraryScreen extends FieldScreen {
                 +"  /  "+phase;
         c.label(ready,x+10,y+6,12,fabric?MINT:WARN,w-20);
         y+=33;
-        int rows=Math.max(1,Math.min(6,(c.h-y-81)/28));
+        boolean live=Minecraft.getInstance().level!=null;
+        int rows=Math.max(1,Math.min(6,(c.h-y-(live?111:81))/28));
         if(index>=offset+rows)offset=Math.max(0,index-rows+1);
-        if(archives.isEmpty())c.label(loading?tr("读取本机档案…","Reading local archives…"):tr("暂无档案。先从已暂停的普通沙盒导出。","No archive. Export from a paused embedded sandbox."),
+        if(archives.isEmpty())c.label(loading?tr("读取本机档案…","Reading local archives…"):tr("暂无档案。先从单人或暂停沙盒导出。","No archive. Export from singleplayer or paused sandbox."),
                 x+10,y+8,13,MUTED,w-20);
         else for(int row=0;row<rows&&offset+row<archives.size();row++){
             int at=offset+row;var archive=archives.get(at);int yy=y+row*28;
@@ -95,6 +103,14 @@ public final class IndependentLibraryScreen extends FieldScreen {
         }
         c.part(FieldCanvas.Part.CONTROLS);
         int by=c.h-65,bw=(w-6)/3;
+        if(live){
+            boolean eligible=fabric&&selectedArchive()!=null&&!IndependentExperiment.busy();
+            int half=(w-3)/2;
+            button(c,tr("P  Paper 静态地形","P  Paper terrain only"),x,by-30,half,26,
+                    PANEL,eligible&&paper?WARN:MUTED,()->{if(eligible&&paper)terrain("paper");});
+            button(c,tr("F  Folia 静态地形","F  Folia terrain only"),x+half+3,by-30,w-half-3,26,
+                    PANEL,eligible&&folia?WARN:MUTED,()->{if(eligible&&folia)terrain("folia");});
+        }
         button(c,tr("打开选中档案","Open archive"),x,by,bw,26,
                 selectedArchive()!=null&&!IndependentExperiment.busy()?MINT:PANEL,
                 selectedArchive()!=null&&!IndependentExperiment.busy()?INK:MUTED,this::launch);

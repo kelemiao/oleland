@@ -11,6 +11,8 @@ import java.util.function.Consumer;
 public final class PlatformProcessBackend implements ExecutionBackend<PlatformProcessBackend.Link> {
     private final DedicatedBackend process;
     private final PlatformWire.Kind kind;
+    private final java.util.List<StaticTerrainPlan.ChunkProof> terrain;
+    private final Consumer<String> log;
     private ServerSocket listener;
     private PlatformWire wire;
     private Link link;
@@ -22,9 +24,15 @@ public final class PlatformProcessBackend implements ExecutionBackend<PlatformPr
             default -> throw new IllegalArgumentException("Paper or Folia installation required");
         };
         process=DedicatedBackend.platformChild(stage, log);
+        terrain=stage.terrain();this.log=Objects.requireNonNull(log);
     }
 
+    public java.util.List<StaticTerrainPlan.ChunkProof> terrainProofs(){return java.util.List.copyOf(terrain);}
+
     public Profile profile() {
+        if(!terrain.isEmpty())return kind==PlatformWire.Kind.PAPER
+                ?new Profile("paper-static-terrain",Deployment.PROCESS,Scheduling.SINGLE,Set.of(Capability.GLOBAL_CLOCK,Capability.REGION_OBSERVATION,Capability.STATIC_TERRAIN_IMPORT))
+                :new Profile("folia-static-terrain",Deployment.PROCESS,Scheduling.REGIONS,Set.of(Capability.REGION_OBSERVATION,Capability.STATIC_TERRAIN_IMPORT));
         return kind==PlatformWire.Kind.PAPER
                 ? new Profile("paper-platform-probe", Deployment.PROCESS, Scheduling.SINGLE,
                     Set.of(Capability.GLOBAL_CLOCK, Capability.REGION_OBSERVATION))
@@ -33,7 +41,7 @@ public final class PlatformProcessBackend implements ExecutionBackend<PlatformPr
     }
 
     public void prepare() throws IOException {
-        process.prepare(); wire=PlatformWire.fresh(kind);
+        process.prepare(); wire=PlatformWire.fresh(kind,!terrain.isEmpty());
         listener=new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"));
         listener.setSoTimeout(120000);
     }
@@ -41,7 +49,7 @@ public final class PlatformProcessBackend implements ExecutionBackend<PlatformPr
     public Link launch() throws IOException {
         var child=process.launch(PlatformWire.ENV, wire.ticket(listener.getLocalPort()));
         try {
-            link=new Link(child, listener, wire, kind);
+            link=new Link(child, listener, wire, kind,terrain,log);
             link.start();
             return link;
         } catch (RuntimeException | Error failure) {
@@ -69,12 +77,15 @@ public final class PlatformProcessBackend implements ExecutionBackend<PlatformPr
         private final ServerSocket listener;
         private final PlatformWire wire;
         private final PlatformWire.Kind kind;
+        private final java.util.List<StaticTerrainPlan.ChunkProof> terrain;
+        private final Consumer<String> log;
         private final ArrayBlockingQueue<Request<?>> requests=new ArrayBlockingQueue<>(32);
         private volatile Socket socket;
         private volatile boolean ready, closing;
         private volatile Throwable failure;
 
-        Link(DedicatedBackend.ConsoleHost child, ServerSocket listener, PlatformWire wire, PlatformWire.Kind kind) {
+        Link(DedicatedBackend.ConsoleHost child, ServerSocket listener, PlatformWire wire, PlatformWire.Kind kind,java.util.List<StaticTerrainPlan.ChunkProof> terrain,Consumer<String> log) {
+            this.terrain=terrain;this.log=log;
             this.child=child; this.listener=listener; this.wire=wire; this.kind=kind;
             exit=child.termination().whenComplete((value,error)->{
                 if (!closing) stop(error!=null?error:new IOException("Platform server exited before retirement"));
@@ -93,6 +104,17 @@ public final class PlatformProcessBackend implements ExecutionBackend<PlatformPr
                 var out=new DataOutputStream(new BufferedOutputStream(accepted.getOutputStream()));
                 wire.accept(in,out);
                 if (!wire.heartbeat(in,out)) throw new IOException("Platform scheduler unavailable");
+                if(!terrain.isEmpty()){
+                    accepted.setSoTimeout(45000);
+                    for(var proof:terrain){
+                        var actual=wire.verifyTerrain(in,out,proof);
+                        if(!actual.sha256().equals(proof.sha256()))throw new IOException("Native terrain proof mismatch "+proof.x()+","+proof.z()
+                                +" expected="+proof.sha256()+" actual="+actual.sha256());
+                        log.accept("VERIFIED owned static terrain "+proof.x()+","+proof.z()+" at native point time "+actual.gameTime()+" sha256="+actual.sha256());
+                    }
+                    if(!wire.confirmTerrain(in,out))throw new IOException("Platform static terrain admission refused");
+                    accepted.setSoTimeout(10000);
+                }
                 ready=true;
                 while (!closing) {
                     active=requests.poll(1,TimeUnit.SECONDS);

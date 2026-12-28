@@ -106,6 +106,7 @@ final class SelfTestRun {
             case "ui" -> JoinWorld.forGold(properties, new FieldUiTest());
             case "singleplayer" -> new SingleplayerTest(properties.iterations());
             case "integratedarchive" -> new IntegratedArchiveTest();
+            case "platformterrainui" -> new PlatformTerrainUiTest();
             case "litematica" -> JoinWorld.forGold(properties, new LitematicaTest());
             case "dimension" -> JoinWorld.forGold(properties, new DimensionTest());
             case "tntdupe" -> JoinWorld.forGold(properties, new TntDupeTest(properties));

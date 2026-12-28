@@ -225,7 +225,7 @@ public final class ServerInstallation {
 
     /** The reviewed digest must come from the approved configuration, not from an automatic refresh. */
     public Stage stage(Path pool, String approvedDigest) throws IOException {
-        return stage(pool,approvedDigest,null,null);
+        return stage(pool,approvedDigest,null,null,null);
     }
 
     /** Native online-only admission for the explicit fresh platform UI. Folia
@@ -237,10 +237,26 @@ public final class ServerInstallation {
             throw new IOException("Expected a fresh platform installation");
         if(profile==null||name==null||!name.matches("[A-Za-z0-9_]{1,16}"))
             throw new IOException("A named native online profile is required");
-        return stage(pool,approvedDigest,profile,name);
+        return stage(pool,approvedDigest,profile,name,null);
     }
 
-    private Stage stage(Path pool,String approvedDigest,UUID profile,String name)throws IOException{
+    /** Fresh, explicit terrain-only import. No native player or world phase
+     * is transferred; without a separately chosen profile the whitelist is empty. */
+    public Stage stageStaticTerrain(Path pool,String approvedDigest,StaticTerrainPlan terrain)throws IOException{
+        return stageStaticTerrain(pool,approvedDigest,terrain,null,null);
+    }
+
+    public Stage stageStaticTerrain(Path pool,String approvedDigest,StaticTerrainPlan terrain,UUID profile,String name)throws IOException{
+        if(summary.kind()!=Kind.PAPER&&summary.kind()!=Kind.FOLIA)
+            throw new IOException("Static platform terrain requires Paper or Folia");
+        if(terrain==null||terrain.sourceReview().equals(approvedDigest)||terrain.scope()!=StaticTerrainPlan.Scope.TERRAIN_ONLY_DISCARD_PLAYER_AND_WORLD_PHASE)
+            throw new IOException("Explicit terrain-only scope and distinct source/target review required");
+        if((profile==null)!=(name==null)||(name!=null&&!name.matches("[A-Za-z0-9_]{1,16}")))
+            throw new IOException("Expected a separately chosen native profile or no login");
+        return stage(pool,approvedDigest,profile,name,terrain);
+    }
+
+    private Stage stage(Path pool,String approvedDigest,UUID profile,String name,StaticTerrainPlan terrain)throws IOException{
         if (!summary.digest().equals(approvedDigest)) throw new IOException("Installation has not been approved");
         if (pool.toAbsolutePath().normalize().startsWith(template)) throw new IOException("Cannot stage inside a template");
         var current = inspect(summary.kind(), summary.executable(), template, bridge, summary.heapMiB());
@@ -276,15 +292,26 @@ public final class ServerInstallation {
                 white-list=%s
                 enforce-whitelist=%s
                 """.formatted(port,profile!=null&&summary.kind()==Kind.FOLIA?2:1,
-                        profile!=null,profile!=null), StandardOpenOption.CREATE_NEW);
+                        profile!=null||terrain!=null,profile!=null||terrain!=null), StandardOpenOption.CREATE_NEW);
         String admission=null;
-        if(profile!=null){
+        if(profile!=null||terrain!=null){
             var whitelist=root.resolve("whitelist.json");
-            Files.writeString(whitelist,"[{\"uuid\":\""+profile+"\",\"name\":\""+name+"\"}]",
+            Files.writeString(whitelist,profile==null?"[]":"[{\"uuid\":\""+profile+"\",\"name\":\""+name+"\"}]",
                     StandardOpenOption.CREATE_NEW);
             admission=digest(whitelist);
         }
-        return new Stage(root, port, digest(settings),admission);
+        var generated=new TreeMap<String,Entry>();
+        if(terrain!=null){
+            var regionDir=Files.createDirectories(root.resolve("world/region"));
+            for(var region:terrain.regions()){
+                var path=regionDir.resolve(region.name()).normalize();
+                if(!path.getParent().equals(regionDir))throw new IOException("Unsafe region path");
+                Files.write(path,region.bytes(),StandardOpenOption.CREATE_NEW);
+                regular(path);
+                generated.put("world/region/"+region.name(),new Entry(path,Files.size(path),digest(path)));
+            }
+        }
+        return new Stage(root, port, digest(settings),admission,terrain==null?List.of():terrain.chunks(),generated);
     }
 
     /** Opaque per-run handle. Never point a launch at the original template. */
@@ -292,18 +319,22 @@ public final class ServerInstallation {
         private final Path root;
         private final int port;
         private final String settings, whitelist;
+        private final List<StaticTerrainPlan.ChunkProof> terrain;
+        private final Map<String,Entry> generated;
         private boolean claimed;
 
-        private Stage(Path root, int port, String settings,String whitelist) {
+        private Stage(Path root, int port, String settings,String whitelist,List<StaticTerrainPlan.ChunkProof> terrain,Map<String,Entry> generated) {
             this.root = root;
             this.port = port;
             this.settings = settings;
             this.whitelist=whitelist;
+            this.terrain=List.copyOf(terrain);this.generated=Map.copyOf(generated);
         }
 
         public Summary profile() { return summary; }
         public int port() { return port; }
         public Path directory() { return root; }
+        public List<StaticTerrainPlan.ChunkProof> terrain(){return terrain;}
 
         synchronized void claimForLaunch() throws IOException {
             if (claimed) throw new IOException("Staged installation already used");
@@ -316,6 +347,12 @@ public final class ServerInstallation {
                 Path admission=found.remove("whitelist.json");
                 if(admission==null||!whitelist.equals(digest(admission)))
                     throw new IOException("Staged native profile whitelist changed");
+            }
+            for(var entry:generated.entrySet()){
+                Path path=found.remove(entry.getKey());
+                var expected=entry.getValue();
+                if(path==null||Files.size(path)!=expected.size()||!digest(path).equals(expected.digest()))
+                    throw new IOException("Staged native region changed");
             }
             if (config == null || !settings.equals(digest(config)) || !files.keySet().equals(found.keySet()))
                 throw new IOException("Staged file list or launch settings changed");

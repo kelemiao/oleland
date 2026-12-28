@@ -3,6 +3,12 @@ package io.github.kelemiao.oleland.platform;
 import io.github.kelemiao.oleland.kernel.execution.PlatformWire;
 import io.github.kelemiao.oleland.kernel.execution.SignalTrace;
 import io.github.kelemiao.oleland.kernel.execution.TickCommand;
+import io.github.kelemiao.oleland.kernel.execution.StaticTerrainDigest;
+import org.bukkit.Chunk;
+import org.bukkit.block.Container;
+import org.bukkit.event.player.AsyncPlayerPreLoginEvent;
+import java.io.IOException;
+import java.util.ArrayList;
 import com.destroystokyo.paper.event.server.ServerTickEndEvent;
 import org.bukkit.Material;
 import org.bukkit.World;
@@ -24,6 +30,8 @@ public final class PlatformBridgePlugin extends JavaPlugin implements Listener, 
     private volatile PlatformWire.Peer peer;
     private volatile boolean stopping;
     private String ticket;
+    private boolean terrainMode;
+    private volatile boolean terrainConfirmed;
     private PlatformWire.Kind kind;
     private record ClockTask(TickCommand command, CompletableFuture<PlatformWire.Clock> result) {}
     private final ArrayBlockingQueue<ClockTask> clockTasks = new ArrayBlockingQueue<>(32);
@@ -34,6 +42,7 @@ public final class PlatformBridgePlugin extends JavaPlugin implements Listener, 
         if(!"1.21.11".equals(getServer().getMinecraftVersion()) || !"127.0.0.1".equals(getServer().getIp()))
             throw new IllegalStateException("Expected Oleland 1.21.11 loopback server");
         kind=isFolia()?PlatformWire.Kind.FOLIA:PlatformWire.Kind.PAPER;
+        terrainMode=ticket.endsWith(":terrain2");
         getServer().getPluginManager().registerEvents(this,this);
     }
 
@@ -53,7 +62,7 @@ public final class PlatformBridgePlugin extends JavaPlugin implements Listener, 
                 getLogger().info("OLELAND PLATFORM BRIDGE "+kind+" authenticated");
                 if(!stopping) link.serve(this);
             } catch(Exception closed) {
-                if(!stopping) getLogger().warning("Oleland platform controller disconnected");
+                if(!stopping){ if(terrainMode&&!terrainConfirmed)getLogger().log(java.util.logging.Level.WARNING,"Static terrain native proof failed",closed); else getLogger().warning("Oleland platform controller disconnected"); }
             } finally {
                 peer=null;
                 if(!stopping && isEnabled()) {
@@ -144,6 +153,79 @@ public final class PlatformBridgePlugin extends JavaPlugin implements Listener, 
             result.cancel(false);task.cancel();
             return PlatformWire.Reading.unavailable(point,false);
         }
+    }
+
+    @EventHandler public void beforeLogin(AsyncPlayerPreLoginEvent event){
+        if(terrainMode&&!terrainConfirmed)
+            event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_OTHER,net.kyori.adventure.text.Component.text("Static terrain is not verified"));
+    }
+
+    @Override public boolean confirmTerrain() {
+        if(!terrainMode||stopping||terrainConfirmed)return false;
+        terrainConfirmed=true;
+        getLogger().info("OLELAND STATIC TERRAIN native verification accepted; no player or world phase imported");
+        return true;
+    }
+
+    @Override public PlatformWire.TerrainReading terrain(int x,int z)throws Exception{
+        if(!terrainMode||terrainConfirmed||stopping)throw new IOException("Static terrain capability not available");
+        World world=global(()->getServer().getWorld("world"));
+        if(world==null)throw new IOException("Missing disposable terrain world");
+        // The false generate flag is essential: only an already present archived
+        // chunk may be read. Never substitute freshly generated target terrain.
+        var result=new CompletableFuture<PlatformWire.TerrainReading>();
+        global(()->{
+            world.getChunkAtAsync(x,z,false,true).whenComplete((chunk,loadError)->{
+                if(loadError!=null){result.completeExceptionally(loadError);return;}
+                if(chunk==null||chunk.getX()!=x||chunk.getZ()!=z){
+                    result.completeExceptionally(new IOException("Archived native chunk could not be loaded without generation"));return;
+                }
+                Runnable proof=()->{
+                    if(result.isDone()||stopping)return;
+                    try{result.complete(ownedTerrain(world,chunk));}catch(Throwable failure){result.completeExceptionally(failure);}
+                };
+                // Native chunk futures can complete on their owning tick thread. Pin and
+                // read within that callback rather than losing the temporary load ticket.
+                if(getServer().isOwnedByCurrentRegion(world,x,z))proof.run();
+                else if(kind==PlatformWire.Kind.PAPER)getServer().getGlobalRegionScheduler().execute(this,proof);
+                else getServer().getRegionScheduler().run(this,world,x,z,scheduled->proof.run());
+            });
+            return true;
+        });
+        try{return result.get(40,TimeUnit.SECONDS);}
+        catch(TimeoutException timeout){result.cancel(false);throw timeout;}
+    }
+    private PlatformWire.TerrainReading ownedTerrain(World world,Chunk chunk)throws IOException{
+        int cx=chunk.getX(),cz=chunk.getZ();
+        if(!getServer().isOwnedByCurrentRegion(world,cx,cz)
+                ||world.getMinHeight()!=StaticTerrainDigest.MIN_Y||world.getMaxHeight()!=StaticTerrainDigest.MAX_Y)
+            throw new IOException("Terrain ownership or height mismatch: owned="+getServer().isOwnedByCurrentRegion(world,cx,cz)+" min="+world.getMinHeight()+" max="+world.getMaxHeight());
+        // Keep only the bounded verified imported chunks resident for this disposable experiment.
+        chunk.addPluginChunkTicket(this);
+        if(!world.isChunkLoaded(cx,cz))throw new IOException("Archived chunk not retained by native ticket");
+        var snapshot=chunk.getChunkSnapshot(false,true,false);
+        var builder=new StaticTerrainDigest.Builder(cx,cz);
+        for(int y=world.getMinHeight();y<world.getMaxHeight();y++)for(int z=0;z<16;z++)for(int x=0;x<16;x++)
+            builder.block(snapshot.getBlockData(x,y,z).getAsString(false));
+        for(int y=world.getMinHeight();y<world.getMaxHeight();y+=4)for(int z=0;z<16;z+=4)for(int x=0;x<16;x+=4)
+            builder.biome(snapshot.getBiome(x,y,z).getKey().toString());
+        var containers=new ArrayList<StaticTerrainDigest.Container>();
+        for(var tile:chunk.getTileEntities(true)){
+            if(!(tile instanceof Container container)||container.isLocked()||container.customName()!=null
+                    ||!container.getPersistentDataContainer().isEmpty()
+                    ||(container instanceof org.bukkit.loot.Lootable loot&&loot.hasLootTable()))
+                throw new IOException("Unsupported actual platform block entity");
+            var inventory=container.getSnapshotInventory();
+            if(inventory.getSize()!=27)throw new IOException("Unsupported target container size");
+            var slots=new ArrayList<StaticTerrainDigest.Slot>();
+            for(int i=0;i<inventory.getSize();i++){
+                var item=inventory.getItem(i);if(item==null||item.getType().isAir()||item.getAmount()==0)continue;
+                if(item.hasItemMeta()||item.getAmount()>item.getMaxStackSize())throw new IOException("Unsupported target item data");
+                slots.add(new StaticTerrainDigest.Slot(i,item.getType().getKey().toString(),item.getAmount()));
+            }
+            containers.add(new StaticTerrainDigest.Container(tile.getX(),tile.getY(),tile.getZ(),tile.getType().getKey().toString(),slots));
+        }
+        return new PlatformWire.TerrainReading(cx,cz,world.getGameTime(),true,builder.finish(containers));
     }
 
     private PlatformWire.Reading readOwned(World world,SignalTrace.Point p) {

@@ -575,6 +575,40 @@ public final class PlayerProcessTest implements AutoCloseable {
         if(!storage||integrated&&!scheduled)throw new AssertionError("actual source container or native pending tick lost");
     }
 
+    record CapturedStatic(FrozenSession frame,RegistryAccess.Frozen registries){}
+
+    /** Actual native source login and two distant static chunks. No synthetic terrain postprocessing. */
+    static CapturedStatic staticTerrain(Path java,Path directory,int port)throws Exception{
+        destination=new Vec3(-517.25,-60,673.75);
+        var backend=FabricProcessBackend.sessionProbe(java,directory,System.out::println,ID,null);
+        var area=List.of(new ChunkBatch.Position(-33,42),new ChunkBatch.Position(31,42));
+        try(var executor=Executors.newVirtualThreadPerTaskExecutor()){
+            var run=BackendRun.start(backend,executor,ExecutionBackend.Capability.WORLD_CONTEXT);
+            FabricProcessBackend.Link link;CapturedStatic result;
+            try(run){
+                link=run.host();long until=System.nanoTime()+TimeUnit.SECONDS.toNanos(135);
+                while(!link.readyForLogin()){
+                    if(link.failure()!=null||run.isRetired()||System.nanoTime()>until)throw new AssertionError("Static source boot failed",link.failure());
+                    Thread.sleep(30);
+                }
+                if(link.playerPort()!=port)throw new AssertionError("Wrong static source port");
+                var clock=get(link.readClock());if(!clock.frozen())throw new AssertionError("Source not frozen");
+                try(var client=new PlayerProcessTest(new InetSocketAddress("127.0.0.1",port),NAME)){
+                    client.awaitLogin();client.acknowledge(client.delayedTeleport);
+                    client.connection.send(new ServerboundPlayerLoadedPacket());
+                    var frame=waitFor(link,PlayerSnapshot.Status.CAPTURED);
+                    client.checkGameplay(frame,null);
+                    var session=get(link.captureSession(area)).orElseThrow(()->new AssertionError("Missing actual static source frame"));
+                    if(session.context()==null||!session.positions().equals(area))throw new AssertionError("Incomplete actual static source archive");
+                    result=new CapturedStatic(session,client.registries);
+                }
+            }finally{if(!run.awaitRetired(30000))throw new AssertionError("Static source not retired");}
+            if(!(get(link.termination()) instanceof Process child)||child.exitValue()!=0)throw new AssertionError("Static source exit");
+            System.out.println("PASS actual native Fabric static source capture and retirement "+area);
+            return result;
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         if (System.getenv("CLASSPATH") == null) throw new AssertionError("run via dedicated.ps1 -PlayerTest");
         net.minecraft.SharedConstants.tryDetectVersion();

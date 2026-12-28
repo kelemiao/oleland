@@ -102,7 +102,9 @@ public final class OlelandClient implements ClientModInitializer {
         // Only an instance that actually has independent configuration or
         // archives gets a title shortcut. The ordinary title screen is unchanged.
         net.fabricmc.fabric.api.client.screen.v1.ScreenEvents.AFTER_INIT.register((client,screen,width,height)->{
-            if(screen instanceof net.minecraft.client.gui.screens.TitleScreen
+            if((screen instanceof net.minecraft.client.gui.screens.TitleScreen
+                    ||screen instanceof net.minecraft.client.gui.screens.PauseScreen
+                        &&!SandboxManager.isActive()&&!io.github.kelemiao.oleland.sandbox.IndependentExperiment.busy())
                     &&io.github.kelemiao.oleland.sandbox.IndependentExperiment.hasLibrary(client)){
                 net.fabricmc.fabric.api.client.screen.v1.Screens.getButtons(screen).add(
                         net.minecraft.client.gui.components.Button.builder(
@@ -176,6 +178,12 @@ public final class OlelandClient implements ClientModInitializer {
                                                                                         com.mojang.brigadier.arguments.StringArgumentType.getString(c,"bridge"),
                                                                                         com.mojang.brigadier.arguments.StringArgumentType.getString(c,"sha256"),
                                                                                         com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(c,"heap")))))))))
+                                .then(ClientCommandManager.literal("terrain")
+                                        .then(ClientCommandManager.argument("archive",com.mojang.brigadier.arguments.StringArgumentType.word())
+                                                .then(ClientCommandManager.argument("kind",com.mojang.brigadier.arguments.StringArgumentType.word())
+                                                        .executes(c->io.github.kelemiao.oleland.sandbox.IndependentExperiment.terrain(
+                                                                com.mojang.brigadier.arguments.StringArgumentType.getString(c,"archive"),
+                                                                com.mojang.brigadier.arguments.StringArgumentType.getString(c,"kind"))))))
                                 .then(ClientCommandManager.literal("fresh")
                                         .then(ClientCommandManager.argument("kind", com.mojang.brigadier.arguments.StringArgumentType.word())
                                                 .executes(c -> io.github.kelemiao.oleland.sandbox.IndependentExperiment.fresh(
