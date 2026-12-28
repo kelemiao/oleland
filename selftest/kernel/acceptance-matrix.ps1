@@ -23,7 +23,7 @@ New-Item -ItemType Directory -Path $work -Force|Out-Null
 $sourceRoots=@('src','bridge','selftest','gradle')
 function Read-Hashes($files){
  @($files|Sort-Object FullName|ForEach-Object{
-  [ordered]@{path=$_.FullName.Substring($root.Length+1).Replace('','/');sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()}
+  [ordered]@{path=$_.FullName.Substring($root.Length+1).Replace([char]92,[char]47);sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()}
  })
 }
 $sourceFiles=@(foreach($folder in $sourceRoots){Get-ChildItem -LiteralPath (Join-Path $root $folder) -Recurse -File})
@@ -44,9 +44,9 @@ foreach($scenario in $Scenarios){
   $iterations=if($scenario -in @('sandbox','singleplayer')){20}elseif($scenario -eq 'pistonclock'){$PistonIterations}else{1}
   $timeout=if($scenario -eq 'soak'){$SoakSeconds+300}else{480}
   $before=(Get-Date).ToUniversalTime();Write-Output "MATRIX START $label"
-  $args=@('-Scenario',$scenario,'-FreshServer','-Iterations',$iterations,'-SoakSeconds',$SoakSeconds,'-TimeoutSeconds',$timeout,'-JavaExe',$JavaExe)
-  if($scenario -eq 'via26'){$args+=@('-ServerJar',(Resolve-Path -LiteralPath $ViaServerJar).Path)}
-  powershell.exe -NoProfile -ExecutionPolicy Bypass -File $runner @args *> (Join-Path $case 'run.log')
+  $caseArgs=@('-Scenario',$scenario,'-FreshServer','-Iterations',$iterations,'-SoakSeconds',$SoakSeconds,'-TimeoutSeconds',$timeout,'-JavaExe',$JavaExe)
+  if($scenario -eq 'via26'){$caseArgs+=@('-ServerJar',(Resolve-Path -LiteralPath $ViaServerJar).Path)}
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File $runner @caseArgs *> (Join-Path $case 'run.log')
   $exit=$LASTEXITCODE
   $result=Join-Path $root 'build/selftest/result.txt'
   $fresh=(Test-Path -LiteralPath $result) -and (Get-Item -LiteralPath $result).LastWriteTimeUtc -ge $before.AddSeconds(-1)
