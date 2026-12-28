@@ -70,7 +70,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File selftest\run-selftest.ps1 -S
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('smoke', 'sandbox', 'soak', 'sync', 'camera', 'carpet', 'carpetplus', 'heavy', 'singleplayer', 'export', 'litematica', 'dimension', 'tntdupe', 'redstoneclock', 'pistonclock', 'ui', 'nativearchive', 'independententry', 'via26', 'integratedarchive', 'routeprotection', 'platformterrainui')]
+    [ValidateSet('smoke', 'sandbox', 'soak', 'sync', 'disconnect', 'camera', 'carpet', 'carpetplus', 'heavy', 'singleplayer', 'export', 'litematica', 'dimension', 'tntdupe', 'redstoneclock', 'pistonclock', 'ui', 'nativearchive', 'independententry', 'via26', 'integratedarchive', 'routeprotection', 'platformterrainui')]
     [string]$Scenario = 'smoke',
 
     [ValidateRange(60, 7200)]
@@ -106,7 +106,7 @@ $ErrorActionPreference = 'Stop'
 if ($Scenario -eq 'pistonclock' -and !$PSBoundParameters.ContainsKey('Iterations')) { $Iterations = 1 }
 
 # The scenarios that exist so far. Later milestones extend this table.
-$implementedScenarios = @('smoke', 'sandbox', 'soak', 'sync', 'camera', 'carpet', 'carpetplus', 'heavy', 'export', 'singleplayer', 'litematica', 'dimension', 'tntdupe', 'redstoneclock', 'pistonclock', 'ui', 'nativearchive', 'independententry', 'via26', 'integratedarchive', 'routeprotection', 'platformterrainui')
+$implementedScenarios = @('smoke', 'sandbox', 'soak', 'sync', 'disconnect', 'camera', 'carpet', 'carpetplus', 'heavy', 'export', 'singleplayer', 'litematica', 'dimension', 'tntdupe', 'redstoneclock', 'pistonclock', 'ui', 'nativearchive', 'independententry', 'via26', 'integratedarchive', 'routeprotection', 'platformterrainui')
 if ($implementedScenarios -notcontains $Scenario) {
     throw "Scenario '$Scenario' does not exist yet. Available: $($implementedScenarios -join ', ')."
 }
@@ -627,9 +627,16 @@ function Invoke-Client {
 
     # A world of a sandbox that an earlier run of the game left behind, as a crash or a kill does. The
     # game removes such worlds when it starts; the client's test sees to it that this one is gone.
-    $leftover = Join-Path $clientDir 'oleland\sandboxes\sandbox-launchers-leftover'
-    New-Item -ItemType Directory -Force -Path $leftover | Out-Null
+    $disposableRoot = Join-Path $clientDir 'oleland\sandboxes'
+    $leftoverName = 'sandbox-00000000-0000-4000-8000-000000000001'
+    $leftover = Join-Path $disposableRoot $leftoverName
+    $owners = Join-Path $disposableRoot '.oleland-worlds-v1'
+    $unknown = Join-Path $disposableRoot 'sandbox-unowned-leftover'
+    New-Item -ItemType Directory -Force -Path $leftover,$owners,$unknown | Out-Null
     Set-Content -LiteralPath (Join-Path $leftover 'level.dat') -Encoding Ascii -Value 'left behind on purpose'
+    Set-Content -LiteralPath (Join-Path $unknown 'keep') -Encoding Ascii -Value 'unowned, preserve'
+    [IO.File]::WriteAllText((Join-Path $owners ($leftoverName + '.lease')),
+        "oleland-disposable-world-v1`n$leftoverName`n", [Text.UTF8Encoding]::new($false))
     $resultFile = Join-Path $artifactDir 'result.txt'
     $statusFile = Join-Path $artifactDir 'status.txt'
     $ackFile = Join-Path $artifactDir 'launcher-done.txt'

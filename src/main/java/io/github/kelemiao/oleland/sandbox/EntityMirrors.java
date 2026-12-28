@@ -635,18 +635,54 @@ final class EntityMirrors {
     }
 
     /**
+     * Snapshot of a native attribute. The game's Packed record already owns an immutable base and
+     * permanent modifier list. Where there are no modifiers at all, retaining a second mutable
+     * AttributeInstance (and its internal maps) is unnecessary during the frame-boundary capture.
+     * A nonempty modifier set still takes the complete native copy, including transient modifiers.
+     */
+    record AttributeSnapshot(AttributeInstance.Packed packed, AttributeInstance completeCopy) {
+        static AttributeSnapshot capture(AttributeInstance.Packed packed, AttributeInstance source) {
+            if (packed.modifiers().isEmpty() && source.getModifiers().isEmpty()) {
+                return new AttributeSnapshot(packed, null);
+            }
+            var copy = new AttributeInstance(packed.attribute(), instance -> {});
+            copy.replaceFrom(source);
+            return new AttributeSnapshot(copy.pack(), copy);
+        }
+
+        void applyToServer(AttributeInstance target) {
+            // As before: only the base and permanent modifiers; native effects are handled separately.
+            target.removeModifiers();
+            target.apply(packed);
+        }
+
+        void restoreScreen(AttributeInstance target) {
+            if (completeCopy != null) {
+                target.replaceFrom(completeCopy);
+            } else if (target.getModifiers().isEmpty()) {
+                // Exactly the empty native state, with a single dirty notification.
+                target.apply(packed);
+            } else {
+                // The sandbox added modifiers. Clear the entire native state atomically as before,
+                // including the operation maps, not just the visible modifier values.
+                var clean = new AttributeInstance(packed.attribute(), instance -> {});
+                clean.apply(packed);
+                target.replaceFrom(clean);
+            }
+        }
+    }
+
+    /**
      * What a living one is besides its synced data: how its body was turned, its attributes as the client
      * had them, each a copy with every modifier, and what it wore and held in each slot.
      */
-    private record Living(float yBodyRot, Map<Holder<Attribute>, AttributeInstance> attributes, Map<EquipmentSlot, ItemStack> equipment,
+    private record Living(float yBodyRot, Map<Holder<Attribute>, AttributeSnapshot> attributes, Map<EquipmentSlot, ItemStack> equipment,
                           List<MobEffectInstance> effects) {
         static Living of(LivingEntity entity) {
-            Map<Holder<Attribute>, AttributeInstance> asTheyWere = new HashMap<>();
+            Map<Holder<Attribute>, AttributeSnapshot> asTheyWere = new HashMap<>();
             for (AttributeInstance.Packed packed : entity.getAttributes().pack()) {
-                AttributeInstance copy = new AttributeInstance(packed.attribute(), instance -> {
-                });
-                copy.replaceFrom(entity.getAttributes().getInstance(packed.attribute()));
-                asTheyWere.put(packed.attribute(), copy);
+                asTheyWere.put(packed.attribute(), AttributeSnapshot.capture(packed,
+                        entity.getAttributes().getInstance(packed.attribute())));
             }
             Map<EquipmentSlot, ItemStack> worn = null;
             for (EquipmentSlot slot : EQUIPMENT_SLOTS) {
@@ -681,11 +717,9 @@ final class EntityMirrors {
                 }
             }
             AttributeMap target = entity.getAttributes();
-            for (AttributeInstance copy : attributes.values()) {
-                if (target.hasAttribute(copy.getAttribute())) {
-                    AttributeInstance instance = target.getInstance(copy.getAttribute());
-                    instance.removeModifiers();
-                    instance.apply(copy.pack());
+            for (AttributeSnapshot snapshot : attributes.values()) {
+                if (target.hasAttribute(snapshot.packed().attribute())) {
+                    snapshot.applyToServer(target.getInstance(snapshot.packed().attribute()));
                 }
             }
             for (Map.Entry<EquipmentSlot, ItemStack> slot : equipment.entrySet()) {
@@ -696,10 +730,10 @@ final class EntityMirrors {
         /** On the client's thread, to the screen's object: all of it as it was, down to every modifier. */
         void takeBack(LivingEntity entity) {
             AttributeMap target = entity.getAttributes();
-            for (AttributeInstance copy : attributes.values()) {
-                AttributeInstance instance = target.getInstance(copy.getAttribute());
+            for (AttributeSnapshot snapshot : attributes.values()) {
+                AttributeInstance instance = target.getInstance(snapshot.packed().attribute());
                 if (instance != null) {
-                    instance.replaceFrom(copy);
+                    snapshot.restoreScreen(instance);
                 }
             }
             for (EquipmentSlot slot : EQUIPMENT_SLOTS) {

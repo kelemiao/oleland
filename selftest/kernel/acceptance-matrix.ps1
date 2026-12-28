@@ -6,8 +6,8 @@ per-run mod/source/artifact manifest. Always uses an isolated test checkout.
 param(
  [Parameter(Mandatory=$true)][string]$JavaExe,
  [Parameter(Mandatory=$true)][string]$SourceCommit,
- [ValidateSet('sandbox','singleplayer','ui','sync','routeprotection','export','litematica','dimension','redstoneclock','pistonclock','tntdupe','heavy','soak','camera','carpet','carpetplus','via26')]
- [string[]]$Scenarios=@('sandbox','singleplayer','ui','sync','routeprotection','export','litematica','dimension','redstoneclock','pistonclock','tntdupe','heavy','soak'),
+ [ValidateSet('sandbox','singleplayer','ui','sync','routeprotection','export','litematica','dimension','disconnect','redstoneclock','pistonclock','tntdupe','heavy','soak','camera','carpet','carpetplus','via26')]
+ [string[]]$Scenarios=@('sandbox','singleplayer','ui','sync','routeprotection','export','litematica','dimension','disconnect','redstoneclock','pistonclock','tntdupe','heavy','soak'),
  [ValidateRange(1,10)][int]$HeavyRepetitions=3,
  [ValidateRange(1,100)][int]$PistonIterations=14,
  [ValidateRange(30,1800)][int]$SoakSeconds=600,

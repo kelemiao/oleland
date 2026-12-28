@@ -20,9 +20,8 @@ import net.minecraft.network.chat.Component;
  * a sandbox was made ready and given up every tick, vanilla called {@code handleDisconnection} twice a
  * tick, and the game ran out of memory after two minutes.
  *
- * <p>Launched by hand like the "release" scenario ({@code selftest/release/launch.ps1} with this scenario
- * in the properties): it joins the local test server itself, and nothing of the launcher's markers or
- * commands is wanted. It writes its result file and closes the game.
+ * <p>Run through the isolated launcher, which starts the local server. This test joins it itself and
+ * closes the source connection while the sandbox is still opening; it does not need marker commands.
  */
 final class DisconnectTest implements SelfTestRun.Stage {
     /** Ticks before the game is asked to connect: mods open screens and reload resources of their own first. */

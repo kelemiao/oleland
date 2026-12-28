@@ -245,7 +245,7 @@ final class SandboxTest implements Stage {
     private static final int AT_ONCE_ABOVE = 4;
     private static final int AT_ONCE_WAIT_TICKS = 20;
     /** What the launcher calls the world it leaves behind for {@code leftovers-swept}. */
-    private static final String LEFTOVER = "sandbox-launchers-leftover";
+    private static final String LEFTOVER = "sandbox-00000000-0000-4000-8000-000000000001";
     /**
      * Ticks to be in the sandbox after entering from the air. The server kicks a body that hovers after
      * 80, and a body that sends nothing keeps hovering as far as the server can tell.
@@ -1097,6 +1097,10 @@ final class SandboxTest implements Stage {
                     boolean there = Files.exists(leftover);
                     run.check("leftovers-swept", !there, "a world left behind where the game keeps those of sandboxes, "
                             + leftover + ", " + (there ? "is still there" : "is gone"));
+                    Path unknown = SandboxServer.root().resolve("sandbox-unowned-leftover").resolve("keep");
+                    run.check("unowned-leftover-preserved", Files.isRegularFile(unknown),
+                            "unowned sandbox-prefixed path still exists");
+
                 }
                 if (!markersMoved) {
                     // The launcher has had the player stand on the test spot since the markers were taken down, round

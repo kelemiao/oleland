@@ -4,6 +4,7 @@ import io.github.kelemiao.oleland.OlelandClient;
 import io.github.kelemiao.oleland.OlelandConfig;
 import io.github.kelemiao.oleland.compat.OlelandHurtScreen;
 import io.github.kelemiao.oleland.kernel.ConnectionScope;
+import io.github.kelemiao.oleland.kernel.SessionPool;
 import io.github.kelemiao.oleland.kernel.EntryHandoff;
 import io.github.kelemiao.oleland.kernel.EntryOutbox;
 import io.github.kelemiao.oleland.kernel.CommandRoute;
@@ -354,34 +355,12 @@ public final class SandboxSession {
 
     /** How far above every id the real server has used the ids of the sandbox's entities start. */
     private static final int ID_MARGIN = 10_000;
-    private static volatile SandboxSession current;
+    private static final SessionPool<SandboxSession, ClientPacketListener> POOL = new SessionPool<>();
     private static volatile WeakReference<Connection> returnedConnection = new WeakReference<>(null);
     private static volatile long returnGuardUntil;
     private int blockedReturnMoves;
     private boolean acknowledgingReturnTeleport;
     private static volatile int movesToTrace;
-    /**
-     * The sandbox made ready for the next time the key is pressed: at most one, and none while the
-     * player is not on a server. It is not {@link #current} until it is asked for, so that the rest of
-     * the mod sees no sandbox at all until then.
-     */
-    private static volatile SandboxSession parked;
-    /** How long after the client joined a server before a sandbox is made ready for it. */
-    private static final long PARK_AFTER_JOIN_NANOS = 500_000_000L;
-    /** How long to wait after a sandbox that was being made ready was given up. */
-    private static final long PARK_AFTER_FAILURE_NANOS = 10_000_000_000L;
-    /**
-     * How long after a sandbox took over before the next one is made ready in the background meanwhile.
-     * A player who leaves and comes straight back is not to wait for one; the first moments of a sandbox
-     * are the player's, see {@link #keepOneParked}.
-     */
-    private static final long PARK_AFTER_TAKE_OVER_NANOS = 200_000_000L;
-    /** How often making one ready may come to nothing for one server before it is left alone. */
-    private static final int PARK_FAILURES_PER_SERVER = 3;
-    private static volatile long parkNotBeforeNanos;
-    /** The listener the failures are counted for; another one starts anew. */
-    private static volatile ClientPacketListener parkedFor;
-    private static int parkFailures;
     /** Why the last sandbox made ready in the background was given up; see {@link #lastParkingFailure}. */
     private static volatile Throwable lastParkingFailure;
     /** How long the entities of the real world may be made for one frame before a frame is let be drawn. */
@@ -779,7 +758,7 @@ public final class SandboxSession {
     private volatile long loggingInNanos;
     /** When the client was logged into the sandbox: from then it can be taken into. */
     private volatile long readyNanos;
-    /** When this sandbox was begun: at the key, or before it, see {@link #parked}. */
+    /** When this sandbox was begun: at the key, or before it, see {@link #parked()}. */
     private volatile long madeNanos;
     private volatile long activeNanos;
     /** When the sandbox's server was told to take the player in. */
@@ -800,11 +779,11 @@ public final class SandboxSession {
     }
 
     public static SandboxSession current() {
-        return current;
+        return POOL.active();
     }
 
     public static boolean isActive() {
-        return current != null;
+        return POOL.active() != null;
     }
 
     /** The last error that kept a sandbox from opening, or the player from leaving one. */
@@ -836,7 +815,7 @@ public final class SandboxSession {
         if (!mc.isSameThread()) {
             throw new IllegalStateException("The sandbox must be opened on the client thread");
         }
-        if (current != null) {
+        if (POOL.active() != null) {
             throw new IllegalStateException("A sandbox is already open");
         }
         LocalPlayer player = mc.player;
@@ -845,11 +824,8 @@ public final class SandboxSession {
         }
         checkDimensionIsVanilla();
 
-        SandboxSession ready = parked;
-        if (ready != null && !ready.returning && ready.stillWanted(mc)) {
-            // Written in this order for whoever looks a connection up, see owning.
-            current = ready;
-            parked = null;
+        SandboxSession ready = POOL.promoteWarm(candidate -> !candidate.returning && candidate.stillWanted(mc));
+        if (ready != null) {
             ready.openedNanos = System.nanoTime();
             if (ready.isReady()) {
                 OlelandClient.LOGGER.info("Sandbox: asked for at {}; the one made ready {} ms ago is taken", player.blockPosition(),
@@ -867,8 +843,10 @@ public final class SandboxSession {
             ready.advance();
             return;
         }
+        // A parked world for another listener/level must release its lease before the new host queues.
+        giveUpTheReadyOne();
         SandboxSession session = new SandboxSession(mc.getConnection(), player.getId(), mc.level);
-        current = session;
+        POOL.open(session);
         session.openedNanos = session.madeNanos = System.nanoTime();
         session.beginLoading(mc.level.dimension());
         OlelandClient.LOGGER.info("Sandbox: asked for at {}; none was made ready, so its world is loading in the background",
@@ -943,7 +921,7 @@ public final class SandboxSession {
                 String why = details == null ? "" : ": " + details.reason().getString();
                 throw new IllegalStateException(handoff.holding()
                         ? "The sandbox's connection was closed as the player was being taken in" + why
-                        : current == this ? "The sandbox's connection was closed as the client was logging into it" + why
+                        : POOL.active() == this ? "The sandbox's connection was closed as the client was logging into it" + why
                         : "The connection to the sandbox closed while it was being made ready" + why);
             }
             if (local != null && System.nanoTime() - loggingInNanos > LOGIN_TIMEOUT_NANOS) {
@@ -951,7 +929,7 @@ public final class SandboxSession {
                 // asked for next, and waited for again until the entry ran out of time, a minute long.
                 throw new IllegalStateException(handoff.holding()
                         ? "The sandbox's server did not let the client in within " + LOGIN_TIMEOUT_NANOS / 1_000_000_000L + " s, as the player was being taken in"
-                        : current == this ? "The sandbox's server did not let the client in within " + LOGIN_TIMEOUT_NANOS / 1_000_000_000L + " s"
+                        : POOL.active() == this ? "The sandbox's server did not let the client in within " + LOGIN_TIMEOUT_NANOS / 1_000_000_000L + " s"
                         : "The sandbox's server did not let the client in within " + LOGIN_TIMEOUT_NANOS / 1_000_000_000L + " s while it was being made ready");
             }
             if (localConnection == null) {
@@ -964,7 +942,7 @@ public final class SandboxSession {
             // with it, see rememberListener.
             return;
         }
-        if (current != this) {
+        if (POOL.active() != this) {
             // Made ready; it waits for the key.
             return;
         }
@@ -1007,9 +985,8 @@ public final class SandboxSession {
     // loading the frozen landing area. Never change the advertised tick rate or run
     // a live sandbox at this cadence. A stalled connection returns to normal pacing.
     public static boolean preparingEntry(SandboxServer server) {
-        SandboxSession session = current;
-        if (session == null || session.server != server) session = parked;
-        if (session == null || session.server != server || session.returning || session.active) return false;
+        SandboxSession session = ofServer(server);
+        if (session == null || session.returning || session.active) return false;
         if (!session.loggedIn && session.localConnection != null) {
             return System.nanoTime() - session.loggingInNanos < 600_000_000L;
         }
@@ -1847,7 +1824,7 @@ public final class SandboxSession {
         readyNanos = System.nanoTime();
         loggedIn = true;
         OlelandClient.LOGGER.info("Sandbox: logged in {} ms after the sandbox was begun{}", millisSince(madeNanos),
-                current == this ? "" : "; it waits for the key");
+                POOL.active() == this ? "" : "; it waits for the key");
     }
 
     /** Whether the connection is the one to the sandbox of this session. */
@@ -4343,7 +4320,7 @@ public final class SandboxSession {
             return;
         }
         if (packet instanceof ClientboundCustomPayloadPacket custom && Neb.isAggregation(custom.payload())) {
-            SandboxSession session = current;
+            SandboxSession session = POOL.active();
             // Only while a sandbox is being entered or is in charge: in the real world at play, NEB's
             // own receiver takes its wrapper apart as it always does, even when a sandbox is made ready.
             if (session != null && listener == session.real && Neb.hear(session, listener, custom.payload())) {
@@ -4355,7 +4332,7 @@ public final class SandboxSession {
             CONNECTIONS.handle(configuring, configuring ? show : () -> byConnection.fromSandbox(packet, show));
             return;
         }
-        SandboxSession session = current;
+        SandboxSession session = POOL.active();
         if (session != null && listener == session.real) {
             session.fromReal(packet, show);
             return;
@@ -4364,18 +4341,9 @@ public final class SandboxSession {
         show.run();
     }
 
-    /**
-     * The session whose way to the sandbox {@code connection} is: the one asked for, or the one made
-     * ready. Read {@link #parked} first and {@link #current} after: a session goes from one to the other
-     * with {@code current} written first, so whoever looks it up finds it either way.
-     */
+    /** Looks up an exact local connection in one atomically published ownership frame. */
     public static SandboxSession owning(Connection connection) {
-        SandboxSession ready = parked;
-        SandboxSession session = current;
-        if (session != null && session.ownsLocal(connection)) {
-            return session;
-        }
-        return ready != null && ready.ownsLocal(connection) ? ready : null;
+        return connection == null ? null : POOL.find(candidate -> candidate.ownsLocal(connection));
     }
 
     /**
@@ -4389,7 +4357,7 @@ public final class SandboxSession {
      * server knows of it.
      */
     public static void blockAboutToChange(Level level, BlockPos pos, BlockState state) {
-        SandboxSession session = current;
+        SandboxSession session = POOL.active();
         if (level.isClientSide() && Minecraft.getInstance().level == level
                 && (session == null || !session.inCharge())
                 && level.getBlockState(pos) != state
@@ -4411,7 +4379,7 @@ public final class SandboxSession {
      * unless the change is merely a real-server block update being replayed into the sandbox.
      */
     public static void sandboxBlockAboutToChange(Level level, BlockPos pos, BlockState state) {
-        SandboxSession session = current;
+        SandboxSession session = POOL.active();
         if (session == null || !session.active || session.returning || session.server == null
                 || level.getServer() != session.server || REPLAYING_REAL_BLOCK.get() > 0) {
             return;
@@ -4463,7 +4431,7 @@ public final class SandboxSession {
 
     /** Whether the screen is showing the sandbox rather than the real server's world. */
     public static boolean isSandboxInCharge() {
-        SandboxSession session = current;
+        SandboxSession session = POOL.active();
         return session != null && session.inCharge();
     }
 
@@ -4498,7 +4466,7 @@ public final class SandboxSession {
      */
     public static boolean toTheSandbox(Connection connection, Packet<?> packet) {
         if (packet instanceof ServerboundMovePlayerPacket move) {
-            SandboxSession open = current;
+            SandboxSession open = POOL.active();
             boolean real = open != null && open.realConnection == connection;
             boolean justReturned = returnedConnection.get() == connection && System.nanoTime() < returnGuardUntil;
             if ((real || justReturned) && !validBodyPose(move.getX(0), move.getY(0), move.getZ(0),
@@ -4536,7 +4504,7 @@ public final class SandboxSession {
             }
             return true;
         }
-        SandboxSession session = current;
+        SandboxSession session = POOL.active();
         if (session == null || session.realConnection != connection) {
             return false;
         }
@@ -4821,7 +4789,7 @@ public final class SandboxSession {
     // Vanilla disconnects with invalid_player_movement when the current teleport
     // is acknowledged twice (awaitingPositionFromClient is already null).
     public static boolean rejectTeleportConfirmation(Connection connection, Integer previous, int id) {
-        SandboxSession session = current;
+        SandboxSession session = POOL.active();
         boolean real = session != null && session.realConnection == connection;
         boolean returned = returnedConnection.get() == connection && System.nanoTime() < returnGuardUntil;
         if (!real && !returned) return false;
@@ -4837,7 +4805,7 @@ public final class SandboxSession {
     // Final event-loop check, after routing and any changes made by other send hooks.
     public static boolean rejectWireMove(Connection connection, Packet<?> packet) {
         if (!(packet instanceof ServerboundMovePlayerPacket move)) return false;
-        SandboxSession session = current;
+        SandboxSession session = POOL.active();
         boolean returned = returnedConnection.get() == connection && System.nanoTime() < returnGuardUntil;
         if (!returned && (session == null || session.realConnection != connection)) return false;
         double x = move.getX(0), y = move.getY(0), z = move.getZ(0);
@@ -4901,7 +4869,7 @@ public final class SandboxSession {
 
     /** The same for a command: sent as vanilla sends one without arguments to sign. */
     public static boolean commandToTheSandbox(ClientPacketListener listener, String command) {
-        SandboxSession session = current;
+        SandboxSession session = POOL.active();
         // A user can type immediately after asking to enter, before login and snapshot capture.
         if (session != null && session.localSave && session.real == listener && !session.inCharge()) {
             if (!session.returning) session.say(true, command);
@@ -5070,7 +5038,7 @@ public final class SandboxSession {
 
     /** The session that speaks for the sandbox when the client says something through {@code listener}. */
     private static SandboxSession forTheSandbox(ClientPacketListener listener) {
-        SandboxSession session = current;
+        SandboxSession session = POOL.active();
         return session != null && session.realTraffic == 0 && listener == session.real
                 && (session.inCharge() || session.handoff.holding()) && session.localConnection != null ? session : null;
     }
@@ -5123,12 +5091,7 @@ public final class SandboxSession {
 
     /** The session whose sandbox runs on {@code server}: the one asked for, or the one made ready. */
     public static SandboxSession ofServer(MinecraftServer server) {
-        SandboxSession session = current;
-        if (session != null && session.server == server) {
-            return session;
-        }
-        SandboxSession ready = parked;
-        return ready != null && ready.server == server ? ready : null;
+        return server == null ? null : POOL.find(candidate -> candidate.server == server);
     }
 
     /**
@@ -5236,9 +5199,9 @@ public final class SandboxSession {
         } finally {
             retire(System.nanoTime());
         }
-        if (current == this) {
+        if (POOL.active() == this) {
             FabricNetworking.restore(real, local);
-            current = null;
+            POOL.releaseActive(this);
         }
     }
 
@@ -5253,7 +5216,7 @@ public final class SandboxSession {
             mc.execute(this::returnToRemote);
             return;
         }
-        if (returning) {
+        if (returning || POOL.active() != this) {
             return;
         }
         if (!mc.isRunning()) {
@@ -5411,7 +5374,7 @@ public final class SandboxSession {
         if (blockedReturnMoves != 0) {
             OlelandClient.LOGGER.info("Sandbox: discarded {} camera moves while restoring the body", blockedReturnMoves);
         }
-        current = null;
+        if (!POOL.releaseActive(this)) throw new IllegalStateException("Lost active sandbox during return");
         lastExitNanos = System.nanoTime() - exitStarted;
         OlelandClient.LOGGER.info("Sandbox left in {} ms in all: the player and the world back after {} ({}), {} packets of the real server handed over"
                         + " ({} came in while the sandbox was in charge; queue peak {})", lastExitNanos / 1_000_000L, millisBetween(exitStarted, restored), undo,
@@ -5500,9 +5463,10 @@ public final class SandboxSession {
      */
     public static void frame() {
         SandboxEdges.frame(Minecraft.getInstance());
-        SandboxSession waiting = parked;
+        var owners = POOL.snapshot();
+        SandboxSession waiting = owners.warm();
         if (waiting != null) waiting.pollLogin();
-        SandboxSession opening = current;
+        SandboxSession opening = owners.active();
         if (opening != null) opening.pollLogin();
         SandboxSession session = opening;
         if (session == null || session.returning) {
@@ -5522,7 +5486,7 @@ public final class SandboxSession {
         Neb.eachTick();
         watchTheWeather();
         Servux.tick();
-        SandboxSession session = current;
+        SandboxSession session = POOL.active();
         if (session != null && session.replacingWorld()) return;
         if (session != null && !session.returning) {
             session.ticks++;
@@ -5549,15 +5513,16 @@ public final class SandboxSession {
                 asking.askOn();
             }
         }
-        SandboxSession ready = parked;
+        SandboxSession ready = POOL.warm();
         if (ready != null && !ready.returning) {
             try {
                 ready.advance();
             } catch (RuntimeException | Error failure) {
                 // Nothing of it reached the player. Another is made ready later, or not, see keepOneParked.
-                parked = null;
-                ready.giveUp();
-                parkingFailed(failure);
+                if (POOL.releaseWarm(ready)) {
+                    ready.giveUp();
+                    parkingFailed(ready.real, failure);
+                }
             }
         }
         finishStopping();
@@ -5570,7 +5535,7 @@ public final class SandboxSession {
      * any other server there is nothing to do. Called on that server's thread.
      */
     public static void serverTicked(MinecraftServer server) {
-        SandboxSession open = current;
+        SandboxSession open = POOL.active();
         var localInputs = open == null ? null : open.integrated;
         if (localInputs != null && !open.returning) localInputs.atTickEnd(server);
         SandboxSession session = ofServer(server);
@@ -5586,7 +5551,7 @@ public final class SandboxSession {
                 // A stalled client must not release a partial initial phase or deliver held edits.
                 session.takingInFreezeDeadlineNanos=0L;
                 Minecraft.getInstance().execute(()->{
-                    if(current==session&&!session.returning&&session.awaitingInitialRefresh){
+                    if(POOL.active()==session&&!session.returning&&session.awaitingInitialRefresh){
                         session.loginFailure=new IllegalStateException("Initial native refresh or client playback stalled");
                         SandboxManager.requestReturn();
                     }
@@ -5806,7 +5771,7 @@ public final class SandboxSession {
      * and report itself settled.
      */
     public static boolean shouldFreezeForTakeIn(Level level) {
-        SandboxSession session = current;
+        SandboxSession session = POOL.active();
         SandboxServer started = session == null ? null : session.server;
         return session != null && session.takingInFrozen && !session.returning
                 && started != null && started.sandboxLevel() == level;
@@ -5814,7 +5779,7 @@ public final class SandboxSession {
 
     /** Keep moving pistons, primed charges and their machine on the same clock on both sides of the local connection. */
     public static boolean holdMotion(Level level, BlockPos pos) {
-        SandboxSession session = current;
+        SandboxSession session = POOL.active();
         if (session == null || session.returning || !session.inCharge()) {
             return false;
         }
@@ -5837,7 +5802,7 @@ public final class SandboxSession {
      * it is always so.
      */
     public static boolean chunkMayTick(ServerLevel level, long chunkKey) {
-        SandboxSession session = current;
+        SandboxSession session = POOL.active();
         SandboxServer started = session == null ? null : session.server;
         if (started == null || started.sandboxLevel() != level) {
             return true;
@@ -5848,7 +5813,7 @@ public final class SandboxSession {
 
     /** The sandbox made ready for the next time the key is pressed, or {@code null}. */
     public static SandboxSession parked() {
-        return parked;
+        return POOL.warm();
     }
 
     /**
@@ -5858,11 +5823,8 @@ public final class SandboxSession {
      * @return whether there was one
      */
     public static boolean giveUpTheReadyOne() {
-        SandboxSession ready = parked;
-        if (ready == null) {
-            return false;
-        }
-        parked = null;
+        SandboxSession ready = POOL.detachWarm();
+        if (ready == null) return false;
         ready.giveUp();
         return true;
     }
@@ -5872,7 +5834,7 @@ public final class SandboxSession {
      * screen, and there is no real world to go back to. Call on the client thread.
      */
     static void giveUpTheEntry() {
-        SandboxSession open = current;
+        SandboxSession open = POOL.active();
         if (open != null && !open.inCharge()) {
             open.giveUp();
         }
@@ -5896,76 +5858,42 @@ public final class SandboxSession {
         finishStopping();
     }
 
-    /**
-     * Sees to it that one sandbox is made ready while the player is on a server, and that none is kept
-     * for a server or a world the player has left. Call once per client tick. A sandbox is ready some
-     * little while after the player joined, see {@link #PARK_AFTER_JOIN_NANOS}: until then the world
-     * is still arriving and has the first claim on the machine. While one is in charge the next is made
-     * ready too, see {@link #PARK_AFTER_TAKE_OVER_NANOS}: leaving and coming straight back is then as quick
-     * as the first entry.
-     */
+    /** Capture native observations; lifecycle, publication and retry policy belong to SessionPool. */
     private static void keepOneParked() {
         Minecraft mc = Minecraft.getInstance();
-        if(IndependentExperiment.busy()){
-            giveUpTheReadyOne();
-            return;
-        }
         ClientPacketListener listener = mc.getConnection();
-        if (listener != parkedFor) {
-            // Another server, or the first: counting starts anew.
-            parkedFor = listener;
-            parkFailures = 0;
-            parkNotBeforeNanos = System.nanoTime() + PARK_AFTER_JOIN_NANOS;
-        }
-        SandboxSession ready = parked;
-        if (ready != null) {
-            if (ready.stillWanted(mc)) {
-                return;
+        long now = System.nanoTime();
+        SandboxSession active = POOL.active();
+        boolean connected = listener != null && mc.player != null && mc.level != null
+                && mc.isRunning() && listener.getConnection().isConnected();
+        var decision = POOL.warmDecision(listener, now, IndependentExperiment.busy(), connected,
+                active != null && active.entryReady(), active == null ? 0 : now - active.activeNanos,
+                ready -> !ready.returning && ready.stillWanted(mc));
+        switch (decision) {
+            case WAIT -> { }
+            case DROP -> giveUpTheReadyOne();
+            case CREATE -> {
+                SandboxSession ready = new SandboxSession(listener, mc.player.getId(), mc.level);
+                POOL.publishWarm(ready);
+                try {
+                    ready.beginLoading(mc.level.dimension());
+                } catch (RuntimeException | Error failure) {
+                    if (POOL.releaseWarm(ready)) {
+                        ready.giveUp();
+                        parkingFailed(listener, failure);
+                    }
+                }
             }
-            OlelandClient.LOGGER.info("Sandbox: the one made ready is of no use in the world the player is in now; it is given up");
-            giveUpTheReadyOne();
-            return;
-        }
-        if (listener == null || mc.player == null || mc.level == null || !mc.isRunning()
-                || !listener.getConnection().isConnected()) {
-            // A connection that is gone, a sandbox kept for it would be made and given up on every tick
-            // (run 1243: the real server's connection had died, and nothing said so to this loop).
-            return;
-        }
-        SandboxSession inUse = current;
-        if (inUse != null) {
-            // One is on its way in, and it is not one made ready, or it would have been taken: its server is
-            // being made from the key on and has the first claim on the machine. No other is started beside it.
-            if (!inUse.entryReady() || System.nanoTime() - inUse.activeNanos < PARK_AFTER_TAKE_OVER_NANOS) {
-                return;
-            }
-            // In charge, and the first moments over: the next one is made ready meanwhile, in the background.
-            // A player who leaves and comes straight back finds it ready.
-        }
-        if (System.nanoTime() < parkNotBeforeNanos || parkFailures >= PARK_FAILURES_PER_SERVER) {
-            return;
-        }
-        SandboxSession session = new SandboxSession(listener, mc.player.getId(), mc.level);
-        try {
-            session.beginLoading(mc.level.dimension());
-            parked = session;
-        } catch (RuntimeException | Error failure) {
-            parkingFailed(failure);
         }
     }
 
-    /**
-     * Notes that making a sandbox ready came to nothing, and how long to wait before it is tried again.
-     * A warning and not an error: the player never asked for that sandbox, and goes on without it.
-     * Another is made ready after {@link #PARK_AFTER_FAILURE_NANOS}, or, if one is asked for first, from
-     * the key.
-     */
-    private static void parkingFailed(Throwable failure) {
-        parkFailures++;
-        parkNotBeforeNanos = System.nanoTime() + PARK_AFTER_FAILURE_NANOS;
+    /** Stale callbacks cannot count against another source listener's retry budget. */
+    private static void parkingFailed(ClientPacketListener source, Throwable failure) {
+        int failures = POOL.noteWarmFailure(source, System.nanoTime());
+        if (failures == 0) return;
         lastParkingFailure = failure;
         OlelandClient.LOGGER.warn("Could not make a sandbox ready in the background ({} of {} for this server); another is tried in {} s",
-                parkFailures, PARK_FAILURES_PER_SERVER, PARK_AFTER_FAILURE_NANOS / 1_000_000_000L, failure);
+                failures, SessionPool.MAX_FAILURES, SessionPool.RETRY_DELAY / 1_000_000_000L, failure);
     }
 
     /** Why the last sandbox that was being made ready in the background was given up, or {@code null} if none was; for the self-test. */
@@ -6042,9 +5970,9 @@ public final class SandboxSession {
                 return;
             }
             DisconnectionDetails details = connection.getDisconnectionDetails();
-            if (session != current) {
+            if (session != POOL.active()) {
                 // The one made ready lost its server. Nobody is in it, so nobody is disturbed.
-                lostWhileWaiting(details);
+                lostWhileWaiting(session, details);
                 return;
             }
             session.noteLocalFailure(details != null ? details : new DisconnectionDetails(Component.literal("closed")));
@@ -6059,6 +5987,12 @@ public final class SandboxSession {
      * @param details why; {@code null} to ask the connection to the sandbox
      */
     public void sandboxDisconnected(DisconnectionDetails details) {
+        Minecraft mc = Minecraft.getInstance();
+        if (!mc.isSameThread()) {
+            final DisconnectionDetails reason = details;
+            mc.execute(() -> sandboxDisconnected(reason));
+            return;
+        }
         if (returning) {
             return;
         }
@@ -6066,10 +6000,10 @@ public final class SandboxSession {
         if (details == null && local != null) {
             details = local.getDisconnectionDetails();
         }
-        if (current != this) {
-            if (parked == this) {
+        if (POOL.active() != this) {
+            if (POOL.warm() == this) {
                 // Made ready and not asked for: nobody is in it. It is given up, and another is made ready later.
-                lostWhileWaiting(details);
+                lostWhileWaiting(this, details);
             }
             return;
         }
@@ -6080,9 +6014,10 @@ public final class SandboxSession {
     }
 
     /** The sandbox made ready is of no more use: given up, and counted. */
-    private static void lostWhileWaiting(DisconnectionDetails details) {
-        giveUpTheReadyOne();
-        parkingFailed(new IllegalStateException("The sandbox's connection closed while it was made ready: "
+    private static void lostWhileWaiting(SandboxSession expected, DisconnectionDetails details) {
+        if (!POOL.releaseWarm(expected)) return;
+        expected.giveUp();
+        parkingFailed(expected.real, new IllegalStateException("The sandbox's connection closed while it was made ready: "
                 + (details == null ? "closed" : details.reason().getString())));
     }
 
@@ -6105,9 +6040,8 @@ public final class SandboxSession {
 
     /** The game is closing: stop the sandboxes without showing anything. */
     public static void shutdown() {
-        SandboxSession session = current;
-        SandboxSession ready = parked;
-        parked = null;
+        SandboxSession session = POOL.active();
+        SandboxSession ready = POOL.detachWarm();
         boolean clean = true;
         for (SandboxSession open : new SandboxSession[] {session, ready}) {
             if (open != null) clean &= close(open);
@@ -6157,9 +6091,7 @@ public final class SandboxSession {
             if (local != null) local.disconnect(Component.literal("Client closing"));
         }, "disconnect the sandbox while the game closes");
         session.retire(System.nanoTime());
-        if (session == current) {
-            current = null;
-        }
+        POOL.releaseActive(session);
         return clean;
     }
 
@@ -6358,7 +6290,7 @@ public final class SandboxSession {
      * the sandbox goes on.
      */
     public static boolean keepsTheRealServersDisconnect(Connection connection) {
-        SandboxSession session = current;
+        SandboxSession session = POOL.active();
         return session != null && session.inCharge() && session.remoteFailure != null && session.realConnection == connection;
     }
 

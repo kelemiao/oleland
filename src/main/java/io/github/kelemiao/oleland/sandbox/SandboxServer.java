@@ -3,6 +3,7 @@ package io.github.kelemiao.oleland.sandbox;
 import com.google.gson.JsonElement;
 import com.mojang.serialization.JsonOps;
 import io.github.kelemiao.oleland.kernel.ServerLane;
+import io.github.kelemiao.oleland.kernel.DisposableWorldStore;
 import io.github.kelemiao.oleland.kernel.execution.BackendRun;
 import io.github.kelemiao.oleland.kernel.execution.ExecutionBackend;
 import io.github.kelemiao.oleland.kernel.execution.TickCommand;
@@ -77,7 +78,6 @@ import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -107,7 +107,6 @@ import java.util.concurrent.atomic.AtomicReference;
 public final class SandboxServer extends IntegratedServer implements ExecutionBackend.Host {
     public final ViaBlocks viaBlocks = new ViaBlocks();
     private static final String WORLD_NAME = "Oleland sandbox";
-    private static final String DIRECTORY_PREFIX = "sandbox-";
     /**
      * How the loaded data of a sandbox world becomes its stem. It is an object of its own, so that a
      * sandbox's world being loaded can be told from any other, see {@code WorldLoaderMixin}.
@@ -343,6 +342,7 @@ public final class SandboxServer extends IntegratedServer implements ExecutionBa
         private final RegistryAccess clientRegistries;
         private final AtomicReference<SnapshotChunkGenerator> generator = new AtomicReference<>();
         private Path directory;
+        private DisposableWorldStore.Lease disposableWorld;
         private LevelStorageSource.LevelStorageAccess storage;
         private PackRepository packs;
         private WorldStem loaded;
@@ -375,12 +375,21 @@ public final class SandboxServer extends IntegratedServer implements ExecutionBa
         }
 
         @Override public void dispose() throws IOException {
-            // Before spin the loader owns both handles. After spin Minecraft closes them at shutdown.
+            // Before spin the loader owns both handles. After spin the backend's retirement barrier
+            // proves the native thread is gone. Only a successful handle closure may retire the world.
+            boolean nativeClosed = false;
             try {
-                if (!transferred && loaded != null) loaded.close();
+                try {
+                    if (!transferred && loaded != null) loaded.close();
+                } finally {
+                    if (!transferred && storage != null) storage.close();
+                }
+                nativeClosed = true;
             } finally {
-                if (!transferred && storage != null) storage.close();
-                if (directory != null && Files.exists(directory)) deleteDirectory(directory);
+                if (disposableWorld != null) {
+                    if (nativeClosed) disposableWorld.retire();
+                    else disposableWorld.close(); // preserve uncertain data for a future guarded sweep
+                }
             }
         }
     }
@@ -409,8 +418,8 @@ public final class SandboxServer extends IntegratedServer implements ExecutionBa
         Path directory;
         LevelStorageSource.LevelStorageAccess storage;
         try {
-            Files.createDirectories(root);
-            directory = Files.createTempDirectory(root, DIRECTORY_PREFIX);
+            pending.disposableWorld = DisposableWorldStore.create(root);
+            directory = pending.disposableWorld.path();
             pending.directory = directory;
             storage = LevelStorageSource.createDefault(root).createAccess(directory.getFileName().toString());
         } catch (IOException failure) {
@@ -574,50 +583,16 @@ public final class SandboxServer extends IntegratedServer implements ExecutionBa
         return source == LevelStem.NETHER ? LevelStem.OVERWORLD : LevelStem.NETHER;
     }
 
-    /**
-     * Removes the worlds of sandboxes that an earlier run of the game left in {@link #root()}, because
-     * it crashed or was killed while one was there. Call once when the game starts, before any sandbox
-     * is made. A world that another run of the game is using cannot be told from one that nobody uses,
-     * only by its files being locked; such a one is left alone.
-     *
-     * @return how many were removed
-     */
+    /** Retire only worlds carrying a valid disposable ownership record and no active locks. */
     public static int removeLeftovers() {
-        Path root = root();
-        if (!Files.isDirectory(root)) {
+        try {
+            var report = DisposableWorldStore.sweep(root());
+            for (String failure : report.errors())
+                OlelandClient.LOGGER.warn("Sandbox recovery skipped a world: {}", failure);
+            return report.removed();
+        } catch (IOException failure) {
+            OlelandClient.LOGGER.warn("Could not inspect sandbox ownership records", failure);
             return 0;
-        }
-        int removed = 0;
-        try (var paths = Files.list(root)) {
-            for (Path path : paths.toList()) {
-                if (!Files.isDirectory(path) || !path.getFileName().toString().startsWith(DIRECTORY_PREFIX)) {
-                    continue;
-                }
-                try {
-                    deleteDirectory(path);
-                    removed++;
-                } catch (RuntimeException failure) {
-                    OlelandClient.LOGGER.warn("Could not remove the world of a sandbox left behind at {}", path, failure);
-                }
-            }
-        } catch (IOException failure) {
-            OlelandClient.LOGGER.error("Could not look for worlds of sandboxes left behind in {}", root, failure);
-        }
-        return removed;
-    }
-
-    /** Deletes a sandbox world directory, and nothing else. */
-    static void deleteDirectory(Path directory) {
-        Path normalized = directory.toAbsolutePath().normalize();
-        if (!normalized.startsWith(root()) || !normalized.getFileName().toString().startsWith(DIRECTORY_PREFIX)) {
-            throw new IllegalArgumentException("refusing to delete a directory that is not a sandbox world: " + directory);
-        }
-        try (var paths = Files.walk(normalized)) {
-            for (Path path : paths.sorted(Comparator.reverseOrder()).toList()) {
-                Files.deleteIfExists(path);
-            }
-        } catch (IOException failure) {
-            throw new UncheckedIOException(failure);
         }
     }
 
