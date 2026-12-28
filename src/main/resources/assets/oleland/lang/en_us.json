@@ -69,5 +69,10 @@
   "oleland.hurt.stay": "Stay in the sandbox",
   "oleland.hurt.auto": "Leave the sandbox automatically when hurt",
   "oleland.message.hurt": "Your body in the real world: %s",
-  "oleland.message.hurt_auto_left": "Your body in the real world %s; the sandbox was left for you"
+  "oleland.message.hurt_auto_left": "Your body in the real world %s; the sandbox was left for you",
+  "oleland.independent.confirm.title": "Launch a separate Fabric experiment?",
+  "oleland.independent.confirm.body": "Use the reviewed local archive in a fresh online-mode loopback server. When it is ready, Minecraft will disconnect the current world/server. Exiting the experiment returns to the title screen; rejoin the original world manually. This is not the ordinary seamless sandbox.",
+  "oleland.independent.active": "Leave the independent Fabric experiment before opening the embedded sandbox.",
+  "oleland.independent.platform.title": "Launch a fresh %s experiment?",
+  "oleland.independent.platform.body": "This opens a new native loopback server without importing the current world or player state. The current connection will close; exit returns to the title screen. Folia uses region clocks and does not support global pause or step."
 }

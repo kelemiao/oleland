@@ -5056,7 +5056,7 @@ final class SandboxTest implements Stage {
             }
             case IN -> {
                 SandboxSession session = SandboxSession.current();
-                if (session == null || !session.inCharge()) {
+                if (session == null || !session.entryReady()) {
                     if (crashTicks < COLLISION_WAIT_TICKS) {
                         return this;
                     }
@@ -5159,7 +5159,7 @@ final class SandboxTest implements Stage {
                     return this;
                 }
                 SandboxSession session = SandboxSession.current();
-                if (session == null || !session.inCharge()) {
+                if (session == null || !session.entryReady()) {
                     if (crashTicks < COLLISION_WAIT_TICKS) {
                         return this;
                     }
@@ -5250,7 +5250,7 @@ final class SandboxTest implements Stage {
             }
             case BESIDE -> {
                 SandboxSession session = SandboxSession.current();
-                if (session == null || !session.inCharge()) {
+                if (session == null || !session.entryReady()) {
                     if (turnsTicks < COLLISION_WAIT_TICKS) {
                         return this;
                     }
@@ -5334,7 +5334,7 @@ final class SandboxTest implements Stage {
             }
             case IN_AGAIN -> {
                 SandboxSession session = SandboxSession.current();
-                if (session == null || !session.inCharge()) {
+                if (session == null || !session.entryReady()) {
                     if (turnsTicks < COLLISION_WAIT_TICKS) {
                         return this;
                     }
@@ -5391,7 +5391,7 @@ final class SandboxTest implements Stage {
             }
             case LAST_IN -> {
                 SandboxSession session = SandboxSession.current();
-                if (session == null || !session.inCharge()) {
+                if (session == null || !session.entryReady()) {
                     if (turnsTicks < COLLISION_WAIT_TICKS) {
                         return this;
                     }

@@ -141,7 +141,7 @@ final class CarpetPlusTest implements Stage {
             }
             case ENTERING -> {
                 SandboxSession open = SandboxSession.current();
-                if (open != null && open.inCharge()) {
+                if (open != null && open.entryReady()) {
                     firstServer = open.server();
                     run.check("tis-commands-on-sandbox", allInDispatcher(firstServer, TIS_ROOTS),
                             "sandbox roots: " + describeSandboxRoots(firstServer));
@@ -274,7 +274,7 @@ final class CarpetPlusTest implements Stage {
             }
             case ENTERED_AGAIN -> {
                 SandboxSession open = SandboxSession.current();
-                if (open != null && open.inCharge()) {
+                if (open != null && open.entryReady()) {
                     secondServer = open.server();
                     run.check("second-sandbox-fresh-tick-rate",
                             secondServer.tickRateManager().tickrate() == 20.0f
@@ -446,7 +446,7 @@ final class CarpetPlusTest implements Stage {
             }
             case ENTERED_THIRD -> {
                 SandboxSession open = SandboxSession.current();
-                if (open != null && open.inCharge()) {
+                if (open != null && open.entryReady()) {
                     thirdServer = open.server();
                     run.check("third-sandbox-starts-unfrozen-and-unthrottled",
                             thirdServer.tickRateManager().tickrate() == 20.0f

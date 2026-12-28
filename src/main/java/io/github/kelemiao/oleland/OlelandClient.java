@@ -59,7 +59,7 @@ public final class OlelandClient implements ClientModInitializer {
         LOGGER.info("Oleland {} for Minecraft {} initialising", VERSION, MINECRAFT_VERSION);
         OlelandConfig.load();
         FieldType.prepare();
-        ClientLifecycleEvents.CLIENT_STOPPING.register(client -> FieldType.release());
+        ClientLifecycleEvents.CLIENT_STOPPING.register(client -> { FieldType.release(); io.github.kelemiao.oleland.sandbox.IndependentExperiment.shutdown(); });
         // 时停音效（Ripples-of-the-Past 的 THE WORLD 音效与 DIO 台词）：assets/oleland/sounds/*.ogg
         for (Map.Entry<Identifier, SoundEvent> sound : TimeStopEffect.SOUNDS.entrySet()) {
             Registry.register(BuiltInRegistries.SOUND_EVENT, sound.getKey(), sound.getValue());
@@ -89,6 +89,7 @@ public final class OlelandClient implements ClientModInitializer {
                 SandboxManager.warmEntry(client);
             }
             FieldType.tick();
+            io.github.kelemiao.oleland.sandbox.IndependentExperiment.tick(client);
             handleKeyPress();
             while(tools.consumeClick())if(client.screen==null)openTools(false);
             while(probe.consumeClick())if(client.screen==null)SignalScreen.bindTarget(client);
@@ -101,6 +102,65 @@ public final class OlelandClient implements ClientModInitializer {
                             Minecraft.getInstance().execute(OlelandClient::openSettings);
                             return 1;
                         })
+                        .then(ClientCommandManager.literal("independent")
+                                .executes(context -> {
+                                    context.getSource().sendFeedback(Component.literal("Independent Fabric: " + io.github.kelemiao.oleland.sandbox.IndependentExperiment.status()));
+                                    return 1;
+                                })
+                                .then(ClientCommandManager.literal("configure")
+                                        .then(ClientCommandManager.argument("template", com.mojang.brigadier.arguments.StringArgumentType.string())
+                                                .then(ClientCommandManager.argument("bridge", com.mojang.brigadier.arguments.StringArgumentType.string())
+                                                        .then(ClientCommandManager.argument("sha256", com.mojang.brigadier.arguments.StringArgumentType.word())
+                                                                .then(ClientCommandManager.argument("heap", com.mojang.brigadier.arguments.IntegerArgumentType.integer(512,8192))
+                                                                        .executes(c -> io.github.kelemiao.oleland.sandbox.IndependentExperiment.configure(
+                                                                                com.mojang.brigadier.arguments.StringArgumentType.getString(c,"template"),
+                                                                                com.mojang.brigadier.arguments.StringArgumentType.getString(c,"bridge"),
+                                                                                com.mojang.brigadier.arguments.StringArgumentType.getString(c,"sha256"),
+                                                                                com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(c,"heap"))))))))
+                                .then(ClientCommandManager.literal("export")
+                                        .then(ClientCommandManager.argument("archive", com.mojang.brigadier.arguments.StringArgumentType.word())
+                                                .then(ClientCommandManager.argument("sha256", com.mojang.brigadier.arguments.StringArgumentType.word())
+                                                        .then(ClientCommandManager.argument("radius", com.mojang.brigadier.arguments.IntegerArgumentType.integer(1,3))
+                                                                .executes(c -> io.github.kelemiao.oleland.sandbox.IndependentExperiment.exportArchive(
+                                                                        com.mojang.brigadier.arguments.StringArgumentType.getString(c,"archive"),
+                                                                        com.mojang.brigadier.arguments.StringArgumentType.getString(c,"sha256"),
+                                                                        com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(c,"radius")))))))
+                                .then(ClientCommandManager.literal("launch")
+                                        .then(ClientCommandManager.argument("archive", com.mojang.brigadier.arguments.StringArgumentType.word())
+                                                .executes(c -> io.github.kelemiao.oleland.sandbox.IndependentExperiment.launch(
+                                                        com.mojang.brigadier.arguments.StringArgumentType.getString(c,"archive")))))
+                                .then(ClientCommandManager.literal("configure-platform")
+                                        .then(ClientCommandManager.argument("kind", com.mojang.brigadier.arguments.StringArgumentType.word())
+                                                .then(ClientCommandManager.argument("template", com.mojang.brigadier.arguments.StringArgumentType.string())
+                                                        .then(ClientCommandManager.argument("bridge", com.mojang.brigadier.arguments.StringArgumentType.string())
+                                                                .then(ClientCommandManager.argument("sha256", com.mojang.brigadier.arguments.StringArgumentType.word())
+                                                                        .then(ClientCommandManager.argument("heap", com.mojang.brigadier.arguments.IntegerArgumentType.integer(512,8192))
+                                                                                .executes(c -> io.github.kelemiao.oleland.sandbox.IndependentExperiment.configurePlatform(
+                                                                                        com.mojang.brigadier.arguments.StringArgumentType.getString(c,"kind"),
+                                                                                        com.mojang.brigadier.arguments.StringArgumentType.getString(c,"template"),
+                                                                                        com.mojang.brigadier.arguments.StringArgumentType.getString(c,"bridge"),
+                                                                                        com.mojang.brigadier.arguments.StringArgumentType.getString(c,"sha256"),
+                                                                                        com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(c,"heap")))))))))
+                                .then(ClientCommandManager.literal("fresh")
+                                        .then(ClientCommandManager.argument("kind", com.mojang.brigadier.arguments.StringArgumentType.word())
+                                                .executes(c -> io.github.kelemiao.oleland.sandbox.IndependentExperiment.fresh(
+                                                        com.mojang.brigadier.arguments.StringArgumentType.getString(c,"kind")))))
+                                .then(ClientCommandManager.literal("pause").executes(c -> io.github.kelemiao.oleland.sandbox.IndependentExperiment.clock(io.github.kelemiao.oleland.kernel.execution.TickCommand.PAUSE)))
+                                .then(ClientCommandManager.literal("resume").executes(c -> io.github.kelemiao.oleland.sandbox.IndependentExperiment.clock(io.github.kelemiao.oleland.kernel.execution.TickCommand.RESUME)))
+                                .then(ClientCommandManager.literal("step")
+                                        .then(ClientCommandManager.literal("1").executes(c -> io.github.kelemiao.oleland.sandbox.IndependentExperiment.clock(io.github.kelemiao.oleland.kernel.execution.TickCommand.step(1))))
+                                        .then(ClientCommandManager.literal("10").executes(c -> io.github.kelemiao.oleland.sandbox.IndependentExperiment.clock(io.github.kelemiao.oleland.kernel.execution.TickCommand.step(10))))
+                                        .then(ClientCommandManager.literal("100").executes(c -> io.github.kelemiao.oleland.sandbox.IndependentExperiment.clock(io.github.kelemiao.oleland.kernel.execution.TickCommand.step(100)))))
+                                .then(ClientCommandManager.literal("observe")
+                                        .then(ClientCommandManager.argument("x",com.mojang.brigadier.arguments.IntegerArgumentType.integer())
+                                                .then(ClientCommandManager.argument("y",com.mojang.brigadier.arguments.IntegerArgumentType.integer())
+                                                        .then(ClientCommandManager.argument("z",com.mojang.brigadier.arguments.IntegerArgumentType.integer())
+                                                                .executes(c -> io.github.kelemiao.oleland.sandbox.IndependentExperiment.observe(
+                                                                        com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(c,"x"),
+                                                                        com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(c,"y"),
+                                                                        com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(c,"z")))))))
+                                .then(ClientCommandManager.literal("exit")
+                                        .executes(c -> io.github.kelemiao.oleland.sandbox.IndependentExperiment.exit())))
                         .then(ClientCommandManager.literal("kernel").executes(context -> {
                             var session = SandboxSession.current();
                             var backend = session == null ? SandboxServer.PROFILE : session.backendProfile();

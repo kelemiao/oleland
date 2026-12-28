@@ -69,7 +69,7 @@ final class ExportTest implements Stage {
                     run.check("sandbox-asked-for", SandboxManager.enter(), "SandboxManager.enter() said no");
                 }
                 SandboxSession open = SandboxSession.current();
-                if (open != null && open.inCharge()) {
+                if (open != null && open.entryReady()) {
                     changeAt = mc.player.blockPosition().above(STONE_ABOVE);
                     filesBefore = litematicFiles();
                     run.note("before exporting there are " + filesBefore.size() + " .litematic file(s)");

@@ -4,6 +4,8 @@ import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Proxy;
 import java.net.InetSocketAddress;
 import java.nio.file.Path;
+import java.nio.file.Files;
+import java.security.MessageDigest;
 import java.util.*;
 import java.util.concurrent.*;
 import net.minecraft.client.multiplayer.ClientRegistryLayer;
@@ -282,6 +284,99 @@ public final class PlayerProcessTest implements AutoCloseable {
         System.out.println("PASS duplicate stack refused before login");
     }
 
+    private boolean inventoryMatches(PlayerSnapshot frame)throws IOException{
+        if(registries==null||inventory.size()!=46)return false;
+        var tag=net.minecraft.nbt.NbtIo.read(new DataInputStream(new ByteArrayInputStream(frame.inventory())),
+                net.minecraft.nbt.NbtAccounter.create(4L<<20));
+        var problems=new net.minecraft.util.ProblemReporter.Collector();
+        var input=net.minecraft.world.level.storage.TagValueInput.create(problems,registries,tag);
+        var slots=new HashMap<Integer,ItemStack>();
+        for(var entry:input.listOrEmpty("Inventory",net.minecraft.world.ItemStackWithSlot.CODEC))
+            if(slots.putIfAbsent(entry.slot(),entry.stack())!=null)throw new IOException("duplicate archive slot");
+        if(!problems.isEmpty())throw new IOException("archive inventory decode");
+        for(int slot=0;slot<=40;slot++){
+            int menu=slot<9?36+slot:slot<36?slot:slot<40?44-slot:45;
+            if(!ItemStack.matches(slots.getOrDefault(slot,ItemStack.EMPTY),inventory.get(menu)))return false;
+        }
+        return true;
+    }
+
+    private void awaitEmbedded(PlayerSnapshot frame)throws Exception{
+        long until=System.nanoTime()+TimeUnit.SECONDS.toNanos(30);
+        while(System.nanoTime()<until){
+            if(failure!=null||!connection.isConnected())throw new IOException("Embedded archive receiver login failed",failure);
+            connection.tick();
+            if(playing&&delayedTeleport>=0&&selected==frame.selected()
+                    &&pose.position().equals(destination)&&pose.yRot()==frame.yaw()&&pose.xRot()==frame.pitch()
+                    &&inventoryMatches(frame))return;
+            Thread.sleep(25);
+        }
+        throw new AssertionError("Native client did not receive embedded archive position and inventory");
+    }
+
+    /** The input file came from a real in-game /oleland independent export, not a source fixture. */
+    private static void runEmbedded(Path java,Path dir,int port,Executor executor,Path archive,String review)throws Exception{
+        String name="OlelandSelfTest";
+        UUID id=UUIDUtil.createOfflinePlayerUUID(name);
+        var initial=SessionArchive.read(archive,review,id);
+        destination=new Vec3(initial.player().x(),initial.player().y(),initial.player().z());
+        var backend=FabricProcessBackend.sessionProbe(java,dir,System.out::println,id,initial);
+        var run=BackendRun.start(backend,executor,ExecutionBackend.Capability.FROZEN_SESSION);
+        FabricProcessBackend.Link link;
+        try(run){
+            link=run.host();
+            long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(135);
+            while(!link.readyForLogin()){
+                if(link.failure()!=null||run.isRetired()||System.nanoTime()>deadline)
+                    throw new AssertionError("embedded archive receiver startup failed",link.failure());
+                Thread.sleep(40);
+            }
+            var clock=get(link.readClock());
+            if(!clock.frozen()||clock.stepping()||clock.gameTime()!=initial.player().gameTime()||link.playerPort()!=port)
+                throw new AssertionError("wrong restored frozen clock");
+            try(var client=new PlayerProcessTest(new InetSocketAddress("127.0.0.1",port),name)){
+                client.awaitEmbedded(initial.player());
+                client.acknowledge(client.delayedTeleport);
+                client.connection.send(new ServerboundPlayerLoadedPacket());
+                var observed=waitFor(link,PlayerSnapshot.Status.CAPTURED);
+                if(!Arrays.equals(observed.inventory(),initial.player().inventory()))throw new AssertionError("archived inventory changed");
+                var restored=get(link.captureSession(initial.positions())).orElseThrow();
+                if(!restored.positions().equals(initial.positions())||restored.player().gameTime()!=clock.gameTime())
+                    throw new AssertionError("embedded archive batch did not verify");
+                boolean diamond=false;
+                for(var chunk:restored.chunks().frames()){
+                    var nbt=net.minecraft.nbt.NbtIo.read(new DataInputStream(new ByteArrayInputStream(chunk.nbt())),
+                            net.minecraft.nbt.NbtAccounter.create(16L<<20));
+                    for(var value:nbt.getListOrEmpty("block_entities")){
+                        var tag=(net.minecraft.nbt.CompoundTag)value;
+                        if(!"minecraft:chest".equals(tag.getStringOr("id","")))continue;
+                        for(var v:tag.getListOrEmpty("Items")){
+                            var item=(net.minecraft.nbt.CompoundTag)v;
+                            if("minecraft:diamond".equals(item.getStringOr("id",""))&&item.getIntOr("count",0)==5)diamond=true;
+                        }
+                    }
+                }
+                if(!diamond)throw new AssertionError("source in-game chest lost");
+                if(!get(link.apply(TickCommand.step(10))).accepted())throw new AssertionError("embedded frame step refused");
+                long target=clock.gameTime()+10;
+                long until=System.nanoTime()+TimeUnit.SECONDS.toNanos(10);
+                while(true){
+                    var after=get(link.readClock());
+                    if(after.frozen()&&!after.stepping()&&after.gameTime()==target)break;
+                    if(after.gameTime()>target||System.nanoTime()>until)throw new AssertionError("native step not exact");
+                    Thread.sleep(40);
+                }
+                var after=get(link.captureSession(initial.positions())).orElseThrow();
+                if(after.player().gameTime()!=target)throw new AssertionError("wrong subsequent time");
+                System.out.println("PASS actual embedded game archive: native login and inventory/pose, "+initial.positions().size()
+                        +" chunks, five-diamond chest, independently advanced native GT "+clock.gameTime()+" -> "+target);
+            }
+        }finally{
+            if(!run.awaitRetired(30000))throw new AssertionError("embedded receiver did not retire");
+        }
+        if(!(get(link.termination()) instanceof Process child)||child.exitValue()!=0)throw new AssertionError("embedded receiver exit");
+    }
+
     public static void main(String[] args) throws Exception {
         if (System.getenv("CLASSPATH") == null) throw new AssertionError("run via dedicated.ps1 -PlayerTest");
         net.minecraft.SharedConstants.tryDetectVersion();
@@ -290,12 +385,21 @@ public final class PlayerProcessTest implements AutoCloseable {
         var java = Path.of(args[0]);
         int port = Integer.parseInt(args[2]);
         try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            if(args.length==6&&args[3].equals("embedded")){
+                runEmbedded(java,source,port,executor,Path.of(args[4]),args[5]);return;
+            }
             boolean combined = args.length == 4 && args[3].equals("combined");
             if (combined) destination = new Vec3(-517.25, -60, 673.75);
             var trace = combined ? new SessionTrace() : null;
             var frame = run(java, source, port, executor, null, trace);
             if (!combined) rejectDuplicate(java, source.resolveSibling("player-invalid"), executor, frame);
             if (combined) {
+                // Fixture review marker derives from the exact local bridge bytes.
+                // Production commands use the complete ServerInstallation digest instead.
+                String review=HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
+                        .digest(Files.readAllBytes(source.resolve("mods/oleland-fabric-bridge.jar"))));
+                trace=trace.archived(source.resolveSibling("native-session.oleland"),review);
+                System.out.println("Fixture archive review="+review);
                 run(java, source.resolveSibling("player-drift"), port, executor, frame, trace.replay(0, true));
                 run(java, source.resolveSibling("player-motion"), port, executor, frame, trace.replay(1, false));
             }

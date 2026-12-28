@@ -120,7 +120,7 @@ final class ChatTest implements SelfTestRun.Stage {
                     }
                     open = SandboxSession.current();
                 }
-                if (open != null && open.inCharge()) {
+                if (open != null && open.entryReady()) {
                     run.check("in-the-sandbox", true, "the sandbox is in charge " + open.inChargeAfterMillis() + " ms after it was asked for");
                     go(Part.IN);
                 } else if (ticks > ENTER_WAIT_TICKS) {

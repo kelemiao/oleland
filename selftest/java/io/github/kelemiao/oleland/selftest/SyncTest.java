@@ -506,7 +506,7 @@ final class SyncTest implements Stage {
             }
             case ENTERING -> {
                 SandboxSession open = SandboxSession.current();
-                boolean inCharge = open != null && open.inCharge();
+                boolean inCharge = open != null && open.entryReady();
                 if (!inCharge) {
                     // The last the screen showed of the two before the sandbox took over. The mirrors are
                     // taken from the screen at that moment, and from nothing older.
@@ -1485,7 +1485,7 @@ final class SyncTest implements Stage {
             }
             case FILTER_ENTERING -> {
                 SandboxSession open = SandboxSession.current();
-                if (open != null && open.inCharge()) {
+                if (open != null && open.entryReady()) {
                     session = open;
                     checkTheCommandTree(mc, run, "merged-command-tree-without-real-op");
                     filterPos = mc.player.blockPosition().east(4).above(2);

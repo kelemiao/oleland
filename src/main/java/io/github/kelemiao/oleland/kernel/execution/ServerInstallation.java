@@ -122,8 +122,8 @@ public final class ServerInstallation {
                 if (Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) continue;
                 regular(path);
                 String name = base.relativize(path).toString().replace(File.separatorChar, '/');
-                // A staged tree also contains the generated server.properties.
-                if (paths.putIfAbsent(name, path) != null || paths.size() > MAX_FILES + 1)
+                // A staged tree may also contain generated server.properties and whitelist.json.
+                if (paths.putIfAbsent(name, path) != null || paths.size() > MAX_FILES + 2)
                     throw new IOException("Invalid installation layout");
             }
         } catch (UncheckedIOException failure) {
@@ -225,6 +225,22 @@ public final class ServerInstallation {
 
     /** The reviewed digest must come from the approved configuration, not from an automatic refresh. */
     public Stage stage(Path pool, String approvedDigest) throws IOException {
+        return stage(pool,approvedDigest,null,null);
+    }
+
+    /** Native online-only admission for the explicit fresh platform UI. Folia
+     * 1.21.11 counts one connection in login and configuration separately, so
+     * max-players=1 rejects the first connection. Permit two reservations only
+     * with a pinned vanilla whitelist containing exactly the selected profile. */
+    public Stage stageForProfile(Path pool,String approvedDigest,UUID profile,String name)throws IOException{
+        if(summary.kind()!=Kind.PAPER&&summary.kind()!=Kind.FOLIA)
+            throw new IOException("Expected a fresh platform installation");
+        if(profile==null||name==null||!name.matches("[A-Za-z0-9_]{1,16}"))
+            throw new IOException("A named native online profile is required");
+        return stage(pool,approvedDigest,profile,name);
+    }
+
+    private Stage stage(Path pool,String approvedDigest,UUID profile,String name)throws IOException{
         if (!summary.digest().equals(approvedDigest)) throw new IOException("Installation has not been approved");
         if (pool.toAbsolutePath().normalize().startsWith(template)) throw new IOException("Cannot stage inside a template");
         var current = inspect(summary.kind(), summary.executable(), template, bridge, summary.heapMiB());
@@ -255,23 +271,34 @@ public final class ServerInstallation {
                 management-server-enabled=false
                 view-distance=3
                 simulation-distance=3
-                max-players=1
+                max-players=%d
                 online-mode=true
-                """.formatted(port), StandardOpenOption.CREATE_NEW);
-        return new Stage(root, port, digest(settings));
+                white-list=%s
+                enforce-whitelist=%s
+                """.formatted(port,profile!=null&&summary.kind()==Kind.FOLIA?2:1,
+                        profile!=null,profile!=null), StandardOpenOption.CREATE_NEW);
+        String admission=null;
+        if(profile!=null){
+            var whitelist=root.resolve("whitelist.json");
+            Files.writeString(whitelist,"[{\"uuid\":\""+profile+"\",\"name\":\""+name+"\"}]",
+                    StandardOpenOption.CREATE_NEW);
+            admission=digest(whitelist);
+        }
+        return new Stage(root, port, digest(settings),admission);
     }
 
     /** Opaque per-run handle. Never point a launch at the original template. */
     public final class Stage {
         private final Path root;
         private final int port;
-        private final String settings;
+        private final String settings, whitelist;
         private boolean claimed;
 
-        private Stage(Path root, int port, String settings) {
+        private Stage(Path root, int port, String settings,String whitelist) {
             this.root = root;
             this.port = port;
             this.settings = settings;
+            this.whitelist=whitelist;
         }
 
         public Summary profile() { return summary; }
@@ -285,6 +312,11 @@ public final class ServerInstallation {
             var found = new TreeMap<String, Path>();
             tree(found, root, root);
             Path config = found.remove("server.properties");
+            if(whitelist!=null){
+                Path admission=found.remove("whitelist.json");
+                if(admission==null||!whitelist.equals(digest(admission)))
+                    throw new IOException("Staged native profile whitelist changed");
+            }
             if (config == null || !settings.equals(digest(config)) || !files.keySet().equals(found.keySet()))
                 throw new IOException("Staged file list or launch settings changed");
             for (var file : found.entrySet()) {

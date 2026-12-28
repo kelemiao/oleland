@@ -20,6 +20,8 @@ public final class ViaBlocks {
     // Vanilla can ask for loot after it removed the block. Keep the origin only through that tick.
     private final Map<Key, Placed> removed = new HashMap<>();
 
+    public boolean hasIdentities(){return !placed.isEmpty()||!removed.isEmpty();}
+
     public static boolean translated(ItemStack stack) {
         var data = stack.get(DataComponents.CUSTOM_DATA);
         if (data == null) return false;

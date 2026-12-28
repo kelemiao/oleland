@@ -90,7 +90,7 @@ final class CarpetTest implements Stage {
             }
             case ENTERING -> {
                 SandboxSession open = SandboxSession.current();
-                if (open != null && open.inCharge()) {
+                if (open != null && open.entryReady()) {
                     firstServer = open.server();
                     run.check("carpet-server-is-sandbox", CarpetServer.minecraft_server == firstServer,
                             "CarpetServer.minecraft_server=" + CarpetServer.minecraft_server + ", sandbox=" + firstServer);
@@ -214,7 +214,7 @@ final class CarpetTest implements Stage {
             }
             case ENTERING_AGAIN -> {
                 SandboxSession open = SandboxSession.current();
-                if (open != null && open.inCharge()) {
+                if (open != null && open.entryReady()) {
                     secondServer = open.server();
                     secondScriptServer = CarpetServer.scriptServer;
                     run.check("second-carpet-server-is-sandbox", CarpetServer.minecraft_server == secondServer,

@@ -69,7 +69,7 @@ final class DimensionTest implements Stage {
                     run.check("sandbox-asked-for", asked, "SandboxManager.enter() returned " + asked);
                 }
                 SandboxSession open = SandboxSession.current();
-                if (open != null && open.inCharge()) {
+                if (open != null && open.entryReady()) {
                     run.note("in the sandbox; the real dimension is " + homeDimension.identifier()
                             + " and the body is at " + homeFeet.toShortString());
                     go(Part.AWAY);

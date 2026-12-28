@@ -1,0 +1,371 @@
+package io.github.kelemiao.oleland.sandbox;
+
+import io.github.kelemiao.oleland.OlelandClient;
+import io.github.kelemiao.oleland.kernel.execution.*;
+import java.io.*;
+import java.net.InetSocketAddress;
+import java.nio.file.*;
+import java.util.*;
+import java.util.concurrent.*;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.screens.ConfirmScreen;
+import net.minecraft.client.gui.screens.TitleScreen;
+import net.minecraft.client.gui.screens.ConnectScreen;
+import net.minecraft.client.multiplayer.ServerData;
+import net.minecraft.client.multiplayer.ClientPacketListener;
+import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.multiplayer.resolver.ServerAddress;
+import net.minecraft.network.chat.Component;
+
+/**
+ * Opt-in standalone Fabric experiment, reached through an actual native client
+ * connection, not the ordinary sandbox key. Source sessions are never silently
+ * disconnected; the user confirms a separate experiment and native online login.
+ * The existing embedded engine remains the default and cannot nest in this host.
+ */
+public final class IndependentExperiment {
+    private enum Phase { IDLE, PREPARING, STARTING, CONNECTING, VERIFYING, RESUMING, RUNNING, STOPPING }
+    private static Phase phase=Phase.IDLE;
+    private static final long START_TIMEOUT=TimeUnit.SECONDS.toNanos(135);
+    private static final long LOGIN_TIMEOUT=TimeUnit.SECONDS.toNanos(45);
+    private record Plan(ExecutionBackend<? extends ExecutionBackend.Host> backend,FrozenSession frame,int port,
+                        ServerInstallation.Kind kind){}
+    private static ExecutorService worker;
+    private static CompletableFuture<Plan> preparation;
+    private static BackendRun<? extends ExecutionBackend.Host> run;
+    private static ExecutionBackend.Host host;
+    private static Plan plan;
+    private static CompletableFuture<?> request;
+    private static long deadline,nextPoll;
+    private static int port;
+    private static ClientPacketListener departingConnection;
+    private static ClientLevel departingLevel;
+
+    private IndependentExperiment(){}
+    public static boolean busy(){return phase!=Phase.IDLE;}
+    public static String status(){return phase.name();}
+    private static Path directory(Minecraft mc){return mc.gameDirectory.toPath().resolve("oleland").resolve("independent");}
+    private static String name(String name){
+        if(name==null||!name.matches("[a-zA-Z0-9_-]{1,48}"))throw new IllegalArgumentException("Use 1-48 letters, digits, _ or -");
+        return name;
+    }
+    private static void digest(String sha){
+        if(sha==null||!sha.matches("[0-9a-f]{64}"))throw new IllegalArgumentException("Expected explicitly reviewed SHA-256");
+    }
+    private static Path javaExe(){
+        String exe=System.getProperty("os.name","").toLowerCase(Locale.ROOT).startsWith("windows")?"java.exe":"java";
+        return Path.of(System.getProperty("java.home"),"bin",exe);
+    }
+    private static void message(String text){
+        Minecraft mc=Minecraft.getInstance();
+        mc.execute(()->{
+            OlelandClient.LOGGER.info("Independent Fabric: {}",text);
+            if(mc.gui!=null)mc.gui.getChat().addMessage(Component.literal("独立 Fabric: "+text));
+        });
+    }
+
+    /** Configuration is explicit and reviewed; a template cannot alias the running game's directory. */
+    private static ServerInstallation inspect(ServerInstallation.Kind kind,Path game,Path template,Path bridge,int heap,String sha)throws IOException{
+        digest(sha);
+        var gamePath=game.toRealPath();
+        var templatePath=template.toRealPath();
+        if(templatePath.equals(gamePath)||gamePath.startsWith(templatePath)||templatePath.startsWith(gamePath.resolve("saves")))
+            throw new IOException("Use a dedicated new server template, never a game directory or original save");
+        var profile=ServerInstallation.inspect(kind,javaExe(),templatePath,bridge,heap);
+        if(!profile.summary().digest().equals(sha))throw new IOException("Reviewed installation digest mismatch");
+        return profile;
+    }
+    public static int configure(String template,String bridge,String sha,int heap){
+        return configureKind(ServerInstallation.Kind.FABRIC,template,bridge,sha,heap);
+    }
+    public static int configurePlatform(String kind,String template,String bridge,String sha,int heap){
+        try{return configureKind(platform(kind),template,bridge,sha,heap);}
+        catch(IllegalArgumentException invalid){message(invalid.getMessage());return 0;}
+    }
+    private static ServerInstallation.Kind platform(String name){
+        var kind=ServerInstallation.Kind.valueOf(name.toUpperCase(Locale.ROOT));
+        if(kind!=ServerInstallation.Kind.PAPER&&kind!=ServerInstallation.Kind.FOLIA)
+            throw new IllegalArgumentException("Fresh platform experiment requires paper or folia");
+        return kind;
+    }
+    private static String configName(ServerInstallation.Kind kind){
+        return kind==ServerInstallation.Kind.FABRIC?"profile.properties":kind.name().toLowerCase(Locale.ROOT)+".properties";
+    }
+    private static int configureKind(ServerInstallation.Kind kind,String template,String bridge,String sha,int heap){
+        Minecraft mc=Minecraft.getInstance();
+        Path dir=directory(mc),game=mc.gameDirectory.toPath();
+        try{digest(sha);if(heap<512||heap>8192)throw new IllegalArgumentException("Heap MiB must be 512..8192");}
+        catch(RuntimeException invalid){message(invalid.getMessage());return 0;}
+        Thread.startVirtualThread(()->{
+            try{
+                inspect(kind,game,Path.of(template),Path.of(bridge),heap,sha);
+                Files.createDirectories(dir);
+                var config=new Properties();
+                config.setProperty("template",Path.of(template).toAbsolutePath().normalize().toString());
+                config.setProperty("bridge",Path.of(bridge).toAbsolutePath().normalize().toString());
+                config.setProperty("heap",Integer.toString(heap));
+                config.setProperty("sha256",sha);
+                config.setProperty("kind",kind.name());
+                try(var stream=Files.newOutputStream(dir.resolve(configName(kind)),StandardOpenOption.CREATE_NEW,StandardOpenOption.WRITE)){
+                    config.store(stream,"Explicitly reviewed Oleland independent Fabric profile");
+                }
+                message("审核模板已保存。");
+            }catch(FileAlreadyExistsException existing){message("配置已存在；不会覆盖。请在本地自行移除旧配置后再审核。");}
+            catch(Exception failure){message("配置失败: "+failure.getMessage());}
+        });
+        return 1;
+    }
+
+    public static int exportArchive(String archive,String sha,int radius){
+        Minecraft mc=Minecraft.getInstance();
+        final Path file;
+        try{digest(sha);file=directory(mc).resolve(name(archive)+".oleland");}
+        catch(RuntimeException invalid){message(invalid.getMessage());return 0;}
+        if(Files.exists(file,LinkOption.NOFOLLOW_LINKS)){message("档案已存在，不会覆盖");return 0;}
+        var session=SandboxSession.current();
+        if(session==null||!session.entryReady()||session.isSimulationFrozenForTakeIn()||session.server()==null){
+            message("只能从已接管且完全就绪的内嵌实验导出");return 0;
+        }
+        var status=session.kernelStatus();
+        if(status.heldMachineChunks()!=0||status.queuedWakeups()!=0){
+            message("还有未恢复的机器区块；请先结束同步");return 0;
+        }
+        var server=session.server();
+        // Capture only on the sandbox owner's native thread. The network and original
+        // persistent world are untouched. The archive I/O uses immutable bytes later.
+        server.execute(()->{
+            try{
+                if(SandboxSession.current()!=session||session.isReturning()||server.isShutdown())
+                    throw new IOException("Experiment is no longer active");
+                var frame=EmbeddedSessionCapture.capture(server,radius);
+                Thread.startVirtualThread(()->{
+                    try{
+                        Files.createDirectories(file.getParent());
+                        SessionArchive.writeNew(file,sha,frame);
+                        message("已导出 "+frame.positions().size()+" 个原版区块及玩家限定状态 @GT "+frame.player().gameTime()+" : "+file.getFileName());
+                    }catch(Exception failure){message("档案写入失败: "+failure.getMessage());}
+                });
+            }catch(Exception failure){message("不能完整导出: "+failure.getMessage());}
+        });
+        return 1;
+    }
+
+    public static int launch(String archive){
+        Minecraft mc=Minecraft.getInstance();
+        final String valid;
+        try{valid=name(archive);}
+        catch(RuntimeException invalid){message(invalid.getMessage());return 0;}
+        if(busy()||SandboxManager.isActive()||SandboxSession.current()!=null){message("请先离开当前沙盒或独立实验");return 0;}
+        var before=mc.screen;
+        mc.setScreen(new ConfirmScreen(accepted->{
+            mc.setScreen(before);
+            if(accepted)begin(mc,valid,ServerInstallation.Kind.FABRIC);
+        },Component.translatable("oleland.independent.confirm.title"),
+                Component.translatable("oleland.independent.confirm.body")));
+        return 1;
+    }
+
+    public static int fresh(String kindName){
+        final ServerInstallation.Kind kind;
+        try{kind=platform(kindName);}
+        catch(IllegalArgumentException invalid){message(invalid.getMessage());return 0;}
+        Minecraft mc=Minecraft.getInstance();
+        if(busy()||SandboxManager.isActive()){message("请先退出当前实验");return 0;}
+        var prior=mc.screen;
+        mc.setScreen(new ConfirmScreen(accepted->{
+            mc.setScreen(prior);
+            if(accepted)begin(mc,null,kind);
+        },Component.translatable("oleland.independent.platform.title",kind.name()),
+                Component.translatable("oleland.independent.platform.body")));
+        return 1;
+    }
+
+    private static void begin(Minecraft mc,String archive,ServerInstallation.Kind kind){
+        if(busy()||SandboxManager.isActive())return;
+        var dir=directory(mc);var game=mc.gameDirectory.toPath();var player=mc.getUser().getProfileId();var playerName=mc.getUser().getName();
+        // While preparing, retain the original connection. Only a confirmed ready
+        // independent local endpoint may initiate a new vanilla client connection.
+        departingConnection=mc.getConnection();departingLevel=mc.level;
+        phase=Phase.PREPARING;
+        deadline=System.nanoTime()+START_TIMEOUT;
+        worker=Executors.newVirtualThreadPerTaskExecutor();
+        SandboxSession.giveUpTheReadyOne();
+        preparation=CompletableFuture.supplyAsync(()->{
+            try{
+                var file=dir.resolve(configName(kind));
+                if(!Files.isRegularFile(file,LinkOption.NOFOLLOW_LINKS))throw new IOException("缺少已审核 "+configName(kind));
+                var cfg=new Properties();
+                try(var in=Files.newInputStream(file,LinkOption.NOFOLLOW_LINKS)){cfg.load(in);}
+                String sha=cfg.getProperty("sha256");digest(sha);
+                if(!kind.name().equals(cfg.getProperty("kind",ServerInstallation.Kind.FABRIC.name())))
+                    throw new IOException("审核模板核心不匹配");
+                FrozenSession frame=archive==null?null:SessionArchive.read(dir.resolve(archive+".oleland"),sha,player);
+                var profile=inspect(kind,game,Path.of(cfg.getProperty("template")),Path.of(cfg.getProperty("bridge")),
+                        Integer.parseInt(cfg.getProperty("heap")),sha);
+                var stage=frame==null?profile.stageForProfile(dir.resolve("runs"),sha,player,playerName):profile.stage(dir.resolve("runs"),sha);
+                java.util.function.Consumer<String> log=line->OlelandClient.LOGGER.debug("Independent local: {}",line);
+                ExecutionBackend<? extends ExecutionBackend.Host> backend=frame!=null
+                        ?FabricProcessBackend.sessionProbe(stage,log,frame.player().id(),frame)
+                        :new PlatformProcessBackend(stage,log);
+                if(frame!=null)backend.profile().require(ExecutionBackend.Capability.FROZEN_SESSION);
+                else backend.profile().require(ExecutionBackend.Capability.REGION_OBSERVATION);
+                return new Plan(backend,frame,stage.port(),kind);
+            }catch(Exception failure){throw new CompletionException(failure);}
+        },worker);
+        message("正在审核独立实验；原连接尚未断开");
+    }
+    private static boolean connected(Minecraft mc){
+        var listener=mc.getConnection();
+        if(listener==null||!listener.getConnection().isConnected())return false;
+        var address=listener.getConnection().getRemoteAddress();
+        return address instanceof InetSocketAddress ip&&ip.getAddress()!=null&&ip.getAddress().isLoopbackAddress()&&ip.getPort()==port;
+    }
+    private static boolean expired(){return System.nanoTime()>=deadline;}
+    public static void tick(Minecraft mc){
+        if(phase==Phase.IDLE)return;
+        try{
+            switch(phase){
+                case PREPARING -> {
+                    if(!preparation.isDone()){
+                        if(expired())throw new IOException("审核超时");
+                        return;
+                    }
+                    plan=preparation.join();
+                    var needed=plan.frame()!=null?ExecutionBackend.Capability.FROZEN_SESSION:ExecutionBackend.Capability.REGION_OBSERVATION;
+                    run=BackendRun.start(plan.backend(),worker,needed);
+                    phase=Phase.STARTING;deadline=System.nanoTime()+START_TIMEOUT;
+                }
+                case STARTING -> {
+                    if(!run.isDone()){
+                        if(expired())throw new IOException("独立服务等待超时");
+                        return;
+                    }
+                    host=run.host();
+                    if(!host.readyForLogin()){
+                        Throwable failure=host instanceof FabricProcessBackend.Link fabric?fabric.failure()
+                                :host instanceof PlatformProcessBackend.Link platform?platform.failure():null;
+                        if(failure!=null)throw new IOException("独立桥接启动失败",failure);
+                        if(expired()||run.isRetired())throw new IOException("独立桥接未就绪");
+                        return;
+                    }
+                    port=plan.port();
+                    if(host instanceof FabricProcessBackend.Link fabric&&fabric.playerPort()!=port)
+                        throw new IOException("独立回环端点不匹配");
+                    if(mc.getConnection()!=departingConnection||mc.level!=departingLevel||mc.player==null)
+                        throw new IOException("原连接已变化；不会断开新世界");
+                    phase=Phase.CONNECTING;deadline=System.nanoTime()+LOGIN_TIMEOUT;nextPoll=0;
+                    // Native Minecraft login. This confirmed opt-in path is intentionally
+                    // a separate experiment, not a claim to preserve the source socket.
+                    var address="127.0.0.1:"+port;
+                    // The vanilla ConnectScreen alone tears down the display but assumes
+                    // the old network channel was already closed by its caller. Invoke
+                    // the normal world-leave path first so the original server cannot
+                    // keep a ghost player until its keepalive expires.
+                    mc.disconnectFromWorld(Component.literal("Starting a separate Oleland experiment"));
+                    ConnectScreen.startConnecting(new TitleScreen(),mc,ServerAddress.parseString(address),
+                            new ServerData("Oleland Independent Fabric",address,ServerData.Type.OTHER),false,null);
+                }
+                case CONNECTING -> {
+                    if(run.isRetired()||expired())throw new IOException("独立玩家登录未完成");
+                    if(plan.frame()==null){
+                        if(connected(mc)&&mc.level!=null&&mc.player!=null){
+                            phase=Phase.RUNNING;
+                            message(plan.kind()+" 新建原版实验已连接；不导入原世界。Folia 不提供全局暂停/单步。");
+                        }
+                        return;
+                    }
+                    var fabric=(FabricProcessBackend.Link)host;
+                    if(request==null&&System.nanoTime()>=nextPoll){
+                        request=fabric.observePlayer().toCompletableFuture();
+                        nextPoll=System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(150);
+                    }
+                    if(request!=null&&request.isDone()){
+                        var observation=(PlayerSnapshot.Observation)request.join();request=null;
+                        if(observation.status()==PlayerSnapshot.Status.REJECTED||observation.status()==PlayerSnapshot.Status.DEPARTED)
+                            throw new IOException("独立玩家身份或状态被拒绝");
+                        if(observation.status()==PlayerSnapshot.Status.CAPTURED&&connected(mc)){
+                            request=fabric.captureSession(plan.frame().positions()).toCompletableFuture();
+                            phase=Phase.VERIFYING;
+                        }
+                    }
+                }
+                case VERIFYING -> {
+                    if(expired()||!connected(mc))throw new IOException("独立连接在联合复核前丢失");
+                    if(!request.isDone())return;
+                    var captured=(Optional<?>)request.join();
+                    if(captured.isEmpty()||!(captured.get() instanceof FrozenSession frame)
+                            ||!frame.player().id().equals(plan.frame().player().id())||frame.player().gameTime()!=plan.frame().player().gameTime()
+                            ||!frame.positions().equals(plan.frame().positions()))throw new IOException("完整冻结帧复核拒绝");
+                    request=((FabricProcessBackend.Link)host).apply(TickCommand.RESUME).toCompletableFuture();phase=Phase.RESUMING;
+                }
+                case RESUMING -> {
+                    if(expired()||!connected(mc))throw new IOException("独立连接在放行前丢失");
+                    if(!request.isDone())return;
+                    var clock=(ClockBridge.State)request.join();request=null;
+                    if(!clock.accepted()||clock.frozen())throw new IOException("原版模拟放行拒绝");
+                    phase=Phase.RUNNING;
+                    message("独立 Fabric 原版实验已就绪。/oleland independent exit 离开至标题；不会自动连接原服。");
+                }
+                case RUNNING -> {
+                    if(!connected(mc)||run.isRetired())stop(mc,false);
+                }
+                case STOPPING -> {
+                    if((preparation==null||preparation.isDone())&&(run==null||run.isRetired())){
+                        if(worker!=null)worker.shutdown();
+                        worker=null;preparation=null;run=null;host=null;plan=null;request=null;port=0;departingConnection=null;departingLevel=null;
+                        phase=Phase.IDLE;
+                    }
+                }
+                default -> {}
+            }
+        }catch(Exception failure){
+            message("实验未能完成: "+failure.getMessage());
+            stop(mc,connected(mc));
+        }
+    }
+
+    public static int clock(TickCommand command){
+        if(phase!=Phase.RUNNING||run==null){message("实验尚未就绪");return 0;}
+        if(!run.profile().capabilities().contains(ExecutionBackend.Capability.GLOBAL_CLOCK)){
+            message("此核心有独立区域时钟，不支持全局暂停、步进或恢复");return 0;
+        }
+        CompletionStage<?> reply;
+        if(host instanceof FabricProcessBackend.Link fabric)reply=fabric.apply(command);
+        else if(host instanceof PlatformProcessBackend.Link platform)reply=platform.apply(command);
+        else return 0;
+        reply.whenComplete((state,error)->message(error==null?String.valueOf(state):"原版时钟请求失败: "+error.getMessage()));
+        return 1;
+    }
+    public static int observe(int x,int y,int z){
+        if(phase!=Phase.RUNNING||!(host instanceof PlatformProcessBackend.Link platform)
+                ||!run.profile().capabilities().contains(ExecutionBackend.Capability.REGION_OBSERVATION)){
+            message("这个实验未协商区域点观测");return 0;
+        }
+        try{platform.observe(new SignalTrace.Point(x,y,z)).whenComplete((reading,error)->
+                message(error==null?String.valueOf(reading):"区域点观测失败: "+error.getMessage()));return 1;}
+        catch(IllegalArgumentException invalid){message(invalid.getMessage());return 0;}
+    }
+
+    public static int exit(){
+        if(!busy()){message("没有运行中的独立实验");return 0;}
+        stop(Minecraft.getInstance(),connected(Minecraft.getInstance()));return 1;
+    }
+    private static void stop(Minecraft mc,boolean disconnect){
+        if(phase==Phase.IDLE||phase==Phase.STOPPING)return;
+        phase=Phase.STOPPING;
+        if(run!=null)run.close();
+        else if(preparation!=null&&!preparation.isDone())preparation.cancel(true);
+        if(disconnect&&connected(mc)){
+            if(mc.level!=null)mc.level.disconnect(Component.literal("Leaving the independent Oleland experiment"));
+            mc.disconnect(new TitleScreen(),false,false);
+        }
+    }
+    public static void shutdown(){
+        if(run!=null){
+            run.close();
+            try{if(!run.awaitRetired(15000))OlelandClient.LOGGER.warn("Independent server retirement is still pending");}
+            catch(Exception failure){OlelandClient.LOGGER.warn("Independent server cleanup failed",failure);}
+        }else if(preparation!=null)preparation.cancel(true);
+        if(worker!=null)worker.shutdown();
+    }
+}

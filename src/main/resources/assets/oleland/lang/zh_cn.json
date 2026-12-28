@@ -69,5 +69,10 @@
   "oleland.hurt.stay": "留在沙盒",
   "oleland.hurt.auto": "以后受伤时自动离开沙盒",
   "oleland.message.hurt": "沙盒期间真实世界的本体：%s",
-  "oleland.message.hurt_auto_left": "真实世界的本体%s，已自动离开沙盒"
+  "oleland.message.hurt_auto_left": "真实世界的本体%s，已自动离开沙盒",
+  "oleland.independent.confirm.title": "启动独立 Fabric 实验？",
+  "oleland.independent.confirm.body": "从已审核的本地档案打开全新回环实验服，使用原版账户登录。就绪后 Minecraft 将断开当前世界/原服；离开实验回到标题界面，请自行重进原世界。这不是普通无缝沙盒。",
+  "oleland.independent.active": "请先离开独立 Fabric 实验，再使用内嵌沙盒。",
+  "oleland.independent.platform.title": "启动全新的 %s 实验？",
+  "oleland.independent.platform.body": "新建原生回环服务端，不导入当前世界与玩家状态；当前连接会关闭，退出回到标题界面。Folia 使用区域时钟，不支持全局暂停或步进。"
 }

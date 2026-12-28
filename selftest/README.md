@@ -43,7 +43,7 @@ Oleland 用全自动自测代替手工试玩。每次运行一个“场景”，
 powershell -NoProfile -ExecutionPolicy Bypass -File selftest\run-selftest.ps1
 ```
 
-会在桌面上弹出一个 Minecraft 开发客户端的窗口，测试结束后它自己关闭。常用参数：
+请先亲自接受隔离测试服务器适用 EULA，保留 `run-selftest/server/eula.txt`；脚本不会替用户接受。会在桌面上弹出一个 Minecraft 开发客户端的窗口，测试结束后它自己关闭。常用参数：
 
 | 参数 | 含义 |
 |---|---|
@@ -70,6 +70,22 @@ python -I selftest/audit-mixins.py <游戏 jar> <解包后的 Fabric API 类目�
 ```
 
 游戏 jar 用 Loom 缓存里带 Mojang 名字的那一个（`~/.gradle/caches/fabric-loom/minecraftMaven/…/minecraft-merged-1.21.11-*.jar`）。`javap` 取自 `JAVA_HOME`，没有就取自 `PATH`。第一个参数必须是**游戏**的 jar：传了模组自己的 jar，缓存里记下的就是空的类清单，每个 mixin 都报 `NO TARGET`，这时要删掉缓存目录里空的 `*.txt` 再重跑。脚本还会查处理方法和目标方法的静态与否是否一致。
+
+### 实际独立入口与 ViaFabricPlus 回归
+
+仅用隔离开发客户端，不使用实际账号或玩家存档。三个新场景及 `-FreshServer` 创建新回环源服；已有测试 EULA 必需。
+
+```powershell
+# 专用测试 Fabric 模板、Java 21 和同版桥接 JAR
+./selftest/kernel/independent-entry.ps1 -Template <test-template> -Java <jdk21-java.exe> -BridgeJar <bridge.jar>
+# 单独以独立原版 JVM 接收实际游戏命令生成的档案
+./selftest/kernel/receive-embedded.ps1 -Template <test-template> -Java <jdk21-java.exe> -BridgeJar <bridge.jar> -Archive <archive.oleland> -Review ('d'*64)
+# 隔离开发客户端安装 ViaFabricPlus 4.4.15，使用已核实官方 26.2 服务端及 JDK25
+./selftest/run-selftest.ps1 -Scenario via26 -ServerJar <26.2-server.jar> -JavaExe <jdk25-java.exe> -TimeoutSeconds 480
+```
+
+第一项真实命令导出，然后启动另一客户端；检查配置错误不掉原服，再确认后仅从开发测试代码注入一次性离线回环接收端。分发代码仍需要正式在线身份、模板审核；验证原服通道确实关闭、实际 Minecraft 登录、恢复箱子及背包、拒绝嵌套、原生时钟、返回标题与进程退休。第二项单独核对同一档案的接收和十刻推进。Via 项实际客户端 API 选择协议，官方源服下发新版硫块，检查沙盒原版放置/选取/掉落组件，返回后原服独立确认空气和原物品。无合成物品替代网络数据。
+
 
 ## 内核隔离测试
 

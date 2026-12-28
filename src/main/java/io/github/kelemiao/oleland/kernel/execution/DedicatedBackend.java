@@ -10,6 +10,7 @@ import java.util.Properties;
 import java.util.Set;
 import java.util.Locale;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -126,12 +127,24 @@ public final class DedicatedBackend implements ExecutionBackend<DedicatedBackend
 
     public static final class ConsoleHost implements Host {
         private final Process process;
+        private final CompletableFuture<Process> exited = new CompletableFuture<>();
         private final AtomicBoolean stopping = new AtomicBoolean();
         private final ArrayBlockingQueue<String> outbox = new ArrayBlockingQueue<>(32);
         private volatile boolean ready;
 
         private ConsoleHost(Process process, Consumer<String> log, boolean consoleProbe) {
             this.process = process;
+            // Process.onExit continuations may be dispatched by the JDK's small native
+            // process-reaper stack (observed overflowing in the real game client,
+            // leaving the execution lane permanently occupied). Publish termination
+            // from our own daemon with a normal stack, after the child actually exits.
+            Thread.ofPlatform().daemon(true).name("Oleland dedicated retirement").start(() -> {
+                for (;;) {
+                    try { process.waitFor(); break; }
+                    catch (InterruptedException ignored) { /* The child still owns its resources. */ }
+                }
+                exited.complete(process);
+            });
             Thread.ofVirtual().name("Oleland dedicated output").start(() -> readOutput(log, consoleProbe));
             Thread.ofVirtual().name("Oleland dedicated input").start(this::writeInput);
             if (consoleProbe) Thread.ofVirtual().name("Oleland dedicated startup deadline").start(() -> {
@@ -183,7 +196,7 @@ public final class DedicatedBackend implements ExecutionBackend<DedicatedBackend
         }
 
         @Override public boolean readyForLogin() { return ready && !stopping.get() && process.isAlive(); }
-        @Override public CompletionStage<?> termination() { return process.onExit().minimalCompletionStage(); }
+        @Override public CompletionStage<?> termination() { return exited.minimalCompletionStage(); }
 
         @Override public void requestStop() {
             if (!stopping.compareAndSet(false, true) || !process.isAlive()) return;

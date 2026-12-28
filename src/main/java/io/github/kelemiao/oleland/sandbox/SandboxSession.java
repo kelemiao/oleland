@@ -740,6 +740,20 @@ public final class SandboxSession {
     private final java.util.concurrent.atomic.AtomicInteger puttingMirrorBatches = new java.util.concurrent.atomic.AtomicInteger();
     /** What the sandbox's server says to the mods on its own connection that was kept for once it is in charge; see {@link #payWhatTheModsWaitFor}. */
     private final Deque<Early> afterTakeOver = new ArrayDeque<>();
+    private final io.github.kelemiao.oleland.kernel.InitialPlayback<Early> initialPlayback =
+            new io.github.kelemiao.oleland.kernel.InitialPlayback<>();
+    private static final int BULK_PACKET_THRESHOLD=1024;
+    private static final long INITIAL_PLAYBACK_BUDGET=4_000_000L;
+    private static final long INITIAL_PLAYBACK_TIMEOUT=5_000_000_000L;
+    private volatile boolean initialPlaying;
+    /** Routing is local, but no user interaction is published until the owning
+     * server thread confirms that its first world/entity refresh is complete. */
+    private volatile boolean awaitingInitialRefresh;
+    private volatile Throwable initialRefreshFailure;
+    private boolean replayingInitial;
+    private long initialPlaybackStart, lastInitialPlayback;
+    private int initialKeptModPackets;
+
     /** The word sent on the body's behalf that it still stands where the real server last had it; see {@link #sayTheBodyStillStands}. */
     private volatile ServerboundMovePlayerPacket.PosRot standingWord;
     private int ticksSinceTheBodySpoke;
@@ -1216,7 +1230,7 @@ public final class SandboxSession {
                 if (returning || server != started) {
                     return;
                 }
-                entities.putOnTheWayIn(fresh, started.sandboxLevel());
+                entities.putOnTheWayIn(fresh, started.sandboxLevel(),true);
             });
         }
         if (all) {
@@ -1376,9 +1390,10 @@ public final class SandboxSession {
         EntityMirrors entities = mirrors;
         takingInFreezeDeadlineNanos = System.nanoTime() + TAKE_IN_FREEZE_WATCHDOG_NANOS;
         started.execute(() -> {
-            if (returning || server != started) {
+            if (returning || server != started || initialRefreshFailure != null) {
                 return;
             }
+            boolean completed=false;
             try {
                 ServerLevel level = started.sandboxLevel();
                 // As every catch-up is: a write of this flush must not pass for an edit of the sandbox's
@@ -1404,13 +1419,12 @@ public final class SandboxSession {
                     if (local != null && !returning) local.restore(level);
                     started.generator().wakeOnServerTick(level, 2048, 4_000_000L);
                 }
+                completed=releaseSimulation;
             } catch (RuntimeException | Error failure) {
-                // A failed refresh must never leave the frozen machine behind for the rest of the
-                // session. The world is released in the finally block; individual malformed updates
-                // are already skipped in flushTakeInWorldState.
-                OlelandClient.LOGGER.error("Sandbox: its server could not finish applying the takeover state", failure);
+                initialRefreshFailure=failure;
+                OlelandClient.LOGGER.error("Sandbox: initial native refresh failed; refusing input publication",failure);
             } finally {
-                if (releaseSimulation) {
+                if (completed) {
                     takingInFrozen = false;
                     takingInFreezeDeadlineNanos = 0L;
                 }
@@ -1701,6 +1715,30 @@ public final class SandboxSession {
         long stepCatch = System.nanoTime();
         advancementCopy = new SandboxAdvancements(real.getAdvancements());
         long stepAdvancements = System.nanoTime();
+        List<Early> waiting = List.copyOf(early);
+        early.clear();
+        // Crowds can deliver thousands of tracking packets at once. Publish packet
+        // routing now but leave simulation frozen and hold interactions until this
+        // ordered playback is actually complete. Ordinary entries retain the old
+        // single-tick path and its machine phase boundary.
+        if (waiting.size()>=BULK_PACKET_THRESHOLD && entities!=null && entities.size()>=1000) {
+            var worldPackets=new ArrayList<Early>(waiting.size());
+            var modPackets=new ArrayList<Early>();
+            for(Early packet:waiting){
+                if(packet.packet() instanceof ClientboundCustomPayloadPacket)modPackets.add(packet);
+                else worldPackets.add(packet);
+            }
+            if(!worldPackets.isEmpty()){
+                afterTakeOver.addAll(modPackets);
+                initialPlayback.begin(worldPackets);
+                initialPlaying=true;
+                initialPlaybackStart=lastInitialPlayback=System.nanoTime();
+                takingInFreezeDeadlineNanos=initialPlaybackStart+TAKE_IN_FREEZE_WATCHDOG_NANOS;
+            }
+            initialKeptModPackets=afterTakeOver.size();
+        }
+        long stepPlaybackPlan=System.nanoTime();
+        awaitingInitialRefresh=true;
         active = true;
         SandboxEdges.refresh(mc, snapshot, true);
         long stepEdges = System.nanoTime();
@@ -1724,7 +1762,9 @@ public final class SandboxSession {
         }
         // What the client sent since the key was kept. It was meant for the world on the screen, and
         // the sandbox is the server of that world from now on.
-        int keptOnTheWayIn = releaseTheHold();
+        // Packet ownership changes once. The outbox is resolved only when the
+        // server confirms the initial state refresh; a command must not race it.
+        handoff.release();
         mc.gameMode.setLocalMode(sandboxMode);
         long stepHold = System.nanoTime();
         // Fabric API's events for mods are told that the sandbox's connection has come to the game.
@@ -1733,8 +1773,15 @@ public final class SandboxSession {
         // What the sandbox had said on the way in, in its turn. What mods have to say on its own connection
         // was shown to them as it came while the sandbox waited; one that came in the last moment is shown
         // right after the change, a little each tick, see payWhatTheModsWaitFor.
-        List<Early> waiting = List.copyOf(early);
-        early.clear();
+        if(initialPlaying){
+            OlelandClient.LOGGER.info("Sandbox: routed at {} ms; {} initial packets will be played in bounded frames before releasing simulation",
+                    millisSince(openedNanos),initialPlayback.size());
+            OlelandClient.LOGGER.info("Sandbox: bulk switch steps: state {} ms, catch-up {} ms, advancements {} ms, plan {} ms, edges {} ms, commands {} ms, input {} ms, mods {} ms",
+                    millisBetween(phase,stepState),millisBetween(stepState,stepCatch),millisBetween(stepCatch,stepAdvancements),
+                    millisBetween(stepAdvancements,stepPlaybackPlan),millisBetween(stepPlaybackPlan,stepEdges),
+                    millisBetween(stepEdges,stepCommands),millisBetween(stepCommands,stepHold),millisBetween(stepHold,stepJoined));
+            return;
+        }
         Map<String, long[]> earlyCost = new java.util.HashMap<>();
         int waitingForMods = 0;
         for (Early packet : waiting) {
@@ -1758,28 +1805,66 @@ public final class SandboxSession {
                         .append(e.getValue()[0]).append('/').append(e.getValue()[1] / 1_000_000L).append("ms"));
         OlelandClient.LOGGER.info("Sandbox: early packet cost:{}; {} custom payload(s) for the mods are shown after the change",
                 worst, waitingForMods);
+        finishInitialState(player,started);
+        long routed=System.nanoTime();
+        OlelandClient.LOGGER.info("Sandbox: routed {} ms after the key, switch {} ms; {} kept sandbox packets; awaiting native refresh",
+                millisSince(openedNanos),millisBetween(phase,routed),waiting.size());
+        OlelandClient.LOGGER.info("Sandbox: change steps: state {} ms, catch-up {} ms, advancements {} ms, edges {} ms, commands {} ms, hold {} ms, mods {} ms, kept {} ms, end {} ms",
+                millisBetween(phase,stepState),millisBetween(stepState,stepCatch),millisBetween(stepCatch,stepAdvancements),
+                millisBetween(stepAdvancements,stepEdges),millisBetween(stepEdges,stepCommands),millisBetween(stepCommands,stepHold),
+                millisBetween(stepHold,stepJoined),millisBetween(stepJoined,stepEarly),millisBetween(stepEarly,routed));
+    }
+
+    private void finishInitialState(LocalPlayer player,SandboxServer started){
         localConnection.send(new ServerboundPlayerLoadedPacket());
         catchUpInventory(player);
         alignTheWorld();
-        if (makingLateMirrors) {
-            waitingForLateMirrorsBeforeTakeIn = true;
-            finishTakeIn(started, false);
-        } else {
-            finishTakeIn(started, true);
-        }
-        activeNanos = System.nanoTime();
-        entryTiming = handoff.timing(activeNanos);
-        OlelandClient.LOGGER.info("Sandbox: {}", entryTiming);
-        OlelandClient.LOGGER.info("Sandbox: in charge {} ms after the key, the change itself {} ms; {} packets of the sandbox kept"
-                        + " for it, {} of the client kept on the way in; made ready {} ms after it was begun; starting the server {} ms,"
-                        + " the snapshot {} ms, logging in {} ms", millisSince(openedNanos), millisBetween(phase, activeNanos),
-                waiting.size(), keptOnTheWayIn, (readyNanos - madeNanos) / 1_000_000L, launchNanos / 1_000_000L,
-                snapshotNanos / 1_000_000L, loginNanos / 1_000_000L);
-        OlelandClient.LOGGER.info("Sandbox: change steps: state {} ms, catch-up {} ms, advancements {} ms, edges {} ms, commands {} ms, hold {} ms, mods {} ms, kept {} ms, end {} ms",
-                millisBetween(phase, stepState), millisBetween(stepState, stepCatch), millisBetween(stepCatch, stepAdvancements),
-                millisBetween(stepAdvancements, stepEdges), millisBetween(stepEdges, stepCommands),
-                millisBetween(stepCommands, stepHold), millisBetween(stepHold, stepJoined), millisBetween(stepJoined, stepEarly),
-                millisBetween(stepEarly, activeNanos));
+        if(makingLateMirrors){
+            waitingForLateMirrorsBeforeTakeIn=true;
+            finishTakeIn(started,false);
+        }else finishTakeIn(started,true);
+    }
+
+    /** The client publishes held input only after the native server task has
+     * restored entities, queues and time. Cancellation after routing discards it. */
+    private void completeInitialRefresh(){
+        if(!awaitingInitialRefresh||!inCharge())return;
+        if(initialRefreshFailure!=null)throw new IllegalStateException("Native takeover refresh failed",initialRefreshFailure);
+        if(initialPlaying||takingInFrozen)return;
+        awaitingInitialRefresh=false;
+        int input=resolveInput(true);
+        activeNanos=System.nanoTime();
+        entryTiming=handoff.timing(activeNanos);
+        OlelandClient.LOGGER.info("Sandbox: native refresh confirmed; {} held input(s) released; {}",input,entryTiming);
+    }
+
+    /** Client thread, once per presented frame (or a tick if frames stop). */
+    private void drainInitialPlayback(){
+        if(!initialPlaying||returning)return;
+        try{
+            if(System.nanoTime()-initialPlaybackStart>INITIAL_PLAYBACK_TIMEOUT)
+                throw new IllegalStateException("Initial tracking playback timed out");
+            boolean drained=initialPlayback.drain(512,INITIAL_PLAYBACK_BUDGET,packet->{
+                replayingInitial=true;
+                try{show(packet.packet(),packet.show());}
+                finally{replayingInitial=false;}
+            });
+            if(drained){
+                var mc=Minecraft.getInstance();
+                var started=server;
+                if(mc.player==null||mc.level!=levelAtSnapshot||started==null||returning)
+                    throw new IllegalStateException("World changed during initial playback");
+                initialPlaying=false;
+                finishInitialState(mc.player,started);
+                OlelandClient.LOGGER.info("Sandbox: {} initial tracking packets (peak {}) played across {} ms, {} mod payloads; awaiting native refresh",
+                        initialPlayback.played(),initialPlayback.peak(),millisSince(initialPlaybackStart),initialKeptModPackets);
+            }
+        }catch(RuntimeException|Error failure){
+            initialPlayback.abort();
+            outbox.discard();
+            loginFailure=failure;
+            SandboxManager.requestReturn();
+        }finally{lastInitialPlayback=System.nanoTime();}
     }
 
     /**
@@ -1855,6 +1940,10 @@ public final class SandboxSession {
     public boolean inCharge() {
         return active && !returning;
     }
+
+    /** Packet ownership may have switched before a bulk initial view is ready for input. */
+    public boolean entryReady(){return inCharge()&&!initialPlaying&&!awaitingInitialRefresh&&activeNanos!=0L;}
+    public int pendingInitialInputs(){return awaitingInitialRefresh?outbox.pending():0;}
 
     // ---------------------------------------------------------------- sandbox to client
 
@@ -1965,6 +2054,20 @@ public final class SandboxSession {
             }
             // On the way in: said between the key and the sandbox being in charge, and kept for then.
             early.add(new Early(packet, show));
+            return;
+        }
+        if(initialPlaying&&!replayingInitial){
+            if(packet instanceof ClientboundKeepAlivePacket||packet instanceof ClientboundPingPacket){
+                show.run();
+            }else if(packet instanceof ClientboundCustomPayloadPacket){
+                if(afterTakeOver.size()>=65536){
+                    loginFailure=new IllegalStateException("Initial mod playback overflow");
+                    SandboxManager.requestReturn();
+                }else afterTakeOver.add(new Early(packet,show));
+            }else{
+                try{initialPlayback.offer(new Early(packet,show));}
+                catch(IllegalStateException overflow){loginFailure=overflow;SandboxManager.requestReturn();}
+            }
             return;
         }
         show(packet, show);
@@ -2082,7 +2185,7 @@ public final class SandboxSession {
 
     /** Shows, a little a tick, what mods have to say on the sandbox's own connection that waited for it to be in charge. */
     private void payWhatTheModsWaitFor() {
-        if (afterTakeOver.isEmpty() || !inCharge()) {
+        if (afterTakeOver.isEmpty() || !inCharge() || initialPlaying) {
             return;
         }
         long until = System.nanoTime() + MIRROR_MAKING_NANOS;
@@ -2226,7 +2329,7 @@ public final class SandboxSession {
             }
         }
         if (packet instanceof ClientboundUpdateAdvancementsPacket update) {
-            if (inCharge() && !update.shouldReset()) advancementCopy.local(sandbox.getAdvancements(), update, activeNanos == 0);
+            if (inCharge() && !update.shouldReset()) advancementCopy.local(sandbox.getAdvancements(), update, activeNanos == 0 || initialPlaying);
             return;
         }
         if (packet instanceof ClientboundSelectAdvancementsTabPacket tab) {
@@ -3713,6 +3816,10 @@ public final class SandboxSession {
 
     /** Drops takeover freeze flags when a session is abandoned or returned from. */
     private void discardTakeInRuntimeState() {
+        if(awaitingInitialRefresh||initialPlaying)outbox.discard();
+        awaitingInitialRefresh=false;
+        initialPlaying=false;
+        initialPlayback.abort();
         takingInFrozen = false;
         takingInFreezeDeadlineNanos = 0L;
         pendingPointsOfInterest.clear();
@@ -4453,7 +4560,7 @@ public final class SandboxSession {
     /**
      * Whether a packet on its way out on the real connection is kept from the real server. So it is for
      * everything while the sandbox is in charge, and from the moment the player is taken into it until
-     * then, see {@link #releaseTheHold}; except what only answers the protocol, which the real server
+     * then, see {@link #completeInitialRefresh}; except what only answers the protocol, which the real server
      * would kick the player without and asks for on its own.
      */
     public static boolean toTheSandbox(Connection connection, Packet<?> packet) {
@@ -4541,11 +4648,12 @@ public final class SandboxSession {
             // Asked of the real server while the sandbox is being entered or is on: the sandbox has nothing to say in full.
             return false;
         }
-        if (!session.inCharge()) {
-            if (!session.handoff.holding()) {
+        if (!session.inCharge() || session.awaitingInitialRefresh) {
+            if (!session.handoff.holding() && !session.awaitingInitialRefresh) {
                 return false;
             }
             if (packet instanceof ServerboundAcceptTeleportationPacket) {
+                if(session.awaitingInitialRefresh)return true; // sandbox pose may never acknowledge a remote teleport
                 // The answer to a teleport of the real server, which has gone into the world on the
                 // screen; the sandbox is given up over it, see fromReal. It goes the ordinary way.
                 return false;
@@ -4887,7 +4995,7 @@ public final class SandboxSession {
             SandboxManager.requestReturn();
             return;
         }
-        if (handoff.holding() || command && localSave && !active) {
+        if (handoff.holding() || awaitingInitialRefresh || command && localSave && !active) {
             outbox.text(command, words);
             return;
         }
@@ -5041,11 +5149,6 @@ public final class SandboxSession {
         SandboxSession session = current;
         return session != null && session.realTraffic == 0 && listener == session.real
                 && (session.inCharge() || session.handoff.holding()) && session.localConnection != null ? session : null;
-    }
-
-    private int releaseTheHold() {
-        handoff.release();
-        return resolveInput(true);
     }
 
     private void cancelHold() {
@@ -5485,6 +5588,7 @@ public final class SandboxSession {
         if (session.makingLateMirrors) {
             session.makeTheLateMirrors();
         }
+        if(session.initialPlaying)session.drainInitialPlayback();
     }
 
     public static void tick() {
@@ -5506,6 +5610,9 @@ public final class SandboxSession {
                     && System.nanoTime() - session.lastLateMirrorMakingNanos > MIRROR_MAKING_NO_FRAME_NANOS) {
                 session.makeTheLateMirrors();
             }
+            if(session.initialPlaying&&System.nanoTime()-session.lastInitialPlayback>MIRROR_MAKING_NO_FRAME_NANOS)
+                session.drainInitialPlayback();
+            session.completeInitialRefresh();
             session.keepTheRealServerHearingOfTheBody();
             session.payWhatTheModsWaitFor();
             session.seeWhetherTheSandboxHasThemRiding();
@@ -5549,9 +5656,20 @@ public final class SandboxSession {
         if (started == server && session.inCharge() && session.takingInFrozen
                 && session.takingInFreezeDeadlineNanos != 0L
                 && System.nanoTime() > session.takingInFreezeDeadlineNanos) {
-            OlelandClient.LOGGER.error(
-                    "Sandbox: the takeover refresh did not finish in time; its frozen simulation is being released");
-            session.releaseFrozenSimulation(started);
+            if(session.awaitingInitialRefresh){
+                // A stalled client must not release a partial initial phase or deliver held edits.
+                session.takingInFreezeDeadlineNanos=0L;
+                Minecraft.getInstance().execute(()->{
+                    if(current==session&&!session.returning&&session.awaitingInitialRefresh){
+                        session.loginFailure=new IllegalStateException("Initial native refresh or client playback stalled");
+                        SandboxManager.requestReturn();
+                    }
+                });
+            }else{
+                OlelandClient.LOGGER.error(
+                        "Sandbox: the takeover refresh did not finish in time; its frozen simulation is being released");
+                session.releaseFrozenSimulation(started);
+            }
         }
         if (session.handoff.loading() && !session.returning) {
             session.sayWhenSettled();
@@ -5862,6 +5980,10 @@ public final class SandboxSession {
      */
     private static void keepOneParked() {
         Minecraft mc = Minecraft.getInstance();
+        if(IndependentExperiment.busy()){
+            giveUpTheReadyOne();
+            return;
+        }
         ClientPacketListener listener = mc.getConnection();
         if (listener != parkedFor) {
             // Another server, or the first: counting starts anew.
@@ -5888,7 +6010,7 @@ public final class SandboxSession {
         if (inUse != null) {
             // One is on its way in, and it is not one made ready, or it would have been taken: its server is
             // being made from the key on and has the first claim on the machine. No other is started beside it.
-            if (!inUse.inCharge() || System.nanoTime() - inUse.activeNanos < PARK_AFTER_TAKE_OVER_NANOS) {
+            if (!inUse.entryReady() || System.nanoTime() - inUse.activeNanos < PARK_AFTER_TAKE_OVER_NANOS) {
                 return;
             }
             // In charge, and the first moments over: the next one is made ready meanwhile, in the background.

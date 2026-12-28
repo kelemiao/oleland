@@ -75,6 +75,17 @@ public final class FabricProcessBackend implements ExecutionBackend<FabricProces
                 initial == null ? null : initial.chunks(), profile, initial == null ? null : initial.player());
     }
 
+    /** Reviewed production installation. The staged server uses native online login; it
+     * never changes a running world or allows an arbitrary offline profile. */
+    public static FabricProcessBackend sessionProbe(ServerInstallation.Stage stage, Consumer<String> log,
+                                                     UUID profile,FrozenSession initial){
+        if(stage.profile().kind()!=ServerInstallation.Kind.FABRIC)throw new IllegalArgumentException("Expected Fabric");
+        Objects.requireNonNull(profile);
+        if(initial!=null&&!initial.player().id().equals(profile))throw new IllegalArgumentException("Wrong player");
+        return new FabricProcessBackend(new DedicatedBackend(stage,log),true,
+                initial==null?null:initial.chunks(),profile,initial==null?null:initial.player());
+    }
+
     private FabricProcessBackend(DedicatedBackend process, boolean snapshots, ChunkBatch initial) {
         this(process, snapshots, initial, null, null);
     }

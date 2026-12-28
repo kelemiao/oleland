@@ -54,7 +54,7 @@ final class CameraTest implements Stage {
             }
             case ENTER -> {
                 SandboxSession open = SandboxSession.current();
-                if (open != null && open.inCharge()) {
+                if (open != null && open.entryReady()) {
                     go(Part.INSIDE);
                 } else if (ticks > WAIT_TICKS) {
                     run.check("sandbox-entered", false,

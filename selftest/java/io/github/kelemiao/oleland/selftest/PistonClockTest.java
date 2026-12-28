@@ -255,7 +255,7 @@ final class PistonClockTest implements Stage {
             }
             case ENTERING -> {
                 SandboxSession open = SandboxSession.current();
-                if (open != null && open.inCharge()) {
+                if (open != null && open.entryReady()) {
                     session = open;
                     ticksToTakeOver = partTicks;
                     millisToTakeOver = (System.nanoTime() - keyNanos) / 1_000_000L;

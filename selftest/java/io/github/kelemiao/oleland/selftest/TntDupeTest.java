@@ -463,7 +463,7 @@ final class TntDupeTest implements Stage {
             }
             case ENTERING -> {
                 SandboxSession open = SandboxSession.current();
-                if (open != null && open.inCharge()) {
+                if (open != null && open.entryReady()) {
                     session = open;
                     go(Part.SANDBOX_RUN);
                 } else if (partTicks > ENTER_WAIT_TICKS) {
@@ -623,7 +623,7 @@ final class TntDupeTest implements Stage {
             }
             case SECOND_ENTERING -> {
                 SandboxSession open = SandboxSession.current();
-                if (open != null && open.inCharge()) {
+                if (open != null && open.entryReady()) {
                     session = open;
                     go(Part.SECOND_RUN);
                 } else if (partTicks > ENTER_WAIT_TICKS) {

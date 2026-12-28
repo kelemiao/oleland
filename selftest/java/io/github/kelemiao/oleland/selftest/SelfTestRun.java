@@ -97,6 +97,9 @@ final class SelfTestRun {
             case "disconnect" -> new DisconnectTest();
             case "chat" -> new ChatTest();
             case "heavy" -> new HeavyTest();
+            case "via26" -> new Via26Test();
+            case "nativearchive" -> JoinWorld.forGold(properties,new NativeArchiveTest());
+            case "independententry" -> JoinWorld.forGold(properties,new IndependentEntryTest());
             case "modded" -> new ModdedTest();
             case "export" -> JoinWorld.forGold(properties, new ExportTest());
             case "ui" -> JoinWorld.forGold(properties, new FieldUiTest());

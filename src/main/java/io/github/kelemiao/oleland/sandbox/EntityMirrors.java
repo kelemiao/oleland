@@ -255,13 +255,21 @@ final class EntityMirrors {
     }
 
     private void refreshOnServer(List<Mirror> records, SandboxTerms terms) {
+        int visibleLate=0,activeLate=0;
         for (Mirror mirror : records) {
             Entity entity = made.get(mirror.id());
             if (entity == null || entity.isRemoved()) {
+                if(records==late)OlelandClient.LOGGER.warn("Sandbox: late mirror {} absent or removed in native refresh (saved={})",
+                        mirror.id(),entity!=null);
                 continue;
             }
             try {
                 mirror.refresh(entity, terms);
+                if(records==late&&entity.level() instanceof ServerLevel nativeLevel){
+                    var owner=entity.chunkPosition();
+                    if(nativeLevel.getEntity(entity.getId())==entity)visibleLate++;
+                    if(nativeLevel.areEntitiesActuallyLoadedAndTicking(owner))activeLate++;
+                }
                 if (entity instanceof PrimedTnt tnt) {
                     alignWithChannel(tnt);
                     // The tracking client may still have the fuse sent when this mirror
@@ -277,6 +285,8 @@ final class EntityMirrors {
                         mirror.type(), mirror.id(), failure);
             }
         }
+        if(records==late&&!late.isEmpty())
+            OlelandClient.LOGGER.info("Sandbox: late native refresh {} registered, {} active, {} captured",visibleLate,activeLate,late.size());
     }
 
     // A position packet can put predicted TNT a fraction of a block into a channel wall.
@@ -409,9 +419,9 @@ final class EntityMirrors {
             Mirror mirror = late.get(at);
             if (!preparedLate.contains(mirror.id())) {
                 try {
-                    Mirror current = mirror.refreshedFromScreen();
-                    late.set(at, current);
-                    Entity entity = current.makeFromSnapshot(level, makingTerms);
+                    // catchUp captured the exact ownership boundary. The screen may
+                    // already be sandbox-owned when a later frame reaches this batch.
+                    Entity entity = mirror.makeFromSnapshot(level, makingTerms);
                     preparedLate.add(mirror.id());
                     made.accept(entity);
                 } catch (RuntimeException failure) {
@@ -446,16 +456,33 @@ final class EntityMirrors {
      * level at once, so that making them and putting them in go on side by side. What one is to another,
      * who threw what and what rides what, is set once they all are, see {@link #linkThemAll}.
      */
-    void putOnTheWayIn(List<Entity> fresh, ServerLevel level) {
+    void putOnTheWayIn(List<Entity> fresh, ServerLevel level) { putOnTheWayIn(fresh,level,false); }
+
+    void putOnTheWayIn(List<Entity> fresh, ServerLevel level,boolean lateArrival) {
+        int acceptedLate=0,visibleLate=0,activeLate=0;
         for (Entity entity : fresh) {
             try {
-                level.addFreshEntity(entity);
+                boolean added = level.addFreshEntity(entity);
+                if (!added) {
+                    OlelandClient.LOGGER.warn("Sandbox: native add rejected {} id {} at {} (UUID present={})",
+                            entity.getType(), entity.getId(), entity.blockPosition(), level.getEntity(entity.getUUID()) != null);
+                    continue;
+                }
                 made.put(entity.getId(), entity);
+                if (lateArrival) {
+                    var owner=entity.chunkPosition();
+                    acceptedLate++;
+                    if(level.getEntity(entity.getId())==entity)visibleLate++;
+                    if(level.areEntitiesActuallyLoadedAndTicking(owner))activeLate++;
+                }
             } catch (RuntimeException | Error failure) {
                 OlelandClient.LOGGER.error("Sandbox: its server could not be given the {} with id {} of the real world",
                         entity.getType(), entity.getId(), failure);
             }
         }
+        if(lateArrival&&!fresh.isEmpty())
+            OlelandClient.LOGGER.info("Sandbox: late native add {} accepted, {} registered, {} active of {}",
+                    acceptedLate,visibleLate,activeLate,fresh.size());
     }
 
     /** On the sandbox server's thread, once all are made and in the level: who threw what, what is leashed to what, and what rides what. */

@@ -1,6 +1,9 @@
 package io.github.kelemiao.oleland.selftest;
 
 import io.github.kelemiao.oleland.sandbox.FrameClock;
+import io.github.kelemiao.oleland.mixin.session.ChatComponentAccessor;
+import net.minecraft.core.BlockPos;
+import net.minecraft.world.level.block.Blocks;
 import io.github.kelemiao.oleland.sandbox.SandboxManager;
 import io.github.kelemiao.oleland.sandbox.SandboxSession;
 import io.github.kelemiao.oleland.selftest.SelfTestRun.Stage;
@@ -54,7 +57,7 @@ final class HeavyTest implements Stage {
     private static final int AFTER_LEAVE_TICKS = 20;
 
     private enum Part {
-        JOIN, WORLD, SETTLE, CLEAR, FILL, COME, ENTER, IN, LEAVING, AFTER
+        JOIN, WORLD, SETTLE, CLEAR, FILL, COME, ENTER, IN, LEAVING, AFTER, CANCEL_READY, CANCEL_ENTER, CANCEL_RETURN, CANCEL_VERIFY
     }
 
     private Part part = Part.JOIN;
@@ -73,6 +76,8 @@ final class HeavyTest implements Stage {
     private long chargeMillis;
     private boolean sandboxCountAsked;
     private volatile int sandboxEntities = -1;
+    private BlockPos cancelMarker;
+    private final String cancelConfirmation="OLELAND-HEAVY-CANCEL-REMOTE-UNCHANGED";
 
     @Override
     public String name() {
@@ -156,10 +161,12 @@ final class HeavyTest implements Stage {
                     chargeMillis = 0L;
                     pauseEntering = 0L;
                 }
+                if(ticks==1)FrameClock.mark();
                 if (ticks < SETTLE_TICKS) {
                     return this;
                 }
                 if (ticks == SETTLE_TICKS) {
+                    run.note("idle 3800-entity control longest frame "+FrameClock.longestPauseMillis()+" ms before key");
                     FrameClock.mark();
                 }
                 if (ticks == SETTLE_TICKS) {
@@ -169,7 +176,7 @@ final class HeavyTest implements Stage {
                     }
                 }
                 SandboxSession open = SandboxSession.current();
-                if (open != null && open.inCharge()) {
+                if (open != null && open.entryReady()) {
                     chargeMillis = open.inChargeAfterMillis();
                     run.check("in-the-sandbox", true, "the sandbox is in charge " + chargeMillis + " ms after the key; the screen holds " + others(mc) + " entities");
                     go(Part.IN);
@@ -196,13 +203,11 @@ final class HeavyTest implements Stage {
                 }
                 if (ticks >= AFTER_ENTER_TICKS && sandboxEntities >= 0) {
                     pauseEntering = FrameClock.longestPauseMillis();
+                    var entered=SandboxSession.current();
+                    if(entered!=null)run.note("longest entry frame ended "+(FrameClock.longestPauseEndedNanos()-entered.openedNanos())/1_000_000L+" ms after key");
                     int onScreen = others(mc);
                     run.check("all-entities-in-sandbox", sandboxEntities == onScreen,
                             "the screen has " + onScreen + " entities and the sandbox server has " + sandboxEntities);
-                    run.check("no-stutter-when-entering", pauseEntering <= FRAME_LIMIT_MILLIS,
-                            "with " + onScreen + " entities on the screen the longest the screen went without a new frame from the key to "
-                                    + AFTER_ENTER_TICKS + " ticks after the sandbox took charge was " + pauseEntering + " ms; the sandbox was in charge "
-                                    + chargeMillis + " ms after the key");
                     run.note("heavy entry: in charge " + chargeMillis + " ms after the key, longest pause " + pauseEntering
                             + " ms, " + onScreen + " entities");
                     FrameClock.mark();
@@ -221,9 +226,50 @@ final class HeavyTest implements Stage {
             case AFTER -> {
                 if (ticks >= AFTER_LEAVE_TICKS) {
                     pauseLeaving = FrameClock.longestPauseMillis();
-                    run.check("no-stutter-when-leaving", pauseLeaving <= FRAME_LIMIT_MILLIS,
-                            "the longest the screen went without a new frame leaving was " + pauseLeaving + " ms");
                     run.note("heavy exit: longest pause " + pauseLeaving + " ms");
+                    cancelMarker=mc.player.blockPosition().above(6);
+                    run.check("bulk-cancel-marker-original",mc.level.getBlockState(cancelMarker).isAir(),"real marker at "+cancelMarker);
+                    go(Part.CANCEL_READY);
+                }
+            }
+            case CANCEL_READY -> {
+                if(SandboxSession.parked()!=null&&SandboxSession.parked().isReady()){
+                    run.check("bulk-cancel-open",SandboxManager.enter(),"warm entry requested");
+                    go(Part.CANCEL_ENTER);
+                }else if(ticks>ENTER_WAIT_TICKS)run.check("bulk-cancel-ready",false,"sandbox never became ready");
+            }
+            case CANCEL_ENTER -> {
+                var opening=SandboxSession.current();
+                if(opening!=null&&opening.inCharge()&&!opening.entryReady()){
+                    mc.player.connection.sendCommand("setblock "+cancelCoords()+" minecraft:diamond_block");
+                    run.check("bulk-command-held",opening.pendingInitialInputs()>0,
+                            "queued inputs="+opening.pendingInitialInputs());
+                    SandboxManager.requestReturn();
+                    go(Part.CANCEL_RETURN);
+                }else if(opening!=null&&opening.entryReady()||ticks>ENTER_WAIT_TICKS)
+                    run.check("bulk-cancel-window",false,"did not observe ordered playback in progress");
+            }
+            case CANCEL_RETURN -> {
+                if(SandboxManager.state()==SandboxManager.State.IDLE&&SandboxSession.current()==null){
+                    // Ask the actual original server after our held command was cancelled,
+                    // not only the player's restored screen.
+                    mc.player.connection.sendCommand("execute if block "+cancelCoords()+" minecraft:air run tellraw @s {\"text\":\""+cancelConfirmation+"\"}");
+                    go(Part.CANCEL_VERIFY);
+                }else if(ticks>LEAVE_WAIT_TICKS)run.check("bulk-cancel-return",false,"did not restore remote route");
+            }
+            case CANCEL_VERIFY -> {
+                var chat=((ChatComponentAccessor)(Object)mc.gui.getChat()).oleland$allMessages();
+                boolean confirmed=chat.stream().anyMatch(m->m.content().getString().equals(cancelConfirmation));
+                if(confirmed||ticks>100){
+                    run.check("bulk-cancel-real-world-unchanged",confirmed&&mc.level.getBlockState(cancelMarker).is(Blocks.AIR),
+                            "actual remote confirmation="+confirmed+", visible="+mc.level.getBlockState(cancelMarker));
+                    run.check("bulk-cancel-real-entities",others(mc)==ENTITIES,"screen has "+others(mc));
+                    // Evaluate the unchanged performance gate after independent cancellation
+                    // checks; a slow frame must not hide a potentially unsafe return.
+                    run.check("no-stutter-when-entering",pauseEntering<=FRAME_LIMIT_MILLIS,
+                            "longest entry frame "+pauseEntering+" ms, complete takeover "+chargeMillis+" ms; 3800 entities");
+                    run.check("no-stutter-when-leaving",pauseLeaving<=FRAME_LIMIT_MILLIS,
+                            "longest exit frame "+pauseLeaving+" ms");
                     return null;
                 }
             }
@@ -257,6 +303,8 @@ final class HeavyTest implements Stage {
             }
         }
     }
+
+    private String cancelCoords(){return cancelMarker.getX()+" "+cancelMarker.getY()+" "+cancelMarker.getZ();}
 
     private static int others(Minecraft mc) {
         int count = 0;

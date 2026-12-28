@@ -1,6 +1,7 @@
 import io.github.kelemiao.oleland.kernel.execution.*;
 import java.io.*;
 import java.util.*;
+import java.nio.file.Path;
 import java.util.concurrent.*;
 import net.minecraft.nbt.*;
 
@@ -22,6 +23,22 @@ final class SessionTrace {
 
     SessionTrace replay(int offset, boolean drift) {
         return new SessionTrace(List.copyOf(reference.subList(offset, offset + 11)), drift);
+    }
+
+    SessionTrace archived(Path path,String review)throws IOException{
+        var original=initial();
+        SessionArchive.writeNew(path,review,original);
+        var restored=SessionArchive.read(path,review,original.player().id());
+        if(!restored.positions().equals(original.positions())||restored.player().gameTime()!=original.player().gameTime()
+                ||!Arrays.equals(restored.player().inventory(),original.player().inventory()))
+            throw new AssertionError("archive lost player or ordered chunks");
+        for(int i=0;i<original.chunks().frames().size();i++)
+            if(!Arrays.equals(original.chunks().frames().get(i).nbt(),restored.chunks().frames().get(i).nbt()))
+                throw new AssertionError("archive lost native chunk NBT");
+        var frames=new ArrayList<>(reference);
+        frames.set(0,restored);
+        System.out.println("PASS archived and reopened actual frozen native player/chunk frame");
+        return new SessionTrace(List.copyOf(frames),drift);
     }
 
     @FunctionalInterface interface PlayerCheck {

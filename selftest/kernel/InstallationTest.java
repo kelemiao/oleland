@@ -147,6 +147,18 @@ public final class InstallationTest {
             var platformStage=reviewed.stage(pool,reviewed.summary().digest());
             check(!Files.exists(platformStage.directory().resolve("world")) &&
                     Files.mismatch(platformBridge,platformStage.directory().resolve("plugins/oleland-platform-bridge.jar"))==-1);
+            var id=java.util.UUID.fromString("12345678-1234-4912-9876-123456789abc");
+            var admitted=reviewed.stageForProfile(pool,reviewed.summary().digest(),id,"OlelandSelfTest");
+            var launch=Files.readString(admitted.directory().resolve("server.properties"));
+            check(launch.contains("max-players="+(kind==FOLIA?2:1))
+                    &&launch.contains("white-list=true")&&launch.contains("enforce-whitelist=true")&&launch.contains("online-mode=true"));
+            var allowed=admitted.directory().resolve("whitelist.json");
+            check(Files.readString(allowed).equals("[{\"uuid\":\""+id+"\",\"name\":\"OlelandSelfTest\"}]"));
+            admitted.claimForLaunch();
+            var changedAdmission=reviewed.stageForProfile(pool,reviewed.summary().digest(),id,"OlelandSelfTest");
+            Files.writeString(changedAdmission.directory().resolve("whitelist.json"),"[]");
+            rejects(changedAdmission::claimForLaunch);
+            rejects(()->reviewed.stageForProfile(pool,reviewed.summary().digest(),id,"bad\\name"));
             var target=new PlatformProcessBackend(platformStage,line->{});
             check(target.profile().scheduling()==(kind==PAPER?ExecutionBackend.Scheduling.SINGLE:ExecutionBackend.Scheduling.REGIONS));
             check(target.profile().capabilities().contains(ExecutionBackend.Capability.GLOBAL_CLOCK)==(kind==PAPER));

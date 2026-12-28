@@ -80,7 +80,7 @@ final class LitematicaTest implements Stage {
                     run.check("sandbox-asked-for", SandboxManager.enter(), "SandboxManager.enter() said no");
                 }
                 SandboxSession open = SandboxSession.current();
-                if (open != null && open.inCharge()) {
+                if (open != null && open.entryReady()) {
                     BlockState inSandbox = mc.level.getBlockState(probe);
                     run.check("the-projection-is-the-sandbox", inSandbox.is(Blocks.STONE),
                             "the block at " + probe.toShortString() + " in the sandbox is " + inSandbox

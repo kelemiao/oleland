@@ -104,6 +104,10 @@ public final class SandboxManager {
      */
     public static boolean enter() {
         Minecraft mc = Minecraft.getInstance();
+        if(IndependentExperiment.busy()){
+            feedback("oleland.independent.active");
+            return false;
+        }
         if (isActive()) {
             feedback("oleland.message.already_open");
             return false;
@@ -187,7 +191,7 @@ public final class SandboxManager {
         // World replacement belongs to the session that received the packet.
         SandboxSession current = SandboxSession.current();
         Status status = previous != null && previous.replacingWorld() ? Status.REPLACING_WORLD
-                : current == null ? Status.MISSING : current.inCharge() ? Status.IN_CHARGE : Status.PREPARING;
+                : current == null ? Status.MISSING : current.entryReady() ? Status.IN_CHARGE : Status.PREPARING;
         Minecraft mc = Minecraft.getInstance();
         long started = status == Status.PREPARING ? current.openedNanos() : 0;
         Action action = lifecycle.advance(status, started == 0 ? 0 : System.nanoTime() - started,
@@ -226,7 +230,7 @@ public final class SandboxManager {
 
         if (!lifecycle.returnPending()) return;
         current = SandboxSession.current();
-        SandboxSession.Stance body = current != null && current.inCharge() && mc.player != null
+        SandboxSession.Stance body = current != null && current.entryReady() && mc.player != null
                 && OlelandConfig.animation().cameraFlight() ? current.body() : null;
         switch (lifecycle.drainReturn(current != null, body != null)) {
             case BEGIN_FLIGHT -> {

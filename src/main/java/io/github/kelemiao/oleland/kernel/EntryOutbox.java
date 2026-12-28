@@ -33,6 +33,12 @@ public final class EntryOutbox<P> {
         return integrated ? Destination.DISCARD : Destination.REMOTE;
     }
 
+    /** Routing already changed but the initial local view was cancelled. Do not
+     * forward these sandbox-directed edits or commands to the persistent world. */
+    public int pending(){return packets.size()+texts.size();}
+
+    public void discard() { resolved=true;packets.clear();texts.clear(); }
+
     public int resolve(boolean commit, Consumer<P> send, Consumer<Text> say) {
         Destination target = destination(commit);
         resolved = true;
