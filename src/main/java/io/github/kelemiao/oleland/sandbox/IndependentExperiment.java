@@ -40,6 +40,13 @@ public final class IndependentExperiment {
     private static int port;
     private static ClientPacketListener departingConnection;
     private static ClientLevel departingLevel;
+    // All requests are scoped to the same native process host; late replies
+    // from a retired process cannot publish into its successor's UI.
+    private static volatile SignalTrace lastTrace;
+    private static volatile ClockBridge.State lastClock;
+    private static boolean readingSignals,readingSignalExplicit,readingClock;
+    private static Runnable pendingSignal;
+    private static List<SignalTrace.Point> signalPoints=List.of();
 
     private IndependentExperiment(){}
     public static boolean busy(){return phase!=Phase.IDLE;}
@@ -205,9 +212,12 @@ public final class IndependentExperiment {
                 var stage=frame==null?profile.stageForProfile(dir.resolve("runs"),sha,player,playerName):profile.stage(dir.resolve("runs"),sha);
                 java.util.function.Consumer<String> log=line->OlelandClient.LOGGER.debug("Independent local: {}",line);
                 ExecutionBackend<? extends ExecutionBackend.Host> backend=frame!=null
-                        ?FabricProcessBackend.sessionProbe(stage,log,frame.player().id(),frame)
+                        ?FabricProcessBackend.sessionInstrumented(stage,log,frame.player().id(),frame)
                         :new PlatformProcessBackend(stage,log);
-                if(frame!=null)backend.profile().require(ExecutionBackend.Capability.FROZEN_SESSION);
+                if(frame!=null){
+                    backend.profile().require(ExecutionBackend.Capability.FROZEN_SESSION);
+                    backend.profile().require(ExecutionBackend.Capability.SIGNAL_RECORDER);
+                }
                 else backend.profile().require(ExecutionBackend.Capability.REGION_OBSERVATION);
                 return new Plan(backend,frame,stage.port(),kind);
             }catch(Exception failure){throw new CompletionException(failure);}
@@ -303,6 +313,7 @@ public final class IndependentExperiment {
                     if(!request.isDone())return;
                     var clock=(ClockBridge.State)request.join();request=null;
                     if(!clock.accepted()||clock.frozen())throw new IOException("原版模拟放行拒绝");
+                    lastClock=clock;
                     phase=Phase.RUNNING;
                     message("独立 Fabric 原版实验已就绪。/oleland independent exit 离开至标题；不会自动连接原服。");
                 }
@@ -313,6 +324,7 @@ public final class IndependentExperiment {
                     if((preparation==null||preparation.isDone())&&(run==null||run.isRetired())){
                         if(worker!=null)worker.shutdown();
                         worker=null;preparation=null;run=null;host=null;plan=null;request=null;port=0;departingConnection=null;departingLevel=null;
+                        lastTrace=null;lastClock=null;signalPoints=List.of();readingSignals=readingSignalExplicit=readingClock=false;pendingSignal=null;
                         phase=Phase.IDLE;
                     }
                 }
@@ -333,9 +345,137 @@ public final class IndependentExperiment {
         if(host instanceof FabricProcessBackend.Link fabric)reply=fabric.apply(command);
         else if(host instanceof PlatformProcessBackend.Link platform)reply=platform.apply(command);
         else return 0;
-        reply.whenComplete((state,error)->message(error==null?String.valueOf(state):"原版时钟请求失败: "+error.getMessage()));
+        var owner=host;
+        reply.whenComplete((state,error)->Minecraft.getInstance().execute(()->{
+            if(phase!=Phase.RUNNING||owner!=host)return;
+            if(error==null&&state instanceof ClockBridge.State clock)lastClock=clock;
+            message(error==null?String.valueOf(state):"原版时钟请求失败: "+error.getMessage());
+        }));
         return 1;
     }
+
+    public static boolean recording(){
+        return phase==Phase.RUNNING&&host instanceof FabricProcessBackend.Link&&run!=null
+                &&run.profile().capabilities().contains(ExecutionBackend.Capability.SIGNAL_RECORDER);
+    }
+
+    public static SignalTrace signalTrace(){return lastTrace;}
+    public static ClockBridge.State signalClock(){return lastClock;}
+
+    public static int toggleSignal(int x,int y,int z){
+        if(!recording()){message("当前独立核心未协商原版波形记录");return 0;}
+        try{
+            var point=new SignalTrace.Point(x,y,z);
+            var points=new ArrayList<>(signalPoints);
+            if(!points.remove(point))points.add(point);
+            return configureSignals(SignalTrace.validatePoints(points));
+        }catch(IllegalArgumentException invalid){message(invalid.getMessage());return 0;}
+    }
+    public static int clearSignals(){return configureSignals(List.of());}
+
+    private static int configureSignals(List<SignalTrace.Point> points){
+        return signalRequest(link->link.configureSignals(points),trace->{
+            signalPoints=trace.points();
+            message("原版信号采样 "+trace.points().size()+"/4；重新开始同刻记录");
+        },true);
+    }
+
+    public static int readSignals(){
+        return signalRequest(FabricProcessBackend.Link::readSignals,trace->{
+            var frames=trace.frames();
+            if(frames.isEmpty()){message("尚无真实信号记录");return;}
+            var latest=frames.getLast();
+            var line=new StringBuilder("GT ").append(latest.gameTime()).append(" / ").append(frames.size()).append(" frames");
+            for(int i=0;i<trace.points().size();i++){
+                var p=trace.points().get(i);var sample=latest.samples().get(i);
+                line.append(" | ").append(i+1).append(" ").append(p.x()).append(",").append(p.y()).append(",").append(p.z())
+                        .append("=").append(!sample.loaded()?"未加载":!sample.known()?"未知":sample.power());
+            }
+            message(line.toString());
+        },true);
+    }
+
+    /** Lightweight UI polling. A slow bridge can never queue more than one trace
+     * and one clock observation; neither loads terrain nor advances the world. */
+    public static void pollSignals(){
+        if(!recording())return;
+        signalRequest(FabricProcessBackend.Link::readSignals,trace->{},false);
+        if(readingClock)return;
+        var owner=(FabricProcessBackend.Link)host;
+        readingClock=true;
+        owner.readClock().whenComplete((clock,error)->Minecraft.getInstance().execute(()->{
+            if(owner!=host||phase!=Phase.RUNNING)return;
+            readingClock=false;
+            if(error==null)lastClock=clock;
+        }));
+    }
+
+    private static int signalRequest(java.util.function.Function<FabricProcessBackend.Link,CompletionStage<SignalTrace>> operation,
+                                     java.util.function.Consumer<SignalTrace> handled,boolean explain){
+        if(!recording()){
+            if(explain)message("原版信号桥未就绪");
+            return 0;
+        }
+        if(readingSignals){
+            // A click/command may wait behind the panel's read-only poll,
+            // never behind another explicit reconfiguration computed from old points.
+            if(explain&&!readingSignalExplicit&&pendingSignal==null){
+                pendingSignal=()->signalRequest(operation,handled,true);return 1;
+            }
+            if(explain)message("信号桥正在处理另一个操作，请稍后重试");
+            return 0;
+        }
+        var owner=(FabricProcessBackend.Link)host;
+        readingSignals=true;readingSignalExplicit=explain;
+        try{
+            operation.apply(owner).whenComplete((trace,error)->Minecraft.getInstance().execute(()->{
+                if(owner!=host||phase!=Phase.RUNNING)return;
+                readingSignals=readingSignalExplicit=false;
+                var next=pendingSignal;pendingSignal=null;
+                try{
+                    if(error!=null){if(explain)message("原版信号请求失败: "+error.getMessage());return;}
+                    lastTrace=trace;signalPoints=trace.points();
+                    handled.accept(trace);
+                }finally{if(next!=null)next.run();}
+            }));
+        }catch(RuntimeException failed){
+            readingSignals=readingSignalExplicit=false;if(explain)message("原版信号请求失败: "+failed.getMessage());return 0;
+        }
+        return 1;
+    }
+
+    public static int exportSignals(String requested){
+        final Path file;
+        try{file=directory(Minecraft.getInstance()).resolve("traces").resolve(name(requested)+".csv");}
+        catch(RuntimeException invalid){message(invalid.getMessage());return 0;}
+        return signalRequest(FabricProcessBackend.Link::readSignals,trace->{
+            if(trace.frames().isEmpty()){message("没有可导出的实际游戏刻");return;}
+            Thread.startVirtualThread(()->{
+                try{
+                    var csv=new StringBuilder("game_time,channel,x,y,z,block,loaded,known,power\n");
+                    for(var frame:trace.frames())for(int i=0;i<trace.points().size();i++){
+                        var point=trace.points().get(i);var sample=frame.samples().get(i);
+                        csv.append(frame.gameTime()).append(',').append(i+1).append(',').append(point.x())
+                                .append(',').append(point.y()).append(',').append(point.z()).append(',').append(sample.block())
+                                .append(',').append(sample.loaded()).append(',').append(sample.known()).append(',');
+                        if(sample.known())csv.append(sample.power());
+                        csv.append('\n');
+                    }
+                    Files.createDirectories(file.getParent());
+                    Files.writeString(file,csv,StandardOpenOption.CREATE_NEW,StandardOpenOption.WRITE);
+                    message("已导出 "+trace.frames().size()+" 个真实游戏刻: "+file.getFileName());
+                }catch(IOException failure){message("信号导出失败（不会覆盖）: "+failure.getMessage());}
+            });
+        },true);
+    }
+
+    public static int openSignalUi(){
+        if(!recording()){message("当前核心没有协商原版波形记录；Paper/Folia 请用区域 observe");return 0;}
+        var mc=Minecraft.getInstance();
+        mc.setScreen(new io.github.kelemiao.oleland.ui.IndependentSignalScreen(mc.screen));
+        return 1;
+    }
+
     public static int observe(int x,int y,int z){
         if(phase!=Phase.RUNNING||!(host instanceof PlatformProcessBackend.Link platform)
                 ||!run.profile().capabilities().contains(ExecutionBackend.Capability.REGION_OBSERVATION)){

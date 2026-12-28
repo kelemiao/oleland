@@ -159,6 +159,22 @@ public final class OlelandClient implements ClientModInitializer {
                                                                         com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(c,"x"),
                                                                         com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(c,"y"),
                                                                         com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(c,"z")))))))
+                                .then(ClientCommandManager.literal("signal")
+                                        .then(ClientCommandManager.literal("ui").executes(c -> io.github.kelemiao.oleland.sandbox.IndependentExperiment.openSignalUi()))
+                                        .then(ClientCommandManager.literal("read").executes(c -> io.github.kelemiao.oleland.sandbox.IndependentExperiment.readSignals()))
+                                        .then(ClientCommandManager.literal("clear").executes(c -> io.github.kelemiao.oleland.sandbox.IndependentExperiment.clearSignals()))
+                                        .then(ClientCommandManager.literal("export")
+                                                .then(ClientCommandManager.argument("name",com.mojang.brigadier.arguments.StringArgumentType.word())
+                                                        .executes(c -> io.github.kelemiao.oleland.sandbox.IndependentExperiment.exportSignals(
+                                                                com.mojang.brigadier.arguments.StringArgumentType.getString(c,"name")))))
+                                        .then(ClientCommandManager.literal("toggle")
+                                                .then(ClientCommandManager.argument("x",com.mojang.brigadier.arguments.IntegerArgumentType.integer())
+                                                        .then(ClientCommandManager.argument("y",com.mojang.brigadier.arguments.IntegerArgumentType.integer())
+                                                                .then(ClientCommandManager.argument("z",com.mojang.brigadier.arguments.IntegerArgumentType.integer())
+                                                                        .executes(c -> io.github.kelemiao.oleland.sandbox.IndependentExperiment.toggleSignal(
+                                                                                com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(c,"x"),
+                                                                                com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(c,"y"),
+                                                                                com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(c,"z"))))))))
                                 .then(ClientCommandManager.literal("exit")
                                         .executes(c -> io.github.kelemiao.oleland.sandbox.IndependentExperiment.exit())))
                         .then(ClientCommandManager.literal("kernel").executes(context -> {

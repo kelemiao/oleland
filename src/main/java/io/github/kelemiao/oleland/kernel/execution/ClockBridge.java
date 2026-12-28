@@ -25,6 +25,9 @@ public final class ClockBridge {
     private static final int PLAYER = 32;
     private static final int SESSION = 64;
     private static final int SIGNALS = 128;
+    // Older peers advertised separate SESSION and SIGNALS yet rejected their
+    // combination. This distinct capability prevents a false negotiation.
+    private static final int SESSION_SIGNALS = 256;
     private static final int TERRAIN = SNAPSHOT | BLOCK_EVENTS | ACTIVE_ENTITIES;
     private static final int COMBINED = CLOCK | TERRAIN | BATCH | PLAYER | SESSION;
     private static final int SECRET_BYTES = 32;
@@ -107,6 +110,12 @@ public final class ClockBridge {
         return bridge;
     }
 
+    static ClockBridge forSessionSignals(UUID id) {
+        var bridge=forSession(id);
+        bridge.signals=true;
+        return bridge;
+    }
+
     String ticket(int port) {
         return port + ":" + session + ":" + Base64.getUrlEncoder().encodeToString(secret);
     }
@@ -120,7 +129,7 @@ public final class ClockBridge {
         out.writeInt(VERSION);
         out.writeLong(session);
         out.write(secret);
-        out.writeInt(COMBINED | SIGNALS);
+        out.writeInt(COMBINED | SIGNALS | SESSION_SIGNALS);
         out.flush();
     }
 
@@ -131,7 +140,10 @@ public final class ClockBridge {
         require(MessageDigest.isEqual(secret, received));
         int required = CLOCK | (chunks ? TERRAIN : 0) | (batch ? BATCH : 0) | (player != null ? PLAYER : 0);
         if (chunks && player != null) required = COMBINED;
-        if (signals) required |= SIGNALS;
+        if (signals) {
+            required |= SIGNALS;
+            if(chunks&&player!=null)required|=SESSION_SIGNALS;
+        }
         int common = in.readInt() & required;
         require(common == required);
         out.writeInt(common);
@@ -354,10 +366,12 @@ public final class ClockBridge {
             bridge.hello(out);
             int requested = in.readInt();
             bridge.signals = (requested & SIGNALS) != 0;
-            int capabilities = requested & ~SIGNALS;
-            // Signal recording is independently negotiated; a clock-only legacy peer
-            // must not receive any new opcode or be advertised as a recorder.
-            require(!bridge.signals || capabilities == CLOCK);
+            int capabilities = requested & ~(SIGNALS|SESSION_SIGNALS);
+            // A combined recorder must explicitly negotiate the new bit. Legacy
+            // clock/session/recorder-only peers keep their original semantics.
+            boolean combinedRecorder=bridge.signals&&capabilities==COMBINED;
+            require(((requested&SESSION_SIGNALS)!=0)==combinedRecorder);
+            require(!bridge.signals || capabilities == CLOCK || combinedRecorder);
             require(capabilities == CLOCK || capabilities == (CLOCK | PLAYER) || capabilities == (CLOCK | TERRAIN)
                     || capabilities == (CLOCK | TERRAIN | BATCH) || capabilities == COMBINED);
             chunks = (capabilities & SNAPSHOT) != 0;

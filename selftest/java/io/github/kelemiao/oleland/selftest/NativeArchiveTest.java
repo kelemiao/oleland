@@ -32,7 +32,7 @@ final class NativeArchiveTest implements SelfTestRun.Stage {
             case READY -> {
                 if(SandboxSession.parked()!=null&&SandboxSession.parked().isReady()){
                     marker=mc.player.blockPosition().offset(2,3,0);
-                    run.check("native-source-real-marker-air",mc.level.getBlockState(marker).isAir(),marker.toString());
+                    run.check("native-source-real-marker-air",mc.level.getBlockState(marker).isAir()&&mc.level.getBlockState(marker.east()).isAir(),marker.toString());
                     run.check("native-source-enter",SandboxManager.enter(),"real embedded entry requested");
                     go(Part.ENTER);
                 }else if(ticks>400)run.check("native-source-ready",false,"warm sandbox timed out");
@@ -43,6 +43,7 @@ final class NativeArchiveTest implements SelfTestRun.Stage {
                     mc.player.connection.sendCommand("setblock "+xyz()+" minecraft:chest");
                     mc.player.connection.sendCommand("item replace block "+xyz()+" container.0 with minecraft:diamond 5");
                     mc.player.connection.sendCommand("give @s minecraft:observer 3");
+                    mc.player.connection.sendCommand("setblock "+marker.east().getX()+" "+marker.getY()+" "+marker.getZ()+" minecraft:redstone_block");
                     go(Part.SETUP);
                 }else if(ticks>400)run.check("native-source-entered",false,String.valueOf(SandboxSession.lastFailure()));
             }
@@ -53,7 +54,7 @@ final class NativeArchiveTest implements SelfTestRun.Stage {
                         var level=session.server().sandboxLevel();
                         var source=session.server().getPlayerList().getPlayers().getFirst();
                         checked=level.getBlockEntity(marker) instanceof net.minecraft.world.level.block.entity.ChestBlockEntity box
-                                && box.getItem(0).getCount()==5;
+                                && box.getItem(0).getCount()==5&&level.getBlockState(marker.east()).is(Blocks.REDSTONE_BLOCK);
                         profile=source.getUUID();
                     });
                 }
@@ -110,7 +111,7 @@ final class NativeArchiveTest implements SelfTestRun.Stage {
             }
             case LEAVE -> {
                 if(SandboxManager.state()==SandboxManager.State.IDLE&&SandboxSession.current()==null){
-                    run.check("native-export-original-unchanged",mc.level.getBlockState(marker).is(Blocks.AIR),"original block "+mc.level.getBlockState(marker));
+                    run.check("native-export-original-unchanged",mc.level.getBlockState(marker).is(Blocks.AIR)&&mc.level.getBlockState(marker.east()).is(Blocks.AIR),"original block "+mc.level.getBlockState(marker));
                     return null;
                 }else if(ticks>200)run.check("native-export-return",false,"could not leave native source");
             }

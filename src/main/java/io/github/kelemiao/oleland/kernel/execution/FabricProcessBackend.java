@@ -22,6 +22,8 @@ public final class FabricProcessBackend implements ExecutionBackend<FabricProces
             Scheduling.SINGLE, Set.of(Capability.GLOBAL_CLOCK, Capability.PLAYER_SNAPSHOT));
     private static final Profile SESSIONS = new Profile("fabric-session-probe", Deployment.PROCESS,
             Scheduling.SINGLE, Set.of(Capability.GLOBAL_CLOCK, Capability.PLAYER_SNAPSHOT, Capability.FROZEN_SESSION));
+    private static final Profile SESSION_INSTRUMENTED = new Profile("fabric-session-instrumented",Deployment.PROCESS,
+            Scheduling.SINGLE,Set.of(Capability.GLOBAL_CLOCK,Capability.PLAYER_SNAPSHOT,Capability.FROZEN_SESSION,Capability.SIGNAL_RECORDER));
     private static final Profile INSTRUMENTED = new Profile("fabric-signal-probe", Deployment.PROCESS,
             Scheduling.SINGLE, Set.of(Capability.GLOBAL_CLOCK, Capability.SIGNAL_RECORDER));
     private final UUID player;
@@ -86,6 +88,27 @@ public final class FabricProcessBackend implements ExecutionBackend<FabricProces
                 initial==null?null:initial.chunks(),profile,initial==null?null:initial.player());
     }
 
+    /** Session recorder requires the independent combined wire capability; never
+     * silently fall back to a connection that cannot sample its native ticks. */
+    public static FabricProcessBackend sessionInstrumented(ServerInstallation.Stage stage,Consumer<String> log,
+                                                          UUID profile,FrozenSession initial){
+        if(stage.profile().kind()!=ServerInstallation.Kind.FABRIC)throw new IllegalArgumentException("Expected Fabric");
+        return sessionInstrumented(new DedicatedBackend(stage,log),profile,initial);
+    }
+
+    /** Only for the explicitly isolated development receiver. */
+    public static FabricProcessBackend sessionInstrumented(Path java,Path directory,Consumer<String> log,
+                                                          UUID profile,FrozenSession initial){
+        return sessionInstrumented(new DedicatedBackend(java,directory,log),profile,initial);
+    }
+
+    private static FabricProcessBackend sessionInstrumented(DedicatedBackend process,UUID profile,FrozenSession initial){
+        Objects.requireNonNull(profile);
+        if(initial!=null&&!initial.player().id().equals(profile))throw new IllegalArgumentException("Wrong player");
+        return new FabricProcessBackend(process,true,initial==null?null:initial.chunks(),profile,
+                initial==null?null:initial.player(),true);
+    }
+
     private FabricProcessBackend(DedicatedBackend process, boolean snapshots, ChunkBatch initial) {
         this(process, snapshots, initial, null, null);
     }
@@ -116,6 +139,7 @@ public final class FabricProcessBackend implements ExecutionBackend<FabricProces
     }
 
     @Override public Profile profile() {
+        if (signals && player!=null && snapshots) return SESSION_INSTRUMENTED;
         if (signals) return INSTRUMENTED;
         if (player != null) return snapshots ? SESSIONS : PLAYERS;
         return snapshots ? SNAPSHOTS : PROFILE;
@@ -123,7 +147,8 @@ public final class FabricProcessBackend implements ExecutionBackend<FabricProces
 
     @Override public void prepare() throws IOException {
         process.prepare();
-        if (signals) protocol = ClockBridge.forSignals();
+        if (signals && player!=null && snapshots) protocol=ClockBridge.forSessionSignals(player);
+        else if (signals) protocol = ClockBridge.forSignals();
         else if (player != null) protocol = snapshots ? ClockBridge.forSession(player) : ClockBridge.forPlayer(player);
         else protocol = ClockBridge.fresh(snapshots, initial != null && initial.frames().size() > 1);
         listener = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"));

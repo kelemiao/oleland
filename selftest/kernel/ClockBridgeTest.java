@@ -267,6 +267,13 @@ public final class ClockBridgeTest {
     }
 
     private static void signals() throws IOException {
+        var combined=ClockBridge.forSessionSignals(java.util.UUID.fromString("12345678-1234-4912-9876-123456789abc"));
+        var mixed=combined.ticket(1).split(":");
+        var mixedSession=Long.parseLong(mixed[1]);
+        var mixedKey=Base64.getUrlDecoder().decode(mixed[2]);
+        var mixedOut=new DataOutputStream(OutputStream.nullOutputStream());
+        rejects(()->combined.accept(hello(mixedSession,mixedKey,1,255),mixedOut));
+        combined.accept(hello(mixedSession,mixedKey,1,511),mixedOut);
         var protocol = ClockBridge.forSignals();
         var ticket = protocol.ticket(1).split(":");
         long session = Long.parseLong(ticket[1]);
