@@ -266,7 +266,47 @@ public final class ClockBridgeTest {
         System.out.println("PASS player negotiation, port, identity, status, replay, bounds and immutable inventory");
     }
 
+    private static void signals() throws IOException {
+        var protocol = ClockBridge.forSignals();
+        var ticket = protocol.ticket(1).split(":");
+        long session = Long.parseLong(ticket[1]);
+        byte[] key = Base64.getUrlDecoder().decode(ticket[2]);
+        var out = new DataOutputStream(OutputStream.nullOutputStream());
+        rejects(() -> protocol.accept(hello(session, key, 1, 127), out));
+        protocol.accept(hello(session, key, 1, 255), out);
+        var point = new SignalTrace.Point(-12, 64, 13);
+        var trace = new SignalTrace(1, List.of(point), List.of(new SignalTrace.Frame(50,
+                List.of(new SignalTrace.Sample("minecraft:observer", 0)))));
+        var reply = new ByteArrayOutputStream();
+        var data = new DataOutputStream(reply);
+        data.writeLong(session); data.writeLong(1); trace.write(data);
+        if (!protocol.configureSignals(input(reply.toByteArray()), out, List.of(point)).equals(trace))
+            throw new AssertionError("signal frame changed");
+        rejects(() -> protocol.readSignals(input(reply.toByteArray()), out)); // stale sequence
+        var malformed = new ByteArrayOutputStream();
+        data = new DataOutputStream(malformed);
+        data.writeLong(session); data.writeLong(3);
+        data.writeLong(1); data.writeByte(5); // invalid point count; refuse before allocating
+        rejects(() -> protocol.readSignals(input(malformed.toByteArray()), out));
+        var wire = new ByteArrayOutputStream();
+        trace.write(new DataOutputStream(wire));
+        for (int i=0; i<wire.size(); i++) {
+            byte[] partial = Arrays.copyOf(wire.toByteArray(), i);
+            rejects(() -> SignalTrace.read(input(partial)));
+        }
+        try {
+            new SignalTrace(1, List.of(point, point), List.of());
+            throw new AssertionError("duplicate positions");
+        } catch (IllegalArgumentException expected) {}
+        try {
+            new SignalTrace(1, List.of(point), List.of(trace.frames().getFirst(), trace.frames().getFirst()));
+            throw new AssertionError("duplicate ticks");
+        } catch (IllegalArgumentException expected) {}
+        System.out.println("PASS signal capability, stale and truncated frames, duplicates and bounded ticks");
+    }
+
     public static void main(String[] args) throws Exception {
+        signals();
         playerFrames();
         combinedFrames();
         startupReplies();

@@ -22,7 +22,10 @@ public final class FabricProcessBackend implements ExecutionBackend<FabricProces
             Scheduling.SINGLE, Set.of(Capability.GLOBAL_CLOCK, Capability.PLAYER_SNAPSHOT));
     private static final Profile SESSIONS = new Profile("fabric-session-probe", Deployment.PROCESS,
             Scheduling.SINGLE, Set.of(Capability.GLOBAL_CLOCK, Capability.PLAYER_SNAPSHOT, Capability.FROZEN_SESSION));
+    private static final Profile INSTRUMENTED = new Profile("fabric-signal-probe", Deployment.PROCESS,
+            Scheduling.SINGLE, Set.of(Capability.GLOBAL_CLOCK, Capability.SIGNAL_RECORDER));
     private final UUID player;
+    private final boolean signals;
     private PlayerSnapshot initialPlayer;
     private final DedicatedBackend process;
     private final boolean snapshots;
@@ -78,6 +81,12 @@ public final class FabricProcessBackend implements ExecutionBackend<FabricProces
 
     private FabricProcessBackend(DedicatedBackend process, boolean snapshots, ChunkBatch initial,
                                  UUID player, PlayerSnapshot initialPlayer) {
+        this(process, snapshots, initial, player, initialPlayer, false);
+    }
+
+    private FabricProcessBackend(DedicatedBackend process, boolean snapshots, ChunkBatch initial,
+                                 UUID player, PlayerSnapshot initialPlayer, boolean signals) {
+        this.signals = signals;
         this.player = player;
         this.initialPlayer = initialPlayer;
         this.process = process;
@@ -85,14 +94,26 @@ public final class FabricProcessBackend implements ExecutionBackend<FabricProces
         this.initial = initial;
     }
 
+    public static FabricProcessBackend instrumented(Path java, Path directory, Consumer<String> log) {
+        return new FabricProcessBackend(new DedicatedBackend(java, directory, log), false, null, null, null, true);
+    }
+
+    public static FabricProcessBackend instrumented(ServerInstallation.Stage stage, Consumer<String> log) {
+        if (stage.profile().kind() != ServerInstallation.Kind.FABRIC)
+            throw new IllegalArgumentException("Expected a Fabric installation");
+        return new FabricProcessBackend(new DedicatedBackend(stage, log), false, null, null, null, true);
+    }
+
     @Override public Profile profile() {
+        if (signals) return INSTRUMENTED;
         if (player != null) return snapshots ? SESSIONS : PLAYERS;
         return snapshots ? SNAPSHOTS : PROFILE;
     }
 
     @Override public void prepare() throws IOException {
         process.prepare();
-        if (player != null) protocol = snapshots ? ClockBridge.forSession(player) : ClockBridge.forPlayer(player);
+        if (signals) protocol = ClockBridge.forSignals();
+        else if (player != null) protocol = snapshots ? ClockBridge.forSession(player) : ClockBridge.forPlayer(player);
         else protocol = ClockBridge.fresh(snapshots, initial != null && initial.frames().size() > 1);
         listener = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"));
         listener.setSoTimeout(120000);
@@ -102,7 +123,7 @@ public final class FabricProcessBackend implements ExecutionBackend<FabricProces
         int expectedPort = player == null ? 0 : process.configuredPort();
         var child = process.launch(protocol.ticket(listener.getLocalPort()));
         try {
-            link = new Link(child, listener, protocol, snapshots, initial, expectedPort, initialPlayer);
+            link = new Link(child, listener, protocol, snapshots, initial, expectedPort, initialPlayer, signals);
             initialPlayer = null;
             initial = null;
             link.start();
@@ -131,7 +152,7 @@ public final class FabricProcessBackend implements ExecutionBackend<FabricProces
                 reply.complete(operation.exchange(in, out));
             }
         }
-        private final boolean snapshots;
+        private final boolean snapshots, signals;
         private ChunkBatch initial;
         private final int playerPort;
         private PlayerSnapshot initialPlayer;
@@ -146,7 +167,8 @@ public final class FabricProcessBackend implements ExecutionBackend<FabricProces
         private volatile Throwable failure;
 
         private Link(DedicatedBackend.ConsoleHost child, ServerSocket listener, ClockBridge protocol,
-                     boolean snapshots, ChunkBatch initial, int playerPort, PlayerSnapshot initialPlayer) {
+                     boolean snapshots, ChunkBatch initial, int playerPort, PlayerSnapshot initialPlayer, boolean signals) {
+            this.signals = signals;
             this.playerPort = playerPort;
             this.initialPlayer = initialPlayer;
             this.snapshots = snapshots;
@@ -262,6 +284,18 @@ public final class FabricProcessBackend implements ExecutionBackend<FabricProces
             if (playerPort == 0 || !snapshots) throw new UnsupportedOperationException("Combined mode required");
             var positions = ChunkBatch.validateRequest(requested);
             return request((in, out) -> Optional.ofNullable(protocol.captureSession(in, out, positions)));
+        }
+
+        /** Configure up to four source-thread probes; an empty list disables and clears the recorder. */
+        public CompletionStage<SignalTrace> configureSignals(List<SignalTrace.Point> requested) {
+            if (!signals) throw new UnsupportedOperationException("Signal recorder not negotiated");
+            var points = SignalTrace.validatePoints(requested);
+            return request((in, out) -> protocol.configureSignals(in, out, points));
+        }
+
+        public CompletionStage<SignalTrace> readSignals() {
+            if (!signals) throw new UnsupportedOperationException("Signal recorder not negotiated");
+            return request(protocol::readSignals);
         }
 
         public CompletionStage<ClockBridge.State> readClock() { return request(clock(null)); }

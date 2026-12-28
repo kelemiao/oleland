@@ -1,7 +1,10 @@
 # Run only with a trusted, already installed 1.21.11 vanilla or Fabric test server.
 param([Parameter(Mandatory=$true)][string]$Template, [string]$Java = (Get-Command java.exe).Source,
-      [string]$BridgeJar, [string]$FixtureJar, [switch]$SnapshotTest, [switch]$GroupTest, [switch]$PlayerTest, [switch]$CombinedTest)
+      [string]$BridgeJar, [string]$FixtureJar, [switch]$SnapshotTest, [switch]$GroupTest, [switch]$PlayerTest, [switch]$CombinedTest, [switch]$SignalTest)
 if ($CombinedTest) { $PlayerTest = $true }
+if ($SignalTest -and ($PlayerTest -or $CombinedTest -or $SnapshotTest -or $GroupTest -or !$BridgeJar -or !$FixtureJar)) {
+    throw 'Signal test requires the bridge and fixture alone'
+}
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')).Path
 $kernel = Join-Path $root 'src/main/java/io/github/kelemiao/oleland/kernel'
@@ -31,13 +34,13 @@ if ($GroupTest) { $SnapshotTest = $true }
 if ($SnapshotTest -and (!$BridgeJar -or !$FixtureJar)) { throw 'Snapshot test requires -BridgeJar and -FixtureJar' }
 $fixture = 'DedicatedBackendTest'
 if ($BridgeJar) {
-    $fixture = if ($SnapshotTest) { 'SnapshotProcessTest' } else { 'FabricProcessTest' }
+    $fixture = if ($SignalTest) { 'SignalProcessTest' } elseif ($SnapshotTest) { 'SnapshotProcessTest' } else { 'FabricProcessTest' }
     $mods = Join-Path $server 'mods'
     New-Item -ItemType Directory -Path $mods -Force | Out-Null
     Copy-Item -LiteralPath $BridgeJar -Destination (Join-Path $mods 'oleland-fabric-bridge.jar')
-    if ($SnapshotTest) {
+    if ($SnapshotTest -or $SignalTest) {
         Copy-Item -LiteralPath $FixtureJar -Destination (Join-Path $mods 'oleland-bridge-fixture.jar')
-        if ($GroupTest) { New-Item -ItemType File -Path (Join-Path $server 'oleland-adjacent.fixture') | Out-Null }
+        if ($GroupTest -or $SignalTest) { New-Item -ItemType File -Path (Join-Path $server 'oleland-adjacent.fixture') | Out-Null }
     }
 }
 if ($SnapshotTest) {

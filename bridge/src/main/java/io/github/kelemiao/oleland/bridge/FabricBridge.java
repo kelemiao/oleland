@@ -16,6 +16,7 @@ public final class FabricBridge implements DedicatedServerModInitializer {
     private ClockBridge.Peer peer;
     private FabricChunkIO.Imported imported;
     private FabricPlayerTransfer players;
+    private FabricSignals signals;
     private final FabricChunkIO.Capture capture = new FabricChunkIO.Capture();
     static boolean restoring;
     static boolean ready;
@@ -37,6 +38,7 @@ public final class FabricBridge implements DedicatedServerModInitializer {
                 throw new IllegalStateException("Expected disposable loopback server");
             try {
                 peer = ClockBridge.connect(ticket);
+                if (peer.signals()) signals = new FabricSignals();
                 if (peer.playerId() != null) {
                     var target = peer.initialPlayer();
                     players = new FabricPlayerTransfer(server, peer.playerId(), target, peer.combined(), peer.initial());
@@ -71,6 +73,7 @@ public final class FabricBridge implements DedicatedServerModInitializer {
             }
         });
         ServerTickEvents.END_SERVER_TICK.register(server -> {
+            if (signals != null && ready && !rejected) signals.tick(server);
             if (deadline == 0) return;
             var world = server.overworld();
             // FULL alone is too early. The original engine rebases saved delays in startTickingChunk.
@@ -113,7 +116,16 @@ public final class FabricBridge implements DedicatedServerModInitializer {
                                 FabricChunkIO.capture(server, x, z, capture)).get(5, TimeUnit.SECONDS)),
                         players == null ? null : () -> server.submit(players::observe).get(5, TimeUnit.SECONDS),
                         !peer.combined() ? null : positions -> server.submit(() ->
-                                players.capture(positions, capture)).get(5, TimeUnit.SECONDS));
+                                players.capture(positions, capture)).get(5, TimeUnit.SECONDS),
+                        signals == null ? null : new ClockBridge.SignalReader() {
+                            public io.github.kelemiao.oleland.kernel.execution.SignalTrace configure(
+                                    List<io.github.kelemiao.oleland.kernel.execution.SignalTrace.Point> positions) throws Exception {
+                                return server.submit(() -> signals.configure(server, positions)).get(5, TimeUnit.SECONDS);
+                            }
+                            public io.github.kelemiao.oleland.kernel.execution.SignalTrace read() throws Exception {
+                                return server.submit(() -> signals.read(server)).get(5, TimeUnit.SECONDS);
+                            }
+                        });
             } catch (Exception closed) {
                 if (server.isRunning()) server.halt(false);
             }

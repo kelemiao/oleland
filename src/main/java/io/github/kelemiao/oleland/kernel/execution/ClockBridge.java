@@ -24,6 +24,7 @@ public final class ClockBridge {
     private static final int ACTIVE_ENTITIES = 16;
     private static final int PLAYER = 32;
     private static final int SESSION = 64;
+    private static final int SIGNALS = 128;
     private static final int TERRAIN = SNAPSHOT | BLOCK_EVENTS | ACTIVE_ENTITIES;
     private static final int COMBINED = CLOCK | TERRAIN | BATCH | PLAYER | SESSION;
     private static final int SECRET_BYTES = 32;
@@ -65,6 +66,9 @@ public final class ClockBridge {
     private final boolean batch;
     private long sequence;
     private UUID player;
+    private boolean signals;
+    private long signalGeneration;
+    private List<SignalTrace.Point> signalPoints = List.of();
 
     private ClockBridge(long session, byte[] secret, boolean chunks, boolean batch) {
         if (batch && !chunks) throw new IllegalArgumentException("Missing snapshot support");
@@ -83,6 +87,12 @@ public final class ClockBridge {
         byte[] secret = new byte[SECRET_BYTES];
         random.nextBytes(secret);
         return new ClockBridge(random.nextLong(), secret, chunks, batch);
+    }
+
+    static ClockBridge forSignals() {
+        var bridge = fresh();
+        bridge.signals = true;
+        return bridge;
     }
 
     static ClockBridge forPlayer(UUID id) {
@@ -110,7 +120,7 @@ public final class ClockBridge {
         out.writeInt(VERSION);
         out.writeLong(session);
         out.write(secret);
-        out.writeInt(COMBINED);
+        out.writeInt(COMBINED | SIGNALS);
         out.flush();
     }
 
@@ -121,6 +131,7 @@ public final class ClockBridge {
         require(MessageDigest.isEqual(secret, received));
         int required = CLOCK | (chunks ? TERRAIN : 0) | (batch ? BATCH : 0) | (player != null ? PLAYER : 0);
         if (chunks && player != null) required = COMBINED;
+        if (signals) required |= SIGNALS;
         int common = in.readInt() & required;
         require(common == required);
         out.writeInt(common);
@@ -265,6 +276,43 @@ public final class ClockBridge {
         return frame;
     }
 
+    SignalTrace configureSignals(DataInputStream in, DataOutputStream out, List<SignalTrace.Point> requested)
+            throws IOException {
+        require(signals);
+        var points = SignalTrace.validatePoints(requested);
+        out.writeLong(session);
+        out.writeLong(++sequence);
+        out.writeByte(8);
+        out.writeInt(points.size());
+        for (var point : points) point.write(out);
+        out.flush();
+        require(in.readLong() == session && in.readLong() == sequence);
+        var trace = SignalTrace.read(in);
+        require(trace.generation() == signalGeneration + 1 && trace.points().equals(points)
+                && trace.frames().size() == (points.isEmpty() ? 0 : 1));
+        signalGeneration = trace.generation();
+        signalPoints = points;
+        return trace;
+    }
+
+    SignalTrace readSignals(DataInputStream in, DataOutputStream out) throws IOException {
+        require(signals);
+        out.writeLong(session);
+        out.writeLong(++sequence);
+        out.writeByte(9);
+        out.writeInt(0);
+        out.flush();
+        require(in.readLong() == session && in.readLong() == sequence);
+        var trace = SignalTrace.read(in);
+        require(trace.generation() == signalGeneration && trace.points().equals(signalPoints));
+        return trace;
+    }
+
+    public interface SignalReader {
+        SignalTrace configure(List<SignalTrace.Point> points) throws Exception;
+        SignalTrace read() throws Exception;
+    }
+
     @FunctionalInterface public interface Reader {
         /** Unloaded chunks and running worlds are unavailable. Never generate terrain for a read. */
         ChunkSnapshot capture(int x, int z) throws Exception;
@@ -304,7 +352,12 @@ public final class ClockBridge {
             in = new DataInputStream(socket.getInputStream());
             out = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream()));
             bridge.hello(out);
-            int capabilities = in.readInt();
+            int requested = in.readInt();
+            bridge.signals = (requested & SIGNALS) != 0;
+            int capabilities = requested & ~SIGNALS;
+            // Signal recording is independently negotiated; a clock-only legacy peer
+            // must not receive any new opcode or be advertised as a recorder.
+            require(!bridge.signals || capabilities == CLOCK);
             require(capabilities == CLOCK || capabilities == (CLOCK | PLAYER) || capabilities == (CLOCK | TERRAIN)
                     || capabilities == (CLOCK | TERRAIN | BATCH) || capabilities == COMBINED);
             chunks = (capabilities & SNAPSHOT) != 0;
@@ -328,6 +381,7 @@ public final class ClockBridge {
         }
 
         public boolean combined() { return chunks && bridge.player != null; }
+        public boolean signals() { return bridge.signals; }
         public UUID playerId() { return bridge.player; }
         public PlayerSnapshot initialPlayer() { return initialPlayer; }
         public ChunkBatch initial() { return initial; }
@@ -373,12 +427,34 @@ public final class ClockBridge {
         }
 
         public void serve(Handler handler, Reader reader, PlayerReader players, SessionReader sessions) throws Exception {
-            require(booted && (players != null) == (bridge.player != null) && combined() == (sessions != null));
+            serve(handler, reader, players, sessions, null);
+        }
+
+        public void serve(Handler handler, Reader reader, PlayerReader players, SessionReader sessions,
+                          SignalReader signalReader) throws Exception {
+            require(booted && (players != null) == (bridge.player != null) && combined() == (sessions != null)
+                    && (signalReader != null) == bridge.signals);
             while (true) {
                 require(in.readLong() == bridge.session && in.readLong() == ++bridge.sequence);
                 int opcode = in.readUnsignedByte();
                 int value = in.readInt();
-                if (opcode == 7) {
+                if (opcode == 8) {
+                    require(bridge.signals && value >= 0 && value <= SignalTrace.CHANNELS);
+                    try {
+                        var points = new java.util.ArrayList<SignalTrace.Point>(value);
+                        for (int i=0; i<value; i++) points.add(SignalTrace.Point.read(in));
+                        var result = signalReader.configure(SignalTrace.validatePoints(points));
+                        header();
+                        result.write(out);
+                    } catch (IllegalArgumentException invalid) {
+                        throw new IOException("Invalid signal configuration", invalid);
+                    }
+                } else if (opcode == 9) {
+                    require(bridge.signals && value == 0);
+                    var result = signalReader.read();
+                    header();
+                    result.write(out);
+                } else if (opcode == 7) {
                     require(combined() && value > 0 && value <= ChunkBatch.MAX_CHUNKS);
                     var requested = new java.util.ArrayList<ChunkBatch.Position>(value);
                     try {
