@@ -29,14 +29,17 @@ public final class SnapshotProcessTest {
     private static Observation observe(Path java, Path install, ChunkBatch initial, Executor loader) throws Exception {
         var trace = new CopyOnWriteArrayList<String>();
         var checked = new AtomicBoolean();
+        var verifiedEvents = new AtomicReference<Integer>();
         var atRestore = new AtomicReference<String>();
         java.util.function.Consumer<String> observer = line -> {
             System.out.println(line);
+            String queue = "VERIFIED pending block events=";
+            if (line.contains(queue)) verifiedEvents.set(Integer.parseInt(line.substring(line.indexOf(queue) + queue.length()).trim()));
             int start = line.indexOf("TRACE ");
             if (start >= 0 && line.contains("powered=")) trace.add(line.substring(line.indexOf("powered=", start)));
             if (line.contains("RESTORED hopper=")) atRestore.set(line.substring(line.indexOf("hopper=")));
             if (line.contains("VERIFIED loaded chunk " + positions.getFirst().x() + ",42")
-                    && (group ? line.matches(".*block entities=[34] .*") : line.contains("block entities=1 "))) checked.set(true);
+                    && (group ? line.matches(".*block entities=[3456] .*") : line.contains("block entities=1 "))) checked.set(true);
         };
         var backend = initial == null ? FabricProcessBackend.snapshots(java, install, observer, null)
                 : FabricProcessBackend.restore(java, install, observer, initial);
@@ -79,12 +82,19 @@ public final class SnapshotProcessTest {
             if (group && initial == null && (trace.stream().noneMatch(s -> s.contains("load=extend/0.5/"))
                     || trace.stream().noneMatch(s -> s.contains("base=retract/"))
                     || !trace.getLast().contains("load=Block{minecraft:stone}")
+                    || !trace.get(2).contains("pendingLoads=[extend/0.5/")
+                    || !trace.getLast().contains("pendingLoads=[Block{minecraft:diorite}, Block{minecraft:diorite}, Block{minecraft:diorite}]")
                     || !trace.getFirst().contains("hopper=5/1 ") || !trace.getLast().contains("hopper=3/3 ")))
                 throw new AssertionError("inactive piston or hopper " + trace);
             result = new Observation(frames, List.copyOf(trace), atRestore.get());
             get(link.apply(TickCommand.RESUME));
             if (get(link.captureGroup(positions)).isPresent()) throw new AssertionError("read while running");
             if (initial != null && !checked.get()) throw new AssertionError("no import verification");
+            if (initial != null) {
+                int expected = group && trace.getFirst().contains("pendingLoads=[extend/0.5/") ? 3 : 0;
+                if (!Integer.valueOf(expected).equals(verifiedEvents.get()))
+                    throw new AssertionError("wrong restored event count " + verifiedEvents.get());
+            }
         } finally {
             if (!run.awaitRetired(30000)) throw new AssertionError("snapshot process not reaped");
         }

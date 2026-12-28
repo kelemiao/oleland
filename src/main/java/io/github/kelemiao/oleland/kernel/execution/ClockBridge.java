@@ -17,6 +17,9 @@ public final class ClockBridge {
     private static final int CLOCK = 1;
     private static final int SNAPSHOT = 2;
     private static final int BATCH = 4;
+    // Earlier chunk peers would silently discard the pending event queue on import.
+    private static final int BLOCK_EVENTS = 8;
+    private static final int TERRAIN = SNAPSHOT | BLOCK_EVENTS;
     private static final int SECRET_BYTES = 32;
 
     public record State(boolean accepted, long gameTime, boolean frozen, boolean stepping, float rate) {}
@@ -88,7 +91,7 @@ public final class ClockBridge {
         out.writeInt(VERSION);
         out.writeLong(session);
         out.write(secret);
-        out.writeInt(CLOCK | SNAPSHOT | BATCH);
+        out.writeInt(CLOCK | TERRAIN | BATCH);
         out.flush();
     }
 
@@ -97,7 +100,7 @@ public final class ClockBridge {
         byte[] received = new byte[SECRET_BYTES];
         in.readFully(received);
         require(MessageDigest.isEqual(secret, received));
-        int required = CLOCK | (chunks ? SNAPSHOT : 0) | (batch ? BATCH : 0);
+        int required = CLOCK | (chunks ? TERRAIN : 0) | (batch ? BATCH : 0);
         int common = in.readInt() & required;
         require(common == required);
         out.writeInt(common);
@@ -216,8 +219,8 @@ public final class ClockBridge {
             out = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream()));
             bridge.hello(out);
             int capabilities = in.readInt();
-            require(capabilities == CLOCK || capabilities == (CLOCK | SNAPSHOT)
-                    || capabilities == (CLOCK | SNAPSHOT | BATCH));
+            require(capabilities == CLOCK || capabilities == (CLOCK | TERRAIN)
+                    || capabilities == (CLOCK | TERRAIN | BATCH));
             chunks = (capabilities & SNAPSHOT) != 0;
             if (chunks) {
                 require(in.readLong() == bridge.session && in.readLong() == 0);

@@ -62,7 +62,10 @@ public final class ClockBridgeTest {
         byte[] secret = Base64.getUrlDecoder().decode(ticket[2]);
         var out = new DataOutputStream(OutputStream.nullOutputStream());
         rejects(() -> protocol.accept(hello(session, secret, 1, 1), out));
-        protocol.accept(hello(session, secret, 1, 3), out);
+        rejects(() -> protocol.accept(hello(session, secret, 1, 3), out));
+        rejects(() -> protocol.accept(hello(session, secret, 1, 7), out));
+        rejects(() -> protocol.accept(hello(session, secret, 1, 9), out));
+        protocol.accept(hello(session, secret, 1, 11), out);
         rejects(() -> protocol.bootstrap(reply(session - 1, 0, 20), out, null));
         rejects(() -> protocol.capture(chunk(session, 1, -35, 0), out, -35, 42));
         rejects(() -> protocol.capture(chunk(session, 2, -35, 2), out, -35, 42));
@@ -115,7 +118,9 @@ public final class ClockBridgeTest {
         byte[] secret = Base64.getUrlDecoder().decode(parts[2]);
         var discard = new DataOutputStream(OutputStream.nullOutputStream());
         rejects(() -> peer.accept(hello(session, secret, 1, 3), discard));
-        peer.accept(hello(session, secret, 1, 7), discard);
+        rejects(() -> peer.accept(hello(session, secret, 1, 7), discard));
+        rejects(() -> peer.accept(hello(session, secret, 1, 11), discard));
+        peer.accept(hello(session, secret, 1, 15), discard);
         System.out.println("PASS group size, missing frames, mixed times, duplicate positions, order and capability");
     }
 

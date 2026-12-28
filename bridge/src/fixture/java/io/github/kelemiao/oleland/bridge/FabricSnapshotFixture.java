@@ -7,6 +7,7 @@ import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.server.MinecraftServer;
 import java.io.IOException;
+import java.util.List;
 import java.util.function.Consumer;
 import net.minecraft.core.Direction;
 import net.minecraft.core.BlockPos;
@@ -38,7 +39,7 @@ public final class FabricSnapshotFixture implements DedicatedServerModInitialize
         var adjacent = new ChunkPos(-32, 42);
         ServerLifecycleEvents.SERVER_STARTING.register(server -> {
             if (FabricBridge.awaited.isEmpty())
-                FabricBridge.awaited = grouped ? java.util.List.of(pos, adjacent) : java.util.List.of(pos);
+                FabricBridge.awaited = grouped ? List.of(pos, adjacent) : List.of(pos);
         });
         ServerLifecycleEvents.SERVER_STARTED.register(server -> {
             if (FabricBridge.rejected) return;
@@ -49,6 +50,9 @@ public final class FabricSnapshotFixture implements DedicatedServerModInitialize
             var water = pos.getBlockAt(6, -57, 11);
             var hopper = pos.getBlockAt(10, -57, 12);
             var piston = pos.getBlockAt(14, -58, 3);
+            // Right, left, right deliberately differs from both possible chunk traversal orders.
+            var pending = List.of(adjacent.getBlockAt(7, -58, 6), pos.getBlockAt(2, -58, 13),
+                    adjacent.getBlockAt(7, -58, 12));
             server.tickRateManager().setFrozen(true);
             for (var required : FabricBridge.awaited) {
                 level.setChunkForced(required.x, required.z, true);
@@ -58,6 +62,11 @@ public final class FabricSnapshotFixture implements DedicatedServerModInitialize
                 level.setBlock(chest, Blocks.CHEST.defaultBlockState().setValue(ChestBlock.FACING, Direction.WEST), Block.UPDATE_CLIENTS);
                 ((ChestBlockEntity) level.getBlockEntity(chest)).setItem(7, new ItemStack(Items.REDSTONE, 37));
                 if (grouped) {
+                    for (var at : pending) {
+                        level.setBlock(at.east(), Blocks.DIORITE.defaultBlockState(), Block.UPDATE_CLIENTS);
+                        level.setBlock(at, Blocks.PISTON.defaultBlockState().setValue(PistonBaseBlock.FACING, Direction.EAST),
+                                Block.UPDATE_CLIENTS);
+                    }
                     level.setBlock(lamp, Blocks.REDSTONE_LAMP.defaultBlockState(), Block.UPDATE_CLIENTS);
                     level.setBlock(hopper.below(), Blocks.CHEST.defaultBlockState(), Block.UPDATE_CLIENTS);
                     level.setBlock(hopper, Blocks.HOPPER.defaultBlockState(), Block.UPDATE_CLIENTS);
@@ -85,7 +94,7 @@ public final class FabricSnapshotFixture implements DedicatedServerModInitialize
                 throw new AssertionError("lost blocks or inventory");
             System.out.println("FIXTURE verified inventory, facing, water and observer, restored=" + FabricBridge.restoring);
             if (grouped && FabricBridge.restoring) {
-                System.out.println("RESTORED" + machineTrace(level, hopper, piston));
+                System.out.println("RESTORED" + machineTrace(level, hopper, piston, pending));
                 if (level.getBlockEntity(piston.east()) instanceof PistonMovingBlockEntity)
                     rejectBadMotion(server, pos);
             }
@@ -95,16 +104,73 @@ public final class FabricSnapshotFixture implements DedicatedServerModInitialize
                 long now = level.getGameTime();
                 if (now == previous[0] || now - base > 20) return;
                 previous[0] = now;
+                if (grouped && !FabricBridge.restoring && now - base == 2) {
+                    // The native event pass has already run this tick. Neighbour updates enqueue
+                    // three real piston events for the next one, just before the frozen capture.
+                    for (var at : pending)
+                        level.setBlock(at.below(), Blocks.REDSTONE_BLOCK.defaultBlockState(), Block.UPDATE_ALL);
+                    checkPending(level, pos, adjacent, pending);
+                }
                 System.out.println("TRACE " + (now - base)
                         + " powered=" + level.getBlockState(observer).getValue(ObserverBlock.POWERED)
                         + (grouped ? " lamp=" + level.getBlockState(lamp).getValue(RedstoneLampBlock.LIT) : "")
                         + " waterBelow=" + !level.getFluidState(water.below()).isEmpty()
-                        + (grouped ? machineTrace(level, hopper, piston) : ""));
+                        + (grouped ? machineTrace(level, hopper, piston, pending) : ""));
             });
         });
     }
 
-    private static String machineTrace(ServerLevel level, BlockPos hopper, BlockPos piston) {
+    private static void checkPending(ServerLevel level, ChunkPos left, ChunkPos right, List<BlockPos> order) {
+        var capture = new FabricBlockEvents();
+        var a = new CompoundTag();
+        var b = new CompoundTag();
+        if (!capture.attach(level, left, a) || !capture.attach(level, right, b)) throw new AssertionError("missing events");
+        var plan = new FabricBlockEvents.Import();
+        try {
+            plan.read(a, left, level);
+            plan.read(b, right, level);
+        } catch (IOException failure) {
+            throw new AssertionError("valid queue rejected", failure);
+        }
+        var events = plan.events();
+        if (events.size() != order.size()) throw new AssertionError("missing native piston event");
+        for (int i = 0; i < events.size(); i++) {
+            var event = events.get(i);
+            if (!event.pos().equals(order.get(i)) || event.block() != Blocks.PISTON
+                    || event.paramA() != 0 || event.paramB() != Direction.EAST.get3DDataValue())
+                throw new AssertionError("wrong queue order or payload " + events);
+        }
+        List<Consumer<CompoundTag>> mutations = List.of(
+                data -> data.remove("entries"),
+                data -> data.putString("epoch", java.util.UUID.randomUUID().toString()),
+                data -> data.putInt("count", 0),
+                data -> event(data, 0).putInt("order", 1), // already occupied in left
+                data -> event(data, 1).putInt("order", 0),
+                data -> event(data, 1).putInt("order", 4096),
+                data -> event(data, 0).putInt("x", 0),
+                data -> event(data, 0).putInt("y", -65),
+                data -> event(data, 0).putString("block", "oleland:missing_block"),
+                data -> event(data, 0).putDouble("a", 0.0),
+                data -> event(data, 1).remove("b"),
+                data -> event(data, 1).putInt("z", event(data, 0).getInt("z").orElseThrow()));
+        for (var mutation : mutations) {
+            var copy = b.copy();
+            mutation.accept(copy.getCompoundOrEmpty(FabricBlockEvents.KEY));
+            var invalid = new FabricBlockEvents.Import();
+            try {
+                invalid.read(a, left, level);
+                invalid.read(copy, right, level);
+                throw new AssertionError("accepted malformed event queue");
+            } catch (IOException expected) { }
+        }
+        System.out.println("PASS interleaved piston events and " + mutations.size() + " rejected queue mutations");
+    }
+
+    private static CompoundTag event(CompoundTag metadata, int index) {
+        return metadata.getListOrEmpty("entries").getCompoundOrEmpty(index);
+    }
+
+    private static String machineTrace(ServerLevel level, BlockPos hopper, BlockPos piston, List<BlockPos> pending) {
         var from = (HopperBlockEntity) level.getBlockEntity(hopper);
         var to = (ChestBlockEntity) level.getBlockEntity(hopper.below());
         var input = from.getItem(0);
@@ -114,7 +180,8 @@ public final class FabricSnapshotFixture implements DedicatedServerModInitialize
         int cooldown = from.saveWithFullMetadata(level.registryAccess()).getInt("TransferCooldown").orElseThrow();
         return " hopper=" + input.getCount() + "/" + output.getCount() + " cooldown=" + cooldown
                 + " base=" + motion(level, piston) + " head=" + motion(level, piston.east())
-                + " load=" + motion(level, piston.east(2));
+                + " load=" + motion(level, piston.east(2))
+                + " pendingLoads=" + pending.stream().map(at -> motion(level, at.east(2))).toList();
     }
 
     private static String motion(ServerLevel level, BlockPos pos) {
@@ -126,7 +193,7 @@ public final class FabricSnapshotFixture implements DedicatedServerModInitialize
 
     private static void rejectBadMotion(MinecraftServer server, ChunkPos pos) {
         try {
-            var data = FabricChunkIO.capture(server, pos.x, pos.z);
+            var data = FabricChunkIO.capture(server, pos.x, pos.z, new FabricBlockEvents());
             FabricChunkIO.validateInput(server, FabricChunkIO.encode(pos.x, pos.z, data));
             for (float invalid : new float[]{-0.5F, 1.5F, Float.NaN}) {
                 bad(server, data, tag -> {
@@ -148,8 +215,9 @@ public final class FabricSnapshotFixture implements DedicatedServerModInitialize
 
     private static void rejectBadImports(MinecraftServer server) {
         try {
-            var data = FabricChunkIO.capture(server, -35, 42);
+            var data = FabricChunkIO.capture(server, -35, 42, new FabricBlockEvents());
             FabricChunkIO.validateInput(server, FabricChunkIO.encode(-35, 42, data));
+            bad(server, data, tag -> tag.remove(FabricBlockEvents.KEY));
             bad(server, data, tag -> tag.putInt("DataVersion", -1));
             bad(server, data, tag -> tag.putInt("xPos", 42));
             bad(server, data, tag -> {

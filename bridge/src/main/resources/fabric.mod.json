@@ -10,6 +10,7 @@
       "io.github.kelemiao.oleland.bridge.FabricBridge"
     ]
   },
+  "mixins": ["oleland-bridge.mixins.json"],
   "depends": {
     "minecraft": "1.21.11",
     "java": ">=21",

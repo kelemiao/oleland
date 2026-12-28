@@ -14,7 +14,8 @@ import java.util.concurrent.TimeUnit;
 /** Dormant outside the dedicated child launched with an Oleland bridge ticket. */
 public final class FabricBridge implements DedicatedServerModInitializer {
     private ClockBridge.Peer peer;
-    private List<net.minecraft.nbt.CompoundTag> imported = List.of();
+    private FabricChunkIO.Imported imported;
+    private final FabricBlockEvents events = new FabricBlockEvents();
     static boolean restoring;
     static List<ChunkPos> awaited = List.of();
     private long deadline;
@@ -72,8 +73,11 @@ public final class FabricBridge implements DedicatedServerModInitializer {
             }
             deadline = 0;
             try {
-                for (var expected : imported) FabricChunkIO.verify(server, expected);
-                imported = List.of();
+                if (imported != null) {
+                    for (var expected : imported.chunks()) FabricChunkIO.verify(server, expected);
+                    FabricBlockEvents.restore(world, awaited, imported.events());
+                }
+                imported = null;
                 startClock(server);
             } catch (Exception failure) {
                 reject(server, ClockBridge.Rejection.VERIFY, failure);
@@ -91,7 +95,7 @@ public final class FabricBridge implements DedicatedServerModInitializer {
             try (var socket = peer) {
                 socket.serve(command -> server.submit(() -> onServer(server, command)).get(5, TimeUnit.SECONDS),
                         (x, z) -> FabricChunkIO.encode(x, z, server.submit(() ->
-                                FabricChunkIO.capture(server, x, z)).get(5, TimeUnit.SECONDS)));
+                                FabricChunkIO.capture(server, x, z, events)).get(5, TimeUnit.SECONDS)));
             } catch (Exception closed) {
                 if (server.isRunning()) server.halt(false);
             }
@@ -101,7 +105,7 @@ public final class FabricBridge implements DedicatedServerModInitializer {
     private void reject(MinecraftServer server, ClockBridge.Rejection stage, Exception failure) {
         rejected = true;
         deadline = 0;
-        imported = List.of();
+        imported = null;
         if (peer != null) {
             try (var socket = peer) { socket.reject(stage); }
             catch (Exception cleanup) { failure.addSuppressed(cleanup); }

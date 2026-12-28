@@ -29,13 +29,17 @@ final class FabricChunkIO {
         if (!ok) throw new IOException("Snapshot mismatch: " + key);
     }
 
-    static CompoundTag capture(MinecraftServer server, int x, int z) {
+    static CompoundTag capture(MinecraftServer server, int x, int z, FabricBlockEvents events) {
+        var tag = terrain(server, x, z);
+        return tag != null && events.attach(server.overworld(), new ChunkPos(x, z), tag) ? tag : null;
+    }
+
+    private static CompoundTag terrain(MinecraftServer server, int x, int z) {
         if (!server.isSameThread()) throw new IllegalStateException("Snapshot outside server thread");
         var clock = server.tickRateManager();
         if (!clock.isFrozen() || clock.isSteppingForward()) return null;
         var level = server.overworld();
         var chunk = level.getChunkSource().getChunkNow(x, z);
-        if (chunk == null) return null;
         if (chunk == null) return null;
         // Vanilla serializes pending ticks relative to the level clock, including their priority.
         var tag = SerializableChunkData.copyOf(level, chunk).write();
@@ -79,7 +83,7 @@ final class FabricChunkIO {
         return pos;
     }
 
-    private static void validate(MinecraftServer server, CompoundTag tag) throws IOException {
+    private static void validate(MinecraftServer server, CompoundTag tag, FabricBlockEvents.Import events) throws IOException {
         var access = server.registryAccess();
         var type = access.lookupOrThrow(Registries.DIMENSION_TYPE).getValueOrThrow(BuiltinDimensionTypes.OVERWORLD);
         var height = LevelHeightAccessor.create(type.minY(), type.height());
@@ -117,6 +121,7 @@ final class FabricChunkIO {
             check(sections.contains(y), "missing section " + y);
         var data = SerializableChunkData.parse(height, factory, tag);
         check(data != null && data.chunkStatus() == ChunkStatus.FULL && data.entities().isEmpty(), "expected full terrain only");
+        events.read(tag, data.chunkPos(), height);
         var entities = new HashMap<BlockPos, CompoundTag>();
         for (var entity : data.blockEntities()) {
             var pos = position(entity, data.chunkPos(), height);
@@ -165,20 +170,29 @@ final class FabricChunkIO {
     }
 
     static CompoundTag validateInput(MinecraftServer server, ChunkSnapshot initial) throws IOException {
+        return validateInput(server, initial, new FabricBlockEvents.Import());
+    }
+
+    private static CompoundTag validateInput(MinecraftServer server, ChunkSnapshot initial, FabricBlockEvents.Import events)
+            throws IOException {
         var tag = decode(initial);
-        validate(server, tag);
+        validate(server, tag, events);
+        tag.remove(FabricBlockEvents.KEY);
         return tag;
     }
 
+    record Imported(List<CompoundTag> chunks, List<net.minecraft.world.level.BlockEventData> events) {}
+
     /** Called during SERVER_STARTING, with no live world or region storage. */
-    static List<CompoundTag> install(MinecraftServer server, ChunkBatch batch) throws IOException {
+    static Imported install(MinecraftServer server, ChunkBatch batch) throws IOException {
         var root = server.getWorldPath(LevelResource.ROOT).toAbsolutePath().normalize();
         var region = root.resolve("region");
         // Main has already created the fresh level.dat. Region storage must still be absent.
         check(root.equals(Path.of("world").toAbsolutePath().normalize()) && !Files.isSymbolicLink(root)
                 && !Files.exists(region, LinkOption.NOFOLLOW_LINKS), "world already in use");
         var tags = new ArrayList<CompoundTag>(batch.frames().size());
-        for (var frame : batch.frames()) tags.add(validateInput(server, frame));
+        var events = new FabricBlockEvents.Import();
+        for (var frame : batch.frames()) tags.add(validateInput(server, frame, events));
         // A partial write remains in the disposable staging directory and is never opened by Minecraft.
         var staging = Files.createTempDirectory(root, ".oleland-chunks-");
         var info = new RegionStorageInfo("oleland-test", Level.OVERWORLD, "chunk");
@@ -203,14 +217,14 @@ final class FabricChunkIO {
             }
         }
         Files.move(staging, region);
-        return tags;
+        return new Imported(List.copyOf(tags), events.events());
     }
 
     /** Verify reloaded native data, not only bytes or the successful creation of the file. */
     static void verify(MinecraftServer server, CompoundTag expected) throws IOException {
         int x = expected.getInt("xPos").orElseThrow(), z = expected.getInt("zPos").orElseThrow();
         check(server.overworld().getChunkSource().isPositionTicking(new ChunkPos(x,z).toLong()), "chunk not ticking");
-        var actual = capture(server, x, z);
+        var actual = terrain(server, x, z);
         check(actual != null, "imported chunk was not loaded");
         check(palettes(expected).equals(palettes(actual)), "terrain or biomes changed on load");
         // The native block entity map has no stable iteration order. Keep tick ordering significant.
