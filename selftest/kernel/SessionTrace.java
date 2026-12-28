@@ -35,6 +35,16 @@ final class SessionTrace {
         for(int i=0;i<original.chunks().frames().size();i++)
             if(!Arrays.equals(original.chunks().frames().get(i).nbt(),restored.chunks().frames().get(i).nbt()))
                 throw new AssertionError("archive lost native chunk NBT");
+        // The wire/archive envelope stays v1: an older inventory-only frame remains readable.
+        var oldPlayer=PlayerProcessTest.legacy(original.player());
+        var oldSession=FrozenSession.capture(oldPlayer,original.positions(),(x,z)->original.chunks().frames().stream()
+                .filter(f->f.x()==x&&f.z()==z).findFirst().orElse(null));
+        var oldArchive=path.resolveSibling("legacy-inventory-session.oleland");
+        SessionArchive.writeNew(oldArchive,review,oldSession);
+        var oldRestored=SessionArchive.read(oldArchive,review,oldPlayer.id());
+        if(!Arrays.equals(oldPlayer.inventory(),oldRestored.player().inventory())||!oldRestored.positions().equals(original.positions()))
+            throw new AssertionError("Legacy inventory archive lost material");
+        System.out.println("PASS older inventory-only native session archive remains readable");
         var frames=new ArrayList<>(reference);
         frames.set(0,restored);
         System.out.println("PASS archived and reopened actual frozen native player/chunk frame");

@@ -6,6 +6,21 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.screens.ConfirmScreen;
 import io.github.kelemiao.oleland.ui.IndependentSignalScreen;
+import io.github.kelemiao.oleland.ui.IndependentLibraryScreen;
+import io.github.kelemiao.oleland.kernel.nativeplay.NativePlayerData;
+import net.minecraft.nbt.NbtIo;
+import net.minecraft.nbt.NbtAccounter;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.world.effect.MobEffects;
+import java.io.ByteArrayInputStream;
+import java.io.DataInputStream;
+import net.minecraft.client.gui.screens.TitleScreen;
+import net.minecraft.client.Screenshot;
+import net.minecraft.core.Direction;
+import net.minecraft.world.InteractionHand;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.Vec3;
+import net.minecraft.network.protocol.game.ServerboundSetCarriedItemPacket;
 import net.minecraft.client.input.KeyEvent;
 import net.minecraft.network.chat.Component;
 import net.minecraft.client.multiplayer.ClientPacketListener;
@@ -20,7 +35,7 @@ import java.util.concurrent.*;
  * account or production online-mode policy is weakened by the test.
  */
 final class IndependentEntryTest implements SelfTestRun.Stage {
-    private enum Part{READY,NEGATIVE_CONFIRM,NEGATIVE_WAIT,CONFIRM,CONNECTING,CLOCK_FROZEN,SIGNAL_ONE,SIGNAL_TWO,SIGNAL_UI,CLOCK_STEP,SIGNAL_READ,SIGNAL_EXPORT,EXIT}
+    private enum Part{READY,NEGATIVE_CONFIRM,NEGATIVE_WAIT,CONFIRM,CONNECTING,CLOCK_FROZEN,SIGNAL_ONE,SIGNAL_TWO,SIGNAL_UI,CLOCK_STEP,SIGNAL_READ,SIGNAL_EXPORT,PLACE,CHECKPOINT,EXIT,TITLE_LIBRARY,LIBRARY,REOPEN_CONFIRM,REOPEN,SECOND_EXIT}
     private Part part=Part.READY;
     private int ticks;
     private ClientPacketListener source;
@@ -29,7 +44,9 @@ final class IndependentEntryTest implements SelfTestRun.Stage {
     private long frozenTime;
     private String csvName;
     private IndependentSignalScreen signalUi;
-    private boolean sawHistory,sawWaveform;
+    private boolean sawHistory,sawWaveform,captureRequested;
+    private int checkpointSelected;
+    private static final String CHECKPOINT=ARCHIVE+"-checkpoint";
     private CompletableFuture<ClockBridge.State> read;
     @Override public String name(){return "independententry/"+part;}
     @Override public long timeoutMillis(){return 180000L;}
@@ -45,15 +62,16 @@ final class IndependentEntryTest implements SelfTestRun.Stage {
         run.check("independent-confirm-button",yes!=null,"native confirmation yes button");
         yes.onPress(new KeyEvent(org.lwjgl.glfw.GLFW.GLFW_KEY_ENTER,0,0));
     }
-    private void injectFixture()throws Exception{
-        Path receiver=Path.of(System.getProperty("oleland.test.receiver"));
-        int port=Integer.parseInt(System.getProperty("oleland.test.receiverPort"));
+    private void injectFixture()throws Exception{injectFixture("");}
+    private void injectFixture(String suffix)throws Exception{
+        Path receiver=Path.of(System.getProperty("oleland.test.receiver"+suffix));
+        int port=Integer.parseInt(System.getProperty("oleland.test.receiverPort"+suffix));
         Path java=Path.of(System.getProperty("java.home"),"bin","java.exe");
         var backend=FabricProcessBackend.sessionInstrumented(java,receiver,line->{},archive.player().id(),archive);
         var constructor=Class.forName(IndependentExperiment.class.getName()+"$Plan").getDeclaredConstructor(
-                ExecutionBackend.class,FrozenSession.class,int.class,ServerInstallation.Kind.class);
+                ExecutionBackend.class,FrozenSession.class,int.class,ServerInstallation.Kind.class,String.class);
         constructor.setAccessible(true);
-        Object plan=constructor.newInstance(backend,archive,port,ServerInstallation.Kind.FABRIC);
+        Object plan=constructor.newInstance(backend,archive,port,ServerInstallation.Kind.FABRIC,"d".repeat(64));
         // Only this dev fixture injects an already-isolated offline receiver.
         // Normal launch still requires the fully reviewed online-mode plan.
         var pending=field("preparation");
@@ -69,6 +87,35 @@ final class IndependentEntryTest implements SelfTestRun.Stage {
         }
         if(!read.isDone())return null;
         var state=read.join();read=null;return state;
+    }
+    private static void capture(Minecraft mc,String name){
+        var path=mc.gameDirectory.toPath().resolve("field-captures").resolve(name+".png");
+        Screenshot.takeScreenshot(mc.getMainRenderTarget(),image->{
+            try(image){Files.createDirectories(path.getParent());image.writeToFile(path);}
+            catch(java.io.IOException failure){throw new java.io.UncheckedIOException(failure);}
+        });
+    }
+    private boolean nativePlayerMatches(Minecraft mc)throws Exception{
+        var player=mc.player;
+        var root=NbtIo.read(new DataInputStream(new ByteArrayInputStream(archive.player().inventory())),NbtAccounter.create(4L<<20));
+        var state=root.getCompoundOrEmpty(NativePlayerData.STATE);
+        return player.experienceLevel==state.getIntOr("XpLevel",-1)
+                &&Math.abs(player.experienceProgress-state.getFloatOr("XpProgress",-1))<.00001f
+                &&player.hasEffect(MobEffects.NIGHT_VISION)
+                &&Math.abs(player.getHealth()-state.getFloatOr("Health",-1))<=1f
+                &&state.getListOrEmpty("EnderItems").size()==1;
+    }
+    private static int observerCount(Minecraft mc){
+        int count=0;
+        for(int i=0;i<mc.player.getInventory().getContainerSize();i++){
+            var item=mc.player.getInventory().getItem(i);
+            if(item.is(Items.OBSERVER))count+=item.getCount();
+        }
+        return count;
+    }
+    private static void selectHotbar(Minecraft mc,int slot){
+        mc.player.getInventory().setSelectedSlot(slot);
+        mc.player.connection.send(new ServerboundSetCarriedItemPacket(slot));
     }
     @Override public SelfTestRun.Stage tick(Minecraft mc,SelfTestRun run){
         ticks++;
@@ -107,6 +154,7 @@ final class IndependentEntryTest implements SelfTestRun.Stage {
                             if(mc.player.getInventory().getItem(i).is(Items.OBSERVER)&&mc.player.getInventory().getItem(i).getCount()==3)observer=true;
                         run.check("independent-visible-import",observer&&mc.level.getBlockState(new BlockPos(-4,-57,-10)).getBlock()==net.minecraft.world.level.block.Blocks.CHEST&&mc.level.getBlockState(new BlockPos(-3,-57,-10)).is(net.minecraft.world.level.block.Blocks.REDSTONE_BLOCK),
                                 "actual client sees restored chest and observers");
+                        run.check("independent-native-player-packets",nativePlayerMatches(mc),"actual native client experience, effect, health and server tagged ender frame");
                         run.check("independent-no-nested-sandbox",!SandboxManager.enter(),"embedded key refused while independent experiment active");
                         mc.player.connection.sendCommand("oleland independent pause");go(Part.CLOCK_FROZEN);
                     }else if(ticks>900)run.check("independent-native-login",false,IndependentExperiment.status());
@@ -172,6 +220,7 @@ final class IndependentEntryTest implements SelfTestRun.Stage {
                         var state=clock();
                         if(state==null)return this;
                         run.check("independent-native-history-no-mutation",state.gameTime()==frozenTime+10&&state.frozen(),"native clock unchanged");
+                        if(!captureRequested){capture(mc,ARCHIVE+"-signal");captureRequested=true;}
                         mc.setScreen(null);
                         csvName=ARCHIVE+"-trace";
                         mc.player.connection.sendCommand("oleland independent signal export "+csvName);
@@ -185,14 +234,97 @@ final class IndependentEntryTest implements SelfTestRun.Stage {
                         if(lines.size()==23){
                             run.check("independent-native-signal-csv",lines.get(1).equals(frozenTime+",1,-3,-57,-10,minecraft:redstone_block,true,true,15")
                                     &&lines.getLast().equals((frozenTime+10)+",2,100000,64,100000,,false,false,"),"23 real native records/header, no unknown-as-zero");
-                            mc.player.connection.sendCommand("oleland independent exit");go(Part.EXIT);
+                            int slot=-1;
+                            for(int i=0;i<9;i++)if(mc.player.getInventory().getItem(i).is(Items.OBSERVER)){slot=i;break;}
+                            run.check("independent-native-checkpoint-hotbar",slot>=0,"actual transferred observer available");
+                            selectHotbar(mc,slot);
+                            checkpointSelected=(slot+3)%9;
+                            BlockPos support=new BlockPos(-3,-57,-10);
+                            var action=mc.gameMode.useItemOn(mc.player,InteractionHand.MAIN_HAND,
+                                    new BlockHitResult(Vec3.atCenterOf(support).add(0,.5,0),Direction.UP,support,false));
+                            run.check("independent-native-place-action",action.consumesAction(),"actual native client block placement");
+                            go(Part.PLACE);
                         }else if(ticks>100)run.check("independent-native-signal-csv",false,"incorrect CSV lines "+lines.size());
                     }else if(ticks>100)run.check("independent-native-signal-csv",false,"no actual CSV");
                 }
+                case PLACE -> {
+                    if(mc.level.getBlockState(new BlockPos(-3,-56,-10)).is(net.minecraft.world.level.block.Blocks.OBSERVER)
+                            &&observerCount(mc)==2&&ticks>=6){
+                        run.check("independent-native-checkpoint-edited-world",true,"actual native placement consumed one observer");
+                        selectHotbar(mc,checkpointSelected);
+                        go(Part.CHECKPOINT);
+                    }else if(ticks>100)run.check("independent-native-checkpoint-edited-world",false,"native block="+mc.level.getBlockState(new BlockPos(-3,-56,-10))+", observers="+observerCount(mc)+", mode="+mc.gameMode.getPlayerMode());
+                }
+                case CHECKPOINT -> {
+                    if(ticks==5)mc.player.connection.sendCommand("oleland independent save "+CHECKPOINT+" 1");
+                    var file=mc.gameDirectory.toPath().resolve("oleland/independent/"+CHECKPOINT+".oleland");
+                    if(Files.isRegularFile(file)){
+                        try{
+                            var saved=SessionArchive.read(file,"d".repeat(64),archive.player().id());
+                            run.check("independent-native-checkpoint",saved.positions().size()==9
+                                            &&saved.player().gameTime()==frozenTime+10&&saved.player().selected()==checkpointSelected,
+                                    "new native frame GT="+saved.player().gameTime()+", selected="+saved.player().selected());
+                            archive=saved;
+                            mc.player.connection.sendCommand("oleland independent exit");go(Part.EXIT);
+                        }catch(java.io.IOException partial){
+                            if(ticks>150)run.check("independent-native-checkpoint",false,partial.toString());
+                        }
+                    }else if(ticks>150)run.check("independent-native-checkpoint",false,"no actual frozen checkpoint saved");
+                }
                 case EXIT -> {
                     if(!IndependentExperiment.busy()&&mc.level==null&&mc.player==null){
-                        run.check("independent-native-exit",true,"native client returned to title and child retired");return null;
+                        run.check("independent-native-exit",true,"native client returned to title and child retired");
+                        go(Part.TITLE_LIBRARY);
                     }else if(ticks>600)run.check("independent-native-exit",false,IndependentExperiment.status());
+                }
+                case TITLE_LIBRARY -> {
+                    if(mc.screen instanceof TitleScreen&&ticks>=5){
+                        Button button=null;
+                        for(var child:mc.screen.children())if(child instanceof Button b
+                                &&b.getMessage().getString().equals(Component.translatable("oleland.independent.library").getString())){button=b;break;}
+                        run.check("independent-native-title-library-button",button!=null,"actual title screen archive shortcut");
+                        button.onPress(new KeyEvent(org.lwjgl.glfw.GLFW.GLFW_KEY_ENTER,0,0));
+                        go(Part.LIBRARY);
+                    }else if(ticks>100)run.check("independent-native-title-library-button",false,"no title screen");
+                }
+                case LIBRARY -> {
+                    if(mc.screen instanceof IndependentLibraryScreen library&&library.archiveNames().contains(CHECKPOINT)&&ticks>=12){
+                        run.check("independent-native-library-index",library.archiveNames().contains(ARCHIVE),"original and newly saved archive entries");
+                        capture(mc,ARCHIVE+"-library");
+                        int selected=library.archiveNames().indexOf(library.selectedArchive());
+                        int wanted=library.archiveNames().indexOf(CHECKPOINT);
+                        while(selected!=wanted){
+                            int code=selected<wanted?org.lwjgl.glfw.GLFW.GLFW_KEY_DOWN:org.lwjgl.glfw.GLFW.GLFW_KEY_UP;
+                            library.keyPressed(new KeyEvent(code,0,0));selected+=selected<wanted?1:-1;
+                        }
+                        run.check("independent-native-library-select",CHECKPOINT.equals(library.selectedArchive()),"actual keyboard selection");
+                        library.keyPressed(new KeyEvent(org.lwjgl.glfw.GLFW.GLFW_KEY_ENTER,0,0));
+                        go(Part.REOPEN_CONFIRM);
+                    }else if(ticks>100)run.check("independent-native-library-index",false,"checkpoint not in actual title library");
+                }
+                case REOPEN_CONFIRM -> {
+                    if(mc.screen instanceof ConfirmScreen){yes(mc,run);injectFixture("2");go(Part.REOPEN);}
+                    else if(ticks>100)run.check("independent-native-reopen-confirm",false,"no explicit title confirmation");
+                }
+                case REOPEN -> {
+                    if("RUNNING".equals(IndependentExperiment.status())&&mc.level!=null&&mc.player!=null){
+                        run.check("independent-native-reopened-checkpoint",mc.player.getUUID().equals(archive.player().id())
+                                        &&observerCount(mc)==2&&mc.player.getInventory().getSelectedSlot()==checkpointSelected
+                                        &&mc.level.getBlockState(new BlockPos(-3,-56,-10)).is(net.minecraft.world.level.block.Blocks.OBSERVER),
+                                "second independent native process restores actual edited block and inventory/slot");
+                        run.check("independent-native-reopen-player",nativePlayerMatches(mc),
+                                "second real native connection restores current checkpoint gameplay fields");
+                        var state=IndependentExperiment.signalClock();
+                        run.check("independent-native-reopen-clock",state!=null&&state.gameTime()>=archive.player().gameTime()
+                                        &&state.gameTime()<=archive.player().gameTime()+2,
+                                "second native experiment resumes from saved GT="+archive.player().gameTime());
+                        mc.player.connection.sendCommand("oleland independent exit");go(Part.SECOND_EXIT);
+                    }else if(ticks>1100)run.check("independent-native-reopened-checkpoint",false,IndependentExperiment.status());
+                }
+                case SECOND_EXIT -> {
+                    if(!IndependentExperiment.busy()&&mc.level==null&&mc.player==null){
+                        run.check("independent-native-second-retired",true,"second child retired; original source was not rejoined");return null;
+                    }else if(ticks>600)run.check("independent-native-second-retired",false,IndependentExperiment.status());
                 }
             }
         }catch(Exception failure){throw new IllegalStateException("Independent entry test",failure);}

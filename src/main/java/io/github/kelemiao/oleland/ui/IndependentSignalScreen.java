@@ -68,11 +68,14 @@ public final class IndependentSignalScreen extends FieldScreen {
         if(trace!=null&&generation!=trace.generation()){generation=trace.generation();cursor=-1;}
         if(cursor>=frames.size())cursor=-1;
         var selected=frames.isEmpty()?null:frames.get(cursor<0?frames.size()-1:cursor);
-        int width=Math.min(c.right-c.left,Math.max(390,c.w*2/3));
-        int height=Math.min(c.h-22,Math.max(240,c.h*49/100));
-        int x=c.left,y=c.h-height-12;
+        // Keep the main view, lower action bar and left-side chat outside the
+        // panel as far as the current viewport permits. Toast inset is already
+        // reserved by FieldScreen. An opaque inspection plate avoids ghosted text.
+        int width=Math.min(c.right-c.left,Math.max(360,c.w*45/100));
+        int height=Math.min(c.h-38,Math.max(240,c.h*56/100));
+        int x=c.right-width,y=12;
         c.part(FieldCanvas.Part.GROUND);
-        c.box(x,y,width,height,0xe8080f0d);
+        c.box(x,y,width,height,NIGHT);
         c.border(x,y,width,height,LINE);
         c.part(FieldCanvas.Part.HEADER);
         c.box(x,y,3,41,MINT);

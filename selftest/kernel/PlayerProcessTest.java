@@ -1,4 +1,7 @@
 import io.github.kelemiao.oleland.kernel.execution.*;
+import io.github.kelemiao.oleland.kernel.nativeplay.NativePlayerData;
+import net.minecraft.world.level.GameType;
+import net.minecraft.nbt.*;
 import java.io.*;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Proxy;
@@ -38,6 +41,12 @@ public final class PlayerProcessTest implements AutoCloseable {
     private volatile int selected = -1;
     private volatile int delayedTeleport = -1;
     private volatile boolean playing;
+    private volatile int entityId=-1;
+    private volatile GameType gameMode;
+    private volatile ClientboundSetHealthPacket nativeHealth;
+    private volatile ClientboundSetExperiencePacket nativeXp;
+    private volatile ClientboundPlayerAbilitiesPacket nativeAbilities;
+    private final Map<String,ClientboundUpdateMobEffectPacket> nativeEffects=new ConcurrentHashMap<>();
     private volatile String denied;
     private final UUID loginId;
     private static Vec3 destination = new Vec3(-12.25, -60, 8.75);
@@ -94,7 +103,19 @@ public final class PlayerProcessTest implements AutoCloseable {
                 connection.send(ServerboundFinishConfigurationPacket.INSTANCE);
                 connection.setupOutboundProtocol(GameProtocols.SERVERBOUND_TEMPLATE.bind(factory, () -> false));
             }
-            case ClientboundLoginPacket login -> playing = true;
+            case ClientboundLoginPacket login -> {
+                entityId=login.playerId();gameMode=login.commonPlayerSpawnInfo().gameType();playing=true;
+            }
+            case ClientboundGameEventPacket event -> {
+                if(event.getEvent()==ClientboundGameEventPacket.CHANGE_GAME_MODE)gameMode=GameType.byId((int)event.getParam());
+            }
+            case ClientboundSetHealthPacket health -> nativeHealth=health;
+            case ClientboundSetExperiencePacket xp -> nativeXp=xp;
+            case ClientboundPlayerAbilitiesPacket abilities -> nativeAbilities=abilities;
+            case ClientboundUpdateMobEffectPacket effect -> {
+                if(effect.getEntityId()==entityId)
+                    nativeEffects.put(effect.getEffect().unwrapKey().orElseThrow().identifier().toString(),effect);
+            }
             case ClientboundPlayerPositionPacket position -> {
                 pose = PositionMoveRotation.calculateAbsolute(pose, position.change(), position.relatives());
                 if (pose.position().equals(destination)) delayedTeleport = position.id();
@@ -177,6 +198,87 @@ public final class PlayerProcessTest implements AutoCloseable {
         });
     }
 
+    /** Independent native packet observation + authoritative frozen bridge state. Ender and
+     * exhaustion are server-only here; packet state is not fabricated to represent those fields. */
+    private void checkGameplay(PlayerSnapshot frame,PlayerSnapshot initial)throws IOException{
+        var decoded=NativePlayerData.decode(frame.inventory(),registries);
+        var state=decoded.state();
+        if(state==null)throw new AssertionError("New native capture lacks state tag");
+        boolean legacy=false;
+        if(initial!=null){
+            var expected=NativePlayerData.decode(initial.inventory(),registries);
+            legacy=expected.state()==null;
+            if(!NativePlayerData.matches(expected,decoded.canonical()))throw new AssertionError("Authoritative gameplay restore mismatch");
+        }
+        var food=state.food();
+        var hp=nativeHealth;var xp=nativeXp;var abilities=nativeAbilities;
+        if(hp==null||xp==null||abilities==null||hp.getHealth()!=state.health()
+                ||hp.getFood()!=food.getIntOr("foodLevel",-1)||hp.getSaturation()!=food.getFloatOr("foodSaturationLevel",Float.NaN)
+                ||xp.getExperienceLevel()!=state.xpLevel()||xp.getExperienceProgress()!=state.xpProgress()||xp.getTotalExperience()!=state.xpTotal()
+                ||gameMode!=state.mode()||abilities.isFlying()!=state.flying()
+                ||abilities.getFlyingSpeed()!=state.flyingSpeed()||abilities.getWalkingSpeed()!=state.walkingSpeed())
+            throw new AssertionError("Native gameplay packets disagree with source/receiver state: "+decoded.canonical());
+        var standard=new net.minecraft.world.entity.player.Abilities();state.mode().updatePlayerAbilities(standard);
+        if(abilities.isInvulnerable()!=standard.invulnerable||abilities.canFly()!=standard.mayfly
+                ||abilities.canInstabuild()!=standard.instabuild)throw new AssertionError("Unexpected native ability flags");
+        for(var effect:state.effects()){
+            var key=effect.getEffect().unwrapKey().orElseThrow().identifier().toString();
+            var packet=nativeEffects.get(key);
+            if(packet==null||packet.getEffectAmplifier()!=effect.getAmplifier()
+                    ||packet.isEffectAmbient()!=effect.isAmbient()||packet.isEffectVisible()!=effect.isVisible()
+                    ||packet.effectShowsIcon()!=effect.showIcon()
+                    ||packet.getEffectDurationTicks()!=effect.getDuration())
+                throw new AssertionError("Native effect packet disagrees: "+key+" packet="+packet+" state="+effect.getDuration());
+        }
+        if(legacy){
+            if(state.mode()!=GameType.SURVIVAL||!state.effects().isEmpty()||!state.enderItems().isEmpty()
+                    ||state.xpLevel()!=0||state.xpTotal()!=0)
+                throw new AssertionError("Legacy inventory-only input invented gameplay state");
+            System.out.println("PASS older inventory-only payload restored while native gameplay remains target defaults");
+            return;
+        }
+        if(state.health()!=12.5F||state.absorption()!=2.5F||food.getIntOr("foodLevel",-1)!=13
+                ||food.getFloatOr("foodSaturationLevel",-1)!=3.75F||food.getFloatOr("foodExhaustionLevel",-1)!=2.25F
+                ||(initial==null&&food.getIntOr("foodTickTimer",-1)!=7)||state.xpLevel()!=7||state.xpProgress()!=0.375F||state.xpTotal()!=133
+                ||state.mode()!=GameType.CREATIVE||!state.flying()||state.flyingSpeed()!=0.0625F||state.walkingSpeed()!=0.125F
+                ||state.effects().size()!=2||state.enderItems().size()!=2)
+            throw new AssertionError("Fixture's actual native nondefault gameplay data not captured: "+decoded.canonical());
+        var first=state.enderItems().get(0);var last=state.enderItems().get(1);
+        if(first.slot()!=2||!first.stack().is(Items.LAPIS_LAZULI)||first.stack().getCount()!=17
+                ||last.slot()!=26||!last.stack().is(Items.ENDER_PEARL)||last.stack().getCount()!=3
+                ||!"Native ender probe".equals(last.stack().getHoverName().getString()))
+            throw new AssertionError("Native ender contents lost");
+        boolean hidden=false;
+        for(var row:decoded.canonical().getCompoundOrEmpty(NativePlayerData.STATE).getListOrEmpty("Effects"))
+            if(row instanceof CompoundTag effect&&"minecraft:night_vision".equals(effect.getStringOr("id","")))
+                hidden=effect.get("hidden_effect") instanceof CompoundTag;
+        if(!hidden)throw new AssertionError("Native hidden effect chain lost");
+        System.out.println("PASS actual gameplay packets and authoritative frame: health="+state.health()+" absorption="+state.absorption()
+                +" food="+food+" XP="+state.xpLevel()+"/"+state.xpProgress()+"/"+state.xpTotal()
+                +" effects="+state.effects()+" ender="+state.enderItems()+" mode="+state.mode()+" flying="+state.flying());
+        if(initial==null)checkMalformed(decoded.canonical());
+    }
+
+    private void checkMalformed(CompoundTag captured)throws IOException{
+        var old=captured.copy();old.remove(NativePlayerData.STATE);
+        if(NativePlayerData.decode(NativePlayerData.bytes(old),registries).state()!=null)
+            throw new AssertionError("Inventory-only payload misidentified");
+        var invalid=new ArrayList<CompoundTag>();
+        var permission=captured.copy();permission.getCompoundOrEmpty(NativePlayerData.STATE).putInt("permissionLevel",4);invalid.add(permission);
+        var health=captured.copy();health.getCompoundOrEmpty(NativePlayerData.STATE).putFloat("Health",Float.NaN);invalid.add(health);
+        var slots=captured.copy();
+        var ender=slots.getCompoundOrEmpty(NativePlayerData.STATE).getListOrEmpty("EnderItems");
+        ender.add(ender.getLast().copy());invalid.add(slots);
+        var effects=captured.copy();
+        effects.getCompoundOrEmpty(NativePlayerData.STATE).getListOrEmpty("Effects").getCompoundOrEmpty(0).putInt("amplifier",999);invalid.add(effects);
+        var authority=captured.copy();authority.getCompoundOrEmpty(NativePlayerData.STATE).putBoolean("Invulnerable",true);invalid.add(authority);
+        for(var tag:invalid){
+            try{NativePlayerData.decode(NativePlayerData.bytes(tag),registries);throw new AssertionError("Malformed state accepted: "+tag);}
+            catch(IOException expected){}
+        }
+        System.out.println("PASS inventory-only legacy decode; rejected injected permission/ability, NaN health, duplicate ender slot, malformed effect");
+    }
+
     private static PlayerSnapshot waitFor(FabricProcessBackend.Link link, PlayerSnapshot.Status expected) throws Exception {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(6);
         while (true) {
@@ -225,6 +327,8 @@ public final class PlayerProcessTest implements AutoCloseable {
                 client.acknowledge(client.delayedTeleport);
                 result = waitFor(link, PlayerSnapshot.Status.CAPTURED);
                 client.compare(result, clock.gameTime());
+                var restoreFrame=trace==null?initial:trace.initial()==null?null:trace.initial().player();
+                client.checkGameplay(result,restoreFrame);
                 if (trace != null) trace.check(link, clock.gameTime(), client::compare);
                 if (trace == null || !trace.drift) {
                     if (!get(link.apply(TickCommand.RESUME)).accepted()
@@ -232,7 +336,18 @@ public final class PlayerProcessTest implements AutoCloseable {
                         throw new AssertionError("captured running player");
                     if (trace != null && get(link.captureSession(SessionTrace.AREA)).isPresent())
                         throw new AssertionError("captured running session");
+                    // After verification the pending-player hold must no longer suppress native gameplay.
+                    Thread.sleep(300);
                     get(link.apply(TickCommand.PAUSE));
+                    var before=NativePlayerData.decode(result.inventory(),client.registries).state();
+                    if(before!=null&&!before.effects().isEmpty()){
+                        var afterFrame=waitFor(link,PlayerSnapshot.Status.CAPTURED);
+                        var after=NativePlayerData.decode(afterFrame.inventory(),client.registries).state();
+                        var first=before.effects().getFirst();
+                        var current=after.effects().stream().filter(e->e.getEffect().unwrapKey().equals(first.getEffect().unwrapKey())).findFirst().orElseThrow();
+                        if(current.getDuration()>=first.getDuration())throw new AssertionError("Verified player gameplay tick hold did not release");
+                        System.out.println("PASS verified native gameplay resumed: "+first.getDuration()+" -> "+current.getDuration());
+                    }
                     System.out.println("PASS frozen " + (initial == null ? "source" : "restore")
                             + " UUID, game time, position, angles, selected slot, components, equipment and offhand");
                 }
@@ -282,6 +397,30 @@ public final class PlayerProcessTest implements AutoCloseable {
             if (!run.awaitRetired(30000)) throw new AssertionError("invalid player server not reaped");
         }
         System.out.println("PASS duplicate stack refused before login");
+    }
+
+    private static void rejectOldBridge(Path java,Path dir,int port,Executor executor,PlayerSnapshot frame)throws Exception{
+        var backend=FabricProcessBackend.playerProbe(java,dir,System.out::println,ID,frame);
+        var run=BackendRun.start(backend,executor,ExecutionBackend.Capability.PLAYER_SNAPSHOT);
+        try(run){
+            var link=run.host();
+            long until=System.nanoTime()+TimeUnit.SECONDS.toNanos(135);
+            while(!link.readyForLogin()&&link.failure()==null&&System.nanoTime()<until)Thread.sleep(30);
+            if(link.readyForLogin()||!(link.failure() instanceof ClockBridge.StartupRejected problem)
+                    ||problem.reason()!=ClockBridge.Rejection.INSTALL)
+                throw new AssertionError("Older bridge did not refuse tagged state before native login",link.failure());
+        }finally{
+            if(!run.awaitRetired(30000))throw new AssertionError("Old bridge not reaped");
+        }
+        System.out.println("PASS actual old inventory-only bridge refused new tagged gameplay state before login");
+    }
+
+    static PlayerSnapshot legacy(PlayerSnapshot frame)throws IOException{
+        var in=new DataInputStream(new ByteArrayInputStream(frame.inventory()));
+        var tag=NbtIo.read(in,NbtAccounter.create(4L*PlayerSnapshot.MAX_BYTES));
+        tag.remove(NativePlayerData.STATE);
+        return new PlayerSnapshot(frame.id(),frame.gameTime(),frame.x(),frame.y(),frame.z(),
+                frame.yaw(),frame.pitch(),frame.selected(),NativePlayerData.bytes(tag));
     }
 
     private boolean inventoryMatches(PlayerSnapshot frame)throws IOException{
@@ -339,7 +478,8 @@ public final class PlayerProcessTest implements AutoCloseable {
                 client.acknowledge(client.delayedTeleport);
                 client.connection.send(new ServerboundPlayerLoadedPacket());
                 var observed=waitFor(link,PlayerSnapshot.Status.CAPTURED);
-                if(!Arrays.equals(observed.inventory(),initial.player().inventory()))throw new AssertionError("archived inventory changed");
+                if(!NativePlayerData.matches(NativePlayerData.decode(initial.player().inventory(),client.registries),
+                        NativePlayerData.decode(observed.inventory(),client.registries).canonical()))throw new AssertionError("archived player data changed");
                 var restored=get(link.captureSession(initial.positions())).orElseThrow();
                 if(!restored.positions().equals(initial.positions())||restored.player().gameTime()!=clock.gameTime())
                     throw new AssertionError("embedded archive batch did not verify");
@@ -392,7 +532,13 @@ public final class PlayerProcessTest implements AutoCloseable {
             if (combined) destination = new Vec3(-517.25, -60, 673.75);
             var trace = combined ? new SessionTrace() : null;
             var frame = run(java, source, port, executor, null, trace);
-            if (!combined) rejectDuplicate(java, source.resolveSibling("player-invalid"), executor, frame);
+            if (!combined) {
+                rejectDuplicate(java, source.resolveSibling("player-invalid"), executor, frame);
+                if(Files.isDirectory(source.resolveSibling("player-old")))
+                    rejectOldBridge(java,source.resolveSibling("player-old"),port,executor,frame);
+                if(Files.isDirectory(source.resolveSibling("player-legacy")))
+                    run(java,source.resolveSibling("player-legacy"),port,executor,legacy(frame),null);
+            }
             if (combined) {
                 // Fixture review marker derives from the exact local bridge bytes.
                 // Production commands use the complete ServerInstallation digest instead.

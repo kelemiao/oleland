@@ -1,6 +1,7 @@
 package io.github.kelemiao.oleland.sandbox;
 
 import io.github.kelemiao.oleland.kernel.execution.*;
+import io.github.kelemiao.oleland.kernel.nativeplay.NativePlayerData;
 import io.github.kelemiao.oleland.mixin.session.ServerLevelAccessor;
 import java.io.*;
 import java.util.*;
@@ -13,7 +14,6 @@ import net.minecraft.util.ProblemReporter;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.item.*;
-import net.minecraft.world.ItemStackWithSlot;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Blocks;
@@ -160,18 +160,9 @@ public final class EmbeddedSessionCapture {
     }
 
     private static PlayerSnapshot player(ServerPlayer player,long time)throws IOException{
-        var inventory=player.getInventory();var errors=new ProblemReporter.Collector();
-        var output=TagValueOutput.createWithContext(errors,player.registryAccess());
-        output.putInt("DataVersion",net.minecraft.SharedConstants.getCurrentVersion().dataVersion().version());
-        var items=output.list("Inventory",ItemStackWithSlot.CODEC);
-        for(int i=0;i<inventory.getContainerSize();i++){
-            var stack=inventory.getItem(i);
-            if(!stack.isEmpty())items.add(new ItemStackWithSlot(i,stack));
-        }
-        if(!errors.isEmpty())throw new IOException("Player inventory could not be captured");
-        var bytes=new ByteArrayOutputStream();
-        NbtIo.write(output.buildResult(),new DataOutputStream(bytes));
+        var inventory=player.getInventory();
+        var bytes=NativePlayerData.bytes(NativePlayerData.captureTag(player));
         return new PlayerSnapshot(player.getUUID(),time,player.getX(),player.getY(),player.getZ(),
-                player.getYRot(),player.getXRot(),inventory.getSelectedSlot(),bytes.toByteArray());
+                player.getYRot(),player.getXRot(),inventory.getSelectedSlot(),bytes);
     }
 }

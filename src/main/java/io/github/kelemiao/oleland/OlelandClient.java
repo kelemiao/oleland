@@ -18,6 +18,10 @@ import net.fabricmc.api.ClientModInitializer;
 import io.github.kelemiao.oleland.kernel.ServerLogicHost;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandManager;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
+import net.fabricmc.fabric.api.client.command.v2.FabricClientCommandSource;
+import com.mojang.brigadier.CommandDispatcher;
+import com.mojang.brigadier.exceptions.CommandSyntaxException;
+import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerChunkEvents;
@@ -95,9 +99,32 @@ public final class OlelandClient implements ClientModInitializer {
             while(probe.consumeClick())if(client.screen==null)SignalScreen.bindTarget(client);
             tick();
         });
+        // Only an instance that actually has independent configuration or
+        // archives gets a title shortcut. The ordinary title screen is unchanged.
+        net.fabricmc.fabric.api.client.screen.v1.ScreenEvents.AFTER_INIT.register((client,screen,width,height)->{
+            if(screen instanceof net.minecraft.client.gui.screens.TitleScreen
+                    &&io.github.kelemiao.oleland.sandbox.IndependentExperiment.hasLibrary(client)){
+                net.fabricmc.fabric.api.client.screen.v1.Screens.getButtons(screen).add(
+                        net.minecraft.client.gui.components.Button.builder(
+                                Component.translatable("oleland.independent.library"),
+                                button->io.github.kelemiao.oleland.sandbox.IndependentExperiment.openLibrary())
+                                .bounds(Math.max(4,width-118),8,110,20).build());
+            }
+        });
         // /oleland 打开设置界面（README「操作方式」）。
-        ClientCommandRegistrationCallback.EVENT.register((dispatcher, buildContext) ->
-                dispatcher.register(ClientCommandManager.literal("oleland")
+        registerOlelandCommands(LOCAL_COMMANDS);
+        ClientCommandRegistrationCallback.EVENT.register((dispatcher,buildContext)->registerOlelandCommands(dispatcher));
+        // The sandbox's server says at the end of its tick when it has the player settled, see SandboxSession.
+        ServerLogicHost.register();
+        ServerTickEvents.START_SERVER_TICK.register(SandboxSession::serverStartingTick);
+        ServerTickEvents.END_SERVER_TICK.register(SandboxSession::serverTicked);
+        ServerChunkEvents.CHUNK_LOAD.register(SandboxSession::chunkLoaded);
+    }
+
+    private static final CommandDispatcher<FabricClientCommandSource> LOCAL_COMMANDS=new CommandDispatcher<>();
+
+    private static void registerOlelandCommands(CommandDispatcher<FabricClientCommandSource> dispatcher){
+        dispatcher.register(ClientCommandManager.literal("oleland")
                         .executes(context -> {
                             Minecraft.getInstance().execute(OlelandClient::openSettings);
                             return 1;
@@ -159,6 +186,14 @@ public final class OlelandClient implements ClientModInitializer {
                                                                         com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(c,"x"),
                                                                         com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(c,"y"),
                                                                         com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(c,"z")))))))
+                                .then(ClientCommandManager.literal("library")
+                                        .executes(c -> io.github.kelemiao.oleland.sandbox.IndependentExperiment.openLibrary()))
+                                .then(ClientCommandManager.literal("save")
+                                        .then(ClientCommandManager.argument("archive",com.mojang.brigadier.arguments.StringArgumentType.word())
+                                                .then(ClientCommandManager.argument("radius",com.mojang.brigadier.arguments.IntegerArgumentType.integer(1,3))
+                                                        .executes(c -> io.github.kelemiao.oleland.sandbox.IndependentExperiment.saveArchive(
+                                                                com.mojang.brigadier.arguments.StringArgumentType.getString(c,"archive"),
+                                                                com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(c,"radius"))))))
                                 .then(ClientCommandManager.literal("signal")
                                         .then(ClientCommandManager.literal("ui").executes(c -> io.github.kelemiao.oleland.sandbox.IndependentExperiment.openSignalUi()))
                                         .then(ClientCommandManager.literal("read").executes(c -> io.github.kelemiao.oleland.sandbox.IndependentExperiment.readSignals()))
@@ -231,12 +266,29 @@ public final class OlelandClient implements ClientModInitializer {
                                 .then(ClientCommandManager.literal("changes")
                                         .executes(context -> exportFromCommand(false)))
                                 .then(ClientCommandManager.literal("all")
-                                        .executes(context -> exportFromCommand(true))))));
-        // The sandbox's server says at the end of its tick when it has the player settled, see SandboxSession.
-        ServerLogicHost.register();
-        ServerTickEvents.START_SERVER_TICK.register(SandboxSession::serverStartingTick);
-        ServerTickEvents.END_SERVER_TICK.register(SandboxSession::serverTicked);
-        ServerChunkEvents.CHUNK_LOAD.register(SandboxSession::chunkLoaded);
+                                        .executes(context -> exportFromCommand(true)))));
+    }
+
+    /** This namespace is client-only even if a parked/sandbox listener's global
+     * Fabric command dispatcher has just been replaced, or Mixin callback order
+     * makes the sandbox packet router run before Fabric's command interceptor.
+     * The same command tree still appears in normal Fabric suggestions. */
+    public static boolean executeLocalCommand(ClientPacketListener listener,String command){
+        String words=command.startsWith("/")?command.substring(1):command;
+        if(!words.equals("oleland")&&!(words.startsWith("oleland")&&words.length()>7&&Character.isWhitespace(words.charAt(7))))return false;
+        var mc=Minecraft.getInstance();
+        if(!mc.isSameThread()){
+            mc.execute(()->executeLocalCommand(listener,command));return true;
+        }
+        if(mc.getConnection()==null||mc.player==null)return true;
+        var session=SandboxSession.current();
+        if(listener!=mc.getConnection()&&(session==null||session.sandboxListener()!=listener))return true;
+        var source=(FabricClientCommandSource)mc.getConnection().getSuggestionsProvider();
+        try{LOCAL_COMMANDS.execute(words,source);}
+        catch(CommandSyntaxException|RuntimeException failure){
+            source.sendError(Component.literal(failure.getMessage()==null?"Oleland local command failed":failure.getMessage()));
+        }
+        return true;
     }
 
     private static int openTools(boolean title) {

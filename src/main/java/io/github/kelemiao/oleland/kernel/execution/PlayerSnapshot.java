@@ -5,7 +5,7 @@ import java.io.DataOutput;
 import java.io.IOException;
 import java.util.UUID;
 
-/** Opt-in, single-profile overworld transfer. Contains no GameProfile properties or login credentials. */
+/** Opt-in, single-profile overworld transfer. Payload can contain explicitly tagged gameplay state; no GameProfile properties, authority or login credentials. */
 public record PlayerSnapshot(UUID id, long gameTime, double x, double y, double z,
                              float yaw, float pitch, int selected, byte[] inventory) {
     public static final int MAX_BYTES = 1024 * 1024;

@@ -34,7 +34,7 @@ $prior=$env:CLASSPATH
 Push-Location -LiteralPath $work
 try{
     $env:CLASSPATH="$work;$($mapped.FullName);"+(Get-Content -LiteralPath $dependencies -Raw).Trim()
-    javac --release 21 -encoding UTF-8 -d $work "$kernel/ServerLane.java" @files "$PSScriptRoot/PlayerProcessTest.java" "$PSScriptRoot/SessionTrace.java"
+    javac --release 21 -encoding UTF-8 -d $work "$kernel/ServerLane.java" @files "$kernel/nativeplay/NativePlayerData.java" "$PSScriptRoot/PlayerProcessTest.java" "$PSScriptRoot/SessionTrace.java"
     if($LASTEXITCODE){throw 'Embedded receiver test compilation failed'}
     & $Java PlayerProcessTest $Java $server $port embedded $frame $Review | Tee-Object -FilePath (Join-Path $work 'probe.log')
     if($LASTEXITCODE){throw 'Embedded receiver test failed'}

@@ -1,6 +1,6 @@
 # Run only with a trusted, already installed 1.21.11 vanilla or Fabric test server.
 param([Parameter(Mandatory=$true)][string]$Template, [string]$Java = (Get-Command java.exe).Source,
-      [string]$BridgeJar, [string]$FixtureJar, [switch]$SnapshotTest, [switch]$GroupTest, [switch]$PlayerTest, [switch]$CombinedTest, [switch]$SignalTest)
+      [string]$BridgeJar, [string]$FixtureJar, [string]$LegacyBridgeJar, [switch]$SnapshotTest, [switch]$GroupTest, [switch]$PlayerTest, [switch]$CombinedTest, [switch]$SignalTest)
 if ($CombinedTest) { $PlayerTest = $true }
 if ($SignalTest -and ($PlayerTest -or $CombinedTest -or $SnapshotTest -or $GroupTest -or !$BridgeJar -or !$FixtureJar)) {
     throw 'Signal test requires the bridge and fixture alone'
@@ -63,6 +63,12 @@ if ($PlayerTest) {
         New-Item -ItemType File -Path (Join-Path $server 'oleland-adjacent.fixture') | Out-Null
     } else {
         Copy-Item -LiteralPath $server -Destination (Join-Path $work 'player-invalid') -Recurse
+        Copy-Item -LiteralPath $server -Destination (Join-Path $work 'player-legacy') -Recurse
+        if ($LegacyBridgeJar) {
+            $old = Join-Path $work 'player-old'
+            Copy-Item -LiteralPath $server -Destination $old -Recurse
+            Copy-Item -LiteralPath $LegacyBridgeJar -Destination (Join-Path $old 'mods/oleland-fabric-bridge.jar') -Force
+        }
     }
     New-Item -ItemType File -Path (Join-Path $server 'oleland-player.fixture') | Out-Null
     Copy-Item -LiteralPath $FixtureJar -Destination (Join-Path $mods 'oleland-bridge-fixture.jar')
@@ -75,7 +81,7 @@ if ($PlayerTest) {
     Push-Location -LiteralPath $work
     try {
         $env:CLASSPATH = "$work;$($mapped.FullName);" + (Get-Content -LiteralPath $dependencies -Raw).Trim()
-        javac --release 21 -encoding UTF-8 -d $work "$kernel/ServerLane.java" @files "$PSScriptRoot/PlayerProcessTest.java" "$PSScriptRoot/SessionTrace.java"
+        javac --release 21 -encoding UTF-8 -d $work "$kernel/ServerLane.java" @files "$kernel/nativeplay/NativePlayerData.java" "$PSScriptRoot/PlayerProcessTest.java" "$PSScriptRoot/SessionTrace.java"
         if ($LASTEXITCODE) { throw 'Player test compilation failed' }
         $mode = if ($CombinedTest) { 'combined' } else { 'player' }
         & $Java PlayerProcessTest $Java $server $port $mode | Tee-Object -FilePath (Join-Path $work 'probe.log')

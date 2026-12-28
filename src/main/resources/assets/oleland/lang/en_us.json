@@ -74,5 +74,7 @@
   "oleland.independent.confirm.body": "Use the reviewed local archive in a fresh online-mode loopback server. When it is ready, Minecraft will disconnect the current world/server. Exiting the experiment returns to the title screen; rejoin the original world manually. This is not the ordinary seamless sandbox.",
   "oleland.independent.active": "Leave the independent Fabric experiment before opening the embedded sandbox.",
   "oleland.independent.platform.title": "Launch a fresh %s experiment?",
-  "oleland.independent.platform.body": "This opens a new native loopback server without importing the current world or player state. The current connection will close; exit returns to the title screen. Folia uses region clocks and does not support global pause or step."
+  "oleland.independent.platform.body": "This opens a new native loopback server without importing the current world or player state. The current connection will close; exit returns to the title screen. Folia uses region clocks and does not support global pause or step.",
+  "oleland.independent.library": "Independent lab",
+  "oleland.independent.confirm.from_title": "A reviewed local process will be started and your native online identity checked. No existing world will be opened. Continue?"
 }

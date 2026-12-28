@@ -84,6 +84,11 @@ public abstract class ClientPacketListenerMixin {
     /** The same for commands, which vanilla signs where they take words to sign. */
     @Inject(method = "sendCommand(Ljava/lang/String;)V", at = @At("HEAD"), cancellable = true)
     private void oleland$commandToTheSandbox(String command, CallbackInfo ci) {
+        // Reserved local Oleland actions must never become network commands simply
+        // because this Mixin's HEAD callback ran before Fabric's own interceptor.
+        if (io.github.kelemiao.oleland.OlelandClient.executeLocalCommand((ClientPacketListener)(Object)this,command)){
+            ci.cancel();return;
+        }
         if (SandboxSession.commandToTheSandbox((ClientPacketListener) (Object) this, command)) {
             ci.cancel();
         }

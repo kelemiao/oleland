@@ -29,7 +29,7 @@ public final class IndependentExperiment {
     private static final long START_TIMEOUT=TimeUnit.SECONDS.toNanos(135);
     private static final long LOGIN_TIMEOUT=TimeUnit.SECONDS.toNanos(45);
     private record Plan(ExecutionBackend<? extends ExecutionBackend.Host> backend,FrozenSession frame,int port,
-                        ServerInstallation.Kind kind){}
+                        ServerInstallation.Kind kind,String review){}
     private static ExecutorService worker;
     private static CompletableFuture<Plan> preparation;
     private static BackendRun<? extends ExecutionBackend.Host> run;
@@ -46,12 +46,14 @@ public final class IndependentExperiment {
     private static volatile ClockBridge.State lastClock;
     private static boolean readingSignals,readingSignalExplicit,readingClock;
     private static Runnable pendingSignal;
+    private static boolean savingArchive;
+    private static volatile String lastMessage="";
     private static List<SignalTrace.Point> signalPoints=List.of();
 
     private IndependentExperiment(){}
     public static boolean busy(){return phase!=Phase.IDLE;}
     public static String status(){return phase.name();}
-    private static Path directory(Minecraft mc){return mc.gameDirectory.toPath().resolve("oleland").resolve("independent");}
+    public static Path directory(Minecraft mc){return mc.gameDirectory.toPath().resolve("oleland").resolve("independent");}
     private static String name(String name){
         if(name==null||!name.matches("[a-zA-Z0-9_-]{1,48}"))throw new IllegalArgumentException("Use 1-48 letters, digits, _ or -");
         return name;
@@ -66,9 +68,23 @@ public final class IndependentExperiment {
     private static void message(String text){
         Minecraft mc=Minecraft.getInstance();
         mc.execute(()->{
+            lastMessage=text;
             OlelandClient.LOGGER.info("Independent Fabric: {}",text);
             if(mc.gui!=null)mc.gui.getChat().addMessage(Component.literal("独立 Fabric: "+text));
         });
+    }
+
+    public static String lastMessage(){return lastMessage;}
+    public static boolean hasLibrary(Minecraft mc){
+        return Files.isDirectory(directory(mc),LinkOption.NOFOLLOW_LINKS);
+    }
+    public static boolean profileExists(Minecraft mc,ServerInstallation.Kind kind){
+        return Files.isRegularFile(directory(mc).resolve(configName(kind)),LinkOption.NOFOLLOW_LINKS);
+    }
+    public static int openLibrary(){
+        Minecraft mc=Minecraft.getInstance();
+        mc.setScreen(new io.github.kelemiao.oleland.ui.IndependentLibraryScreen(mc.screen));
+        return 1;
     }
 
     /** Configuration is explicit and reviewed; a template cannot alias the running game's directory. */
@@ -168,7 +184,7 @@ public final class IndependentExperiment {
             mc.setScreen(before);
             if(accepted)begin(mc,valid,ServerInstallation.Kind.FABRIC);
         },Component.translatable("oleland.independent.confirm.title"),
-                Component.translatable("oleland.independent.confirm.body")));
+                Component.translatable(mc.level==null?"oleland.independent.confirm.from_title":"oleland.independent.confirm.body")));
         return 1;
     }
 
@@ -219,7 +235,7 @@ public final class IndependentExperiment {
                     backend.profile().require(ExecutionBackend.Capability.SIGNAL_RECORDER);
                 }
                 else backend.profile().require(ExecutionBackend.Capability.REGION_OBSERVATION);
-                return new Plan(backend,frame,stage.port(),kind);
+                return new Plan(backend,frame,stage.port(),kind,sha);
             }catch(Exception failure){throw new CompletionException(failure);}
         },worker);
         message("正在审核独立实验；原连接尚未断开");
@@ -261,7 +277,9 @@ public final class IndependentExperiment {
                     port=plan.port();
                     if(host instanceof FabricProcessBackend.Link fabric&&fabric.playerPort()!=port)
                         throw new IOException("独立回环端点不匹配");
-                    if(mc.getConnection()!=departingConnection||mc.level!=departingLevel||mc.player==null)
+                    boolean fromWorld=departingLevel!=null||departingConnection!=null;
+                    if(mc.getConnection()!=departingConnection||mc.level!=departingLevel
+                            ||(fromWorld&&mc.player==null)||(!fromWorld&&mc.player!=null))
                         throw new IOException("原连接已变化；不会断开新世界");
                     phase=Phase.CONNECTING;deadline=System.nanoTime()+LOGIN_TIMEOUT;nextPoll=0;
                     // Native Minecraft login. This confirmed opt-in path is intentionally
@@ -271,7 +289,7 @@ public final class IndependentExperiment {
                     // the old network channel was already closed by its caller. Invoke
                     // the normal world-leave path first so the original server cannot
                     // keep a ghost player until its keepalive expires.
-                    mc.disconnectFromWorld(Component.literal("Starting a separate Oleland experiment"));
+                    if(fromWorld)mc.disconnectFromWorld(Component.literal("Starting a separate Oleland experiment"));
                     ConnectScreen.startConnecting(new TitleScreen(),mc,ServerAddress.parseString(address),
                             new ServerData("Oleland Independent Fabric",address,ServerData.Type.OTHER),false,null);
                 }
@@ -324,7 +342,7 @@ public final class IndependentExperiment {
                     if((preparation==null||preparation.isDone())&&(run==null||run.isRetired())){
                         if(worker!=null)worker.shutdown();
                         worker=null;preparation=null;run=null;host=null;plan=null;request=null;port=0;departingConnection=null;departingLevel=null;
-                        lastTrace=null;lastClock=null;signalPoints=List.of();readingSignals=readingSignalExplicit=readingClock=false;pendingSignal=null;
+                        lastTrace=null;lastClock=null;signalPoints=List.of();readingSignals=readingSignalExplicit=readingClock=false;pendingSignal=null;savingArchive=false;
                         phase=Phase.IDLE;
                     }
                 }
@@ -350,6 +368,45 @@ public final class IndependentExperiment {
             if(phase!=Phase.RUNNING||owner!=host)return;
             if(error==null&&state instanceof ClockBridge.State clock)lastClock=clock;
             message(error==null?String.valueOf(state):"原版时钟请求失败: "+error.getMessage());
+        }));
+        return 1;
+    }
+
+    /** Persist the current native independent world, not the source embedded
+     * archive. Capture is accepted only at one frozen owner-thread boundary. */
+    public static int saveArchive(String requested,int radius){
+        Minecraft mc=Minecraft.getInstance();
+        if(phase!=Phase.RUNNING||!(host instanceof FabricProcessBackend.Link owner)||plan==null||plan.frame()==null
+                ||!connected(mc)||mc.player==null||savingArchive){
+            message("仅在已就绪且未保存中的独立 Fabric 实验内创建检查点");return 0;
+        }
+        final Path file;final String review=plan.review();
+        try{
+            if(radius<1||radius>3)throw new IllegalArgumentException("Radius must be 1..3");
+            file=directory(mc).resolve(name(requested)+".oleland");digest(review);
+        }catch(RuntimeException invalid){message(invalid.getMessage());return 0;}
+        if(Files.exists(file,LinkOption.NOFOLLOW_LINKS)){message("检查点已存在，不覆盖");return 0;}
+        var center=mc.player.chunkPosition();
+        var positions=new ArrayList<ChunkBatch.Position>();
+        for(int dx=-radius;dx<=radius;dx++)for(int dz=-radius;dz<=radius;dz++)
+            positions.add(new ChunkBatch.Position(center.x+dx,center.z+dz));
+        savingArchive=true;
+        owner.readClock().thenCompose(clock->{
+            if(!clock.frozen()||clock.stepping())return CompletableFuture.failedFuture(new IOException("先暂停原版世界"));
+            return owner.captureSession(positions);
+        }).whenComplete((result,error)->mc.execute(()->{
+            if(host!=owner||phase!=Phase.RUNNING)return;
+            if(error!=null||result==null||result.isEmpty()){
+                savingArchive=false;message("检查点拒绝: "+(error==null?"原版冻结状态不完整":error.getMessage()));return;
+            }
+            var frozen=result.get();
+            Thread.startVirtualThread(()->{
+                try{
+                    Files.createDirectories(file.getParent());SessionArchive.writeNew(file,review,frozen);
+                    message("已保存当前独立世界 "+frozen.positions().size()+" 区块 @GT "+frozen.player().gameTime()+" : "+file.getFileName());
+                }catch(Exception failure){message("检查点写入失败（不覆盖）: "+failure.getMessage());}
+                finally{mc.execute(()->{if(host==owner)savingArchive=false;});}
+            });
         }));
         return 1;
     }
