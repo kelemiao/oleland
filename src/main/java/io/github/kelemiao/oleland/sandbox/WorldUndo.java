@@ -3,7 +3,7 @@ package io.github.kelemiao.oleland.sandbox;
 import io.github.kelemiao.oleland.OlelandClient;
 import io.github.kelemiao.oleland.OlelandConfig;
 import it.unimi.dsi.fastutil.ints.IntArrayList;
-import it.unimi.dsi.fastutil.ints.IntList;
+import io.github.kelemiao.oleland.kernel.RollbackJournal;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.network.protocol.game.ClientboundForgetLevelChunkPacket;
@@ -36,17 +36,16 @@ import java.util.Map;
 final class WorldUndo {
     private final ClientPacketListener listener;
     private final ClientLevel level;
-    /** By chunk, in the order they were first touched. */
-    private final Map<Long, ClientboundLevelChunkWithLightPacket> chunks = new HashMap<>();
-    private final IntList addedEntities = new IntArrayList();
+    private final RollbackJournal<Long, ClientboundLevelChunkWithLightPacket, Integer> journal = new RollbackJournal<>();
+    /** Source is immutable for this rollback, even if settings change during the session. */
+    private final boolean projection;
     /** How many of each kind, for the log. */
     private final Map<EntityType<?>, Integer> created = new HashMap<>();
-    /** Chunks that could not be taken down, because the client had none there. */
-    private int missingChunks;
 
     WorldUndo(ClientLevel level, ClientPacketListener listener) {
         this.level = level;
         this.listener = listener;
+        projection = OlelandConfig.contentSource() == OlelandConfig.ContentSource.LITEMATICA;
     }
 
     /**
@@ -54,17 +53,11 @@ final class WorldUndo {
      */
     void chunkAboutToChange(int chunkX, int chunkZ) {
         long key = ChunkPos.asLong(chunkX, chunkZ);
-        if (chunks.containsKey(key)) {
-            return;
-        }
-        LevelChunk chunk = level.getChunkSource().getChunk(chunkX, chunkZ, ChunkStatus.FULL, false);
-        if (chunk == null) {
-            // Nothing was there to see, so nothing is changed on the screen either.
-            missingChunks++;
-            chunks.put(key, null);
-            return;
-        }
-        chunks.put(key, new ClientboundLevelChunkWithLightPacket(chunk, level.getChunkSource().getLightEngine(), null, null));
+        journal.observe(key, () -> {
+            LevelChunk chunk = level.getChunkSource().getChunk(chunkX, chunkZ, ChunkStatus.FULL, false);
+            return chunk == null ? null : new ClientboundLevelChunkWithLightPacket(chunk,
+                    level.getChunkSource().getLightEngine(), null, null);
+        });
     }
 
     /**
@@ -75,7 +68,7 @@ final class WorldUndo {
     boolean changedAround(int chunkX, int chunkZ) {
         for (int dx = -1; dx <= 1; dx++) {
             for (int dz = -1; dz <= 1; dz++) {
-                if (chunks.containsKey(ChunkPos.asLong(chunkX + dx, chunkZ + dz))) {
+                if (journal.observed(ChunkPos.asLong(chunkX + dx, chunkZ + dz))) {
                     return true;
                 }
             }
@@ -85,36 +78,22 @@ final class WorldUndo {
 
     /** Calls for an entity the sandbox's server created. */
     void entityAdded(int id, EntityType<?> type) {
-        addedEntities.add(id);
-        created.merge(type, 1, Integer::sum);
+        if (journal.own(id)) created.merge(type, 1, Integer::sum);
     }
 
     /** How many chunks the sandbox changed. */
     int changedChunks() {
-        int count = 0;
-        for (ClientboundLevelChunkWithLightPacket chunk : chunks.values()) {
-            if (chunk != null) {
-                count++;
-            }
-        }
-        return count;
+        return journal.presentCount();
     }
 
     /** The keys ({@code ChunkPos.asLong}) of the chunks that changed, for exporting what changed. */
     long[] changedChunkKeys() {
-        long[] keys = new long[chunks.size()];
-        int n = 0;
-        for (Map.Entry<Long, ClientboundLevelChunkWithLightPacket> entry : chunks.entrySet()) {
-            if (entry.getValue() != null) {
-                keys[n++] = entry.getKey();
-            }
-        }
-        return java.util.Arrays.copyOf(keys, n);
+        return journal.presentKeys().stream().mapToLong(Long::longValue).toArray();
     }
 
     /** How many entities the sandbox's server created. */
     int addedEntities() {
-        return addedEntities.size();
+        return journal.ownedCount();
     }
 
     /** The kinds of entity the sandbox's server created, each with how many, for a message. */
@@ -124,40 +103,32 @@ final class WorldUndo {
 
     /** Chunks of which the client had none when the sandbox first changed them. */
     int missingChunks() {
-        return missingChunks;
+        return journal.missingCount();
     }
 
     /** Puts the changed chunks back as they were and takes the sandbox's entities out. */
     void restore() {
-        boolean projection = OlelandConfig.contentSource() == OlelandConfig.ContentSource.LITEMATICA;
-        for (Map.Entry<Long, ClientboundLevelChunkWithLightPacket> entry : chunks.entrySet()) {
-            ClientboundLevelChunkWithLightPacket chunk = entry.getValue();
-            if (chunk != null) {
-                listener.handleLevelChunkWithLight(chunk);
+        journal.restore((key, original) -> {
+            if (original.isPresent()) {
+                listener.handleLevelChunkWithLight(original.orElseThrow());
             } else if (projection) {
-                // The screen had no chunk there before the projection was shown in its place: the
-                // projection goes out of the client's cache again.
-                long key = entry.getKey();
                 listener.handleForgetLevelChunk(new ClientboundForgetLevelChunkPacket(
                         new ChunkPos(ChunkPos.getX(key), ChunkPos.getZ(key))));
             }
-        }
-        if (!addedEntities.isEmpty()) {
-            listener.handleRemoveEntities(new ClientboundRemoveEntitiesPacket(addedEntities));
-        }
+        }, ids -> listener.handleRemoveEntities(new ClientboundRemoveEntitiesPacket(new IntArrayList(ids))));
     }
 
     /** Says what was kept, for the log. */
     @Override
     public String toString() {
-        return changedChunks() + " chunks changed" + (missingChunks == 0 ? "" : ", " + missingChunks + " of them not loaded")
-                + ", " + addedEntities.size() + " entities created" + (created.isEmpty() ? "" : " (" + created + ")");
+        return changedChunks() + " chunks changed" + (missingChunks() == 0 ? "" : ", " + missingChunks() + " of them not loaded")
+                + ", " + addedEntities() + " entities created" + (created.isEmpty() ? "" : " (" + created + ")");
     }
 
     /** Warns of anything that could not be undone; called once leaving is complete. */
     void reportIfIncomplete() {
-        if (missingChunks > 0) {
-            OlelandClient.LOGGER.warn("The sandbox changed {} chunks of which the client had none; nothing of them was on the screen", missingChunks);
+        if (missingChunks() > 0) {
+            OlelandClient.LOGGER.warn("The sandbox changed {} chunks of which the client had none; nothing of them was on the screen", missingChunks());
         }
     }
 }

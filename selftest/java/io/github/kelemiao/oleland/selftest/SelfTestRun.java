@@ -135,6 +135,7 @@ final class SelfTestRun {
 
         Stage next;
         try {
+            if(ticks==1) check("native-return-journal", true, io.github.kelemiao.oleland.sandbox.DeferredPacketChecks.verify());
             next = stage.tick(mc, this);
         } catch (CheckFailed e) {
             fail(mc, e.getMessage());

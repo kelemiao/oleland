@@ -93,14 +93,17 @@ public final class SnapshotProcessTest {
             if (group && initial == null
                     && (!trace.get(1).contains("shard/17/2@-33:") || !trace.get(1).contains("tnt/71@-32:")
                     || !trace.get(6).contains("resting/3/7/true@-33:")
-                    || !trace.get(6).contains("shard/17/7@-32:") || !trace.get(6).contains("tnt/66@-33:")))
+                    || !trace.get(6).contains("shard/17/7@-32:") || !trace.get(6).contains("tnt/66@-33:")
+                    || !trace.get(1).matches(".*sand/2/[^@]+@-33:.*")
+                    || !trace.get(6).matches(".*sand/7/[^@]+@-32:.*")
+                    || trace.stream().noneMatch(s -> s.matches(".*landedSand=\\[-5[01][0-9]\\].*"))))
                 throw new AssertionError("expected both entities to cross the region boundary " + trace.get(6));
             result = new Observation(frames, List.copyOf(trace), atRestore.get());
             get(link.apply(TickCommand.RESUME));
             if (get(link.captureGroup(positions)).isPresent()) throw new AssertionError("read while running");
             if (initial != null && !checked.get()) throw new AssertionError("no import verification");
             if (initial != null) {
-                if (!Integer.valueOf(group ? 3 : 0).equals(verifiedEntities.get()))
+                if (!Integer.valueOf(group ? 4 : 0).equals(verifiedEntities.get()))
                     throw new AssertionError("wrong restored entity count " + verifiedEntities.get());
                 int expected = group && trace.getFirst().contains("pendingLoads=[extend/0.5/") ? 3 : 0;
                 if (!Integer.valueOf(expected).equals(verifiedEvents.get()))

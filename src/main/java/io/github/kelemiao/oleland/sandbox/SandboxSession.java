@@ -2489,7 +2489,18 @@ public final class SandboxSession {
         } else if (packet instanceof ClientboundForgetLevelChunkPacket forgotten) {
             DeferredPackets.forgetChunk(deferred, forgotten);
         }
+        keepRemotePacket(packet);
+    }
+
+    private void keepRemotePacket(Packet<?> packet) {
         deferred.keep(packet);
+        if (deferred.needsReturn()) {
+            // Do not discard genuine server state to hide memory pressure. Finish
+            // restoring the real world at the next safe client tick.
+            OlelandClient.LOGGER.warn("Sandbox: deferred state reached {} packets; returning rather than discarding packets",
+                    deferred.size());
+            SandboxManager.requestReturn();
+        }
     }
 
     /**
@@ -2614,7 +2625,7 @@ public final class SandboxSession {
             if (added.getType() == EntityType.PLAYER && added.getId() != body.entityId()
                     && real.getPlayerInfo(added.getUUID()) != null) {
                 showReal(show);
-                deferred.keep(packet);
+                keepRemotePacket(packet);
                 deferred.forgetAddedEntity(added.getId());
                 deferred.forgetRemoveEntities(added.getId());
                 return true;
@@ -2630,19 +2641,26 @@ public final class SandboxSession {
         }
         if (packet instanceof ClientboundMoveEntityPacket move) {
             if (isOtherPlayerEntity(((MoveEntityPacketAccessor) move).oleland$entityId())) {
+                // Other players are never rolled back as mirrors. An already displayed
+                // relative delta must not be applied a second time when we leave.
                 showReal(show);
+                return true;
             }
             return false;
         }
         if (packet instanceof ClientboundEntityPositionSyncPacket sync) {
             if (isOtherPlayerEntity(sync.id())) {
                 showReal(show);
+                deferred.forgetMotion(sync.id());
+                return true;
             }
             return false;
         }
         if (packet instanceof ClientboundTeleportEntityPacket teleport) {
             if (isOtherPlayerEntity(teleport.id())) {
                 showReal(show);
+                if (teleport.relatives().isEmpty()) deferred.forgetMotion(teleport.id());
+                return true;
             }
             return false;
         }
@@ -5238,9 +5256,11 @@ public final class SandboxSession {
                     player.stopRiding();
                 }
                 if (entryCenter != null) mc.level.getChunkSource().updateViewCenter(entryCenter.x, entryCenter.z);
-                undo.restore();
-                EntityMirrors given = mirrors;
-                mirrors = null;
+            }, "prepare the real world cache for restoration");
+            clean &= attempt(undo::restore, "restore changed chunks and remove sandbox-only entities");
+            EntityMirrors given = mirrors;
+            mirrors = null;
+            clean &= attempt(() -> {
                 if (given != null) {
                     // The entities of the real world as the screen had them when the sandbox took over, before
                     // the player is put back in one of them: being put back among the level's takes them out of what they rode.
@@ -5248,7 +5268,10 @@ public final class SandboxSession {
                     OlelandClient.LOGGER.info("Sandbox: {} put back as they were on leaving{}, {} ms after leaving was asked for",
                             given.size(), back == 0 ? "" : ", " + back + " of them back among the level's", millisSince(exitStarted));
                 }
-                playerState.restore(mc);
+            }, "restore the real world's entity mirrors");
+            clean &= attempt(() -> playerState.restore(mc), "restore the player's saved state");
+            clean &= attempt(() -> {
+                LocalPlayer player = mc.player;
                 // 关界面放在恢复玩家之后：玩家若正半死不活（血量 0），setScreen(null) 会再造一个死亡界面。
                 if (mc.screen != null) {
                     mc.setScreen(null);
@@ -5362,8 +5385,8 @@ public final class SandboxSession {
         current = null;
         lastExitNanos = System.nanoTime() - exitStarted;
         OlelandClient.LOGGER.info("Sandbox left in {} ms in all: the player and the world back after {} ({}), {} packets of the real server handed over"
-                        + " ({} came in while the sandbox was in charge)", lastExitNanos / 1_000_000L, millisBetween(exitStarted, restored), undo,
-                handedOver, deferred.received());
+                        + " ({} came in while the sandbox was in charge; queue peak {})", lastExitNanos / 1_000_000L, millisBetween(exitStarted, restored), undo,
+                handedOver, deferred.received(), deferred.peak());
         if (!realConnection.isConnected()) {
             // The real server is gone; show why, as vanilla would after a disconnect.
             mc.disconnect(remoteDisconnectScreen, false, false);
@@ -5447,6 +5470,7 @@ public final class SandboxSession {
      * sandbox while the player is on the way in. Called where a frame is handed to the screen.
      */
     public static void frame() {
+        SandboxEdges.frame(Minecraft.getInstance());
         SandboxSession waiting = parked;
         if (waiting != null) waiting.pollLogin();
         SandboxSession opening = current;
@@ -5464,6 +5488,7 @@ public final class SandboxSession {
     }
 
     public static void tick() {
+        SandboxEdges.tick(Minecraft.getInstance());
         Neb.eachTick();
         watchTheWeather();
         Servux.tick();
@@ -6191,6 +6216,10 @@ public final class SandboxSession {
 
     public int deferredCount() {
         return deferred == null ? 0 : deferred.size();
+    }
+
+    public int deferredPeak() {
+        return deferred == null ? 0 : deferred.peak();
     }
 
     public int deferredReceived() {

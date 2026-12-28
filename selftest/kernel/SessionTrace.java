@@ -86,7 +86,7 @@ final class SessionTrace {
             System.out.println("SESSION " + (receiver ? "verified" : "source") + " +" + tick + " gameTime=" + time);
         }
         if (receiver) System.out.println("PASS same frozen tick and next ten ticks: player, terrain, containers, "
-                + "scheduled ticks, piston events, item motion and TNT across regions");
+                + "scheduled ticks, piston events, item motion, falling sand and TNT across regions");
     }
 
     private static CompoundTag tag(ChunkSnapshot frame) throws IOException {
@@ -94,7 +94,7 @@ final class SessionTrace {
     }
 
     private static void checkActivity(FrozenSession frame, int tick) throws IOException {
-        int tnt = -1, shard = -1, entities = 0, events = 0, blocks = 0, fluids = 0;
+        int tnt = -1, shard = -1, sand = -1, entities = 0, events = 0, blocks = 0, fluids = 0;
         for (int i = 0; i < AREA.size(); i++) {
             var chunk = tag(frame.chunks().frames().get(i));
             blocks += chunk.getListOrEmpty("block_ticks").size();
@@ -105,11 +105,13 @@ final class SessionTrace {
                 var data = ((CompoundTag) value).getCompoundOrEmpty("data");
                 if ("minecraft:tnt".equals(data.getStringOr("id", "")) && data.getShort("fuse").orElseThrow() == 71 - tick)
                     tnt = i;
+                if ("minecraft:falling_block".equals(data.getStringOr("id","")) && data.getInt("Time").orElseThrow() == 2+tick)
+                    sand = i;
                 if ("minecraft:amethyst_shard".equals(data.getCompoundOrEmpty("Item").getStringOr("id", "")))
                     shard = i;
             }
         }
-        if (entities != 3 || tnt != (tick == 0 ? 1 : 0) || shard != 1 - tnt
+        if (entities != 4 || tnt != (tick == 0 ? 1 : 0) || shard != 1 - tnt || sand != (tick == 0 ? 0 : 1)
                 || (tick == 0 && (events != 3 || blocks == 0 || fluids == 0)))
             throw new AssertionError("missing moving entities, scheduled ticks or piston events");
     }

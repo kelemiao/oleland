@@ -112,6 +112,7 @@ public final class OlelandClient implements ClientModInitializer {
                                 var sync = info.synchronization();
                                 var timing = session.entryTiming();
                                 if (timing != null) report += "\n" + timing + "\n";
+                                report += " replay=" + session.deferredCount() + " peak=" + session.deferredPeak();
                                 report += "   chunks=" + info.chunks() + "   held=" + info.heldMachineChunks()
                                         + "   wake=" + info.queuedWakeups() + "   frozen=" + info.frozen()
                                         + "   Servux=" + (info.servux() ? "waiting " + sync.waiting()

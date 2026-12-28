@@ -14,6 +14,7 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntitySpawnReason;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.item.ItemEntity;
+import net.minecraft.world.entity.item.FallingBlockEntity;
 import net.minecraft.world.entity.item.PrimedTnt;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.LevelHeightAccessor;
@@ -22,7 +23,7 @@ import net.minecraft.world.level.storage.TagValueOutput;
 import net.minecraft.world.phys.Vec2;
 import net.minecraft.world.phys.Vec3;
 
-/** Limited to independent item and TNT entities from a frozen dedicated test world. */
+/** Limited to independent item, TNT and plain falling material in a frozen dedicated world. */
 final class FabricActiveEntities {
     static final String KEY = "oleland:active_entities";
     private static final int MAX_TICKING_ENTITIES = 16384;
@@ -41,16 +42,20 @@ final class FabricActiveEntities {
     }
 
     private static CompoundTag save(Entity entity) throws IOException {
-        if ((entity.getType() != EntityType.ITEM && entity.getType() != EntityType.TNT)
+        if ((entity.getType() != EntityType.ITEM && entity.getType() != EntityType.TNT
+                && entity.getType() != EntityType.FALLING_BLOCK)
                 || entity.isRemoved() || entity.isVehicle() || entity.isPassenger())
             throw new IOException("Unsupported entity or passenger relationship");
+        if (entity instanceof FallingBlockEntity falling && (falling.forceTickAfterTeleportToDuplicate || falling.blockData != null))
+            throw new IOException("Unsupported falling block teleport or block-entity data");
         var errors = new ProblemReporter.Collector();
         var output = TagValueOutput.createWithContext(errors, entity.registryAccess());
         if (!entity.save(output) || !errors.isEmpty()) throw new IOException("Entity serialization failed");
         var data = output.buildResult();
         validate(data, entity.chunkPosition(), entity.level());
         if (entity instanceof PrimedTnt tnt && tnt.getFuse() != data.getShort("fuse").orElseThrow()
-                || entity instanceof ItemEntity item && item.getAge() != data.getShort("Age").orElseThrow())
+                || entity instanceof ItemEntity item && item.getAge() != data.getShort("Age").orElseThrow()
+                || entity instanceof FallingBlockEntity falling && falling.time != data.getInt("Time").orElseThrow())
             throw new IOException("Entity timer would truncate");
         return data;
     }
@@ -67,6 +72,14 @@ final class FabricActiveEntities {
             case "minecraft:tnt" -> {
                 if (!(data.get("fuse") instanceof ShortTag fuse) || fuse.shortValue() <= 0)
                     throw new IOException("Invalid TNT fuse");
+            }
+            case "minecraft:falling_block" -> {
+                // Only plain vanilla materials; no tile payload, anvil damage, or teleport duplication state.
+                var state = data.getCompound("BlockState").orElseThrow(() -> new IOException("Missing falling state"));
+                if (!Set.of("minecraft:sand", "minecraft:red_sand", "minecraft:gravel").contains(state.getStringOr("Name",""))
+                        || state.contains("Properties") || !(data.get("Time") instanceof IntTag time)
+                        || time.intValue() < 0 || time.intValue() > 600 || data.getBooleanOr("HurtEntities",true)
+                        || data.contains("TileEntityData")) throw new IOException("Unsupported falling material or state");
             }
             default -> throw new IOException("Unsupported active entity type");
         }
@@ -103,6 +116,11 @@ final class FabricActiveEntities {
                 entry.putInt("order", row.order());
                 entry.putInt("ticks", entity.tickCount);
                 if (entity instanceof ItemEntity) entry.putInt("itemPhase", entity.getId() & 3);
+                if (entity instanceof FallingBlockEntity falling) {
+                    var start = falling.getStartPos();
+                    if (!validStart(start, entity.level())) throw new IOException("Invalid falling start");
+                    entry.putLong("fallingStart", start.asLong());
+                }
                 entry.put("data", save(entity));
                 entries.add(entry);
             }
@@ -145,7 +163,12 @@ final class FabricActiveEntities {
         return new Index(epoch, groups);
     }
 
-    record Saved(UUID id, int ticks, int itemPhase, CompoundTag data) {}
+    private static boolean validStart(BlockPos pos, LevelHeightAccessor height) {
+        return !height.isOutsideBuildHeight(pos.getY()) && Math.abs((long)pos.getX()) < 30000000L
+                && Math.abs((long)pos.getZ()) < 30000000L;
+    }
+
+    record Saved(UUID id, int ticks, int itemPhase, BlockPos fallingStart, CompoundTag data) {}
 
     static final class Import {
         private UUID epoch;
@@ -179,8 +202,14 @@ final class FabricActiveEntities {
                         throw new IOException("Missing or invalid item phase");
                     phase = p.intValue();
                 } else if (tag.contains("itemPhase")) throw new IOException("Unexpected item phase");
+                BlockPos fallingStart = null;
+                if ("minecraft:falling_block".equals(entity.getStringOr("id",""))) {
+                    if (!(tag.get("fallingStart") instanceof LongTag start)) throw new IOException("Missing falling start");
+                    fallingStart = BlockPos.of(start.longValue());
+                    if (!validStart(fallingStart, height)) throw new IOException("Invalid falling start");
+                } else if (tag.contains("fallingStart")) throw new IOException("Unexpected falling start");
                 if (index <= last || index >= MAX_TICKING_ENTITIES || !ids.add(id)
-                        || ordered.putIfAbsent(index, new Saved(id, ticks.intValue(), phase, entity)) != null)
+                        || ordered.putIfAbsent(index, new Saved(id, ticks.intValue(), phase, fallingStart, entity)) != null)
                     throw new IOException("Duplicate entity or invalid order");
                 last = index;
             }
@@ -223,6 +252,10 @@ final class FabricActiveEntities {
             var entity = EntityType.create(input, level, EntitySpawnReason.LOAD)
                     .orElseThrow(() -> new IOException("Entity load failed"));
             entity.tickCount = saved.ticks();
+            if (entity instanceof FallingBlockEntity falling) {
+                if (saved.fallingStart() == null) throw new IOException("Missing falling start");
+                falling.setStartPos(saved.fallingStart());
+            }
             if (!errors.isEmpty() || !saved.id().equals(entity.getUUID()) || !targets.contains(entity.chunkPosition())
                     || !save(entity).equals(saved.data())) throw new IOException("Lossy entity reload");
             alignItemPhase(entity, saved.itemPhase());
@@ -239,6 +272,7 @@ final class FabricActiveEntities {
             if (entity.tickCount != saved.ticks() || level.getEntity(saved.id()) != entity
                     || level.getEntity(entity.getId()) != entity
                     || (entity instanceof ItemEntity && (entity.getId() & 3) != saved.itemPhase())
+                    || (entity instanceof FallingBlockEntity falling && !falling.getStartPos().equals(saved.fallingStart()))
                     || !save(entity).equals(saved.data())) throw new IOException("Entity changed on activation");
         }
         System.out.println("VERIFIED active entities=" + actual.size());

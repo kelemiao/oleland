@@ -185,6 +185,8 @@ final class SyncTest implements Stage {
     private boolean sentFilterCommand;
     private boolean sentFilterDoneState;
     private boolean sentFinalReturn;
+    private Vec3 movingRealPlayerStart;
+    private int movingRealPlayerReturnTicks;
     private boolean repeaterPoweredSeen;
     private PretendServux pretend;
     private volatile String untouchedChestItem = "";
@@ -1531,12 +1533,43 @@ final class SyncTest implements Stage {
             }
             case LEAVING_FINAL -> {
                 if (!sentFinalReturn) {
+                    if (partTicks == 1) {
+                        movingRealPlayerStart = mc.player.position().add(2, 0, 0);
+                        try {
+                            sendPlayerInfoUpdate();
+                            sendPacket(new ClientboundAddEntityPacket(phantomEntityId, phantomId,
+                                    movingRealPlayerStart.x, movingRealPlayerStart.y, movingRealPlayerStart.z,
+                                    0.0F, 0.0F, EntityType.PLAYER, 0, Vec3.ZERO, 0.0));
+                        } catch (ReflectiveOperationException problem) {
+                            run.check("moving-remote-player-created", false, problem.toString());
+                        }
+                        return this;
+                    }
+                    if (partTicks == 2 || partTicks == 3) {
+                        sendPacket(new ClientboundMoveEntityPacket.Pos(phantomEntityId,
+                                (short) 4096, (short) 0, (short) 0, false));
+                        return this;
+                    }
+                    if (partTicks < 12) return this;
+                    Entity visible = mc.level.getEntity(phantomEntityId);
+                    Vec3 expected = movingRealPlayerStart.add(2, 0, 0);
+                    run.check("moving-remote-player-before-return", visible instanceof Player
+                                    && visible.position().distanceTo(expected) < .1,
+                            "expected " + expected + ", screen " + (visible == null ? null : visible.position()));
                     sentFinalReturn = true;
                     SandboxManager.requestReturn();
                     return this;
                 }
                 if (SandboxManager.state() == SandboxManager.State.IDLE && SandboxSession.current() == null) {
+                    if (++movingRealPlayerReturnTicks < 10) return this;
                     if (!cleanupListed) {
+                        Entity visible = mc.level.getEntity(phantomEntityId);
+                        Vec3 expected = movingRealPlayerStart.add(2, 0, 0);
+                        run.check("no-double-replay-of-live-player-deltas", visible instanceof Player
+                                        && visible.position().distanceTo(expected) < .1,
+                                "expected " + expected + ", screen " + (visible == null ? null : visible.position()));
+                        sendPacket(new ClientboundRemoveEntitiesPacket(phantomEntityId));
+                        sendPacket(new ClientboundPlayerInfoRemovePacket(List.of(phantomId)));
                         cleanupListed = true;
                         boolean restored = realListener.getCommands() == commandsBeforeSecond;
                         run.check("commands-restored-after-second-leaving", restored, restored
@@ -1675,6 +1708,31 @@ final class SyncTest implements Stage {
 
     /** Whether the renderer has compiled a non-empty mesh for the section containing {@code pos}. */
     private static boolean sectionHasTerrainMesh(Minecraft mc, BlockPos pos) {
+        // Sodium replaces the vanilla ViewArea mesh. Reading the latter under
+        // Sodium always reported false, even when its own section was built.
+        try {
+            var type = Class.forName("net.caffeinemc.mods.sodium.client.render.SodiumWorldRenderer");
+            var renderer = type.getMethod("instance").invoke(null);
+            var field = type.getDeclaredField("renderSectionManager");
+            field.setAccessible(true);
+            var manager = field.get(renderer);
+            if(manager==null)return false;
+            var get=manager.getClass().getDeclaredMethod("getRenderSection",int.class,int.class,int.class);
+            get.setAccessible(true);
+            var section=get.invoke(manager,pos.getX()>>4,pos.getY()>>4,pos.getZ()>>4);
+            if(section==null)return false;
+            int flags=(Integer)section.getClass().getMethod("getFlags").invoke(section);
+            var flagType=Class.forName("net.caffeinemc.mods.sodium.client.render.chunk.RenderSectionFlags");
+            int geometry=flagType.getField("MASK_HAS_BLOCK_GEOMETRY").getInt(null);
+            return (Boolean)section.getClass().getMethod("isBuilt").invoke(section)
+                    && !(Boolean)section.getClass().getMethod("isDisposed").invoke(section)
+                    && (flags&geometry)!=0;
+        } catch(ClassNotFoundException absent){
+            if(net.fabricmc.loader.api.FabricLoader.getInstance().isModLoaded("sodium"))
+                throw new IllegalStateException("Sodium mesh instrumentation unavailable",absent);
+        } catch(ReflectiveOperationException failed){
+            throw new IllegalStateException("Could not inspect Sodium's actual terrain mesh",failed);
+        }
         long node = SectionPos.asLong(pos.getX() >> 4, pos.getY() >> 4, pos.getZ() >> 4);
         for (var section : ((LevelRendererAccessor) mc.levelRenderer).oleland$viewArea().sections) {
             if (section != null && section.getSectionNode() == node) {

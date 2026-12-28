@@ -13,6 +13,7 @@ import net.minecraft.core.Direction;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.item.ItemEntity;
+import net.minecraft.world.entity.item.FallingBlockEntity;
 import net.minecraft.world.entity.item.PrimedTnt;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
@@ -132,6 +133,14 @@ public final class FabricSnapshotFixture implements DedicatedServerModInitialize
                         item.setPickUpDelay(38);
                         if (!level.addFreshEntity(charge) || !level.addFreshEntity(item) || !level.addFreshEntity(resting))
                             throw new AssertionError("fixture entities did not spawn");
+                        // Use vanilla falling-block creation from a real placed block. Its initial
+                        // position is left of the region-file boundary and it will land on the right.
+                        var sandSource = pos.getBlockAt(13, -51, 14);
+                        level.setBlock(sandSource, Blocks.SAND.defaultBlockState(), Block.UPDATE_CLIENTS);
+                        var sand = FallingBlockEntity.fall(level, sandSource, level.getBlockState(sandSource));
+                        sand.setDeltaMovement(0.57, -0.42, 0);
+                        if (!level.getBlockState(sandSource).isAir() || sand.isRemoved())
+                            throw new AssertionError("native falling sand did not start");
                     }
                     if (grouped && FabricBridge.restoring) {
                         System.out.println("RESTORED" + machineTrace(level, hopper, piston, pending));
@@ -177,10 +186,29 @@ public final class FabricSnapshotFixture implements DedicatedServerModInitialize
             throw new AssertionError("active entity frame rejected", invalid);
         }
         var ordered = plan.entities();
-        if (ordered.size() != 3 || !"minecraft:tnt".equals(ordered.getFirst().data().getStringOr("id", ""))
-                || !"minecraft:item".equals(ordered.getLast().data().getStringOr("id", "")))
+        if (ordered.size() != 4 || !"minecraft:tnt".equals(ordered.getFirst().data().getStringOr("id", ""))
+                || !"minecraft:falling_block".equals(ordered.getLast().data().getStringOr("id", "")))
             throw new AssertionError("lost original tick order");
         var item = a.getCompoundOrEmpty(FabricActiveEntities.KEY);
+        // Missing or mismatched start metadata and a block-entity payload fail closed.
+        int testedFalling = 0;
+        for (var mutation : List.<Consumer<CompoundTag>>of(
+                row -> row.remove("fallingStart"),
+                row -> row.putLong("fallingStart", new BlockPos(0,511,0).asLong()),
+                row -> row.getCompoundOrEmpty("data").put("TileEntityData",new CompoundTag()),
+                row -> row.getCompoundOrEmpty("data").getCompoundOrEmpty("BlockState").putString("Name","minecraft:anvil"))) {
+            var bad = a.copy();
+            var entries = bad.getCompoundOrEmpty(FabricActiveEntities.KEY).getListOrEmpty("entries");
+            var falling = entries.getCompoundOrEmpty(entries.size()-1);
+            if (!"minecraft:falling_block".equals(falling.getCompoundOrEmpty("data").getStringOr("id","")))
+                throw new AssertionError("falling entity missing from left capture");
+            mutation.accept(falling);
+            try {
+                new FabricActiveEntities.Import().read(bad,left,level);
+                throw new AssertionError("invalid falling block accepted");
+            } catch (IOException expected) { testedFalling++; }
+        }
+        System.out.println("PASS " + testedFalling + " rejected falling state mutations");
         List<Consumer<CompoundTag>> mutations = List.of(
                 meta -> meta.remove("entries"),
                 meta -> meta.putString("epoch", java.util.UUID.randomUUID().toString()),
@@ -280,7 +308,14 @@ public final class FabricSnapshotFixture implements DedicatedServerModInitialize
                 + " base=" + motion(level, piston) + " head=" + motion(level, piston.east())
                 + " load=" + motion(level, piston.east(2))
                 + " pendingLoads=" + pending.stream().map(at -> motion(level, at.east(2))).toList()
-                + entityTrace(level);
+                + entityTrace(level) + sandLanding(level,new ChunkPos(hopper));
+    }
+
+    private static String sandLanding(ServerLevel level, ChunkPos left) {
+        var hit = new java.util.ArrayList<Integer>();
+        for (int x = left.getMinBlockX(); x < left.getMinBlockX()+32; x++)
+            if (level.getBlockState(new BlockPos(x,-60,left.getMinBlockZ()+14)).is(Blocks.SAND)) hit.add(x);
+        return " landedSand="+hit;
     }
 
     private static String entityTrace(ServerLevel level) {
@@ -288,6 +323,8 @@ public final class FabricSnapshotFixture implements DedicatedServerModInitialize
         for (var entity : level.getAllEntities()) {
             String details;
             if (entity instanceof PrimedTnt charge) details = "tnt/" + charge.getFuse();
+            else if (entity instanceof FallingBlockEntity falling)
+                details = "sand/" + falling.time + "/" + falling.getStartPos().asLong();
             else if (entity instanceof ItemEntity item && item.getItem().is(Items.AMETHYST_SHARD))
                 details = "shard/" + item.getItem().getCount() + "/" + item.getAge();
             else if (entity instanceof ItemEntity item && item.getItem().is(Items.EMERALD))

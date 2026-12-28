@@ -3,6 +3,7 @@ package io.github.kelemiao.oleland.selftest;
 import com.mojang.blaze3d.platform.InputConstants;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
 import org.slf4j.Logger;
@@ -83,8 +84,24 @@ public final class SelfTest implements ClientModInitializer {
         }
         // The sandbox key is unbound by default, and an unbound key opens the settings screen (0.2.3).
         // Bind it for this run, so the held-key part tests the same path as a player who has bound it.
-        if (keyToHold.isUnbound()) {
-            keyToHold.setKey(InputConstants.Type.KEYSYM.getOrCreate(InputConstants.KEY_F9));
+        // Pick a real, unoccupied binding in the disposable test instance. The default
+        // remains UNKNOWN even after setKey; clicking it could target another mod's
+        // unbound mapping. Rebuild vanilla's key lookup and click the actual key.
+        var mappings=Minecraft.getInstance().options.keyMappings;
+        var bound=KeyBindingHelper.getBoundKeyOf(keyToHold);
+        boolean conflict=keyToHold.isUnbound();
+        for(var other:mappings)if(other!=keyToHold&&KeyBindingHelper.getBoundKeyOf(other).equals(bound))conflict=true;
+        if(conflict){
+            var used=new java.util.HashSet<InputConstants.Key>();
+            for(var other:mappings)if(other!=keyToHold)used.add(KeyBindingHelper.getBoundKeyOf(other));
+            InputConstants.Key free=null;
+            for(int code=org.lwjgl.glfw.GLFW.GLFW_KEY_F13;code<=org.lwjgl.glfw.GLFW.GLFW_KEY_F25;code++){
+                var candidate=InputConstants.Type.KEYSYM.getOrCreate(code);
+                if(!used.contains(candidate)){free=candidate;break;}
+            }
+            if(free==null)throw new IllegalStateException("No unoccupied test key");
+            keyToHold.setKey(free);
+            KeyMapping.resetMapping();
         }
     }
 
@@ -107,13 +124,13 @@ public final class SelfTest implements ClientModInitializer {
         }
         if (heldKey != null) {
             heldKey.setDown(true);
-            KeyMapping.click(heldKey.getDefaultKey());
+            KeyMapping.click(KeyBindingHelper.getBoundKeyOf(heldKey));
         }
     }
 
     private void strikeKey(Minecraft mc) {
         keyToStrike.setDown(true);
-        KeyMapping.click(keyToStrike.getDefaultKey());
+        KeyMapping.click(KeyBindingHelper.getBoundKeyOf(keyToStrike));
         struckKey = keyToStrike;
         keyToStrike = null;
     }

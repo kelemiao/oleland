@@ -42,8 +42,15 @@ public final class SnapshotRegression {
         DeferredPackets.forgetChunk(queue, new ClientboundForgetLevelChunkPacket(new ChunkPos(0, 0)));
         queue.keep(new ClientboundBlockUpdatePacket(BlockPos.ZERO, Blocks.GOLD_BLOCK.defaultBlockState()));
         queue.keep(new ClientboundBlockUpdatePacket(keep, Blocks.IRON_BLOCK.defaultBlockState()));
-        var replayed = new ArrayList<BlockPos>();
-        queue.replay(packet -> replayed.add(((ClientboundBlockUpdatePacket) packet).getPos()));
-        return queue.size() == 2 && replayed.equals(List.of(keep, BlockPos.ZERO));
+        var replayed = new ArrayList<ClientboundBlockUpdatePacket>();
+        if (queue.size() != 2) return false;
+        queue.replay(packet -> replayed.add((ClientboundBlockUpdatePacket) packet));
+        // A replacement occupies its actual later arrival position, and drain consumes
+        // the ledger. Test both surviving values, not just the old map's insertion order.
+        return queue.size() == 0 && replayed.size() == 2
+                && replayed.get(0).getPos().equals(BlockPos.ZERO)
+                && replayed.get(0).getBlockState().is(Blocks.GOLD_BLOCK)
+                && replayed.get(1).getPos().equals(keep)
+                && replayed.get(1).getBlockState().is(Blocks.IRON_BLOCK);
     }
 }

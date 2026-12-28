@@ -3,6 +3,8 @@ package io.github.kelemiao.oleland.kernel.execution;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.Locale;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.*;
 import java.util.function.Consumer;
 
@@ -13,9 +15,24 @@ public final class ServerDiagnostics {
     public static void main(String[] args) throws Exception {
         boolean inspect = args.length == 5 && "inspect".equals(args[0]);
         boolean probe = args.length == 7 && "probe".equals(args[0]);
-        if (!inspect && !probe) throw new IllegalArgumentException(
-                "(inspect|probe) (vanilla|fabric|paper|folia) TEMPLATE HEAP_MIB (BRIDGE_JAR|-) [APPROVED_SHA256 RUN_PARENT]");
+        boolean trace = args.length >= 9 && args.length <= 8 + SignalTrace.CHANNELS && "trace".equals(args[0]);
+        if (!inspect && !probe && !trace) throw new IllegalArgumentException(
+                "(inspect|probe) (vanilla|fabric|paper|folia) TEMPLATE HEAP_MIB (BRIDGE_JAR|-) [APPROVED_SHA256 RUN_PARENT]\n"
+                        + "trace fabric TEMPLATE HEAP_MIB BRIDGE_JAR APPROVED_SHA256 RUN_PARENT (1|10|100) X,Y,Z [X,Y,Z ...]");
         var kind = ServerInstallation.Kind.valueOf(args[1].toUpperCase(Locale.ROOT));
+        int ticks = 0;
+        List<SignalTrace.Point> points = List.of();
+        if (trace) {
+            if (kind != ServerInstallation.Kind.FABRIC) throw new IllegalArgumentException("Trace requires Fabric");
+            ticks = TickCommand.step(Integer.parseInt(args[7])).value();
+            var parsed = new ArrayList<SignalTrace.Point>();
+            for (int i=8;i<args.length;i++) {
+                var xyz=args[i].split(",",-1);
+                if (xyz.length!=3) throw new IllegalArgumentException("Expected X,Y,Z");
+                parsed.add(new SignalTrace.Point(Integer.parseInt(xyz[0]),Integer.parseInt(xyz[1]),Integer.parseInt(xyz[2])));
+            }
+            points=SignalTrace.validatePoints(parsed);
+        }
         var java = Path.of(ProcessHandle.current().info().command().orElseThrow());
         var profile = ServerInstallation.inspect(kind, java, Path.of(args[2]),
                 "-".equals(args[4]) ? null : Path.of(args[4]), Integer.parseInt(args[3]));
@@ -37,7 +54,8 @@ public final class ServerDiagnostics {
             }
         };
         try (var loader = Executors.newVirtualThreadPerTaskExecutor()) {
-            if (kind == ServerInstallation.Kind.FABRIC) run(new FabricProcessBackend(stage, log, null), loader);
+            if (trace) runTrace(FabricProcessBackend.instrumented(stage, log), loader, ticks, points);
+            else if (kind == ServerInstallation.Kind.FABRIC) run(new FabricProcessBackend(stage, log, null), loader);
             else if (kind == ServerInstallation.Kind.PAPER || kind == ServerInstallation.Kind.FOLIA)
                 runPlatform(new PlatformProcessBackend(stage, log), loader);
             else run(new DedicatedBackend(stage, log), loader);
@@ -46,6 +64,61 @@ public final class ServerDiagnostics {
             throw failure;
         }
         System.out.println("PASS process exited cleanly");
+    }
+
+    private static <T> T reply(CompletionStage<T> stage) throws Exception {
+        return stage.toCompletableFuture().get(12,TimeUnit.SECONDS);
+    }
+
+    /** Read-only native signals through the same reviewed installation and authenticated local bridge. */
+    private static void runTrace(FabricProcessBackend backend, Executor executor, int ticks,
+                                 List<SignalTrace.Point> points) throws Exception {
+        var run=BackendRun.start(backend,executor,ExecutionBackend.Capability.GLOBAL_CLOCK,
+                ExecutionBackend.Capability.SIGNAL_RECORDER);
+        FabricProcessBackend.Link host;
+        SignalTrace measured;
+        try (run) {
+            host=run.host();
+            long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(135);
+            while(!host.readyForLogin()){
+                if(host.failure()!=null)throw new IOException("Signal bridge startup failed",host.failure());
+                if(run.isRetired() || System.nanoTime()>=deadline)throw new IOException("Signal bridge did not become ready");
+                Thread.sleep(50);
+            }
+            var frozen=reply(host.apply(TickCommand.PAUSE));
+            if(!frozen.accepted() || !frozen.frozen() || frozen.stepping())throw new IOException("Clock did not freeze");
+            var initial=reply(host.configureSignals(points));
+            if(!initial.points().equals(points) || initial.frames().size()!=1
+                    || initial.frames().getFirst().gameTime()!=frozen.gameTime())throw new IOException("Invalid first signal sample");
+            if(!reply(host.apply(TickCommand.step(ticks))).accepted())throw new IOException("Trace step refused");
+            long stopAt=frozen.gameTime()+ticks;
+            long wait=System.nanoTime()+TimeUnit.SECONDS.toNanos(15);
+            while(true){
+                var clock=reply(host.readClock());
+                if(clock.frozen()&&!clock.stepping()&&clock.gameTime()==stopAt)break;
+                if(clock.gameTime()>stopAt||System.nanoTime()>=wait)throw new IOException("Trace step did not settle");
+                Thread.sleep(50);
+            }
+            measured=reply(host.readSignals());
+            if(measured.generation()!=initial.generation()||!measured.points().equals(points)
+                    ||measured.frames().size()!=ticks+1)throw new IOException("Incomplete native signal trace");
+            for(int i=0;i<measured.frames().size();i++)
+                if(measured.frames().get(i).gameTime()!=frozen.gameTime()+i)
+                    throw new IOException("Native signal trace has a gap");
+        } finally {
+            if(!run.awaitRetired(30000))throw new IOException("Signal process retirement timeout");
+        }
+        if(!(reply(host.termination()) instanceof Process child)||child.exitValue()!=0)
+            throw new IOException("Unexpected signal process exit");
+        // Publish only a complete trace after the disposable server has retired.
+        System.out.println("gameTime,x,y,z,status,block,power");
+        for(var frame:measured.frames())for(int k=0;k<points.size();k++){
+            var point=points.get(k);var sample=frame.samples().get(k);
+            System.out.printf("%d,%d,%d,%d,%s,%s,%s%n",frame.gameTime(),point.x(),point.y(),point.z(),
+                    !sample.loaded()?"UNLOADED":sample.known()?"KNOWN":"UNKNOWN",sample.block(),
+                    sample.known()?Integer.toString(sample.power()):"");
+        }
+        System.out.println("PASS "+measured.frames().size()+" native tick frames");
     }
 
     private static void runPlatform(PlatformProcessBackend backend, Executor executor) throws Exception {

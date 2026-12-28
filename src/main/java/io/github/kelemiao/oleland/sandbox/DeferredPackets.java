@@ -1,281 +1,172 @@
 package io.github.kelemiao.oleland.sandbox;
 
+import com.mojang.datafixers.util.Pair;
+import io.github.kelemiao.oleland.kernel.ReturnJournal;
 import io.github.kelemiao.oleland.mixin.session.MoveEntityPacketAccessor;
 import io.github.kelemiao.oleland.mixin.session.RotateHeadPacketAccessor;
 import net.minecraft.core.BlockPos;
-import net.minecraft.world.level.ChunkPos;
 import net.minecraft.network.protocol.Packet;
-import net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket;
-import net.minecraft.network.protocol.game.ClientboundEntityPositionSyncPacket;
-import net.minecraft.network.protocol.game.ClientboundForgetLevelChunkPacket;
-import net.minecraft.network.protocol.game.ClientboundLightUpdatePacket;
-import net.minecraft.network.protocol.game.ClientboundMoveEntityPacket;
-import net.minecraft.network.protocol.game.ClientboundMoveVehiclePacket;
-import net.minecraft.network.protocol.game.ClientboundPlayerRotationPacket;
-import net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket;
-import net.minecraft.network.protocol.game.ClientboundRotateHeadPacket;
-import net.minecraft.network.protocol.game.ClientboundSectionBlocksUpdatePacket;
-import net.minecraft.network.protocol.game.ClientboundSetEntityDataPacket;
-import net.minecraft.network.protocol.game.ClientboundSetEntityLinkPacket;
-import net.minecraft.network.protocol.game.ClientboundSetEquipmentPacket;
-import net.minecraft.network.protocol.game.ClientboundSetPassengersPacket;
-import net.minecraft.network.protocol.game.ClientboundSetTimePacket;
-import net.minecraft.network.protocol.game.ClientboundTeleportEntityPacket;
-import net.minecraft.network.protocol.game.ClientboundUpdateAttributesPacket;
-import net.minecraft.network.protocol.game.ClientboundUpdateMobEffectPacket;
+import net.minecraft.network.protocol.game.*;
 import net.minecraft.network.syncher.SynchedEntityData;
-
-import java.util.ArrayList;
-import java.util.HashMap;
-import java.util.LinkedHashMap;
-import java.util.List;
-import java.util.Map;
+import net.minecraft.world.entity.EquipmentSlot;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.ChunkPos;
+import java.util.*;
 import java.util.function.Consumer;
 
 /**
- * What the real server sent while the sandbox was on: kept in the order it came, and handed to the
- * client when the player is back, so that the real world is then as the server knows it.
- *
- * <p>Packets that only say where something is now stand in for the ones before them: of an entity's
- * movements only the latest is kept. The list stays short however long the sandbox is open, and nothing
- * is lost, because a movement that was not the latest no longer says where the entity is. What an entity
- * looks like is merged instead, value by value, since each such packet carries only what changed.
- *
- * <p>Live entries retain their relative order. Forgotten packets release their payload immediately,
- * and periodic compaction removes dead slots without changing the order of replay.
- *
- * <p>Used on the client thread only.
+ * Minecraft packet semantics at the edge of the autonomous return ledger.
+ * The real server's authoritative absolutes supersede earlier observations; partial
+ * payloads retain every increment or merge only compatible properties. Key domains
+ * prevent a retired entity or reloaded chunk from inheriting an earlier occupant's data.
+ * Used only on the client thread.
  */
 final class DeferredPackets {
-    /** One packet and where it came in the order. Its packet changes when a later one takes its place. */
-    private static final class Entry {
-        Packet<?> packet;
-        boolean counts = true;
-
-        Entry(Packet<?> packet) {
-            this.packet = packet;
-        }
-    }
-
-    private static final Object TIME = List.of("time");
-    private static final Object VEHICLE = List.of("vehicle");
-    private static final Object LOOK = List.of("look");
-    /** What a removal ends, by entity: every kind of packet that says something about one entity. */
-    private static final List<String> PER_ENTITY = List.of(
-            "move", "sync", "teleport", "head", "data", "equipment", "attributes", "passengers", "link");
-    private final Map<Long, List<Object>> blocksByChunk = new HashMap<>();
-    private int discarded;
-
-    private final List<Entry> order = new ArrayList<>();
-    private final Map<Object, Entry> latest = new HashMap<>();
-    /** What came in from the real server in all, those that replaced others included. */
+    private record EntityScope(int id){}
+    private record ChunkScope(long id){}
+    private record LightMask(BitSet sky,BitSet emptySky,BitSet block,BitSet emptyBlock){}
+    private enum Global { STATE }
+    private static final int RETURN_BUDGET=65536;
+    private final ReturnJournal<Packet<?>> journal=new ReturnJournal<>();
     private int received;
+    private boolean budgetReported;
 
-    /** How many packets came in since the sandbox opened. */
-    int received() {
-        return received;
+    int received(){return received;}
+    int size(){return journal.size();}
+    int peak(){return journal.peak();}
+    boolean needsReturn(){
+        if(size()<RETURN_BUDGET || budgetReported)return false;
+        budgetReported=true;
+        return true;
+    }
+    int blockUpdatesAt(BlockPos pos){
+        return journal.count(p->p instanceof ClientboundBlockUpdatePacket block && block.getPos().equals(pos));
     }
 
-    /** How many are kept to be handed over, those replaced left out. */
-    int size() {
-        return order.size() - discarded;
+    private static ReturnJournal.Key entity(int id,Object field){return new ReturnJournal.Key(new EntityScope(id),field);}
+    private static ReturnJournal.Key chunk(long id,Object field){return new ReturnJournal.Key(new ChunkScope(id),field);}
+    private static ReturnJournal.Key block(BlockPos p){return chunk(ChunkPos.asLong(p),List.of("block",p.immutable()));}
+    private static ReturnJournal.Key global(String field){return new ReturnJournal.Key(Global.STATE,field);}
+
+    void keep(Packet<?> packet){
+        if(received<Integer.MAX_VALUE)received++;
+        if(packet instanceof ClientboundSectionBlocksUpdatePacket section){
+            // Independent absolute block updates, never discard unrelated positions in a section.
+            section.runUpdates((pos,state)->keepOne(new ClientboundBlockUpdatePacket(pos.immutable(),state)));
+        }else keepOne(packet);
     }
 
-    /** How many block updates are kept for {@code pos}; for the self-test. */
-    int blockUpdatesAt(BlockPos pos) {
-        int count = 0;
-        for (Entry entry : order) {
-            if (entry.counts && entry.packet instanceof ClientboundBlockUpdatePacket update && update.getPos().equals(pos)) {
-                count++;
-            }
-        }
-        return count;
+    private void absoluteMotion(int id,Packet<?> packet){
+        var key=entity(id,"motion");
+        journal.supersede(key);
+        journal.replace(key,packet);
     }
 
-    /** Keeps a packet, where it came, unless a later one is to take its place. */
-    void keep(Packet<?> packet) {
-        if (packet instanceof ClientboundSectionBlocksUpdatePacket section) {
-            received++;
-            // A section packet may carry unrelated changes at many positions. Keeping it whole under
-            // one key makes the next packet for the same section erase all the others.
-            section.runUpdates((pos, state) -> keepOne(new ClientboundBlockUpdatePacket(pos.immutable(), state)));
-            return;
-        }
-        received++;
-        keepOne(packet);
+    private void keepOne(Packet<?> packet){
+        if(packet instanceof ClientboundMoveEntityPacket move){
+            // Deltas are relative to earlier position state, not interchangeable absolutes.
+            journal.append(entity(((MoveEntityPacketAccessor)move).oleland$entityId(),"motion"),packet);
+        }else if(packet instanceof ClientboundEntityPositionSyncPacket sync){
+            absoluteMotion(sync.id(),packet);
+        }else if(packet instanceof ClientboundTeleportEntityPacket teleport){
+            if(teleport.relatives().isEmpty())absoluteMotion(teleport.id(),packet);
+            else journal.append(entity(teleport.id(),"motion"),packet);
+        }else if(packet instanceof ClientboundRotateHeadPacket head){
+            journal.replace(entity(((RotateHeadPacketAccessor)head).oleland$entityId(),"head"),packet);
+        }else if(packet instanceof ClientboundSetEntityDataPacket data){
+            journal.replace(entity(data.id(),"data"),packet,(a,b)->mergeData((ClientboundSetEntityDataPacket)a,
+                    (ClientboundSetEntityDataPacket)b));
+        }else if(packet instanceof ClientboundSetEquipmentPacket equipment){
+            journal.replace(entity(equipment.getEntity(),"equipment"),packet,(a,b)->mergeEquipment(
+                    (ClientboundSetEquipmentPacket)a,(ClientboundSetEquipmentPacket)b));
+        }else if(packet instanceof ClientboundUpdateAttributesPacket attributes){
+            // Attribute packets describe only their listed attributes. Identical coverage is safely replaceable.
+            Set<?> coverage=new HashSet<>(attributes.getValues().stream().map(v->v.attribute()).toList());
+            journal.replace(entity(attributes.getEntityId(),List.of("attributes",Set.copyOf(coverage))),packet);
+        }else if(packet instanceof ClientboundSetPassengersPacket passengers){
+            journal.replace(entity(passengers.getVehicle(),"passengers"),packet);
+        }else if(packet instanceof ClientboundSetEntityLinkPacket link){
+            journal.replace(entity(link.getSourceId(),"link"),packet);
+        }else if(packet instanceof ClientboundUpdateMobEffectPacket effect){
+            journal.replace(entity(effect.getEntityId(),List.of("effect",effect.getEffect().getRegisteredName())),packet);
+        }else if(packet instanceof ClientboundRemoveMobEffectPacket effect){
+            journal.replace(entity(effect.entityId(),List.of("effect",effect.effect().getRegisteredName())),packet);
+        }else if(packet instanceof ClientboundAddEntityPacket added){
+            // Entity IDs can be reused. Keep spawn order and retire any previous occupant's queued details.
+            journal.forgetScope(new EntityScope(added.getId()));
+            journal.append(packet);
+        }else if(packet instanceof ClientboundSetTimePacket){
+            journal.replace(global("time"),packet);
+        }else if(packet instanceof ClientboundMoveVehiclePacket){
+            journal.replace(global("vehicle"),packet);
+        }else if(packet instanceof ClientboundPlayerRotationPacket){
+            journal.replace(global("look"),packet);
+        }else if(packet instanceof ClientboundLevelChunkWithLightPacket full){
+            long id=ChunkPos.asLong(full.getX(),full.getZ());
+            journal.supersedeScope(new ChunkScope(id));
+            journal.replace(chunk(id,"full"),packet);
+        }else if(packet instanceof ClientboundLightUpdatePacket light){
+            // A light packet covers only selected sections. Equal masks are complete
+            // replacements for those sections; different masks keep their arrival order.
+            var d=light.getLightData();
+            var mask=new LightMask((BitSet)d.getSkyYMask().clone(),(BitSet)d.getEmptySkyYMask().clone(),
+                    (BitSet)d.getBlockYMask().clone(),(BitSet)d.getEmptyBlockYMask().clone());
+            journal.replace(chunk(ChunkPos.asLong(light.getX(),light.getZ()),mask),packet);
+        }else if(packet instanceof ClientboundBlockUpdatePacket update){
+            journal.replace(block(update.getPos()),packet);
+        }else if(packet instanceof ClientboundBlockEntityDataPacket data){
+            // NBT needs its own block type already present; never move a later type
+            // change backwards over this payload.
+            journal.seal(block(data.getPos()));
+            journal.append(chunk(ChunkPos.asLong(data.getPos()),"block-entity"),packet);
+        }else if(packet instanceof ClientboundBlockEventPacket event){
+            // A native event (for example a boundary piston) can consume state in
+            // neighbouring chunks. Keep every prerequisite ahead of this event,
+            // even if a later complete chunk replaces the final terrain.
+            var center = new ChunkPos(event.getPos());
+            for (int dx=-1;dx<=1;dx++)for(int dz=-1;dz<=1;dz++)
+                journal.sealScope(new ChunkScope(ChunkPos.asLong(center.x+dx,center.z+dz)));
+            journal.append(packet);
+        }else journal.append(packet);
     }
 
-    private void keepOne(Packet<?> packet) {
-        if (discarded >= 1024 && discarded >= order.size() / 3) {
-            order.removeIf(entry -> !entry.counts);
-            discarded = 0;
-        }
-        Object key = keyOf(packet);
-        if (key == null) {
-            order.add(new Entry(packet));
-            return;
-        }
-        Entry before = latest.get(key);
-        if (before == null) {
-            Entry entry = new Entry(packet);
-            latest.put(key, entry);
-            if (packet instanceof ClientboundBlockUpdatePacket update) {
-                blocksByChunk.computeIfAbsent(ChunkPos.asLong(update.getPos()), ignored -> new ArrayList<>()).add(key);
-            }
-            order.add(entry);
-        } else if (packet instanceof ClientboundSetEntityDataPacket data) {
-            before.packet = merged((ClientboundSetEntityDataPacket) before.packet, data);
-        } else {
-            before.packet = packet;
-        }
+    private static ClientboundSetEntityDataPacket mergeData(ClientboundSetEntityDataPacket before,ClientboundSetEntityDataPacket after){
+        var values=new LinkedHashMap<Integer,SynchedEntityData.DataValue<?>>();
+        for(var value:before.packedItems())values.put(value.id(),value);
+        for(var value:after.packedItems())values.put(value.id(),value);
+        return new ClientboundSetEntityDataPacket(after.id(),List.copyOf(values.values()));
     }
 
-    /** What the two packets say together: the values of the later one over those of the earlier. */
-    private static ClientboundSetEntityDataPacket merged(ClientboundSetEntityDataPacket before, ClientboundSetEntityDataPacket after) {
-        Map<Integer, SynchedEntityData.DataValue<?>> values = new LinkedHashMap<>();
-        for (SynchedEntityData.DataValue<?> value : before.packedItems()) {
-            values.put(value.id(), value);
-        }
-        for (SynchedEntityData.DataValue<?> value : after.packedItems()) {
-            values.put(value.id(), value);
-        }
-        return new ClientboundSetEntityDataPacket(after.id(), List.copyOf(values.values()));
+    private static ClientboundSetEquipmentPacket mergeEquipment(ClientboundSetEquipmentPacket before,ClientboundSetEquipmentPacket after){
+        var slots=new LinkedHashMap<EquipmentSlot,Pair<EquipmentSlot,ItemStack>>();
+        for(var value:before.getSlots())slots.put(value.getFirst(),value);
+        for(var value:after.getSlots())slots.put(value.getFirst(),value);
+        return new ClientboundSetEquipmentPacket(after.getEntity(),List.copyOf(slots.values()));
     }
 
-    /**
-     * Forgets an entity the real server's spawning of which was already shown to the screen while the
-     * sandbox was in charge (another player joining or coming into view): replaying it on leaving would
-     * add the same entity a second time. Call after {@link #keep} has taken the spawn packet.
-     */
-    void forgetAddedEntity(int id) {
-        for (Entry entry : order) {
-            if (entry.counts && entry.packet instanceof net.minecraft.network.protocol.game.ClientboundAddEntityPacket added
-                    && added.getId() == id) {
-                discard(entry);
-            }
-        }
+    /** A live, absolute pose already replaced all earlier unseen motion. */
+    void forgetMotion(int id){journal.forget(entity(id,"motion"));}
+
+    /** A player's spawn has already been shown during local experimentation. */
+    void forgetAddedEntity(int id){
+        journal.rewrite(p->p instanceof ClientboundAddEntityPacket added && added.getId()==id ? null:p);
+    }
+    void forgetRemoveEntities(int id){
+        journal.rewrite(p->{
+            if(!(p instanceof ClientboundRemoveEntitiesPacket removed)||!removed.getEntityIds().contains(id))return p;
+            var left=new it.unimi.dsi.fastutil.ints.IntArrayList();
+            for(int other:removed.getEntityIds())if(other!=id)left.add(other);
+            return left.isEmpty()?null:new ClientboundRemoveEntitiesPacket(left);
+        });
     }
 
-    /**
-     * Takes an entity out of removals kept for the way back, because the real server has just spawned
-     * it again and that spawn was already shown now. A later removal still keeps its place and is
-     * replayed; only the older one that the new spawn superseded is dropped.
-     */
-    void forgetRemoveEntities(int id) {
-        for (Entry entry : order) {
-            if (!entry.counts || !(entry.packet instanceof ClientboundRemoveEntitiesPacket removed)
-                    || !removed.getEntityIds().contains(id)) {
-                continue;
-            }
-            it.unimi.dsi.fastutil.ints.IntList left = new it.unimi.dsi.fastutil.ints.IntArrayList();
-            for (int other : removed.getEntityIds()) {
-                if (other != id) {
-                    left.add(other);
-                }
-            }
-            if (left.isEmpty()) {
-                discard(entry);
-            } else {
-                entry.packet = new ClientboundRemoveEntitiesPacket(left);
-            }
-        }
+    static void forgetEntities(DeferredPackets queue,ClientboundRemoveEntitiesPacket packet){
+        for(int id:packet.getEntityIds())queue.journal.forgetScope(new EntityScope(id));
+    }
+    static void forgetChunk(DeferredPackets queue,ClientboundForgetLevelChunkPacket packet){
+        queue.journal.supersedeScope(new ChunkScope(packet.pos().toLong()));
     }
 
-    /** Forgets what was kept for entities that are gone: it would bring them back. */
-    static void forgetEntities(DeferredPackets queue, ClientboundRemoveEntitiesPacket packet) {
-        for (int id : packet.getEntityIds()) {
-            for (String kind : PER_ENTITY) {
-                queue.forget(List.of(kind, id));
-            }
-        }
-    }
-
-    /** Forgets what was kept for a chunk the server sent again as a whole. */
-    static void forgetChunk(DeferredPackets queue, ClientboundForgetLevelChunkPacket packet) {
-        List<Object> blocks = queue.blocksByChunk.remove(packet.pos().toLong());
-        if (blocks != null) blocks.forEach(queue::forget);
-        queue.forget(List.of("light", packet.pos().x, packet.pos().z));
-    }
-
-    private void discard(Entry entry) {
-        entry.counts = false;
-        entry.packet = null;
-        discarded++;
-    }
-
-    private void forget(Object key) {
-        Entry entry = latest.remove(key);
-        if (entry != null) {
-            discard(entry);
-        }
-    }
-
-    /** Hands everything that is kept to {@code handle}, oldest first. */
-    void replay(Consumer<Packet<?>> handle) {
-        for (Entry entry : order) {
-            if (entry.counts) {
-                handle.accept(entry.packet);
-            }
-        }
-    }
-
-    void clear() {
-        order.clear();
-        latest.clear();
-        blocksByChunk.clear();
-        discarded = 0;
-    }
-
-    /**
-     * What a packet is the latest word on, or {@code null} if every one of its kind has to be kept. Two
-     * packets with the same key say the same thing about the same thing, and the later one is the truth.
-     */
-    private static Object keyOf(Packet<?> packet) {
-        if (packet instanceof ClientboundMoveEntityPacket move) {
-            return List.of("move", ((MoveEntityPacketAccessor) move).oleland$entityId());
-        }
-        if (packet instanceof ClientboundEntityPositionSyncPacket sync) {
-            return List.of("sync", sync.id());
-        }
-        if (packet instanceof ClientboundTeleportEntityPacket teleport) {
-            return List.of("teleport", teleport.id());
-        }
-        if (packet instanceof ClientboundRotateHeadPacket head) {
-            return List.of("head", ((RotateHeadPacketAccessor) head).oleland$entityId());
-        }
-        if (packet instanceof ClientboundSetEntityDataPacket data) {
-            return List.of("data", data.id());
-        }
-        if (packet instanceof ClientboundSetEquipmentPacket equipment) {
-            return List.of("equipment", equipment.getEntity());
-        }
-        if (packet instanceof ClientboundUpdateAttributesPacket attributes) {
-            return List.of("attributes", attributes.getEntityId());
-        }
-        if (packet instanceof ClientboundSetPassengersPacket passengers) {
-            return List.of("passengers", passengers.getVehicle());
-        }
-        if (packet instanceof ClientboundSetEntityLinkPacket link) {
-            return List.of("link", link.getSourceId());
-        }
-        if (packet instanceof ClientboundUpdateMobEffectPacket effect) {
-            return List.of("effect", effect.getEntityId(), effect.getEffect().getRegisteredName());
-        }
-        if (packet instanceof ClientboundSetTimePacket) {
-            return TIME;
-        }
-        if (packet instanceof ClientboundMoveVehiclePacket) {
-            return VEHICLE;
-        }
-        if (packet instanceof ClientboundPlayerRotationPacket) {
-            return LOOK;
-        }
-        if (packet instanceof ClientboundLightUpdatePacket light) {
-            return List.of("light", light.getX(), light.getZ());
-        }
-        if (packet instanceof ClientboundBlockUpdatePacket block) {
-            return List.of("block", block.getPos());
-        }
-        return null;
-    }
+    void replay(Consumer<Packet<?>> handler){journal.drain(handler);}
+    void clear(){journal.clear();}
 }
