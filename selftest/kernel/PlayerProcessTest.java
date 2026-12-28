@@ -38,6 +38,7 @@ public final class PlayerProcessTest implements AutoCloseable {
     private volatile boolean playing;
     private volatile String denied;
     private final UUID loginId;
+    private static Vec3 destination = new Vec3(-12.25, -60, 8.75);
 
     private PlayerProcessTest(InetSocketAddress address, String name) {
         loginId = UUIDUtil.createOfflinePlayerUUID(name);
@@ -94,7 +95,7 @@ public final class PlayerProcessTest implements AutoCloseable {
             case ClientboundLoginPacket login -> playing = true;
             case ClientboundPlayerPositionPacket position -> {
                 pose = PositionMoveRotation.calculateAbsolute(pose, position.change(), position.relatives());
-                if (pose.position().equals(new Vec3(-12.25, -60, 8.75))) delayedTeleport = position.id();
+                if (pose.position().equals(destination)) delayedTeleport = position.id();
                 else acknowledge(position.id());
             }
             case ClientboundContainerSetContentPacket content -> {
@@ -132,7 +133,7 @@ public final class PlayerProcessTest implements AutoCloseable {
             connection.tick();
             var contents = inventory;
             if (playing && delayedTeleport >= 0 && selected == 6 && contents.size() == 46 && contents.get(42).is(Items.REPEATER)
-                    && contents.get(45).getCount() == 43 && pose.position().equals(new Vec3(-12.25, -60, 8.75))
+                    && contents.get(45).getCount() == 43 && pose.position().equals(destination)
                     && pose.yRot() == 112.5F && pose.xRot() == -23.25F) {
                 System.out.println("PASS native login, teleport, selected slot and inventory packets");
                 return;
@@ -185,9 +186,12 @@ public final class PlayerProcessTest implements AutoCloseable {
         }
     }
 
-    private static PlayerSnapshot run(Path java, Path dir, int port, Executor executor, PlayerSnapshot initial) throws Exception {
-        var backend = FabricProcessBackend.playerProbe(java, dir, System.out::println, ID, initial);
-        var run = BackendRun.start(backend, executor, ExecutionBackend.Capability.PLAYER_SNAPSHOT);
+    private static PlayerSnapshot run(Path java, Path dir, int port, Executor executor, PlayerSnapshot initial,
+                                      SessionTrace trace) throws Exception {
+        var backend = trace == null ? FabricProcessBackend.playerProbe(java, dir, System.out::println, ID, initial)
+                : FabricProcessBackend.sessionProbe(java, dir, System.out::println, ID, trace.initial());
+        var run = BackendRun.start(backend, executor, trace == null ? ExecutionBackend.Capability.PLAYER_SNAPSHOT
+                : ExecutionBackend.Capability.FROZEN_SESSION);
         FabricProcessBackend.Link link;
         PlayerSnapshot result;
         try (run) {
@@ -213,20 +217,31 @@ public final class PlayerProcessTest implements AutoCloseable {
                 client.connection.send(new ServerboundPlayerLoadedPacket());
                 if (get(link.observePlayer()).status() != PlayerSnapshot.Status.SYNCING)
                     throw new AssertionError("read before teleport confirmation");
+                if (trace != null && (get(link.captureSession(SessionTrace.AREA)).isPresent()
+                        || get(link.apply(TickCommand.step(1))).accepted()))
+                    throw new AssertionError("released before teleport confirmation");
                 client.acknowledge(client.delayedTeleport);
                 result = waitFor(link, PlayerSnapshot.Status.CAPTURED);
                 client.compare(result, clock.gameTime());
-                if (!get(link.apply(TickCommand.RESUME)).accepted()
-                        || get(link.observePlayer()).status() != PlayerSnapshot.Status.UNAVAILABLE)
-                    throw new AssertionError("captured running player");
-                get(link.apply(TickCommand.PAUSE));
-                System.out.println("PASS frozen " + (initial == null ? "source" : "restore")
-                        + " UUID, game time, position, angles, selected slot, components, equipment and offhand");
+                if (trace != null) trace.check(link, clock.gameTime(), client::compare);
+                if (trace == null || !trace.drift) {
+                    if (!get(link.apply(TickCommand.RESUME)).accepted()
+                            || get(link.observePlayer()).status() != PlayerSnapshot.Status.UNAVAILABLE)
+                        throw new AssertionError("captured running player");
+                    if (trace != null && get(link.captureSession(SessionTrace.AREA)).isPresent())
+                        throw new AssertionError("captured running session");
+                    get(link.apply(TickCommand.PAUSE));
+                    System.out.println("PASS frozen " + (initial == null ? "source" : "restore")
+                            + " UUID, game time, position, angles, selected slot, components, equipment and offhand");
+                }
             }
-            waitFor(link, PlayerSnapshot.Status.DEPARTED);
+            var terminal = trace != null && trace.drift ? PlayerSnapshot.Status.REJECTED : PlayerSnapshot.Status.DEPARTED;
+            waitFor(link, terminal);
+            if (trace != null && get(link.captureSession(SessionTrace.AREA)).isPresent())
+                throw new AssertionError("captured departed player");
             refused(address, NAME);
             if (!get(link.readClock()).frozen() || get(link.apply(TickCommand.step(1))).accepted()
-                    || get(link.observePlayer()).status() != PlayerSnapshot.Status.DEPARTED)
+                    || get(link.observePlayer()).status() != terminal)
                 throw new AssertionError("clock or profile reused after disconnect");
             System.out.println("PASS blocked wrong profile, early ticks and same-profile reconnect");
         } finally {
@@ -275,9 +290,16 @@ public final class PlayerProcessTest implements AutoCloseable {
         var java = Path.of(args[0]);
         int port = Integer.parseInt(args[2]);
         try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
-            var frame = run(java, source, port, executor, null);
-            rejectDuplicate(java, source.resolveSibling("player-invalid"), executor, frame);
-            run(java, source.resolveSibling("player-target"), port, executor, frame);
+            boolean combined = args.length == 4 && args[3].equals("combined");
+            if (combined) destination = new Vec3(-517.25, -60, 673.75);
+            var trace = combined ? new SessionTrace() : null;
+            var frame = run(java, source, port, executor, null, trace);
+            if (!combined) rejectDuplicate(java, source.resolveSibling("player-invalid"), executor, frame);
+            if (combined) {
+                run(java, source.resolveSibling("player-drift"), port, executor, frame, trace.replay(0, true));
+                run(java, source.resolveSibling("player-motion"), port, executor, frame, trace.replay(1, false));
+            }
+            run(java, source.resolveSibling("player-target"), port, executor, frame, trace);
         }
         System.out.println("PASS independent source and clean receiver, native login, delayed ack, disconnect and reaping");
     }

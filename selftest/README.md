@@ -107,9 +107,9 @@ if ($results[0] -ne 'PASS' -or $ms.Count -ne 24) { throw 'incomplete run' }
 ```powershell
 ./gradlew.bat :1.21.11:buildAndCollect :1.21.11:fabricBridge
 $java = (Get-Command java.exe).Source
-$client = 'build/libs/0.3.86/oleland-0.3.86+1.21.11.jar'
+$client = 'build/libs/0.3.87/oleland-0.3.87+1.21.11.jar'
 $main = 'io.github.kelemiao.oleland.kernel.execution.ServerDiagnostics'
-$bridge = 'build/libs/0.3.86/bridge/oleland-fabric-bridge-0.3.86+1.21.11.jar'
+$bridge = 'build/libs/0.3.87/bridge/oleland-fabric-bridge-0.3.87+1.21.11.jar'
 $template = 'run-selftest/server-combined054'
 & $java -cp $client $main inspect fabric $template 1536 $bridge
 ```
@@ -153,8 +153,8 @@ $template = 'run-selftest/server-combined054'
 
 ```powershell
 ./gradlew.bat :1.21.11:fabricBridge :1.21.11:bridgeFixture
-$bridge = 'build/libs/0.3.86/bridge/oleland-fabric-bridge-0.3.86+1.21.11.jar'
-$fixture = 'versions/1.21.11/build/bridge-test/oleland-bridge-fixture-0.3.86+1.21.11.jar'
+$bridge = 'build/libs/0.3.87/bridge/oleland-fabric-bridge-0.3.87+1.21.11.jar'
+$fixture = 'versions/1.21.11/build/bridge-test/oleland-bridge-fixture-0.3.87+1.21.11.jar'
 ./selftest/kernel/dedicated.ps1 -Template $template -Java $java -BridgeJar $bridge
 ./selftest/kernel/dedicated.ps1 -Template $template -Java $java -BridgeJar $bridge -FixtureJar $fixture -SnapshotTest
 ```
@@ -183,6 +183,20 @@ $fixture = 'versions/1.21.11/build/bridge-test/oleland-bridge-fixture-0.3.86+1.2
 
 脚本依次运行源服、重复槽位拒绝用例和干净接收服。只有源服安装测试夹具。无窗口客户端使用游戏本身的 `Connection` 与包编解码器，处理配置注册表、物品同步、位置确认与断开。测试刻意推迟传送确认，并核对游戏连接和控制通道的独立读数。两次成功登录都应看到 `PASS native login`、`PASS frozen` 和 `PASS blocked wrong profile`。中间的 `INSTALL` 拒绝配有 `PASS duplicate stack refused before login`。最后检查 `PASS independent source and clean receiver`。日志和测试世界仅保留在本机。
 
+### 玩家与跨区机器同刻交接
+
+沿用上述模板、Java、桥接包及夹具。与单玩家测试相同，只使用回环地址和隔离的离线测试身份。
+
+```powershell
+./selftest/kernel/dedicated.ps1 -Template $template -Java $java -BridgeJar $bridge -FixtureJar $fixture -CombinedTest
+```
+
+脚本串行启动四个 JVM。源服的玩家位于区块 `(-33, 42)`，相邻区块为 `(-32, 42)`。捕获游戏刻 2 到 13 作为对照。故障接收服在登录时将箱内红石从 37 改为 36，预期 `PASS rejected container drift`，步进与解冻都应失败。随后两个干净接收服分别从第 3 刻与第 2 刻开始，只有正式桥接包，均不安装测试夹具。
+
+检查两组 `SESSION verified +0` 至 `+10` 和两条 `PASS same frozen tick`。脚本对照游戏包里的玩家和背包，再核对每刻的区块坐标、游戏刻、方块与生物群系、容器、方块与流体计划刻、事件及活动实体。方块实体按位置比较，队列保留执行顺序，跨进程不比较本地生成的队列标识。缺失落点、未加载区块、延迟传送确认、断开和重连也必须受限。
+
+### 规则扩展隔离
+
 分别执行下面两轮，检查原版模式从未挂载测试入口，以及启用后只在沙盒运行时产生配对回调。测试入口只在自测构建里登记。两轮之间保留各自的 `build/selftest/result.txt`。
 
 ```powershell
@@ -207,7 +221,7 @@ try {
 
 ```powershell
 ./gradlew.bat :1.21.11:build '-Poleland.selftest=release'
-$testJar = (Resolve-Path 'versions/1.21.11/build/libs/oleland-0.3.86+1.21.11.jar').Path
+$testJar = (Resolve-Path 'versions/1.21.11/build/libs/oleland-0.3.87+1.21.11.jar').Path
 ./selftest/release/launch.ps1 -Scenario realservux -Dest $copy -ServerProperties $properties -Jar $testJar -Run 1 -Xmx 5G
 ```
 

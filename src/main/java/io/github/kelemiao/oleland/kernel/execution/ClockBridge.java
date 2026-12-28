@@ -5,10 +5,11 @@ import java.net.*;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.Base64;
+import java.util.List;
 import java.util.UUID;
 
 /**
- * Version 1. A clock-only peer uses fixed frames. Separate chunk and player probes bound their own NBT.
+ * Version 1. A clock-only peer uses fixed frames. Combined snapshots require a separate capability and a single reply.
  * No login credentials, paths, arbitrary commands, object streams or registrations travel on this socket.
  */
 public final class ClockBridge {
@@ -22,7 +23,9 @@ public final class ClockBridge {
     private static final int BLOCK_EVENTS = 8;
     private static final int ACTIVE_ENTITIES = 16;
     private static final int PLAYER = 32;
+    private static final int SESSION = 64;
     private static final int TERRAIN = SNAPSHOT | BLOCK_EVENTS | ACTIVE_ENTITIES;
+    private static final int COMBINED = CLOCK | TERRAIN | BATCH | PLAYER | SESSION;
     private static final int SECRET_BYTES = 32;
 
     public record State(boolean accepted, long gameTime, boolean frozen, boolean stepping, float rate) {}
@@ -88,6 +91,12 @@ public final class ClockBridge {
         return bridge;
     }
 
+    static ClockBridge forSession(UUID id) {
+        var bridge = fresh(true, true);
+        bridge.player = java.util.Objects.requireNonNull(id);
+        return bridge;
+    }
+
     String ticket(int port) {
         return port + ":" + session + ":" + Base64.getUrlEncoder().encodeToString(secret);
     }
@@ -101,7 +110,7 @@ public final class ClockBridge {
         out.writeInt(VERSION);
         out.writeLong(session);
         out.write(secret);
-        out.writeInt(CLOCK | TERRAIN | BATCH | PLAYER);
+        out.writeInt(COMBINED);
         out.flush();
     }
 
@@ -111,6 +120,7 @@ public final class ClockBridge {
         in.readFully(received);
         require(MessageDigest.isEqual(secret, received));
         int required = CLOCK | (chunks ? TERRAIN : 0) | (batch ? BATCH : 0) | (player != null ? PLAYER : 0);
+        if (chunks && player != null) required = COMBINED;
         int common = in.readInt() & required;
         require(common == required);
         out.writeInt(common);
@@ -156,6 +166,7 @@ public final class ClockBridge {
     }
 
     void bootstrap(DataInputStream in, DataOutputStream out, ChunkBatch initial) throws IOException {
+        require(player == null);
         if (!chunks) return;
         out.writeLong(session);
         out.writeLong(0);
@@ -174,13 +185,20 @@ public final class ClockBridge {
     }
 
     int bootstrapPlayer(DataInputStream in, DataOutputStream out, PlayerSnapshot initial) throws IOException {
+        return bootstrapPlayer(in, out, initial, null);
+    }
+
+    int bootstrapPlayer(DataInputStream in, DataOutputStream out, PlayerSnapshot initial, ChunkBatch terrain)
+            throws IOException {
         require(player != null && (initial == null || initial.id().equals(player)));
+        require(chunks ? (initial == null) == (terrain == null) : terrain == null);
         out.writeLong(session);
         out.writeLong(0);
         out.writeLong(player.getMostSignificantBits());
         out.writeLong(player.getLeastSignificantBits());
         out.writeBoolean(initial != null);
         if (initial != null) initial.write(out);
+        if (terrain != null) terrain.write(out);
         out.flush();
         require(in.readLong() == session && in.readLong() == 0);
         int status = in.readUnsignedByte();
@@ -201,12 +219,37 @@ public final class ClockBridge {
         return PlayerSnapshot.Observation.read(in, player);
     }
 
+    FrozenSession captureSession(DataInputStream in, DataOutputStream out, List<ChunkBatch.Position> positions)
+            throws IOException {
+        require(chunks && player != null);
+        out.writeLong(session);
+        out.writeLong(++sequence);
+        out.writeByte(7);
+        out.writeInt(positions.size());
+        for (var pos : positions) {
+            out.writeInt(pos.x());
+            out.writeInt(pos.z());
+        }
+        out.flush();
+        require(in.readLong() == session && in.readLong() == sequence);
+        int code = in.readUnsignedByte();
+        if (code == 0) return null;
+        require(code == 1);
+        var frame = FrozenSession.read(in, player);
+        require(frame.positions().equals(positions));
+        return frame;
+    }
+
+    @FunctionalInterface public interface SessionReader {
+        FrozenSession capture(List<ChunkBatch.Position> positions) throws Exception;
+    }
+
     @FunctionalInterface public interface PlayerReader {
         PlayerSnapshot.Observation observe() throws Exception;
     }
 
     ChunkSnapshot capture(DataInputStream in, DataOutputStream out, int x, int z) throws IOException {
-        require(chunks && ChunkSnapshot.valid(x, z));
+        require(chunks && player == null && ChunkSnapshot.valid(x, z));
         out.writeLong(session);
         out.writeLong(++sequence);
         out.writeByte(5);
@@ -263,14 +306,19 @@ public final class ClockBridge {
             bridge.hello(out);
             int capabilities = in.readInt();
             require(capabilities == CLOCK || capabilities == (CLOCK | PLAYER) || capabilities == (CLOCK | TERRAIN)
-                    || capabilities == (CLOCK | TERRAIN | BATCH));
+                    || capabilities == (CLOCK | TERRAIN | BATCH) || capabilities == COMBINED);
             chunks = (capabilities & SNAPSHOT) != 0;
             if ((capabilities & PLAYER) != 0) {
                 require(in.readLong() == bridge.session && in.readLong() == 0);
                 bridge.player = new UUID(in.readLong(), in.readLong());
-                if (in.readBoolean()) initialPlayer = PlayerSnapshot.read(in, bridge.player);
-            }
-            if (chunks) {
+                if (in.readBoolean()) {
+                    if (chunks) {
+                        var frame = FrozenSession.read(in, bridge.player);
+                        initialPlayer = frame.player();
+                        initial = frame.chunks();
+                    } else initialPlayer = PlayerSnapshot.read(in, bridge.player);
+                }
+            } else if (chunks) {
                 require(in.readLong() == bridge.session && in.readLong() == 0);
                 if (in.readBoolean()) {
                     initial = (capabilities & BATCH) != 0 ? ChunkBatch.read(in)
@@ -279,6 +327,7 @@ public final class ClockBridge {
             }
         }
 
+        public boolean combined() { return chunks && bridge.player != null; }
         public UUID playerId() { return bridge.player; }
         public PlayerSnapshot initialPlayer() { return initialPlayer; }
         public ChunkBatch initial() { return initial; }
@@ -320,19 +369,36 @@ public final class ClockBridge {
         }
 
         public void serve(Handler handler, Reader reader, PlayerReader players) throws Exception {
-            require(booted && (players != null) == (bridge.player != null));
+            serve(handler, reader, players, null);
+        }
+
+        public void serve(Handler handler, Reader reader, PlayerReader players, SessionReader sessions) throws Exception {
+            require(booted && (players != null) == (bridge.player != null) && combined() == (sessions != null));
             while (true) {
                 require(in.readLong() == bridge.session && in.readLong() == ++bridge.sequence);
                 int opcode = in.readUnsignedByte();
                 int value = in.readInt();
-                if (opcode == 6) {
+                if (opcode == 7) {
+                    require(combined() && value > 0 && value <= ChunkBatch.MAX_CHUNKS);
+                    var requested = new java.util.ArrayList<ChunkBatch.Position>(value);
+                    try {
+                        for (int i = 0; i < value; i++)
+                            requested.add(new ChunkBatch.Position(in.readInt(), in.readInt()));
+                        var result = sessions.capture(ChunkBatch.validateRequest(requested));
+                        header();
+                        out.writeBoolean(result != null);
+                        if (result != null) result.write(out);
+                    } catch (IllegalArgumentException invalid) {
+                        throw new IOException("Invalid session request", invalid);
+                    }
+                } else if (opcode == 6) {
                     require(players != null && value == 0);
                     var result = players.observe();
                     header();
                     result.write(out);
                 } else if (opcode == 5) {
                     int z = in.readInt();
-                    require(chunks && ChunkSnapshot.valid(value, z));
+                    require(chunks && !combined() && ChunkSnapshot.valid(value, z));
                     var snapshot = reader.capture(value, z);
                     header();
                     out.writeBoolean(snapshot != null);

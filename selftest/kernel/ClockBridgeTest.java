@@ -153,6 +153,67 @@ public final class ClockBridgeTest {
         System.out.println("PASS bridge startup stages, legacy rejection, malformed and stale replies");
     }
 
+    private static void combinedFrames() throws IOException {
+        var id = new java.util.UUID(99, 2);
+        var protocol = ClockBridge.forSession(id);
+        var ticket = protocol.ticket(12345).split(":");
+        long session = Long.parseLong(ticket[1]);
+        var secret = Base64.getUrlDecoder().decode(ticket[2]);
+        var out = new DataOutputStream(OutputStream.nullOutputStream());
+        for (int bit = 1; bit <= 64; bit <<= 1) {
+            int incomplete = 127 ^ bit;
+            rejects(() -> protocol.accept(hello(session, secret, 1, incomplete), out));
+        }
+        protocol.accept(hello(session, secret, 1, 127), out);
+        var player = new PlayerSnapshot(id, 22, -0.25, -60, -16.01, 15, 0, 3, new byte[]{1});
+        var a = new ChunkBatch.Position(-1, -2);
+        var b = new ChunkBatch.Position(0, -1);
+        var positions = List.of(a, b);
+        var left = new ChunkSnapshot(-1, -2, 22, new byte[]{1});
+        var right = new ChunkSnapshot(0, -1, 22, new byte[]{2});
+        var frame = FrozenSession.capture(player, positions, (x, z) -> x == -1 ? left : right);
+        if (frame == null || !frame.positions().equals(positions)
+                || FrozenSession.capture(player, List.of(b), (x, z) -> right) != null
+                || FrozenSession.capture(player, positions, (x, z) -> x == -1 ? left : null) != null
+                || FrozenSession.capture(player, positions, (x, z) -> right) != null
+                || FrozenSession.capture(player, positions, (x, z) ->
+                        new ChunkSnapshot(x, z, 23, new byte[]{1})) != null)
+            throw new AssertionError("incomplete, mixed or negative-coordinate transfer");
+        var ack = java.nio.ByteBuffer.allocate(19).putLong(session).putLong(0).put((byte) 1).putShort((short) 4321);
+        rejects(() -> protocol.bootstrapPlayer(input(ack.array()), out, player, null));
+        rejects(() -> protocol.bootstrapPlayer(input(ack.array()), out, null, frame.chunks()));
+        rejects(() -> protocol.bootstrap(input(ack.array()), out, frame.chunks()));
+        rejects(() -> protocol.capture(chunk(session, 1, -35, 1), out, -35, 42));
+        var handshake = new ByteArrayOutputStream();
+        if (protocol.bootstrapPlayer(input(ack.array()), new DataOutputStream(handshake), player, frame.chunks()) != 4321)
+            throw new AssertionError("lost port during session bootstrap");
+        var request = input(handshake.toByteArray());
+        if (request.readLong() != session || request.readLong() != 0 || request.readLong() != 99
+                || request.readLong() != 2 || request.readUnsignedByte() != 1
+                || !FrozenSession.read(request, id).positions().equals(positions) || request.read() != -1)
+            throw new AssertionError("combined bootstrap is not a single frame");
+        var bytes = new ByteArrayOutputStream();
+        var wire = new DataOutputStream(bytes);
+        wire.writeLong(session);
+        wire.writeLong(1);
+        wire.writeByte(1);
+        frame.write(wire);
+        var reply = bytes.toByteArray();
+        if (protocol.captureSession(input(reply), out, positions).chunks().size() != 2)
+            throw new AssertionError("lost chunks");
+        rejects(() -> protocol.captureSession(input(reply), out, positions));
+        java.nio.ByteBuffer.wrap(reply).putLong(8, 3);
+        rejects(() -> protocol.captureSession(input(reply), out, positions.reversed()));
+        java.nio.ByteBuffer.wrap(reply).putLong(8, 4).put(16, (byte) 2);
+        rejects(() -> protocol.captureSession(input(reply), out, positions));
+        var body = Arrays.copyOfRange(reply, 17, reply.length);
+        rejects(() -> FrozenSession.read(input(body), new java.util.UUID(99, 3)));
+        rejects(() -> FrozenSession.read(input(Arrays.copyOf(body, body.length - 1)), id));
+        rejects(() -> FrozenSession.read(input(java.nio.ByteBuffer.wrap(body.clone()).putLong(16, 21).array()), id));
+        rejects(() -> FrozenSession.read(input(java.nio.ByteBuffer.wrap(body.clone()).putDouble(24, 64).array()), id));
+        System.out.println("PASS combined capability, UUID, negative owner, time, reply order, missing and stale frames");
+    }
+
     private static void playerFrames() throws IOException {
         var owner = new java.util.UUID(17, 19);
         var other = new java.util.UUID(17, 20);
@@ -207,6 +268,7 @@ public final class ClockBridgeTest {
 
     public static void main(String[] args) throws Exception {
         playerFrames();
+        combinedFrames();
         startupReplies();
         batchFrames();
         snapshotExtension();

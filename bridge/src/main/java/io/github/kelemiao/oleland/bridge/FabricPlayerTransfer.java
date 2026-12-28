@@ -1,6 +1,8 @@
 package io.github.kelemiao.oleland.bridge;
 
 import io.github.kelemiao.oleland.bridge.mixin.PlayerTeleportAccessor;
+import io.github.kelemiao.oleland.kernel.execution.ChunkBatch;
+import io.github.kelemiao.oleland.kernel.execution.FrozenSession;
 import io.github.kelemiao.oleland.kernel.execution.PlayerSnapshot;
 import io.github.kelemiao.oleland.kernel.execution.PlayerSnapshot.Observation;
 import io.github.kelemiao.oleland.kernel.execution.PlayerSnapshot.Status;
@@ -32,13 +34,20 @@ final class FabricPlayerTransfer {
     private final UUID profile;
     private ServerGamePacketListenerImpl connection;
     private boolean verified;
+    private final boolean combined;
+    private final List<ChunkBatch.Position> required;
     private Status status = Status.WAITING;
     private PlayerSnapshot initial;
     private List<ItemStackWithSlot> items;
     private CompoundTag expectedInventory;
+    private FabricChunkIO.Imported expectedWorld;
 
-    FabricPlayerTransfer(MinecraftServer server, UUID profile, PlayerSnapshot input) throws IOException {
+    FabricPlayerTransfer(MinecraftServer server, UUID profile, PlayerSnapshot input, boolean combined,
+                         ChunkBatch terrain) throws IOException {
         this.server = server;
+        this.combined = combined;
+        required = terrain == null ? List.of() : terrain.frames().stream()
+                .map(f -> new ChunkBatch.Position(f.x(), f.z())).toList();
         this.profile = profile;
         this.initial = input;
         if (initial != null) items = decode(initial.inventory());
@@ -57,7 +66,7 @@ final class FabricPlayerTransfer {
         });
         ServerPlayConnectionEvents.JOIN.register((handler, sender, host) -> {
             if (host != server) return;
-            if (!profile.equals(handler.player.getUUID()) || status != Status.WAITING) {
+            if (!FabricBridge.ready || !profile.equals(handler.player.getUUID()) || status != Status.WAITING) {
                 handler.disconnect(Component.literal("Player probe not available"));
                 return;
             }
@@ -77,12 +86,19 @@ final class FabricPlayerTransfer {
             }
         });
         ServerPlayConnectionEvents.DISCONNECT.register((handler, host) -> {
-            if (host != server || handler != connection) return;
-            if (status != Status.REJECTED) status = Status.DEPARTED;
-            connection = null;
-            initial = null;
-            expectedInventory = null;
+            if (host != server) return;
+            host.execute(() -> {
+                if (handler != connection) return;
+                if (status != Status.REJECTED) status = Status.DEPARTED;
+                connection = null;
+                clearTransfer();
+            });
         });
+    }
+
+    void expectWorld(FabricChunkIO.Imported world) {
+        if (!combined || initial == null || world == null) throw new IllegalStateException("Unexpected world");
+        expectedWorld = world;
     }
 
     boolean canAdvance() {
@@ -92,9 +108,7 @@ final class FabricPlayerTransfer {
 
     private void reject(ServerGamePacketListenerImpl handler) {
         status = Status.REJECTED;
-        initial = null;
-        expectedInventory = null;
-        items = null;
+        clearTransfer();
         handler.disconnect(Component.literal("Player transfer rejected"));
     }
 
@@ -182,9 +196,39 @@ final class FabricPlayerTransfer {
         }
     }
 
+    /** A frozen world can still process player packets. Never yield the server thread between reads. */
+    FrozenSession capture(List<ChunkBatch.Position> positions, FabricChunkIO.Capture capture) {
+        if (!combined || (!verified && !required.isEmpty() && !positions.equals(required))) return null;
+        var frame = observe().snapshot();
+        if (frame == null) return null;
+        try {
+            if (initial != null && expectedWorld == null) return null;
+            var result = FabricChunkIO.captureSession(server, positions, capture, connection.player, frame, expectedWorld);
+            if (result == null || !connection.isAcceptingMessages()) return null;
+            confirm();
+            return result;
+        } catch (IOException | IllegalArgumentException unavailable) {
+            if (initial != null) reject(connection);
+            return null;
+        }
+    }
+
+    private void confirm() {
+        clearTransfer();
+        verified = true;
+    }
+
+    private void clearTransfer() {
+        initial = null;
+        expectedInventory = null;
+        expectedWorld = null;
+        items = null;
+    }
+
     private Observation readPlayer() throws IOException {
         if (!server.isSameThread()) throw new IllegalStateException("Player read outside simulation thread");
-        if (connection == null || status == Status.REJECTED || status == Status.DEPARTED) return state(status);
+        if (status == Status.REJECTED || status == Status.DEPARTED) return new Observation(status, null);
+        if (connection == null) return state(status == Status.WAITING ? Status.WAITING : Status.DEPARTED);
         var player = connection.player;
         if (!connection.isAcceptingMessages() || player.hasDisconnected()
                 || server.getPlayerList().getPlayer(profile) != player) return state(Status.DEPARTED);
@@ -201,16 +245,15 @@ final class FabricPlayerTransfer {
         var frame = new PlayerSnapshot(profile, player.level().getGameTime(), player.getX(), player.getY(), player.getZ(),
                 player.getYRot(), player.getXRot(), inventory.getSelectedSlot(), bytes);
         if (initial != null) {
-            if (initial.x() != frame.x() || initial.y() != frame.y() || initial.z() != frame.z()
+            if ((combined && initial.gameTime() != frame.gameTime())
+                    || initial.x() != frame.x() || initial.y() != frame.y() || initial.z() != frame.z()
                     || initial.yaw() != frame.yaw() || initial.pitch() != frame.pitch()
                     || initial.selected() != frame.selected() || !expectedInventory.equals(tag)) {
                 reject(connection);
                 return state(Status.REJECTED);
             }
-            initial = null;
-            expectedInventory = null;
         }
-        verified = true;
+        if (!combined) confirm();
         status = Status.CAPTURED;
         return new Observation(status, frame);
     }

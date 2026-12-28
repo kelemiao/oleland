@@ -2,6 +2,9 @@ package io.github.kelemiao.oleland.bridge;
 
 import io.github.kelemiao.oleland.kernel.execution.ChunkSnapshot;
 import io.github.kelemiao.oleland.kernel.execution.ChunkBatch;
+import io.github.kelemiao.oleland.kernel.execution.FrozenSession;
+import io.github.kelemiao.oleland.kernel.execution.PlayerSnapshot;
+import net.minecraft.server.level.ServerPlayer;
 import java.io.*;
 import java.nio.file.*;
 import java.util.*;
@@ -50,6 +53,35 @@ final class FabricChunkIO {
             com.mojang.logging.LogUtils.getLogger().warn("Unavailable entity snapshot at {}: {}", pos, unavailable.getMessage());
             return null;
         }
+    }
+
+    static FrozenSession captureSession(MinecraftServer server, List<ChunkBatch.Position> positions,
+                                        Capture capture, ServerPlayer player, PlayerSnapshot frame,
+                                        Imported expected) throws IOException {
+        var level = server.overworld();
+        var owners = new HashSet<ChunkPos>();
+        for (var pos : positions) {
+            var chunk = new ChunkPos(pos.x(), pos.z());
+            if (!level.getChunkSource().isPositionTicking(chunk.toLong())) return null;
+            owners.add(chunk);
+        }
+        if (!owners.contains(player.chunkPosition()) || level.getEntity(frame.id()) != player) return null;
+        // One pass over each world-wide queue, even for a 64-chunk machine. Encode one chunk at a time.
+        var events = capture.events.index(level, owners);
+        if (events == null) return null;
+        var entities = capture.entities.index(level, owners, player);
+        var check = expected == null ? null : new Readback(expected);
+        var result = FrozenSession.capture(frame, positions, (x, z) -> {
+            var tag = terrain(server, x, z);
+            if (tag == null) return null;
+            var owner = new ChunkPos(x, z);
+            events.attach(owner, tag);
+            entities.attach(owner, tag);
+            if (check != null) check.checkChunk(server, x, z, tag);
+            return encode(x, z, tag);
+        });
+        if (check != null && result != null) check.finish();
+        return result;
     }
 
     private static CompoundTag terrain(MinecraftServer server, int x, int z) {
@@ -205,7 +237,7 @@ final class FabricChunkIO {
                     List<FabricActiveEntities.Saved> entities) {}
 
     /** Called during SERVER_STARTING, with no live world or region storage. */
-    static Imported install(MinecraftServer server, ChunkBatch batch) throws IOException {
+    static Imported install(MinecraftServer server, ChunkBatch batch, UUID playerId) throws IOException {
         var root = server.getWorldPath(LevelResource.ROOT).toAbsolutePath().normalize();
         var region = root.resolve("region");
         // Main has already created the fresh level.dat. Region storage must still be absent.
@@ -214,6 +246,9 @@ final class FabricChunkIO {
         var tags = new ArrayList<CompoundTag>(batch.frames().size());
         var plan = new Import();
         for (var frame : batch.frames()) tags.add(validateInput(server, frame, plan));
+        if (playerId != null)
+            for (var entity : plan.entities.entities())
+                check(!entity.id().equals(playerId), "player UUID also present in active entities");
         // A partial write remains in the disposable staging directory and is never opened by Minecraft.
         var staging = Files.createTempDirectory(root, ".oleland-chunks-");
         var info = new RegionStorageInfo("oleland-test", Level.OVERWORLD, "chunk");
@@ -246,6 +281,14 @@ final class FabricChunkIO {
         int x = expected.getInt("xPos").orElseThrow(), z = expected.getInt("zPos").orElseThrow();
         check(server.overworld().getChunkSource().isPositionTicking(new ChunkPos(x,z).toLong()), "chunk not ticking");
         var actual = terrain(server, x, z);
+        verifyContents(expected, actual);
+        System.out.println("VERIFIED loaded chunk " + x + "," + z + " sections=" + palettes(actual).size()
+                + " block entities=" + actual.getListOrEmpty("block_entities").size()
+                + " block ticks=" + actual.getListOrEmpty("block_ticks").size()
+                + " fluid ticks=" + actual.getListOrEmpty("fluid_ticks").size());
+    }
+
+    private static void verifyContents(CompoundTag expected, CompoundTag actual) throws IOException {
         check(actual != null, "imported chunk was not loaded");
         check(palettes(expected).equals(palettes(actual)), "terrain or biomes changed on load");
         // The native block entity map has no stable iteration order. Keep tick ordering significant.
@@ -255,10 +298,31 @@ final class FabricChunkIO {
             var after = actual.getList(key).orElseThrow();
             check(before.equals(after), "load changed " + key);
         }
-        System.out.println("VERIFIED loaded chunk " + x + "," + z + " sections=" + palettes(actual).size()
-                + " block entities=" + actual.getListOrEmpty("block_entities").size()
-                + " block ticks=" + actual.getListOrEmpty("block_ticks").size()
-                + " fluid ticks=" + actual.getListOrEmpty("fluid_ticks").size());
+    }
+
+    /** A login listener can still change the frozen world between chunk activation and teleport ACK. */
+    private static final class Readback {
+        private final Imported expected;
+        private final Import actual = new Import();
+        private int next;
+
+        Readback(Imported expected) { this.expected = expected; }
+
+        void checkChunk(MinecraftServer server, int x, int z, CompoundTag tag) throws IOException {
+            var original = expected.chunks().get(next++);
+            check(x == original.getInt("xPos").orElseThrow() && z == original.getInt("zPos").orElseThrow(),
+                    "landing region changed");
+            verifyContents(original, tag);
+            var pos = new ChunkPos(x, z);
+            actual.events.read(tag, pos, server.overworld());
+            actual.entities.read(tag, pos, server.overworld());
+        }
+
+        void finish() throws IOException {
+            check(next == expected.chunks().size(), "incomplete login readback");
+            check(expected.entities().equals(actual.entities.entities()), "entities changed during login");
+            check(expected.events().equals(actual.events.events()), "events changed during login");
+        }
     }
 
     private static Map<BlockPos, CompoundTag> blockEntities(CompoundTag nbt) throws IOException {

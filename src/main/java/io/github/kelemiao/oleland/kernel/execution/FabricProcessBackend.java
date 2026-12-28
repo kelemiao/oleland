@@ -20,6 +20,8 @@ public final class FabricProcessBackend implements ExecutionBackend<FabricProces
             Scheduling.SINGLE, Set.of(Capability.GLOBAL_CLOCK, Capability.CHUNK_SNAPSHOT));
     private static final Profile PLAYERS = new Profile("fabric-player-probe", Deployment.PROCESS,
             Scheduling.SINGLE, Set.of(Capability.GLOBAL_CLOCK, Capability.PLAYER_SNAPSHOT));
+    private static final Profile SESSIONS = new Profile("fabric-session-probe", Deployment.PROCESS,
+            Scheduling.SINGLE, Set.of(Capability.GLOBAL_CLOCK, Capability.PLAYER_SNAPSHOT, Capability.FROZEN_SESSION));
     private final UUID player;
     private PlayerSnapshot initialPlayer;
     private final DedicatedBackend process;
@@ -61,6 +63,15 @@ public final class FabricProcessBackend implements ExecutionBackend<FabricProces
         return new FabricProcessBackend(new DedicatedBackend(java, directory, log), false, null, profile, initial);
     }
 
+    /** Combined mode never accepts independently sampled player and chunk frames. */
+    public static FabricProcessBackend sessionProbe(Path java, Path directory, Consumer<String> log,
+                                                     UUID profile, FrozenSession initial) {
+        Objects.requireNonNull(profile);
+        if (initial != null && !initial.player().id().equals(profile)) throw new IllegalArgumentException("Wrong player");
+        return new FabricProcessBackend(new DedicatedBackend(java, directory, log), true,
+                initial == null ? null : initial.chunks(), profile, initial == null ? null : initial.player());
+    }
+
     private FabricProcessBackend(DedicatedBackend process, boolean snapshots, ChunkBatch initial) {
         this(process, snapshots, initial, null, null);
     }
@@ -74,12 +85,15 @@ public final class FabricProcessBackend implements ExecutionBackend<FabricProces
         this.initial = initial;
     }
 
-    @Override public Profile profile() { return player != null ? PLAYERS : snapshots ? SNAPSHOTS : PROFILE; }
+    @Override public Profile profile() {
+        if (player != null) return snapshots ? SESSIONS : PLAYERS;
+        return snapshots ? SNAPSHOTS : PROFILE;
+    }
 
     @Override public void prepare() throws IOException {
         process.prepare();
-        protocol = player != null ? ClockBridge.forPlayer(player)
-                : ClockBridge.fresh(snapshots, initial != null && initial.frames().size() > 1);
+        if (player != null) protocol = snapshots ? ClockBridge.forSession(player) : ClockBridge.forPlayer(player);
+        else protocol = ClockBridge.fresh(snapshots, initial != null && initial.frames().size() > 1);
         listener = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"));
         listener.setSoTimeout(120000);
     }
@@ -167,7 +181,7 @@ public final class FabricProcessBackend implements ExecutionBackend<FabricProces
                 phase = Phase.BOOTSTRAP;
                 accepted.setSoTimeout(120000);
                 if (playerPort == 0) protocol.bootstrap(in, out, initial);
-                else if (protocol.bootstrapPlayer(in, out, initialPlayer) != playerPort)
+                else if (protocol.bootstrapPlayer(in, out, initialPlayer, initial) != playerPort)
                     throw new IOException("Player port differs from the staged endpoint");
                 initialPlayer = null;
                 initial = null;
@@ -244,6 +258,12 @@ public final class FabricProcessBackend implements ExecutionBackend<FabricProces
             return request(protocol::observePlayer);
         }
 
+        public CompletionStage<Optional<FrozenSession>> captureSession(List<ChunkBatch.Position> requested) {
+            if (playerPort == 0 || !snapshots) throw new UnsupportedOperationException("Combined mode required");
+            var positions = ChunkBatch.validateRequest(requested);
+            return request((in, out) -> Optional.ofNullable(protocol.captureSession(in, out, positions)));
+        }
+
         public CompletionStage<ClockBridge.State> readClock() { return request(clock(null)); }
         public CompletionStage<ClockBridge.State> apply(TickCommand command) {
             return request(clock(Objects.requireNonNull(command)));
@@ -254,7 +274,7 @@ public final class FabricProcessBackend implements ExecutionBackend<FabricProces
          * interleave. On a miss or a change of world time, publish no partial result.
          */
         public CompletionStage<Optional<ChunkBatch>> captureGroup(List<ChunkBatch.Position> requested) {
-            if (!snapshots) throw new UnsupportedOperationException("Snapshot support was not requested");
+            if (!snapshots || playerPort != 0) throw new UnsupportedOperationException("Chunk-only mode required");
             var positions = ChunkBatch.validateRequest(requested);
             return request((in, out) -> {
                 var result = new ArrayList<ChunkSnapshot>(positions.size());
@@ -274,7 +294,7 @@ public final class FabricProcessBackend implements ExecutionBackend<FabricProces
 
         /** Empty means not frozen or unavailable. Do not treat missing data as an air chunk. */
         public CompletionStage<Optional<ChunkSnapshot>> capture(int x, int z) {
-            if (!snapshots) throw new UnsupportedOperationException("Snapshot support was not requested");
+            if (!snapshots || playerPort != 0) throw new UnsupportedOperationException("Chunk-only mode required");
             if (!ChunkSnapshot.valid(x, z)) throw new IllegalArgumentException("Chunk outside world bounds");
             return request((in, out) -> Optional.ofNullable(protocol.capture(in, out, x, z)));
         }

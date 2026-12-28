@@ -4,13 +4,21 @@
 > 仓库：`C:\IdeaProjects\oleland`  
 > 当前分支：`wip/sync-features`  
 > HEAD：本文件随本轮的最后一个提交一起入库，提交号以 `git log -1` 为准；它之前的提交见“Git”一节。  
-> 当前版本字段：`0.3.86`。从 0.3.39 起，启动日志和沙盒 HUD 从 Fabric 元数据读取同一版本号。
+> 当前版本字段：`0.3.87`。从 0.3.39 起，启动日志和沙盒 HUD 从 Fabric 元数据读取同一版本号。
 
 本文件记录当前进度、用户累计目标、已有证据和交接步骤。开始下一轮工作时先检查源码与 Git 状态，并 `git fetch origin`；不要假定上游没有更新（协作者会直接往 `main` 推功能）。
 
 ## 当前开发顺序（1.21.11 基线）
 
 以[路线图](docs/roadmap.md)为准。0.3.67 已接入分组设置和沙盒内工具。后续补齐单人支持，独立编写 Oleland 沙盒内核，替换 Simulatica 移植实现，保留 Minecraft 原版模拟逻辑和现有功能。26.x 原生适配暂缓。[交互原型](docs/ui-preview.html)只使用示例记录。
+
+## 0.3.87 玩家和跨区机器同刻交接
+
+- 从已推送的 `afee8de` 继续。新增独立诊断 `FabricProcessBackend.sessionProbe` 和 `FrozenSession`。在同一个冻结任务中读取玩家和有序区块组，一次建立实体和事件索引，保留跨区顺序。按来源游戏刻激活区块，首次传送确认后复核完整世界与玩家。没有改变游戏内默认内嵌路径。详见[协议和边界](docs/execution-backends.md)。
+- `build/kernel087/final-Combined.log` 对应[同刻交接实验](selftest/README.md)。四个服务端串行运行。源服生成机器、测试物品及活动实体。故障接收服在登录期间把箱子内红石从 37 改成 36，控制端确认接管被拒绝且时钟保持冻结。两个正常接收服都没有夹具，从第 3 刻活塞运动中和第 2 刻三个事件待执行时分别恢复，逐刻回读到第 13 刻与第 12 刻。两个起点与后续各 10 刻和同次源服记录一致。
+- 早期 `drift-before.log` 在源服断开时出现一次服务器已记录退出但查询持续返回 UNAVAILABLE，未进入故障接收服。现将离线清理放回服务器线程，已结束或缺少连接的状态不能再回到暂不可用。`combined2.log` 和优化索引后的 `final-Combined.log` 均通过了断开、拒绝与重复登录测试。
+- 同目录 `prod.log`、`jars.log`、`kernel.log`、`machines.log` 已核对构建、三包隔离、协议和机器。最终桥接包的 `final-Group.log` 和 `final-Snapshot.log` 分别通过五轮跨区、两轮单区块各十刻对照。`final-Player.log`、`final-Clock.log` 通过分模式回归。`probe.log` 和 `recovery.log` 确认正式包步进、拒绝、取消和重启后回收。不要提交这些本机日志及测试世界。
+- 下一步在内嵌真实快照上区分原版服务端直接读数、客户端观测、Servux 补齐、推断和缺失。先检查 `SandboxSession.kernelStatus`、`ToldInFull`、`WorldSnapshot` 与机器激活路径。按会话、维度和采集时点保留来源，覆盖超时、乱序、迟到和退出。继续验证内嵌 TNT 等待及双连接隔离。本轮没有启动真实整合包客户端，不据此推断进入速度或真实玩家接管可用。
 
 ## 0.3.86 独立 Fabric 玩家登录与背包交接
 

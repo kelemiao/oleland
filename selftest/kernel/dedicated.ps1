@@ -1,6 +1,7 @@
 # Run only with a trusted, already installed 1.21.11 vanilla or Fabric test server.
 param([Parameter(Mandatory=$true)][string]$Template, [string]$Java = (Get-Command java.exe).Source,
-      [string]$BridgeJar, [string]$FixtureJar, [switch]$SnapshotTest, [switch]$GroupTest, [switch]$PlayerTest)
+      [string]$BridgeJar, [string]$FixtureJar, [switch]$SnapshotTest, [switch]$GroupTest, [switch]$PlayerTest, [switch]$CombinedTest)
+if ($CombinedTest) { $PlayerTest = $true }
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')).Path
 $kernel = Join-Path $root 'src/main/java/io/github/kelemiao/oleland/kernel'
@@ -50,7 +51,16 @@ if ($PlayerTest) {
     # Copy before installing the source fixture. The receiver has only the production bridge.
     $target = Join-Path $work 'player-target'
     Copy-Item -LiteralPath $server -Destination $target -Recurse
-    Copy-Item -LiteralPath $server -Destination (Join-Path $work 'player-invalid') -Recurse
+    if ($CombinedTest) {
+        Copy-Item -LiteralPath $server -Destination (Join-Path $work 'player-motion') -Recurse
+        $drift = Join-Path $work 'player-drift'
+        Copy-Item -LiteralPath $server -Destination $drift -Recurse
+        Copy-Item -LiteralPath $FixtureJar -Destination (Join-Path $drift 'mods/oleland-bridge-fixture.jar')
+        New-Item -ItemType File -Path (Join-Path $drift 'oleland-drift.fixture') | Out-Null
+        New-Item -ItemType File -Path (Join-Path $server 'oleland-adjacent.fixture') | Out-Null
+    } else {
+        Copy-Item -LiteralPath $server -Destination (Join-Path $work 'player-invalid') -Recurse
+    }
     New-Item -ItemType File -Path (Join-Path $server 'oleland-player.fixture') | Out-Null
     Copy-Item -LiteralPath $FixtureJar -Destination (Join-Path $mods 'oleland-bridge-fixture.jar')
     $cache = Join-Path $root '.gradle/loom-cache'
@@ -62,9 +72,10 @@ if ($PlayerTest) {
     Push-Location -LiteralPath $work
     try {
         $env:CLASSPATH = "$work;$($mapped.FullName);" + (Get-Content -LiteralPath $dependencies -Raw).Trim()
-        javac --release 21 -encoding UTF-8 -d $work "$kernel/ServerLane.java" @files "$PSScriptRoot/PlayerProcessTest.java"
+        javac --release 21 -encoding UTF-8 -d $work "$kernel/ServerLane.java" @files "$PSScriptRoot/PlayerProcessTest.java" "$PSScriptRoot/SessionTrace.java"
         if ($LASTEXITCODE) { throw 'Player test compilation failed' }
-        & $Java PlayerProcessTest $Java $server $port | Tee-Object -FilePath (Join-Path $work 'probe.log')
+        $mode = if ($CombinedTest) { 'combined' } else { 'player' }
+        & $Java PlayerProcessTest $Java $server $port $mode | Tee-Object -FilePath (Join-Path $work 'probe.log')
         if ($LASTEXITCODE) { throw 'Dedicated player test failed' }
     } finally {
         $env:CLASSPATH = $prior

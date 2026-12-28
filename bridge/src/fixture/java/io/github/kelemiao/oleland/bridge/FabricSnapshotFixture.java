@@ -32,11 +32,20 @@ import net.minecraft.world.ticks.TickPriority;
 /** Opt-in fixture in a disposable installation. Only the source is populated. */
 public final class FabricSnapshotFixture implements DedicatedServerModInitializer {
     @Override public void onInitializeServer() {
-        if (java.nio.file.Files.isRegularFile(java.nio.file.Path.of("oleland-player.fixture"))) {
-            FabricPlayerFixture.register();
+        if (java.nio.file.Files.isRegularFile(java.nio.file.Path.of("oleland-drift.fixture"))) {
+            if (System.getenv(ClockBridge.ENV) == null) return;
+            // Simulate a listener changing the machine after startup verification, while the clock is frozen.
+            net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents.JOIN.register((handler, sender, host) -> {
+                var box = (ChestBlockEntity) host.overworld().getBlockEntity(new ChunkPos(-33, 42).getBlockAt(4, -58, 3));
+                box.setItem(7, new ItemStack(Items.REDSTONE, 36));
+                System.out.println("FIXTURE changed container during login");
+            });
             return;
         }
-        register(java.nio.file.Files.isRegularFile(java.nio.file.Path.of("oleland-adjacent.fixture")));
+        boolean grouped = java.nio.file.Files.isRegularFile(java.nio.file.Path.of("oleland-adjacent.fixture"));
+        boolean player = java.nio.file.Files.isRegularFile(java.nio.file.Path.of("oleland-player.fixture"));
+        if (player) FabricPlayerFixture.register(grouped);
+        if (!player || grouped) register(grouped);
     }
 
     private static void register(boolean grouped) {
@@ -159,8 +168,9 @@ public final class FabricSnapshotFixture implements DedicatedServerModInitialize
         var b = new CompoundTag();
         var plan = new FabricActiveEntities.Import();
         try {
-            capture.attach(level, left, a);
-            capture.attach(level, right, b);
+            var player = level.getServer().getPlayerList().getPlayerByName("OlelandProbe");
+            capture.attach(level, left, a, player);
+            capture.attach(level, right, b, player);
             plan.read(a, left, level);
             plan.read(b, right, level);
         } catch (IOException invalid) {

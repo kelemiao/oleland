@@ -39,14 +39,16 @@ public final class FabricBridge implements DedicatedServerModInitializer {
                 peer = ClockBridge.connect(ticket);
                 if (peer.playerId() != null) {
                     var target = peer.initialPlayer();
-                    players = new FabricPlayerTransfer(server, peer.playerId(), target);
+                    players = new FabricPlayerTransfer(server, peer.playerId(), target, peer.combined(), peer.initial());
                     if (target != null) awaited = List.of(new ChunkPos(net.minecraft.core.BlockPos.containing(
                             target.x(), target.y(), target.z())));
                 }
                 restoring = peer.initial() != null;
                 if (restoring) {
                     awaited = peer.initial().frames().stream().map(f -> new ChunkPos(f.x(), f.z())).toList();
-                    imported = FabricChunkIO.install(server, peer.initial());
+                    imported = FabricChunkIO.install(server, peer.initial(), peer.playerId());
+                    // Before any chunk activates: vanilla rebases pending delays against this clock.
+                    if (peer.combined()) server.getWorldData().overworldData().setGameTime(peer.initial().gameTime());
                 }
             } catch (Exception failure) {
                 reject(server, ClockBridge.Rejection.INSTALL, failure);
@@ -86,6 +88,7 @@ public final class FabricBridge implements DedicatedServerModInitializer {
                     for (var expected : imported.chunks()) FabricChunkIO.verify(server, expected);
                     FabricActiveEntities.restore(world, awaited, imported.entities());
                     FabricBlockEvents.restore(world, awaited, imported.events());
+                    if (players != null) players.expectWorld(imported);
                 }
                 imported = null;
                 startClock(server);
@@ -108,7 +111,9 @@ public final class FabricBridge implements DedicatedServerModInitializer {
                 socket.serve(command -> server.submit(() -> onServer(server, command)).get(5, TimeUnit.SECONDS),
                         (x, z) -> FabricChunkIO.encode(x, z, server.submit(() ->
                                 FabricChunkIO.capture(server, x, z, capture)).get(5, TimeUnit.SECONDS)),
-                        players == null ? null : () -> server.submit(players::observe).get(5, TimeUnit.SECONDS));
+                        players == null ? null : () -> server.submit(players::observe).get(5, TimeUnit.SECONDS),
+                        !peer.combined() ? null : positions -> server.submit(() ->
+                                players.capture(positions, capture)).get(5, TimeUnit.SECONDS));
             } catch (Exception closed) {
                 if (server.isRunning()) server.halt(false);
             }

@@ -8,6 +8,7 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.UUIDUtil;
 import net.minecraft.nbt.*;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.util.ProblemReporter;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntitySpawnReason;
@@ -82,39 +83,66 @@ final class FabricActiveEntities {
     }
 
     void attach(ServerLevel level, ChunkPos owner, CompoundTag frame) throws IOException {
-        if (!level.areEntitiesActuallyLoadedAndTicking(owner))
-            throw new IOException("Entity storage not ready");
+        attach(level, owner, frame, null);
+    }
+
+    void attach(ServerLevel level, ChunkPos owner, CompoundTag frame, ServerPlayer player) throws IOException {
+        index(level, Set.of(owner), player).attach(owner, frame);
+    }
+
+    private record Ordered(int order, Entity entity) {}
+
+    /** Task-local only. Do not keep live references past this frozen server operation. */
+    record Index(UUID epoch, Map<ChunkPos, List<Ordered>> groups) {
+        void attach(ChunkPos owner, CompoundTag frame) throws IOException {
+            var entries = new ListTag();
+            for (var row : groups.get(owner)) {
+                var entity = row.entity();
+                if (!owner.equals(entity.chunkPosition())) throw new IOException("Entity changed chunk during capture");
+                var entry = new CompoundTag();
+                entry.putInt("order", row.order());
+                entry.putInt("ticks", entity.tickCount);
+                if (entity instanceof ItemEntity) entry.putInt("itemPhase", entity.getId() & 3);
+                entry.put("data", save(entity));
+                entries.add(entry);
+            }
+            var metadata = new CompoundTag();
+            metadata.putString("epoch", epoch.toString());
+            metadata.putInt("count", entries.size());
+            metadata.put("entries", entries);
+            frame.put(KEY, metadata);
+        }
+    }
+
+    Index index(ServerLevel level, Set<ChunkPos> owners, ServerPlayer player) throws IOException {
+        var groups = new HashMap<ChunkPos, List<Ordered>>();
+        for (var owner : owners) {
+            if (!level.areEntitiesActuallyLoadedAndTicking(owner)) throw new IOException("Entity storage not ready");
+            groups.put(owner, new ArrayList<>());
+        }
         var active = ticking(level);
         var order = active.stream().map(e -> new Track(e.getUUID(), e.chunkPosition())).toList();
         if (!order.equals(previous)) {
             previous = order;
             epoch = UUID.randomUUID();
         }
-        var entries = new ListTag();
-        var ids = new HashSet<UUID>();
+        var ids = new HashMap<UUID, Entity>();
         for (int i = 0; i < active.size(); i++) {
             var entity = active.get(i);
-            if (!owner.equals(entity.chunkPosition())) continue;
-            if (entries.size() >= MAX_ENTITIES || !ids.add(entity.getUUID()) || entity.tickCount < 0)
+            // The exact login is serialized by the player codec, never as a second active entity.
+            var group = groups.get(entity.chunkPosition());
+            if (entity == player || group == null) continue;
+            if (ids.size() >= MAX_ENTITIES || ids.put(entity.getUUID(), entity) != null || entity.tickCount < 0)
                 throw new IOException("Invalid ticking entity set");
-            var entry = new CompoundTag();
-            entry.putInt("order", i);
-            entry.putInt("ticks", entity.tickCount);
-            if (entity instanceof ItemEntity) entry.putInt("itemPhase", entity.getId() & 3);
-            entry.put("data", save(entity));
-            entries.add(entry);
+            group.add(new Ordered(i, entity));
         }
         // An accessible but inactive entity must never turn into an empty imported chunk.
         for (var visible : level.getAllEntities()) {
-            if (owner.equals(visible.chunkPosition()) && !ids.remove(visible.getUUID()))
+            if (visible != player && owners.contains(visible.chunkPosition()) && ids.remove(visible.getUUID()) != visible)
                 throw new IOException("Visible entity is not ticking");
         }
         if (!ids.isEmpty()) throw new IOException("Inconsistent ticking entity index");
-        var metadata = new CompoundTag();
-        metadata.putString("epoch", epoch.toString());
-        metadata.putInt("count", entries.size());
-        metadata.put("entries", entries);
-        frame.put(KEY, metadata);
+        return new Index(epoch, groups);
     }
 
     record Saved(UUID id, int ticks, int itemPhase, CompoundTag data) {}

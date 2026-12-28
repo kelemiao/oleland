@@ -1,0 +1,141 @@
+import io.github.kelemiao.oleland.kernel.execution.*;
+import java.io.*;
+import java.util.*;
+import java.util.concurrent.*;
+import net.minecraft.nbt.*;
+
+/** Compare the real receiver without a fixture mod. The oracle is the source JVM's subsequent ticks. */
+final class SessionTrace {
+    static final List<ChunkBatch.Position> AREA = List.of(new ChunkBatch.Position(-33, 42),
+            new ChunkBatch.Position(-32, 42));
+    private static final String ENTITIES = "oleland:active_entities";
+    private static final String EVENTS = "oleland:pending_block_events";
+    private final List<FrozenSession> reference;
+    final boolean drift;
+
+    SessionTrace() { this(new ArrayList<>(), false); }
+
+    private SessionTrace(List<FrozenSession> frames, boolean drift) {
+        reference = frames;
+        this.drift = drift;
+    }
+
+    SessionTrace replay(int offset, boolean drift) {
+        return new SessionTrace(List.copyOf(reference.subList(offset, offset + 11)), drift);
+    }
+
+    @FunctionalInterface interface PlayerCheck {
+        void compare(PlayerSnapshot player, long time) throws IOException;
+    }
+
+    FrozenSession initial() { return reference.isEmpty() ? null : reference.getFirst(); }
+
+    private static <T> T get(CompletionStage<T> stage) throws Exception {
+        return stage.toCompletableFuture().get(8, TimeUnit.SECONDS);
+    }
+
+    private static void step(FabricProcessBackend.Link link, long time) throws Exception {
+        if (!get(link.apply(TickCommand.step(1))).accepted()) throw new AssertionError("step denied");
+        for (int i = 0; i < 100; i++) {
+            Thread.sleep(25);
+            var clock = get(link.readClock());
+            if (clock.frozen() && !clock.stepping() && clock.gameTime() == time + 1) return;
+        }
+        throw new AssertionError("did not reach tick " + (time + 1));
+    }
+
+    void check(FabricProcessBackend.Link link, long time, PlayerCheck player) throws Exception {
+        boolean receiver = initial() != null;
+        if (get(link.captureSession(List.of(AREA.getLast()))).isPresent()
+                || get(link.captureSession(List.of(AREA.getFirst(), new ChunkBatch.Position(500, 500)))).isPresent()
+                || (receiver && get(link.captureSession(List.of(AREA.getFirst()))).isPresent())
+                || get(link.apply(TickCommand.RESUME)).accepted() || get(link.apply(TickCommand.step(1))).accepted())
+            throw new AssertionError("partial handoff released clock");
+        if (!receiver) {
+            player.compare(get(link.captureSession(AREA)).orElseThrow().player(), time);
+            step(link, time++);
+            step(link, time++);
+        } else if (time != initial().player().gameTime()) throw new AssertionError("wrong restored world time");
+        if (drift) {
+            if (get(link.captureSession(AREA)).isPresent()
+                    || get(link.observePlayer()).status() != PlayerSnapshot.Status.REJECTED
+                    || get(link.apply(TickCommand.step(1))).accepted() || get(link.apply(TickCommand.RESUME)).accepted()
+                    || get(link.readClock()).gameTime() != time)
+                throw new AssertionError("released a machine modified during login");
+            System.out.println("PASS rejected container drift during frozen login, no step or resume");
+            return;
+        }
+        for (int tick = 0; tick <= (receiver ? 10 : 11); tick++) {
+            if (tick != 0) step(link, time++);
+            var frame = get(link.captureSession(AREA)).orElseThrow();
+            player.compare(frame.player(), time);
+            if (receiver) {
+                var expected = reference.get(tick);
+                for (int i = 0; i < AREA.size(); i++) {
+                    var before = values(expected.chunks().frames().get(i));
+                    var after = values(frame.chunks().frames().get(i));
+                    for (var key : before.keySet())
+                        if (!before.get(key).equals(after.get(key)))
+                            throw new AssertionError("diverged at +" + tick + " " + AREA.get(i) + " " + key
+                                    + ": " + before.get(key) + " vs " + after.get(key));
+                }
+            } else {
+                if (tick == 0 || tick == 5) checkActivity(frame, tick);
+                reference.add(frame);
+            }
+            System.out.println("SESSION " + (receiver ? "verified" : "source") + " +" + tick + " gameTime=" + time);
+        }
+        if (receiver) System.out.println("PASS same frozen tick and next ten ticks: player, terrain, containers, "
+                + "scheduled ticks, piston events, item motion and TNT across regions");
+    }
+
+    private static CompoundTag tag(ChunkSnapshot frame) throws IOException {
+        return NbtIo.read(new DataInputStream(new ByteArrayInputStream(frame.nbt())), NbtAccounter.create(16L << 20));
+    }
+
+    private static void checkActivity(FrozenSession frame, int tick) throws IOException {
+        int tnt = -1, shard = -1, entities = 0, events = 0, blocks = 0, fluids = 0;
+        for (int i = 0; i < AREA.size(); i++) {
+            var chunk = tag(frame.chunks().frames().get(i));
+            blocks += chunk.getListOrEmpty("block_ticks").size();
+            fluids += chunk.getListOrEmpty("fluid_ticks").size();
+            events += chunk.getCompoundOrEmpty(EVENTS).getListOrEmpty("entries").size();
+            for (var value : chunk.getCompoundOrEmpty(ENTITIES).getListOrEmpty("entries")) {
+                entities++;
+                var data = ((CompoundTag) value).getCompoundOrEmpty("data");
+                if ("minecraft:tnt".equals(data.getStringOr("id", "")) && data.getShort("fuse").orElseThrow() == 71 - tick)
+                    tnt = i;
+                if ("minecraft:amethyst_shard".equals(data.getCompoundOrEmpty("Item").getStringOr("id", "")))
+                    shard = i;
+            }
+        }
+        if (entities != 3 || tnt != (tick == 0 ? 1 : 0) || shard != 1 - tnt
+                || (tick == 0 && (events != 3 || blocks == 0 || fluids == 0)))
+            throw new AssertionError("missing moving entities, scheduled ticks or piston events");
+    }
+
+    private static Map<String, Object> values(ChunkSnapshot frame) throws IOException {
+        var data = tag(frame);
+        var values = new LinkedHashMap<String, Object>();
+        for (var key : List.of("LastUpdate", "xPos", "zPos", "block_ticks", "fluid_ticks"))
+            values.put(key, Objects.requireNonNull(data.get(key)));
+        // Epochs are local to each capture process. Entry order and all payload fields remain significant.
+        for (var key : List.of(ENTITIES, EVENTS))
+            values.put(key, data.getCompoundOrEmpty(key).getList("entries").orElseThrow());
+        var sections = new TreeMap<Byte, List<Tag>>();
+        for (var value : data.getListOrEmpty("sections")) {
+            var section = (CompoundTag) value;
+            if (section.contains("block_states")) sections.put(section.getByte("Y").orElseThrow(),
+                    List.of(section.get("block_states"), section.get("biomes")));
+        }
+        values.put("sections", sections);
+        var containers = new HashMap<List<Tag>, Tag>();
+        for (var value : data.getListOrEmpty("block_entities")) {
+            var entity = (CompoundTag) value;
+            if (containers.put(List.of(entity.get("x"), entity.get("y"), entity.get("z")), entity) != null)
+                throw new AssertionError("duplicate block entity");
+        }
+        values.put("block_entities", containers);
+        return values;
+    }
+}

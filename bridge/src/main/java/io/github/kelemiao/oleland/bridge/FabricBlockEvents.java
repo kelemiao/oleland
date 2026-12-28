@@ -29,9 +29,27 @@ final class FabricBlockEvents {
 
     /** Run in the same frozen server task as the terrain capture. */
     boolean attach(ServerLevel level, ChunkPos owner, CompoundTag frame) {
-        if (level.isHandlingTick()) return false;
+        var index = index(level, Set.of(owner));
+        if (index == null) return false;
+        index.attach(owner, frame);
+        return true;
+    }
+
+    record Index(UUID epoch, Map<ChunkPos, ListTag> groups) {
+        void attach(ChunkPos owner, CompoundTag frame) {
+            var entries = groups.get(owner);
+            var data = new CompoundTag();
+            data.putString("epoch", epoch.toString());
+            data.putInt("count", entries.size());
+            data.put("entries", entries);
+            frame.put(KEY, data);
+        }
+    }
+
+    Index index(ServerLevel level, Set<ChunkPos> owners) {
+        if (level.isHandlingTick()) return null;
         var events = queue(level);
-        if (events.size() > LIMIT) return false;
+        if (events.size() > LIMIT) return null;
         var current = new ArrayList<BlockEventData>(events.size());
         for (var e : events) {
             var pos = e.pos().immutable();
@@ -42,13 +60,15 @@ final class FabricBlockEvents {
             previous = current;
             epoch = UUID.randomUUID();
         }
-        var entries = new ListTag();
+        var groups = new HashMap<ChunkPos, ListTag>();
+        for (var owner : owners) groups.put(owner, new ListTag());
         for (int i = 0; i < current.size(); i++) {
             var event = current.get(i);
             var pos = event.pos();
-            if ((pos.getX() >> 4) != owner.x || (pos.getZ() >> 4) != owner.z) continue;
+            var entries = groups.get(new ChunkPos(pos));
+            if (entries == null) continue;
             var name = BuiltInRegistries.BLOCK.getKey(event.block());
-            if (name == null || BuiltInRegistries.BLOCK.getValue(name) != event.block()) return false;
+            if (name == null || BuiltInRegistries.BLOCK.getValue(name) != event.block()) return null;
             var tag = new CompoundTag();
             tag.putInt("order", i);
             tag.putInt("x", pos.getX());
@@ -59,12 +79,7 @@ final class FabricBlockEvents {
             tag.putInt("b", event.paramB());
             entries.add(tag);
         }
-        var data = new CompoundTag();
-        data.putString("epoch", epoch.toString());
-        data.putInt("count", entries.size());
-        data.put("entries", entries);
-        frame.put(KEY, data);
-        return true;
+        return new Index(epoch, groups);
     }
 
     private static int integer(CompoundTag tag, String key) throws IOException {

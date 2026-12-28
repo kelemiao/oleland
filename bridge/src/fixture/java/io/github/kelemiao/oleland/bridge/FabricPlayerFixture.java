@@ -10,7 +10,7 @@ import net.minecraft.world.item.Items;
 
 /** Only the disposable source receives test items. No account, commands or operator privileges. */
 final class FabricPlayerFixture {
-    static void register() {
+    static void register(boolean combined) {
         if (System.getenv(ClockBridge.ENV) == null) return;
         if (System.getenv("CLASSPATH") != null) throw new AssertionError("controller classpath leaked into child");
         ServerPlayConnectionEvents.JOIN.register((handler, sender, server) -> {
@@ -28,7 +28,8 @@ final class FabricPlayerFixture {
             inventory.setSelectedSlot(6);
             handler.send(new ClientboundSetHeldSlotPacket(6));
             player.inventoryMenu.broadcastFullState();
-            handler.teleport(-12.25, -60, 8.75, 112.5F, -23.25F);
+            if (combined) handler.teleport(-517.25, -60, 673.75, 112.5F, -23.25F);
+            else handler.teleport(-12.25, -60, 8.75, 112.5F, -23.25F);
         });
     }
 }
