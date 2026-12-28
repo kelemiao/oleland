@@ -8,6 +8,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.*;
 import java.util.function.Consumer;
 
@@ -17,6 +18,10 @@ public final class FabricProcessBackend implements ExecutionBackend<FabricProces
             Scheduling.SINGLE, Set.of(Capability.GLOBAL_CLOCK));
     private static final Profile SNAPSHOTS = new Profile("fabric-snapshot-probe", Deployment.PROCESS,
             Scheduling.SINGLE, Set.of(Capability.GLOBAL_CLOCK, Capability.CHUNK_SNAPSHOT));
+    private static final Profile PLAYERS = new Profile("fabric-player-probe", Deployment.PROCESS,
+            Scheduling.SINGLE, Set.of(Capability.GLOBAL_CLOCK, Capability.PLAYER_SNAPSHOT));
+    private final UUID player;
+    private PlayerSnapshot initialPlayer;
     private final DedicatedBackend process;
     private final boolean snapshots;
     private ChunkBatch initial;
@@ -48,25 +53,43 @@ public final class FabricProcessBackend implements ExecutionBackend<FabricProces
             throw new IllegalArgumentException("Expected a Fabric installation");
     }
 
+    /** One explicitly chosen profile in a disposable server. No switch of the live client connection. */
+    public static FabricProcessBackend playerProbe(Path java, Path directory, Consumer<String> log,
+                                                    UUID profile, PlayerSnapshot initial) {
+        Objects.requireNonNull(profile);
+        if (initial != null && !initial.id().equals(profile)) throw new IllegalArgumentException("Wrong player");
+        return new FabricProcessBackend(new DedicatedBackend(java, directory, log), false, null, profile, initial);
+    }
+
     private FabricProcessBackend(DedicatedBackend process, boolean snapshots, ChunkBatch initial) {
+        this(process, snapshots, initial, null, null);
+    }
+
+    private FabricProcessBackend(DedicatedBackend process, boolean snapshots, ChunkBatch initial,
+                                 UUID player, PlayerSnapshot initialPlayer) {
+        this.player = player;
+        this.initialPlayer = initialPlayer;
         this.process = process;
         this.snapshots = snapshots;
         this.initial = initial;
     }
 
-    @Override public Profile profile() { return snapshots ? SNAPSHOTS : PROFILE; }
+    @Override public Profile profile() { return player != null ? PLAYERS : snapshots ? SNAPSHOTS : PROFILE; }
 
     @Override public void prepare() throws IOException {
         process.prepare();
-        protocol = ClockBridge.fresh(snapshots, initial != null && initial.frames().size() > 1);
+        protocol = player != null ? ClockBridge.forPlayer(player)
+                : ClockBridge.fresh(snapshots, initial != null && initial.frames().size() > 1);
         listener = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"));
         listener.setSoTimeout(120000);
     }
 
     @Override public Link launch() throws IOException {
+        int expectedPort = player == null ? 0 : process.configuredPort();
         var child = process.launch(protocol.ticket(listener.getLocalPort()));
         try {
-            link = new Link(child, listener, protocol, snapshots, initial);
+            link = new Link(child, listener, protocol, snapshots, initial, expectedPort, initialPlayer);
+            initialPlayer = null;
             initial = null;
             link.start();
             return link;
@@ -96,6 +119,8 @@ public final class FabricProcessBackend implements ExecutionBackend<FabricProces
         }
         private final boolean snapshots;
         private ChunkBatch initial;
+        private final int playerPort;
+        private PlayerSnapshot initialPlayer;
         private final ArrayBlockingQueue<Request<?>> requests = new ArrayBlockingQueue<>(32);
         private final DedicatedBackend.ConsoleHost child;
         private final CompletionStage<?> exit;
@@ -107,7 +132,9 @@ public final class FabricProcessBackend implements ExecutionBackend<FabricProces
         private volatile Throwable failure;
 
         private Link(DedicatedBackend.ConsoleHost child, ServerSocket listener, ClockBridge protocol,
-                     boolean snapshots, ChunkBatch initial) {
+                     boolean snapshots, ChunkBatch initial, int playerPort, PlayerSnapshot initialPlayer) {
+            this.playerPort = playerPort;
+            this.initialPlayer = initialPlayer;
             this.snapshots = snapshots;
             this.initial = initial;
             this.child = child;
@@ -139,7 +166,10 @@ public final class FabricProcessBackend implements ExecutionBackend<FabricProces
                 protocol.accept(in, out);
                 phase = Phase.BOOTSTRAP;
                 accepted.setSoTimeout(120000);
-                protocol.bootstrap(in, out, initial);
+                if (playerPort == 0) protocol.bootstrap(in, out, initial);
+                else if (protocol.bootstrapPlayer(in, out, initialPlayer) != playerPort)
+                    throw new IOException("Player port differs from the staged endpoint");
+                initialPlayer = null;
                 initial = null;
                 phase = Phase.CLOCK;
                 if (!protocol.exchange(in, out, null).accepted()) throw new IOException("World clock unavailable");
@@ -157,6 +187,7 @@ public final class FabricProcessBackend implements ExecutionBackend<FabricProces
                 stop(error);
                 if (error instanceof InterruptedException) Thread.currentThread().interrupt();
             } finally {
+                initialPlayer = null;
                 initial = null;
                 requestStop();
                 Throwable reason = failure == null ? new CancellationException("Clock closed") : failure;
@@ -201,6 +232,16 @@ public final class FabricProcessBackend implements ExecutionBackend<FabricProces
             var pending = new Request<>(operation, new CompletableFuture<>());
             if (!enqueue(pending)) pending.reply().completeExceptionally(new RejectedExecutionException("Bridge busy or closed"));
             return pending.reply().minimalCompletionStage();
+        }
+
+        public int playerPort() {
+            if (playerPort == 0 || !readyForLogin()) throw new IllegalStateException("Player endpoint unavailable");
+            return playerPort;
+        }
+
+        public CompletionStage<PlayerSnapshot.Observation> observePlayer() {
+            if (playerPort == 0) throw new UnsupportedOperationException("Player support was not requested");
+            return request(protocol::observePlayer);
         }
 
         public CompletionStage<ClockBridge.State> readClock() { return request(clock(null)); }

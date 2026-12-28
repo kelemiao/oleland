@@ -52,6 +52,16 @@ public final class DedicatedBackend implements ExecutionBackend<DedicatedBackend
         return values;
     }
 
+    int configuredPort() throws IOException {
+        try {
+            int port = Integer.parseInt(read("server.properties").getProperty("server-port"));
+            if (port < 1 || port > 65535) throw new IOException("Invalid staged server port");
+            return port;
+        } catch (NumberFormatException invalid) {
+            throw new IOException("Missing staged server port", invalid);
+        }
+    }
+
     @Override public void prepare() throws IOException {
         if (!Files.isRegularFile(java) || !Files.isRegularFile(directory.resolve("server.jar")))
             throw new IOException("Missing Java or staged server.jar");
@@ -79,8 +89,9 @@ public final class DedicatedBackend implements ExecutionBackend<DedicatedBackend
                 "-Dfile.encoding=UTF-8", "-Dstdout.encoding=UTF-8", "-Dstderr.encoding=UTF-8",
                 "-jar", "server.jar", "nogui")
                 .directory(directory.toFile()).redirectErrorStream(true);
-        if (stage != null) {
-            // Do not forward launcher tokens, JVM injection variables or proxy credentials.
+        if (stage != null || ticket != null) {
+            // A bridge probe can also start from a manually staged disposable directory.
+            // Do not forward the controller classpath, launcher tokens or JVM injection variables.
             var allowed = Set.of("SYSTEMROOT", "WINDIR", "OS", "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL", "TZ");
             builder.environment().keySet().removeIf(key -> !allowed.contains(key.toUpperCase(Locale.ROOT)));
         }

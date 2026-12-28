@@ -15,6 +15,7 @@ import java.util.concurrent.TimeUnit;
 public final class FabricBridge implements DedicatedServerModInitializer {
     private ClockBridge.Peer peer;
     private FabricChunkIO.Imported imported;
+    private FabricPlayerTransfer players;
     private final FabricChunkIO.Capture capture = new FabricChunkIO.Capture();
     static boolean restoring;
     static boolean ready;
@@ -36,6 +37,12 @@ public final class FabricBridge implements DedicatedServerModInitializer {
                 throw new IllegalStateException("Expected disposable loopback server");
             try {
                 peer = ClockBridge.connect(ticket);
+                if (peer.playerId() != null) {
+                    var target = peer.initialPlayer();
+                    players = new FabricPlayerTransfer(server, peer.playerId(), target);
+                    if (target != null) awaited = List.of(new ChunkPos(net.minecraft.core.BlockPos.containing(
+                            target.x(), target.y(), target.z())));
+                }
                 restoring = peer.initial() != null;
                 if (restoring) {
                     awaited = peer.initial().frames().stream().map(f -> new ChunkPos(f.x(), f.z())).toList();
@@ -49,6 +56,7 @@ public final class FabricBridge implements DedicatedServerModInitializer {
             if (rejected) return;
             try {
                 if (!"127.0.0.1".equals(server.getLocalIp())) throw new IllegalStateException("Non-local server");
+                if (players != null) server.tickRateManager().setFrozen(true);
                 if (awaited.isEmpty()) {
                     startClock(server);
                     return;
@@ -92,13 +100,15 @@ public final class FabricBridge implements DedicatedServerModInitializer {
     }
 
     private void startClock(MinecraftServer server) throws java.io.IOException {
-        peer.acknowledge(true);
+        if (players == null) peer.acknowledge(true);
+        else peer.acknowledgePlayer(server.getPort());
         ready = true;
         Thread.ofVirtual().name("Oleland test bridge").start(() -> {
             try (var socket = peer) {
                 socket.serve(command -> server.submit(() -> onServer(server, command)).get(5, TimeUnit.SECONDS),
                         (x, z) -> FabricChunkIO.encode(x, z, server.submit(() ->
-                                FabricChunkIO.capture(server, x, z, capture)).get(5, TimeUnit.SECONDS)));
+                                FabricChunkIO.capture(server, x, z, capture)).get(5, TimeUnit.SECONDS)),
+                        players == null ? null : () -> server.submit(players::observe).get(5, TimeUnit.SECONDS));
             } catch (Exception closed) {
                 if (server.isRunning()) server.halt(false);
             }
@@ -122,11 +132,14 @@ public final class FabricBridge implements DedicatedServerModInitializer {
         else log.warn("Bridge startup rejected during " + stage, failure);
     }
 
-    private static ClockBridge.State onServer(MinecraftServer server, TickCommand command) {
+    private ClockBridge.State onServer(MinecraftServer server, TickCommand command) {
         if (!server.isSameThread()) throw new IllegalStateException("Not the simulation thread");
         var clock = server.tickRateManager();
         boolean accepted = true;
-        if (command != null) {
+        if (command != null && players != null && !players.canAdvance()
+                && (command.kind() == TickCommand.Kind.STEP || command.kind() == TickCommand.Kind.RESUME)) {
+            accepted = false;
+        } else if (command != null) {
             switch (command.kind()) {
                 case PAUSE, RESUME -> {
                     clock.stopStepping();

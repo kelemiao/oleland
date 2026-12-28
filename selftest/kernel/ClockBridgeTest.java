@@ -153,7 +153,60 @@ public final class ClockBridgeTest {
         System.out.println("PASS bridge startup stages, legacy rejection, malformed and stale replies");
     }
 
+    private static void playerFrames() throws IOException {
+        var owner = new java.util.UUID(17, 19);
+        var other = new java.util.UUID(17, 20);
+        var protocol = ClockBridge.forPlayer(owner);
+        var ticket = protocol.ticket(12345).split(":");
+        long session = Long.parseLong(ticket[1]);
+        var secret = Base64.getUrlDecoder().decode(ticket[2]);
+        var out = new DataOutputStream(OutputStream.nullOutputStream());
+        rejects(() -> protocol.accept(hello(session, secret, 1, 31), out));
+        rejects(() -> protocol.accept(hello(session, secret, 1, 32), out));
+        protocol.accept(hello(session, secret, 1, 33), out);
+        var reply = java.nio.ByteBuffer.allocate(19).putLong(session).putLong(0).put((byte) 1).putShort((short) 0);
+        rejects(() -> protocol.bootstrapPlayer(input(reply.array()), out, null));
+        reply.putShort(17, (short) 54321);
+        if (protocol.bootstrapPlayer(input(reply.array()), out, null) != 54321) throw new AssertionError("signed port");
+        var payload = new byte[]{10, 0, 0, 0};
+        var captured = new PlayerSnapshot(owner, 31, 5.5, -60, 2.25, 90, -20, 5, payload);
+        payload[0] = 0;
+        captured.inventory()[1] = 10;
+        var bytes = new ByteArrayOutputStream();
+        captured.write(new DataOutputStream(bytes));
+        var wire = bytes.toByteArray();
+        var frame = PlayerSnapshot.read(input(wire), owner);
+        if (!Arrays.equals(frame.inventory(), new byte[]{10, 0, 0, 0}) || frame.selected() != 5
+                || frame.yaw() != 90 || frame.gameTime() != 31) throw new AssertionError("mutated frame");
+        rejects(() -> PlayerSnapshot.read(input(wire), other));
+        rejects(() -> PlayerSnapshot.read(input(Arrays.copyOf(wire, wire.length - 1)), owner));
+        for (int length : new int[]{0, -1, PlayerSnapshot.MAX_BYTES + 1}) {
+            var forged = java.nio.ByteBuffer.wrap(wire.clone()).putInt(57, length);
+            rejects(() -> PlayerSnapshot.read(input(forged.array()), owner));
+        }
+        for (var forged : List.of(java.nio.ByteBuffer.wrap(wire.clone()).putLong(16, -1),
+                java.nio.ByteBuffer.wrap(wire.clone()).putDouble(24, Double.NaN),
+                java.nio.ByteBuffer.wrap(wire.clone()).putDouble(32, 320),
+                java.nio.ByteBuffer.wrap(wire.clone()).putDouble(40, -30000001),
+                java.nio.ByteBuffer.wrap(wire.clone()).putFloat(48, Float.POSITIVE_INFINITY),
+                java.nio.ByteBuffer.wrap(wire.clone()).putFloat(52, 91),
+                java.nio.ByteBuffer.wrap(wire.clone()).put(56, (byte) 9)))
+            rejects(() -> PlayerSnapshot.read(input(forged.array()), owner));
+        var status = java.nio.ByteBuffer.allocate(17).putLong(session).putLong(1).put((byte) 0);
+        if (protocol.observePlayer(input(status.array()), out).status() != PlayerSnapshot.Status.WAITING)
+            throw new AssertionError("missing player became an empty inventory");
+        rejects(() -> protocol.observePlayer(input(status.array()), out));
+        status.putLong(8, 3).put(16, (byte) 42);
+        rejects(() -> protocol.observePlayer(input(status.array()), out));
+        status.putLong(0, session + 1).putLong(8, 4).put(16, (byte) 4);
+        rejects(() -> protocol.observePlayer(input(status.array()), out));
+        rejects(() -> ClockBridge.fresh(true).observePlayer(input(status.array()), out));
+        rejects(() -> ClockBridge.forPlayer(other).bootstrapPlayer(input(reply.array()), out, captured));
+        System.out.println("PASS player negotiation, port, identity, status, replay, bounds and immutable inventory");
+    }
+
     public static void main(String[] args) throws Exception {
+        playerFrames();
         startupReplies();
         batchFrames();
         snapshotExtension();

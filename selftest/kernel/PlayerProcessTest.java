@@ -1,0 +1,284 @@
+import io.github.kelemiao.oleland.kernel.execution.*;
+import java.io.*;
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.Proxy;
+import java.net.InetSocketAddress;
+import java.nio.file.Path;
+import java.util.*;
+import java.util.concurrent.*;
+import net.minecraft.client.multiplayer.ClientRegistryLayer;
+import net.minecraft.client.multiplayer.RegistryDataCollector;
+import net.minecraft.core.RegistryAccess;
+import net.minecraft.core.UUIDUtil;
+import net.minecraft.network.*;
+import net.minecraft.network.chat.Component;
+import net.minecraft.network.protocol.common.*;
+import net.minecraft.network.protocol.configuration.*;
+import net.minecraft.network.protocol.game.*;
+import net.minecraft.network.protocol.login.*;
+import net.minecraft.server.network.EventLoopGroupHolder;
+import net.minecraft.server.packs.resources.ResourceProvider;
+import net.minecraft.world.entity.PositionMoveRotation;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
+import net.minecraft.world.phys.Vec3;
+
+/** A headless loopback client using the mapped game's real connection, registries and packet codecs. */
+public final class PlayerProcessTest implements AutoCloseable {
+    private static final String NAME = "OlelandProbe";
+    private static final UUID ID = UUIDUtil.createOfflinePlayerUUID(NAME);
+    private final RegistryDataCollector data = new RegistryDataCollector();
+    private final Connection connection;
+    private volatile Throwable failure;
+    private volatile RegistryAccess.Frozen registries;
+    private volatile PositionMoveRotation pose = new PositionMoveRotation(Vec3.ZERO, Vec3.ZERO, 0, 0);
+    private volatile List<ItemStack> inventory = List.of();
+    private volatile int selected = -1;
+    private volatile int delayedTeleport = -1;
+    private volatile boolean playing;
+    private volatile String denied;
+    private final UUID loginId;
+
+    private PlayerProcessTest(InetSocketAddress address, String name) {
+        loginId = UUIDUtil.createOfflinePlayerUUID(name);
+        if (!address.getAddress().isLoopbackAddress()) throw new AssertionError("test requires loopback");
+        connection = Connection.connectToServer(address, EventLoopGroupHolder.remote(false), null);
+        connection.initiateServerboundPlayConnection("127.0.0.1", address.getPort(), listener(ClientLoginPacketListener.class));
+        connection.send(new ServerboundHelloPacket(name, loginId));
+    }
+
+    // Dispatch by native packet type. No custom wire format, credentials or external server discovery.
+    private <T extends PacketListener> T listener(Class<T> type) {
+        return type.cast(Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[]{type}, (proxy, method, args) -> {
+            if (method.isDefault()) return InvocationHandler.invokeDefault(proxy, method, args);
+            return switch (method.getName()) {
+                case "isAcceptingMessages" -> connection.isConnected();
+                case "onDisconnect" -> null;
+                case "toString" -> type.getSimpleName();
+                case "hashCode" -> System.identityHashCode(proxy);
+                case "equals" -> args[0] == proxy;
+                default -> {
+                    try { receive(args[0]); }
+                    catch (Throwable problem) { failure = problem; throw problem; }
+                    yield null;
+                }
+            };
+        }));
+    }
+
+    private void receive(Object message) {
+        switch (message) {
+            case ClientboundHelloPacket challenge -> throw new AssertionError("test server requested online login");
+            case ClientboundLoginDisconnectPacket denied -> throw new AssertionError(denied.reason().getString());
+            case ClientboundDisconnectPacket disconnect -> denied = disconnect.reason().getString();
+            case ClientboundLoginCompressionPacket packet -> connection.setupCompression(packet.getCompressionThreshold(), false);
+            case ClientboundCustomQueryPacket query ->
+                connection.send(new ServerboundCustomQueryAnswerPacket(query.transactionId(), null));
+            case ClientboundLoginFinishedPacket login -> {
+                if (!login.gameProfile().id().equals(loginId)) throw new AssertionError("wrong profile");
+                connection.setupInboundProtocol(ConfigurationProtocols.CLIENTBOUND, listener(ClientConfigurationPacketListener.class));
+                connection.send(ServerboundLoginAcknowledgedPacket.INSTANCE);
+                connection.setupOutboundProtocol(ConfigurationProtocols.SERVERBOUND);
+            }
+            case ClientboundSelectKnownPacks packs -> connection.send(new ServerboundSelectKnownPacks(List.of()));
+            case ClientboundRegistryDataPacket registry -> data.appendContents(registry.registry(), registry.entries());
+            case ClientboundUpdateTagsPacket tags -> data.appendTags(tags.getTags());
+            case ClientboundFinishConfigurationPacket finish -> {
+                registries = data.collectGameRegistries(ResourceProvider.EMPTY,
+                        ClientRegistryLayer.createRegistryAccess().compositeAccess(), false);
+                var factory = RegistryFriendlyByteBuf.decorator(registries);
+                connection.setupInboundProtocol(GameProtocols.CLIENTBOUND_TEMPLATE.bind(factory), listener(ClientGamePacketListener.class));
+                connection.send(ServerboundFinishConfigurationPacket.INSTANCE);
+                connection.setupOutboundProtocol(GameProtocols.SERVERBOUND_TEMPLATE.bind(factory, () -> false));
+            }
+            case ClientboundLoginPacket login -> playing = true;
+            case ClientboundPlayerPositionPacket position -> {
+                pose = PositionMoveRotation.calculateAbsolute(pose, position.change(), position.relatives());
+                if (pose.position().equals(new Vec3(-12.25, -60, 8.75))) delayedTeleport = position.id();
+                else acknowledge(position.id());
+            }
+            case ClientboundContainerSetContentPacket content -> {
+                if (content.containerId() == 0) inventory = List.copyOf(content.items());
+            }
+            case ClientboundSetHeldSlotPacket held -> selected = held.slot();
+            case ClientboundKeepAlivePacket ping -> connection.send(new ServerboundKeepAlivePacket(ping.getId()));
+            case ClientboundPingPacket ping -> connection.send(new ServerboundPongPacket(ping.getId()));
+            case ClientboundChunkBatchFinishedPacket end -> connection.send(new ServerboundChunkBatchReceivedPacket(8));
+            default -> { }
+        }
+    }
+
+    private static void refused(InetSocketAddress address, String name) throws Exception {
+        try (var client = new PlayerProcessTest(address, name)) {
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (client.denied == null && client.connection.isConnected() && System.nanoTime() < deadline) {
+                client.connection.tick();
+                Thread.sleep(25);
+            }
+            if (client.playing || !"Player probe not available".equals(client.denied))
+                throw new AssertionError("unexpected login outcome " + client.denied, client.failure);
+        }
+    }
+
+    private void acknowledge(int teleport) {
+        connection.send(new ServerboundAcceptTeleportationPacket(teleport));
+        connection.send(new ServerboundMovePlayerPacket.PosRot(pose.position(), pose.yRot(), pose.xRot(), false, false));
+    }
+
+    private void awaitLogin() throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(25);
+        while (System.nanoTime() < deadline) {
+            if (failure != null || !connection.isConnected()) throw new AssertionError("connection ended", failure);
+            connection.tick();
+            var contents = inventory;
+            if (playing && delayedTeleport >= 0 && selected == 6 && contents.size() == 46 && contents.get(42).is(Items.REPEATER)
+                    && contents.get(45).getCount() == 43 && pose.position().equals(new Vec3(-12.25, -60, 8.75))
+                    && pose.yRot() == 112.5F && pose.xRot() == -23.25F) {
+                System.out.println("PASS native login, teleport, selected slot and inventory packets");
+                return;
+            }
+            Thread.sleep(25);
+        }
+        throw new AssertionError("login stalled " + playing + " / " + pose + " / " + inventory + " / " + selected);
+    }
+
+    @Override public void close() { connection.disconnect(Component.literal("test finished")); }
+
+    private static <T> T get(CompletionStage<T> stage) throws Exception {
+        return stage.toCompletableFuture().get(8, TimeUnit.SECONDS);
+    }
+
+    private void compare(PlayerSnapshot frame, long time) throws IOException {
+        if (frame.gameTime() != time || !frame.id().equals(ID) || frame.selected() != selected
+                || frame.x() != pose.position().x || frame.y() != pose.position().y || frame.z() != pose.position().z
+                || frame.yaw() != pose.yRot() || frame.pitch() != pose.xRot())
+            throw new AssertionError("player frame and native teleport differ");
+        var raw = new DataInputStream(new ByteArrayInputStream(frame.inventory()));
+        var tag = net.minecraft.nbt.NbtIo.read(raw, net.minecraft.nbt.NbtAccounter.create(4194304));
+        var problems = new net.minecraft.util.ProblemReporter.Collector();
+        var input = net.minecraft.world.level.storage.TagValueInput.create(problems, registries, tag);
+        var slots = new HashMap<Integer, ItemStack>();
+        for (var entry : input.listOrEmpty("Inventory", net.minecraft.world.ItemStackWithSlot.CODEC))
+            if (slots.putIfAbsent(entry.slot(), entry.stack()) != null) throw new AssertionError("duplicate slot");
+        if (raw.read() != -1 || !problems.isEmpty() || slots.size() != 5
+                || !slots.get(0).is(Items.QUARTZ) || slots.get(0).getCount() != 9
+                || !slots.get(6).is(Items.REPEATER) || slots.get(6).getCount() != 27
+                || !"GT probe".equals(slots.get(6).getHoverName().getString())
+                || !slots.get(23).is(Items.OBSERVER) || slots.get(23).getCount() != 11
+                || !slots.get(39).is(Items.IRON_HELMET) || !slots.get(40).is(Items.REDSTONE))
+            throw new AssertionError("lost inventory contents");
+        // Native inventory indices differ from the window's hotbar, helmet and offhand indices.
+        Map.of(0, 36, 6, 42, 23, 23, 39, 5, 40, 45).forEach((slot, window) -> {
+            if (!ItemStack.matches(slots.get(slot), inventory.get(window)))
+                throw new AssertionError("client/server inventory disagreement at " + slot);
+        });
+    }
+
+    private static PlayerSnapshot waitFor(FabricProcessBackend.Link link, PlayerSnapshot.Status expected) throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(6);
+        while (true) {
+            var observation = get(link.observePlayer());
+            if (observation.status() == expected) return observation.snapshot();
+            if (System.nanoTime() >= deadline || observation.status() == PlayerSnapshot.Status.REJECTED)
+                throw new AssertionError("expected " + expected + " but got " + observation.status());
+            Thread.sleep(30);
+        }
+    }
+
+    private static PlayerSnapshot run(Path java, Path dir, int port, Executor executor, PlayerSnapshot initial) throws Exception {
+        var backend = FabricProcessBackend.playerProbe(java, dir, System.out::println, ID, initial);
+        var run = BackendRun.start(backend, executor, ExecutionBackend.Capability.PLAYER_SNAPSHOT);
+        FabricProcessBackend.Link link;
+        PlayerSnapshot result;
+        try (run) {
+            link = run.host();
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(135);
+            while (!link.readyForLogin()) {
+                if (run.isRetired() || link.failure() != null || System.nanoTime() > deadline)
+                    throw new AssertionError("player handshake failed", link.failure());
+                Thread.sleep(40);
+            }
+            var clock = get(link.readClock());
+            if (link.playerPort() != port || !clock.frozen() || clock.stepping()
+                    || get(link.observePlayer()).status() != PlayerSnapshot.Status.WAITING)
+                throw new AssertionError("invalid pre-login state");
+            if (get(link.apply(TickCommand.RESUME)).accepted() || get(link.apply(TickCommand.step(1))).accepted())
+                throw new AssertionError("advanced before player login");
+            var address = new InetSocketAddress("127.0.0.1", link.playerPort());
+            refused(address, "OtherProbe");
+            if (get(link.observePlayer()).status() != PlayerSnapshot.Status.WAITING)
+                throw new AssertionError("wrong identity consumed the handoff");
+            try (var client = new PlayerProcessTest(address, NAME)) {
+                client.awaitLogin();
+                client.connection.send(new ServerboundPlayerLoadedPacket());
+                if (get(link.observePlayer()).status() != PlayerSnapshot.Status.SYNCING)
+                    throw new AssertionError("read before teleport confirmation");
+                client.acknowledge(client.delayedTeleport);
+                result = waitFor(link, PlayerSnapshot.Status.CAPTURED);
+                client.compare(result, clock.gameTime());
+                if (!get(link.apply(TickCommand.RESUME)).accepted()
+                        || get(link.observePlayer()).status() != PlayerSnapshot.Status.UNAVAILABLE)
+                    throw new AssertionError("captured running player");
+                get(link.apply(TickCommand.PAUSE));
+                System.out.println("PASS frozen " + (initial == null ? "source" : "restore")
+                        + " UUID, game time, position, angles, selected slot, components, equipment and offhand");
+            }
+            waitFor(link, PlayerSnapshot.Status.DEPARTED);
+            refused(address, NAME);
+            if (!get(link.readClock()).frozen() || get(link.apply(TickCommand.step(1))).accepted()
+                    || get(link.observePlayer()).status() != PlayerSnapshot.Status.DEPARTED)
+                throw new AssertionError("clock or profile reused after disconnect");
+            System.out.println("PASS blocked wrong profile, early ticks and same-profile reconnect");
+        } finally {
+            if (!run.awaitRetired(30000)) throw new AssertionError("test server not reaped");
+        }
+        if (!(get(link.termination()) instanceof Process process) || process.exitValue() != 0)
+            throw new AssertionError("wrong server exit");
+        try {
+            get(link.observePlayer());
+            throw new AssertionError("retired player still readable");
+        } catch (ExecutionException expected) {
+            if (!(expected.getCause() instanceof RejectedExecutionException)) throw expected;
+        }
+        return result;
+    }
+
+    private static void rejectDuplicate(Path java, Path dir, Executor executor, PlayerSnapshot frame) throws Exception {
+        var tag = net.minecraft.nbt.NbtIo.read(new DataInputStream(new ByteArrayInputStream(frame.inventory())),
+                net.minecraft.nbt.NbtAccounter.create(4194304));
+        var items = tag.getListOrEmpty("Inventory");
+        items.add(items.getLast().copy());
+        var bytes = new ByteArrayOutputStream();
+        net.minecraft.nbt.NbtIo.write(tag, new DataOutputStream(bytes));
+        var invalid = new PlayerSnapshot(ID, frame.gameTime(), frame.x(), frame.y(), frame.z(),
+                frame.yaw(), frame.pitch(), frame.selected(), bytes.toByteArray());
+        var backend = FabricProcessBackend.playerProbe(java, dir, System.out::println, ID, invalid);
+        var run = BackendRun.start(backend, executor, ExecutionBackend.Capability.PLAYER_SNAPSHOT);
+        try (run) {
+            var link = run.host();
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(135);
+            while (!link.readyForLogin() && link.failure() == null && System.nanoTime() < deadline) Thread.sleep(30);
+            if (link.readyForLogin() || !(link.failure() instanceof ClockBridge.StartupRejected error)
+                    || error.reason() != ClockBridge.Rejection.INSTALL)
+                throw new AssertionError("duplicate stack not refused at bootstrap", link.failure());
+        } finally {
+            if (!run.awaitRetired(30000)) throw new AssertionError("invalid player server not reaped");
+        }
+        System.out.println("PASS duplicate stack refused before login");
+    }
+
+    public static void main(String[] args) throws Exception {
+        if (System.getenv("CLASSPATH") == null) throw new AssertionError("run via dedicated.ps1 -PlayerTest");
+        net.minecraft.SharedConstants.tryDetectVersion();
+        net.minecraft.server.Bootstrap.bootStrap();
+        var source = Path.of(args[1]);
+        var java = Path.of(args[0]);
+        int port = Integer.parseInt(args[2]);
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            var frame = run(java, source, port, executor, null);
+            rejectDuplicate(java, source.resolveSibling("player-invalid"), executor, frame);
+            run(java, source.resolveSibling("player-target"), port, executor, frame);
+        }
+        System.out.println("PASS independent source and clean receiver, native login, delayed ack, disconnect and reaping");
+    }
+}

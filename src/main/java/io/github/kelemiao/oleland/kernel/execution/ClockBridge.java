@@ -5,10 +5,11 @@ import java.net.*;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.Base64;
+import java.util.UUID;
 
 /**
- * Version 1. A clock-only peer uses fixed frames. The negotiated chunk extension bounds NBT separately.
- * No player data, paths, arbitrary commands, object streams or registrations travel on this socket.
+ * Version 1. A clock-only peer uses fixed frames. Separate chunk and player probes bound their own NBT.
+ * No login credentials, paths, arbitrary commands, object streams or registrations travel on this socket.
  */
 public final class ClockBridge {
     public static final String ENV = "OLELAND_TEST_CLOCK_V1";
@@ -20,6 +21,7 @@ public final class ClockBridge {
     // Earlier chunk peers would silently discard the pending event queue on import.
     private static final int BLOCK_EVENTS = 8;
     private static final int ACTIVE_ENTITIES = 16;
+    private static final int PLAYER = 32;
     private static final int TERRAIN = SNAPSHOT | BLOCK_EVENTS | ACTIVE_ENTITIES;
     private static final int SECRET_BYTES = 32;
 
@@ -59,6 +61,7 @@ public final class ClockBridge {
     private final boolean chunks;
     private final boolean batch;
     private long sequence;
+    private UUID player;
 
     private ClockBridge(long session, byte[] secret, boolean chunks, boolean batch) {
         if (batch && !chunks) throw new IllegalArgumentException("Missing snapshot support");
@@ -79,6 +82,12 @@ public final class ClockBridge {
         return new ClockBridge(random.nextLong(), secret, chunks, batch);
     }
 
+    static ClockBridge forPlayer(UUID id) {
+        var bridge = fresh();
+        bridge.player = java.util.Objects.requireNonNull(id);
+        return bridge;
+    }
+
     String ticket(int port) {
         return port + ":" + session + ":" + Base64.getUrlEncoder().encodeToString(secret);
     }
@@ -92,7 +101,7 @@ public final class ClockBridge {
         out.writeInt(VERSION);
         out.writeLong(session);
         out.write(secret);
-        out.writeInt(CLOCK | TERRAIN | BATCH);
+        out.writeInt(CLOCK | TERRAIN | BATCH | PLAYER);
         out.flush();
     }
 
@@ -101,7 +110,7 @@ public final class ClockBridge {
         byte[] received = new byte[SECRET_BYTES];
         in.readFully(received);
         require(MessageDigest.isEqual(secret, received));
-        int required = CLOCK | (chunks ? TERRAIN : 0) | (batch ? BATCH : 0);
+        int required = CLOCK | (chunks ? TERRAIN : 0) | (batch ? BATCH : 0) | (player != null ? PLAYER : 0);
         int common = in.readInt() & required;
         require(common == required);
         out.writeInt(common);
@@ -164,6 +173,38 @@ public final class ClockBridge {
         if (status != 1) throw new StartupRejected(Rejection.decode(status));
     }
 
+    int bootstrapPlayer(DataInputStream in, DataOutputStream out, PlayerSnapshot initial) throws IOException {
+        require(player != null && (initial == null || initial.id().equals(player)));
+        out.writeLong(session);
+        out.writeLong(0);
+        out.writeLong(player.getMostSignificantBits());
+        out.writeLong(player.getLeastSignificantBits());
+        out.writeBoolean(initial != null);
+        if (initial != null) initial.write(out);
+        out.flush();
+        require(in.readLong() == session && in.readLong() == 0);
+        int status = in.readUnsignedByte();
+        if (status != 1) throw new StartupRejected(Rejection.decode(status));
+        int port = in.readUnsignedShort();
+        require(port != 0);
+        return port;
+    }
+
+    PlayerSnapshot.Observation observePlayer(DataInputStream in, DataOutputStream out) throws IOException {
+        require(player != null);
+        out.writeLong(session);
+        out.writeLong(++sequence);
+        out.writeByte(6);
+        out.writeInt(0);
+        out.flush();
+        require(in.readLong() == session && in.readLong() == sequence);
+        return PlayerSnapshot.Observation.read(in, player);
+    }
+
+    @FunctionalInterface public interface PlayerReader {
+        PlayerSnapshot.Observation observe() throws Exception;
+    }
+
     ChunkSnapshot capture(DataInputStream in, DataOutputStream out, int x, int z) throws IOException {
         require(chunks && ChunkSnapshot.valid(x, z));
         out.writeLong(session);
@@ -211,6 +252,7 @@ public final class ClockBridge {
         private final ClockBridge bridge;
         private final boolean chunks;
         private ChunkBatch initial;
+        private PlayerSnapshot initialPlayer;
         private boolean replied, booted;
 
         private Peer(ClockBridge bridge, Socket socket) throws IOException {
@@ -220,9 +262,14 @@ public final class ClockBridge {
             out = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream()));
             bridge.hello(out);
             int capabilities = in.readInt();
-            require(capabilities == CLOCK || capabilities == (CLOCK | TERRAIN)
+            require(capabilities == CLOCK || capabilities == (CLOCK | PLAYER) || capabilities == (CLOCK | TERRAIN)
                     || capabilities == (CLOCK | TERRAIN | BATCH));
             chunks = (capabilities & SNAPSHOT) != 0;
+            if ((capabilities & PLAYER) != 0) {
+                require(in.readLong() == bridge.session && in.readLong() == 0);
+                bridge.player = new UUID(in.readLong(), in.readLong());
+                if (in.readBoolean()) initialPlayer = PlayerSnapshot.read(in, bridge.player);
+            }
             if (chunks) {
                 require(in.readLong() == bridge.session && in.readLong() == 0);
                 if (in.readBoolean()) {
@@ -232,6 +279,8 @@ public final class ClockBridge {
             }
         }
 
+        public UUID playerId() { return bridge.player; }
+        public PlayerSnapshot initialPlayer() { return initialPlayer; }
         public ChunkBatch initial() { return initial; }
 
         private void header() throws IOException {
@@ -240,32 +289,48 @@ public final class ClockBridge {
         }
 
         public void acknowledge(boolean success) throws IOException {
-            finishBootstrap(success ? 1 : Rejection.UNSPECIFIED.code);
+            finishBootstrap(success ? 1 : Rejection.UNSPECIFIED.code, 0);
+        }
+
+        public void acknowledgePlayer(int port) throws IOException {
+            require(bridge.player != null && port > 0 && port <= 65535);
+            finishBootstrap(1, port);
         }
 
         /** Keep exception text, file names and private mod information in the child's log. */
         public void reject(Rejection reason) throws IOException {
-            finishBootstrap(reason.code);
+            finishBootstrap(reason.code, 0);
         }
 
-        private void finishBootstrap(int status) throws IOException {
-            require(!replied);
+        private void finishBootstrap(int status, int port) throws IOException {
+            require(!replied && (bridge.player == null || status != 1 || port != 0));
             replied = true;
             booted = status == 1;
             initial = null;
-            if (!chunks) return;
+            initialPlayer = null;
+            if (!chunks && bridge.player == null) return;
             header();
             out.writeByte(status);
+            if (port != 0) out.writeShort(port);
             out.flush();
         }
 
         public void serve(Handler handler, Reader reader) throws Exception {
-            require(booted);
+            serve(handler, reader, null);
+        }
+
+        public void serve(Handler handler, Reader reader, PlayerReader players) throws Exception {
+            require(booted && (players != null) == (bridge.player != null));
             while (true) {
                 require(in.readLong() == bridge.session && in.readLong() == ++bridge.sequence);
                 int opcode = in.readUnsignedByte();
                 int value = in.readInt();
-                if (opcode == 5) {
+                if (opcode == 6) {
+                    require(players != null && value == 0);
+                    var result = players.observe();
+                    header();
+                    result.write(out);
+                } else if (opcode == 5) {
                     int z = in.readInt();
                     require(chunks && ChunkSnapshot.valid(value, z));
                     var snapshot = reader.capture(value, z);

@@ -32,6 +32,10 @@ import net.minecraft.world.ticks.TickPriority;
 /** Opt-in fixture in a disposable installation. Only the source is populated. */
 public final class FabricSnapshotFixture implements DedicatedServerModInitializer {
     @Override public void onInitializeServer() {
+        if (java.nio.file.Files.isRegularFile(java.nio.file.Path.of("oleland-player.fixture"))) {
+            FabricPlayerFixture.register();
+            return;
+        }
         register(java.nio.file.Files.isRegularFile(java.nio.file.Path.of("oleland-adjacent.fixture")));
     }
 

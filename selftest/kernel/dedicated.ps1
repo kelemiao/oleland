@@ -1,6 +1,6 @@
 # Run only with a trusted, already installed 1.21.11 vanilla or Fabric test server.
 param([Parameter(Mandatory=$true)][string]$Template, [string]$Java = (Get-Command java.exe).Source,
-      [string]$BridgeJar, [string]$FixtureJar, [switch]$SnapshotTest, [switch]$GroupTest)
+      [string]$BridgeJar, [string]$FixtureJar, [switch]$SnapshotTest, [switch]$GroupTest, [switch]$PlayerTest)
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')).Path
 $kernel = Join-Path $root 'src/main/java/io/github/kelemiao/oleland/kernel'
@@ -13,13 +13,18 @@ foreach ($name in 'server.jar','eula.txt','libraries','versions','.fabric','mods
     $path = Join-Path $source $name
     if (Test-Path -LiteralPath $path) { Copy-Item -LiteralPath $path -Destination $server -Recurse }
 }
+if ($PlayerTest -and ($GroupTest -or $SnapshotTest -or !$BridgeJar -or !$FixtureJar)) {
+    throw 'Player test requires the bridge and fixture alone'
+}
 $socket = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
 $socket.Start()
 try { $port = $socket.LocalEndpoint.Port } finally { $socket.Stop() }
+# Only this isolated, one-player loopback fixture accepts an offline test profile.
+$online = if ($PlayerTest) { 'false' } else { 'true' }
 @('server-ip=127.0.0.1',"server-port=$port",'level-name=world','level-type=minecraft\:flat',
   'generator-settings={"biome":"minecraft:plains","layers":[{"height":1,"block":"minecraft:bedrock"},{"height":3,"block":"minecraft:dirt"}]}',
   'enable-rcon=false','enable-query=false','management-server-enabled=false','view-distance=3',
-  'simulation-distance=3','max-players=1','online-mode=true','level-seed=195421','generate-structures=false') |
+  'simulation-distance=3','max-players=1',"online-mode=$online",'level-seed=195421','generate-structures=false') |
     Set-Content -LiteralPath (Join-Path $server 'server.properties') -Encoding Ascii
 if ($GroupTest) { $SnapshotTest = $true }
 if ($SnapshotTest -and (!$BridgeJar -or !$FixtureJar)) { throw 'Snapshot test requires -BridgeJar and -FixtureJar' }
@@ -41,6 +46,32 @@ if ($SnapshotTest) {
     foreach ($dest in $targets) { Copy-Item -LiteralPath $server -Destination (Join-Path $work $dest) -Recurse }
 }
 $files = (Get-ChildItem -LiteralPath "$kernel/execution" -Filter '*.java').FullName
+if ($PlayerTest) {
+    # Copy before installing the source fixture. The receiver has only the production bridge.
+    $target = Join-Path $work 'player-target'
+    Copy-Item -LiteralPath $server -Destination $target -Recurse
+    Copy-Item -LiteralPath $server -Destination (Join-Path $work 'player-invalid') -Recurse
+    New-Item -ItemType File -Path (Join-Path $server 'oleland-player.fixture') | Out-Null
+    Copy-Item -LiteralPath $FixtureJar -Destination (Join-Path $mods 'oleland-bridge-fixture.jar')
+    $cache = Join-Path $root '.gradle/loom-cache'
+    $mapped = Get-ChildItem $cache -Recurse -Filter 'minecraft-merged*1.21.11*.jar' |
+        Where-Object { $_.Name -notmatch 'sources|javadoc' } | Select-Object -First 1
+    $dependencies = Join-Path $cache 'projects/1.21.11/remapClasspath.txt'
+    if (!$mapped -or !(Test-Path -LiteralPath $dependencies)) { throw 'Missing 1.21.11 Loom classpath' }
+    $prior = $env:CLASSPATH
+    Push-Location -LiteralPath $work
+    try {
+        $env:CLASSPATH = "$work;$($mapped.FullName);" + (Get-Content -LiteralPath $dependencies -Raw).Trim()
+        javac --release 21 -encoding UTF-8 -d $work "$kernel/ServerLane.java" @files "$PSScriptRoot/PlayerProcessTest.java"
+        if ($LASTEXITCODE) { throw 'Player test compilation failed' }
+        & $Java PlayerProcessTest $Java $server $port | Tee-Object -FilePath (Join-Path $work 'probe.log')
+        if ($LASTEXITCODE) { throw 'Dedicated player test failed' }
+    } finally {
+        $env:CLASSPATH = $prior
+        Pop-Location
+    }
+    return
+}
 javac --release 21 -encoding UTF-8 -d $work "$kernel/ServerLane.java" @files "$PSScriptRoot/$fixture.java"
 if ($LASTEXITCODE) { throw 'Backend test compilation failed' }
 $variant = if ($GroupTest) { 'group' } else { 'single' }
