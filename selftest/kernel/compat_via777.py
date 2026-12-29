@@ -124,12 +124,16 @@ def run(a,side,root,src,mods,entries,dst):
             with (dst/"client-run.log").open("xb") as out:
                 wrapper=sp.Popen(cli,cwd=root,stdout=out,stderr=sp.STDOUT,creationflags=sp.CREATE_NO_WINDOW)
                 issued=False
+                next_read=0.0
                 # Launcher times out and retires only the native client that it started.
                 while wrapper.poll() is None:
                     if not issued and "OlelandRelease joined the game" in read(dst/"server.log"):
                         send(p,["tp OlelandRelease 0.5 -60 0.5","give OlelandRelease minecraft:red_cushion 4",
                                 "give OlelandRelease minecraft:blue_wool_slab 4","give OlelandRelease minecraft:blue_wool_stairs 4"])
                         issued=True
+                    if issued and time.monotonic() >= next_read and 'color: "red"' not in read(dst/"server.log"):
+                        send(p,["execute at OlelandRelease run data get entity @e[type=minecraft:cushion,sort=nearest,limit=1]"])
+                        next_read=time.monotonic()+2
                     time.sleep(.15)
             code=wrapper.returncode
         finally:

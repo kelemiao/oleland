@@ -98,6 +98,7 @@ if (Test-Path -LiteralPath $latest) { Remove-Item -LiteralPath $latest }
 $out = Join-Path $Dest ("results\stdout-{0}.log" -f $Run)
 $err = Join-Path $Dest ("results\stderr-{0}.log" -f $Run)
 $client = Start-Process -WindowStyle Hidden -FilePath $Java -ArgumentList ('@"' + $argFile + '"') -WorkingDirectory $game -RedirectStandardOutput $out -RedirectStandardError $err -PassThru
+if ($RequireCleanExit) { $nativeProcessHandle = $client.Handle }
 "client started: id $($client.Id), $Java, port $port, xmx $Xmx, result $result"
 $sw = [Diagnostics.Stopwatch]::StartNew()
 function Says([string]$pattern) {
@@ -148,7 +149,8 @@ if ($RequireCleanExit) {
         $client.WaitForExit()
         throw 'The isolated test client did not exit by itself'
     }
-    if (!$loaded -or !(Test-Path -LiteralPath $result) -or $client.ExitCode -ne 0 -or
+    $client.Refresh()
+    if (!$loaded -or !(Test-Path -LiteralPath $result) -or $null -eq $client.ExitCode -or $client.ExitCode -ne 0 -or
         (Get-Content -LiteralPath $result -TotalCount 1) -cne 'PASS') {
         throw "The actual client did not complete successfully (exit $($client.ExitCode))"
     }
