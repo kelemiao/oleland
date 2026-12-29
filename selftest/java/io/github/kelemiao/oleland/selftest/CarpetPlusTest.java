@@ -91,6 +91,7 @@ final class CarpetPlusTest implements Stage {
     private int farChunkZ;
     private long farChunkPos;
     private volatile boolean botHere;
+    private volatile boolean botUnprivileged;
     private volatile boolean botInFarChunk;
     private volatile boolean farChunkLoaded;
     private volatile boolean farChunkTicking;
@@ -309,6 +310,8 @@ final class CarpetPlusTest implements Stage {
                     run.check("carpet-bot-loads-its-own-chunk", true,
                             "bot at chunk " + farChunkX + " " + farChunkZ + ", loaded=" + farChunkLoaded
                                     + ", ticking=" + farChunkTicking);
+                    run.check("carpet-bot-no-extra-sandbox-owner",botUnprivileged,
+                            "actual native fake player exists and ticks without receiving sandbox host privileges");
                     send(mc, "player " + BOT + " kill");
                     go(Part.FAR_KILLED);
                 } else if (partTicks > BOT_WAIT_TICKS) {
@@ -493,6 +496,9 @@ final class CarpetPlusTest implements Stage {
         server.execute(() -> {
             var level = server.sandboxLevel();
             var bot = server.getPlayerList().getPlayerByName(BOT);
+            botUnprivileged=bot!=null&&bot.permissions()==net.minecraft.server.permissions.LevelBasedPermissionSet.ALL
+                    &&server.getProfilePermissions(new net.minecraft.server.players.NameAndId(bot.getGameProfile()))
+                    ==net.minecraft.server.permissions.LevelBasedPermissionSet.ALL;
             botHere = bot != null;
             botInFarChunk = bot != null && bot.level() == level && bot.chunkPosition().toLong() == farChunkPos;
             farChunkLoaded = level.getChunkSource().getChunkNow(farChunkX, farChunkZ) != null;

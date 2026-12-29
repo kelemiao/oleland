@@ -9,6 +9,7 @@ import io.github.kelemiao.oleland.kernel.NativeDisplayDriver;
 import io.github.kelemiao.oleland.kernel.NativeWorkLane;
 import io.github.kelemiao.oleland.kernel.NativePacketDriver;
 import io.github.kelemiao.oleland.kernel.NativeOutboundDriver;
+import io.github.kelemiao.oleland.kernel.NativeHostAdmission;
 import io.github.kelemiao.oleland.kernel.NativeOutboundDriver.Permit;
 import io.github.kelemiao.oleland.kernel.NativePacketDriver.Kind;
 import io.github.kelemiao.oleland.kernel.NativePacketDriver.Origin;
@@ -272,7 +273,7 @@ public final class SandboxSession {
      */
     public interface Wire {
         PacketListener oleland$packetListener();
-
+        io.netty.channel.Channel oleland$nativeChannel();
     }
 
     /**
@@ -447,7 +448,6 @@ public final class SandboxSession {
     }
     /** The id the player has on the client, which the sandbox's player is given too, see {@code SpawnedPlayerMixin}. */
     private final int playerId;
-    private volatile UUID sandboxHost;
     /** What the player carried and how they were when the client logged into the sandbox; what its player is started with. */
     private volatile PlayerLoadout loadout;
     private volatile BackendRun<SandboxServer> execution;
@@ -1025,7 +1025,12 @@ public final class SandboxSession {
                     connection.initiateServerboundPlayConnection(endpoint.toString(), 0,
                             new ClientHandshakePacketListenerImpl(connection, mc, null, null, true, null,
                                     message -> {}, new LevelLoadTracker(), null));
-                }, connection -> connection.send(new ServerboundHelloPacket(mc.getUser().getName(), mc.getUser().getProfileId())),
+                }, connection -> {
+                    if(!world.admission.hello(connection,stillWanted(mc)))
+                        throw new IllegalStateException("Native source or local login profile changed before HELLO");
+                    var profile=world.admission.profile();
+                    connection.send(new ServerboundHelloPacket(profile.name(),profile.id()));
+                },
                 connection -> connection.disconnect(Component.literal("Sandbox login failed")));
         loggingInNanos = System.nanoTime();
         enqueueNative(started,() -> {
@@ -1319,7 +1324,7 @@ public final class SandboxSession {
      * the player then wants before the server has them are loaded then and there, as on any server.
      */
     private void takeThePlayerIn(SandboxServer started) {
-        ServerPlayer player = sandboxHost == null ? null : started.getPlayerList().getPlayer(sandboxHost);
+        ServerPlayer player = hostPlayer(started);
         PlayerLoadout taken = loadout;
         Stance stance = body;
         if (player == null || taken == null || stance == null) {
@@ -1371,8 +1376,7 @@ public final class SandboxSession {
     // Carpet players keep their own vanilla tickets. Only the local login follows the remote body.
     private static ServerPlayer theSandboxPlayer(SandboxServer started) {
         SandboxSession session = ofServer(started);
-        UUID host = session == null ? null : session.sandboxHost;
-        ServerPlayer player = host == null ? null : started.getPlayerList().getPlayer(host);
+        ServerPlayer player = session==null?null:session.hostPlayer(started);
         if (player == null) throw new IllegalStateException("Sandbox host is not connected");
         return player;
     }
@@ -1577,7 +1581,7 @@ public final class SandboxSession {
                 // Only a player who is in the snapshot counts. Until the server has moved them there they
                 // wait in another dimension, settled all right, and would be taken for settled: the sandbox
                 // would be in charge while its player is still on their way.
-                if (player.getUUID().equals(sandboxHost) && player.level() == snapshot && settled(player)) {
+                if (ownsHost(started,player) && player.level() == snapshot && settled(player)) {
                     if (!handoff.announce()) return;
                     var local = integrated;
                     if (local != null) local.requestFrame(player.chunkPosition());
@@ -1959,7 +1963,9 @@ public final class SandboxSession {
     }
 
     private boolean stillWanted(Minecraft mc) {
-        return displayTarget(mc)==NativeDisplayDriver.Target.ORIGINAL && world.current() && realConnection.isConnected()
+        var user=mc.getUser();
+        return displayTarget(mc)==NativeDisplayDriver.Target.ORIGINAL && world.current() && sourceAdmissionCurrent()
+                && world.admission.matches(user.getProfileId(),user.getName())
                 && mc.player != null && mc.player.getId() == playerId;
     }
 
@@ -2555,7 +2561,7 @@ public final class SandboxSession {
             if (localServer != null && !update.getProgress().isEmpty()) {
                 var changes = SandboxAdvancements.copyChanges(update);
                 enqueueNative(localServer,() -> {
-                    var host = localServer.getPlayerList().getPlayer(sandboxHost);
+                    var host = hostPlayer(localServer);
                     if (inCharge() && host != null) SandboxAdvancements.inherit(localServer, host, changes);
                 });
             }
@@ -5204,13 +5210,46 @@ public final class SandboxSession {
      * server's thread, before anything on the server knows the player. What they carry and how they
      * are comes when they are taken in, see {@link #takeThePlayerIn}.
      */
-    public static void startThePlayer(MinecraftServer server, ServerPlayer player) {
-        SandboxSession session = ofServer(server);
-        if (session == null) {
-            return;
-        }
-        if (session.sandboxHost == null) session.sandboxHost = player.getUUID();
-        if (session.sandboxHost.equals(player.getUUID())) player.setId(session.playerId);
+    public static boolean startThePlayer(MinecraftServer server, Connection accepted, ServerPlayer player) {
+        if(!(server instanceof SandboxServer started))return true; // ordinary native or other independent server
+        SandboxSession session=ofServer(started);
+        if(session==null||!started.isSameThread())return false;
+        Connection client=session.link.wire();
+        var identity=new net.minecraft.server.players.NameAndId(player.getGameProfile());
+        if(!session.world.admission.admit(client,accepted,identity.id(),identity.name(),
+                nativeMemoryPeers(client,accepted),session.world.current()&&session.sourceAdmissionCurrent()))return false;
+        player.setId(session.playerId);
+        return true;
+    }
+
+    private boolean sourceAdmissionCurrent(){
+        return !returning&&world.sourceCurrent();
+    }
+
+    // Compare actual concurrently bound native LocalChannel endpoints in both directions.
+    // No screen, logical username, remote original-server address or current global user proves the pair.
+    private static boolean nativeMemoryPeers(Connection client,Connection server){
+        if(client==null||server==null||client==server||!client.isMemoryConnection()||!server.isMemoryConnection())return false;
+        var a=((Wire)client).oleland$nativeChannel();
+        var b=((Wire)server).oleland$nativeChannel();
+        return a instanceof io.netty.channel.local.LocalChannel&&b instanceof io.netty.channel.local.LocalChannel
+                &&a!=b&&a.parent()==null&&b.parent() instanceof io.netty.channel.local.LocalServerChannel
+                &&a.isActive()&&b.isActive()&&a.localAddress()!=null&&a.remoteAddress()!=null
+                &&a.localAddress().equals(b.remoteAddress())&&a.remoteAddress().equals(b.localAddress());
+    }
+
+    private boolean ownsHost(SandboxServer started,ServerPlayer player){
+        if(started!=server||player==null||player.connection==null)return false;
+        Connection accepted=world.admission.admittedServer();
+        var identity=new net.minecraft.server.players.NameAndId(player.getGameProfile());
+        return accepted!=null&&accepted.isConnected()&&physicalListener(accepted)==player.connection
+                &&world.admission.ownsHost(accepted,identity.id(),identity.name(),sourceAdmissionCurrent());
+    }
+
+    private ServerPlayer hostPlayer(SandboxServer started){
+        if(started!=server||world.admission.admittedServer()==null)return null;
+        var player=started.getPlayerList().getPlayer(world.admission.profile().id());
+        return ownsHost(started,player)?player:null;
     }
 
     /** The session whose sandbox runs on {@code server}: the one asked for, or the one made ready. */
@@ -5311,6 +5350,7 @@ public final class SandboxSession {
     private void giveUp() {
         nativeWork.retire();
         returning = true;
+        world.admission.retire();
         display.close();
         Minecraft current=Minecraft.getInstance();
         if(displayTarget(current)!=NativeDisplayDriver.Target.ORIGINAL) outbox.discard();
@@ -5347,6 +5387,7 @@ public final class SandboxSession {
     private void leaveReplacedDisplay(NativeDisplayDriver.Target target) {
         nativeWork.retire();
         returning=true;
+        world.admission.retire();
         outbox.discard();
         if (target==NativeDisplayDriver.Target.ORIGINAL_WORLD_ONLY) {
             if (undo!=null) attempt(()->undo.restoreTerrainOnly(()->displayTarget(Minecraft.getInstance())!=NativeDisplayDriver.Target.DIFFERENT_WORLD),"restore original terrain without touching replacement player/entities");
@@ -5393,6 +5434,7 @@ public final class SandboxSession {
         long exitStarted = System.nanoTime();
         nativeWork.retire();
         returning = true;
+        world.admission.retire();
         SandboxEdges.refresh(mc, snapshot, false);
         discardTakeInRuntimeState();
         endAsking();
@@ -6266,6 +6308,7 @@ public final class SandboxSession {
     private static boolean close(SandboxSession session) {
         session.nativeWork.retire();
         session.returning = true;
+        session.world.admission.retire();
         session.display.close();
         session.discardTakeInRuntimeState();
         session.endAsking();

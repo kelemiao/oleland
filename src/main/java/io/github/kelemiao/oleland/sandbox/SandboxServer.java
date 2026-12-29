@@ -3,6 +3,8 @@ package io.github.kelemiao.oleland.sandbox;
 import com.google.gson.JsonElement;
 import com.mojang.serialization.JsonOps;
 import io.github.kelemiao.oleland.kernel.ServerLane;
+import io.github.kelemiao.oleland.kernel.NativeHostAdmission;
+import net.minecraft.network.Connection;
 import io.github.kelemiao.oleland.kernel.DisposableWorldStore;
 import io.github.kelemiao.oleland.kernel.execution.BackendRun;
 import io.github.kelemiao.oleland.kernel.execution.ExecutionBackend;
@@ -19,7 +21,6 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.GlobalPos;
 import net.minecraft.ReportType;
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.User;
 import net.minecraft.client.server.IntegratedServer;
 import net.minecraft.commands.Commands;
 import net.minecraft.core.Holder;
@@ -177,14 +178,21 @@ public final class SandboxServer extends IntegratedServer implements ExecutionBa
     /** Set once the server's world is loaded, see {@link #initServer()}. */
     private volatile boolean initialized;
     private ServerLogicHost logic;
+    private final NativeHostAdmission<Connection> admission;
+    private final NativeWorldHandle sourceWorld;
 
     public ServerLogicHost logic() { return logic; }
 
     private SandboxServer(Thread thread, LevelStorageSource.LevelStorageAccess storage, PackRepository packs,
                           WorldStem stem, ResourceKey<Level> dimension, NativeDimensionPlan dimensionPlan, Path directory, SnapshotChunkGenerator generator,
-                          int viewDistance, int simulationDistance) {
+                          int viewDistance, int simulationDistance, NativeWorldHandle sourceWorld) {
         super(thread, Minecraft.getInstance(), storage, packs, stem, Minecraft.getInstance().services(),
                 LoggingLevelLoadListener.forSingleplayer());
+        this.sourceWorld=sourceWorld;
+        this.admission=sourceWorld.admission;
+        // Vanilla handleHello chooses the server's singleplayer GameProfile before
+        // ordinary offline fallback. Pin the exact native profile captured with HELLO.
+        setSingleplayerProfile(sourceWorld.localGameProfile);
         this.dimension = dimension;
         this.dimensionPlan=dimensionPlan;
         this.directory = directory;
@@ -258,13 +266,10 @@ public final class SandboxServer extends IntegratedServer implements ExecutionBa
      * the name and id are the ones {@link SandboxSession} says hello with.
      */
     private void opThePlayer() {
-        User user = Minecraft.getInstance().getUser();
-        if (user == null || user.getProfileId() == null || user.getName() == null || user.getName().isEmpty()) {
-            OlelandClient.LOGGER.warn("Sandbox: no player is known to be made its operator");
-            return;
-        }
-        getPlayerList().op(new NameAndId(user.getProfileId(), user.getName()));
-        OlelandClient.LOGGER.info("Sandbox: its player, {}, is its operator", user.getName());
+        var owner=admission.profile();
+        if(!sourceWorld.current()||!sourceWorld.sourceCurrent()||!admission.grantsOwner(owner.id(),owner.name()))throw new IllegalStateException("Native host retired before its operator was installed");
+        getPlayerList().op(new NameAndId(owner.id(),owner.name()));
+        OlelandClient.LOGGER.info("Sandbox: its captured local player is its operator");
     }
 
     /**
@@ -351,7 +356,7 @@ public final class SandboxServer extends IntegratedServer implements ExecutionBa
 
         @Override public SandboxServer launch() {
             SandboxServer host = MinecraftServer.spin(thread -> new SandboxServer(thread, storage, packs,
-                    loaded, world.dimension, world.layout, directory, generator.get(), world.viewDistance, world.simulationDistance));
+                    loaded, world.dimension, world.layout, directory, generator.get(), world.viewDistance, world.simulationDistance,world));
             transferred = true;
             return host;
         }
@@ -549,10 +554,17 @@ public final class SandboxServer extends IntegratedServer implements ExecutionBa
         return true;
     }
 
-    /** Everyone in the sandbox may use every command; nothing in it can reach the real server. */
+    /** Native local host ownership and the explicit vanilla operator list govern sandbox commands. */
     @Override
     public LevelBasedPermissionSet getProfilePermissions(NameAndId player) {
-        return LevelBasedPermissionSet.OWNER;
+        // An integrated server's allowCommandsForAllPlayers / isSingleplayerOwner
+        // are not authority to elevate arbitrary synthetic or actual profiles.
+        if(admission==null||player==null||!sourceWorld.sourceCurrent()||admission.stage()==NativeHostAdmission.Stage.RETIRED)
+            return LevelBasedPermissionSet.ALL;
+        if(admission.grantsOwner(player.id(),player.name()))return LevelBasedPermissionSet.OWNER;
+        // Keep actual vanilla /op and /deop behavior for other deliberately granted profiles.
+        var entry=getPlayerList().getOps().get(player);
+        return entry!=null&&player.equals(entry.getUser())?entry.permissions():LevelBasedPermissionSet.ALL;
     }
 
     /**

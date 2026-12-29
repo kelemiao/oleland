@@ -28,6 +28,8 @@ final class ReturnLeaseTest implements Stage {
         if(!nativeWork.result.isDone())return this;
         run.check("native-work-actual-minecraft-server-thread",nativeWork.result.join(),"production queue executed on the native host thread and its actual snapshot generator");
         var original=mc.gameMode;var source=mc.getConnection();var player=mc.player;
+        var retiredHost=session.server();
+        var localIdentity=new net.minecraft.server.players.NameAndId(mc.getUser().getProfileId(),mc.getUser().getName());
         var replacement=new MultiPlayerGameMode(mc,source);
         var wire=source.getConnection();int slot=player.getInventory().getSelectedSlot();
         var tap=new NativeWireTap(wire);
@@ -46,6 +48,9 @@ final class ReturnLeaseTest implements Stage {
         try {
             mc.setScreen(screen);
             session.returnToRemote();
+            run.check("native-host-retired-permission-refused",
+                    retiredHost.getProfilePermissions(localIdentity)==net.minecraft.server.permissions.LevelBasedPermissionSet.ALL,
+                    "retired actual native host no longer grants its captured owner or former operator");
             run.check("native-work-retired-queue-refuses-same-host",nativeWork.rejectsAfterRetire(),"no pending work and same physical server cannot be reauthorized");
             run.check("native-return-screen-replaced-controller-mid-restore",callbacks[0]==1&&mc.gameMode==replacement&&mc.getConnection()==source,
                     "real screen callback installed a different native controller on the same source wire");

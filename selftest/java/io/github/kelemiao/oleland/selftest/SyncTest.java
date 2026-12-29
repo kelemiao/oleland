@@ -528,6 +528,7 @@ final class SyncTest implements Stage {
                 if (inCharge) {
                     session = open;
                     IngressNativeChecks.routes(run,session,realListener,"active");
+                    NativeHostChecks.active(run,session,realListener);
                     firstIngressAddon = IngressNativeChecks.addon(session.sandboxListener());
                     var inputs = session.kernelStatus().inputs();
                     run.check("client-capture-scope", inputs != null && inputs.scope().capture() > 0

@@ -2,6 +2,7 @@ package io.github.kelemiao.oleland.mixin.session;
 
 import io.github.kelemiao.oleland.sandbox.SandboxSession;
 import io.netty.channel.ChannelFutureListener;
+import io.netty.channel.Channel;
 import net.minecraft.network.Connection;
 import net.minecraft.network.ProtocolInfo;
 import net.minecraft.network.PacketListener;
@@ -32,6 +33,7 @@ public abstract class ConnectionMixin implements SandboxSession.Wire {
     @Shadow
     @Nullable
     private volatile PacketListener packetListener;
+    @Shadow private Channel channel;
 
     @Inject(method = "setupInboundProtocol", at = @At("RETURN"))
     private void oleland$listener(ProtocolInfo<?> protocol, PacketListener listener, CallbackInfo ci) {
@@ -59,6 +61,9 @@ public abstract class ConnectionMixin implements SandboxSession.Wire {
             }
         }
     }
+
+    @Override
+    public Channel oleland$nativeChannel(){return this.channel;}
 
     @Override
     public PacketListener oleland$packetListener() {

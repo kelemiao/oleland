@@ -23,7 +23,10 @@ public abstract class SpawnedPlayerMixin {
     @WrapOperation(method = "spawn", at = @At(value = "INVOKE", target = "Lnet/minecraft/server/players/PlayerList;placeNewPlayer(Lnet/minecraft/network/Connection;Lnet/minecraft/server/level/ServerPlayer;Lnet/minecraft/server/network/CommonListenerCookie;)V"))
     private void oleland$theWayTheClientHasThem(PlayerList players, Connection connection, ServerPlayer player,
                                              CommonListenerCookie cookie, Operation<Void> original) {
-        SandboxSession.startThePlayer(players.getServer(), player);
-        original.call(players, connection, player, cookie);
+        if(SandboxSession.startThePlayer(players.getServer(),connection,player)){
+            original.call(players, connection, player, cookie);
+        } else {
+            connection.disconnect(net.minecraft.network.chat.Component.literal("Oleland: this native login no longer owns the disposable host"));
+        }
     }
 }
