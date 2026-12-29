@@ -241,11 +241,14 @@ public final class ServerInstallation {
     public Stage stageSavedFabricFork(Path pool,String review,SavedWorldImage image,String name)throws IOException{
         var fresh=stageFabricFork(pool,review,image.profile(),name);
         var files=image.install(fresh.root.resolve("world"));
-        var generated=new TreeMap<String,Entry>();
+        var generated=new TreeMap<String,Entry>(fresh.generated);
         for(var row:files.entrySet()){
-            var value=row.getValue();generated.put(row.getKey(),new Entry(fresh.root.resolve(row.getKey()),value.size(),value.sha256()));
+            var value=row.getValue();
+            if(generated.putIfAbsent(row.getKey(),new Entry(fresh.root.resolve(row.getKey()),value.size(),value.sha256()))!=null)
+                throw new IOException("Saved file would replace a reviewed staged entry");
         }
-        return new Stage(fresh.root,fresh.port,fresh.settings,fresh.whitelist,List.of(),null,null,generated);
+        return new Stage(fresh.root,fresh.port,fresh.settings,fresh.whitelist,fresh.terrain,
+                fresh.landing,fresh.backpack,fresh.gameplay,fresh.active,generated);
     }
 
     /** Native online-only admission for the explicit fresh platform UI. Folia
