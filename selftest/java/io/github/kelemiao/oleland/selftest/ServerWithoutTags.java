@@ -73,6 +73,13 @@ final class ServerWithoutTags {
     private ServerWithoutTags() {
     }
 
+    /** Real native holder object, not registered in the actual native owner; negative control only. */
+    private static final class UnregisteredAlias extends Holder.Reference<Item> {
+        UnregisteredAlias(ResourceKey<Item> key) {
+            super(Type.STAND_ALONE, BuiltInRegistries.ITEM, key, Items.OAK_PLANKS);
+        }
+    }
+
     /**
      * Binds the tags of the block registry again as the test server said them, without the two the vanilla
      * carvers are read against, and with {@code planks} the item registry's, without one more. Call once,
@@ -178,8 +185,7 @@ final class ServerWithoutTags {
                         List.of(Holder.Reference.createStandAlone(BuiltInRegistries.ITEM,
                                 ResourceKey.create(Registries.ITEM, Identifier.fromNamespaceAndPath("oleland_selftest", "unknown_plank")))));
             } catch (IllegalStateException expected) { unboundRejected = true; }
-            var unregisteredAlias = new Holder.Reference<Item>(Holder.Reference.Type.STAND_ALONE,
-                    BuiltInRegistries.ITEM, oak.unwrapKey().orElseThrow(), Items.OAK_PLANKS) {};
+            var unregisteredAlias = new UnregisteredAlias(oak.unwrapKey().orElseThrow());
             try {
                 io.github.kelemiao.oleland.sandbox.NativeTagValues.canonical(ItemTags.PLANKS, BuiltInRegistries.ITEM,
                         List.of(oak, unregisteredAlias));
