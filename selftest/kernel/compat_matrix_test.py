@@ -64,12 +64,27 @@ class Gates(unittest.TestCase):
         old="STAGE "+STAGES["sync"]+"\n"+"".join("CHECK PASS "+k+" (observed)\n" for k in REQUIRED["sync"].split())
         self.assertFalse(missing("sync",old,archived_103=True))
         self.assertTrue(missing("sync",old))
-        additions=["native-view-replacement-does-not-receive-sandbox-display"]
+        additions=["native-view-replacement-does-not-receive-sandbox-display","native-resource-warm-owned-and-selected-pack",
+                   "native-resource-active-owned-and-selected-pack","native-packet-warm-same-ping-different-authority",
+                   "native-packet-initial-secondary-tickets-used"]
         for phase in ("warm","active"):
             additions.extend([f"native-link-{phase}-source-cannot-log-in-secondary",f"native-tags-{phase}-server-registry-owned",f"native-tags-{phase}-cross-generation-codec"])
         current=old+"".join("CHECK PASS "+k+" (observed)\n" for k in additions)
         self.assertFalse(missing("sync",current))
         for k in additions:self.assertTrue(missing("sync",current.replace("CHECK PASS "+k+" ","MISSING ")))
+    def test_dimension_and_smoke_evidence(self):
+        keys=set(REQUIRED["dimension"].split())
+        trail={"native-return-reentry-start","native-return-screen-replaced-controller-mid-restore","native-return-no-old-pose-after-reentrant-callback"}
+        for prefix in ("custom-source-","registered-type-"):
+            for key in "original-registered-caves no-unrequested-warm-or-entry command-borrowed-original-view exact-world-and-type wrong-actual-world-refused wrong-actual-generator-refused native-edit-visible original-block-and-connection grant-consumed fresh-instance-back-home".split():
+                trail.add(prefix+key)
+        def result(s,ks,stage=None):
+            return "STAGE "+(stage or STAGES[s])+"\n"+"".join("CHECK PASS "+k+" (observed)\n" for k in sorted(ks))
+        self.assertFalse(missing("dimension",result("dimension",keys,"dimension/BACK"),archived_103=True))
+        self.assertTrue(missing("dimension",result("dimension",keys,"dimension/BACK")))
+        for name,allkeys in (("dimension",keys|trail),("smoke",set(REQUIRED["smoke"].split()))):
+            self.assertFalse(missing(name,result(name,allkeys)))
+            for key in allkeys:self.assertTrue(missing(name,result(name,allkeys-{key})),key)
     def test_mod_identity(self):
         with tempfile.TemporaryDirectory() as t:
             root=Path(t)

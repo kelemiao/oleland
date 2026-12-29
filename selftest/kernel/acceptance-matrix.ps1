@@ -2,7 +2,7 @@
 param(
  [Parameter(Mandatory=$true)][string]$JavaExe,
  [Parameter(Mandatory=$true)][string]$SourceCommit,
- [ValidateSet('sandbox','singleplayer','ui','sync','routeprotection','export','litematica','dimension','disconnect','redstoneclock','pistonclock','tntdupe','heavy','soak','camera','carpet','carpetplus','via26')]
+ [ValidateSet('smoke','sandbox','singleplayer','ui','sync','routeprotection','export','litematica','dimension','disconnect','redstoneclock','pistonclock','tntdupe','heavy','soak','camera','carpet','carpetplus','via26')]
  [string[]]$Scenarios=@('sandbox','singleplayer','ui','sync','routeprotection','export','litematica','dimension','disconnect','redstoneclock','pistonclock','tntdupe','heavy','soak'),
  [ValidateRange(1,10)][int]$HeavyRepetitions=3,
  [ValidateRange(1,100)][int]$PistonIterations=14,

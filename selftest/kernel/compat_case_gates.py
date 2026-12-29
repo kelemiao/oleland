@@ -4,11 +4,12 @@ import re
 STAGES={
     "sandbox":"sandbox/WAIT_LAUNCHER","singleplayer":"singleplayer/SURVIVAL/22/DONE","sync":"sync/CLEANUP",
     "ui":"ui/38","export":"export/LEAVING","via26":"via26/VERIFY","carpetplus":"carpetplus/LEFT_THIRD",
-    "carpet":"carpet/LEAVING_AGAIN","dimension":"dimension/BACK","camera":"camera/LEAVING",
+    "smoke":"smoke/STAY","carpet":"carpet/LEAVING_AGAIN","dimension":"dimension/return-lease-native","camera":"camera/LEAVING",
     "litematica":"litematica/LEAVING","tntdupe":"tntdupe/CLEAN_HEARD","pistonclock":"pistonclock/CLEANING",
     "redstoneclock":"redstoneclock","heavy":"heavy/CANCEL_VERIFY","soak":"soak/RETURNING",
     "disconnect":"disconnect/AFTER","routeprotection":"routeprotection/VERIFY"}
 REQUIRED={
+    "smoke":"display-version-matches-fabric native-ordered-sign-editor return-refuses-foreign-native-entity-id return-restores-other-entities-after-refusal return-does-not-mount-a-recycled-id client-to-server-command stays-connected",
     "sandbox":"server-lacks-the-tags native-tracker-retrack native-tracker-retrack-return back-after-the-crash world-unchanged-by-the-crash crashed-server-ended crashed-world-removed enters-again-after-the-crash tags-stay-apart-after-the-last back-to-no-sandbox preexisting-forkjoin-pools-bounded#21 threads-settled#21 real-server-answers local-io-threads-bounded",
     "singleplayer":"source-prepared commands-local menu-pause resume save-before-close warmup-retired-on-save singleplayer-native-data",
     "sync":"ingress-warm-native-addons ingress-active-native-addons reversed-enchantment-ids trident-enchantment-keys enchantment-network-ids ingress-local-cannot-satisfy-pending-source-servux ingress-wrong-source-test-ran servux-resumes-at-teleport servux-truncated-retry-and-release active-tracker-removal-forwarded ingress-retired-addon-refused commands-restored-after-second-leaving",
@@ -33,16 +34,29 @@ def missing(s,result,*,archived_103=False):
     lines=result.splitlines()
     if s not in STAGES:
         return ["unregistered native scenario"]
-    if [x for x in lines if x.startswith("STAGE ")]!=["STAGE "+STAGES[s]]:
-        errors.append("incomplete or ambiguous terminal stage: "+STAGES[s])
+    stage="dimension/BACK" if archived_103 and s=="dimension" else STAGES[s]
+    if [x for x in lines if x.startswith("STAGE ")]!=["STAGE "+stage]:
+        errors.append("incomplete or ambiguous terminal stage: "+stage)
     keys={m[1] for line in lines if (m:=re.match(r"^CHECK PASS (\S+)(?:\s|$)",line))}
     absent=set(REQUIRED[s].split())-keys
     if s=="sync" and not archived_103:
-        added={"native-view-replacement-does-not-receive-sandbox-display"}
+        added={"native-view-replacement-does-not-receive-sandbox-display", "native-packet-warm-same-ping-different-authority",
+               "native-packet-initial-secondary-tickets-used", "native-resource-warm-owned-and-selected-pack",
+               "native-resource-active-owned-and-selected-pack"}
         for phase in ("warm","active"):
             added.update((f"native-link-{phase}-source-cannot-log-in-secondary",
                           f"native-tags-{phase}-server-registry-owned",
                           f"native-tags-{phase}-cross-generation-codec"))
+        absent.update(added-keys)
+    if s=="dimension" and not archived_103:
+        # A source-owned vanilla caves type and a distinct registered type with a different
+        # logical height must both reach native return, followed by the real reentry callback.
+        proofs=("original-registered-caves no-unrequested-warm-or-entry command-borrowed-original-view "
+                "exact-world-and-type wrong-actual-world-refused wrong-actual-generator-refused native-edit-visible "
+                "original-block-and-connection grant-consumed fresh-instance-back-home").split()
+        added={prefix+key for prefix in ("custom-source-","registered-type-") for key in proofs}
+        added.update(("native-return-reentry-start","native-return-screen-replaced-controller-mid-restore",
+                      "native-return-no-old-pose-after-reentrant-callback"))
         absent.update(added-keys)
     if s=="sandbox":
         for n in range(1,22):
