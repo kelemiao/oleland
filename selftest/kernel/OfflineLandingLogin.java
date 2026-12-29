@@ -29,6 +29,18 @@ public final class OfflineLandingLogin implements AutoCloseable {
     private volatile PositionMoveRotation pose = new PositionMoveRotation(Vec3.ZERO, Vec3.ZERO, 0, 0);
     private volatile List<ItemStack> inventory = List.of();
     private volatile int selected = -1;
+    private static int absorptionAccessor;
+    private volatile int entityId=-1;
+    private volatile float absorbed=-1;
+    private static void resolveAbsorption()throws Exception{
+        var field=net.minecraft.world.entity.player.Player.class.getDeclaredField("DATA_PLAYER_ABSORPTION_ID");field.setAccessible(true);
+        absorptionAccessor=((net.minecraft.network.syncher.EntityDataAccessor<?>)field.get(null)).id();
+    }
+    private volatile net.minecraft.world.level.GameType gameMode;
+    private volatile ClientboundSetHealthPacket nativeHealth;
+    private volatile ClientboundSetExperiencePacket nativeXp;
+    private volatile ClientboundPlayerAbilitiesPacket nativeAbilities;
+    private final Map<String,ClientboundUpdateMobEffectPacket> nativeEffects=new ConcurrentHashMap<>();
     private volatile boolean playing, acknowledged; private volatile int chunks;
     private volatile String denied;
     private final UUID loginId;
@@ -85,7 +97,22 @@ public final class OfflineLandingLogin implements AutoCloseable {
                 connection.send(ServerboundFinishConfigurationPacket.INSTANCE);
                 connection.setupOutboundProtocol(GameProtocols.SERVERBOUND_TEMPLATE.bind(factory, () -> false));
             }
-            case ClientboundLoginPacket login -> { playing = true; System.out.println("NATIVE_PLAY_LOGIN"); }
+            case ClientboundLoginPacket login -> {
+                playing=true;entityId=login.playerId();gameMode=login.commonPlayerSpawnInfo().gameType();System.out.println("NATIVE_PLAY_LOGIN");
+            }
+            case ClientboundSetEntityDataPacket packet -> {
+                if(packet.id()==entityId)for(var row:packet.packedItems())
+                    if(row.id()==absorptionAccessor&&row.value() instanceof Float value)absorbed=value;
+            }
+            case ClientboundSetHealthPacket packet -> nativeHealth=packet;
+            case ClientboundSetExperiencePacket packet -> nativeXp=packet;
+            case ClientboundPlayerAbilitiesPacket packet -> nativeAbilities=packet;
+            case ClientboundGameEventPacket packet -> {
+                if(packet.getEvent()==ClientboundGameEventPacket.CHANGE_GAME_MODE)gameMode=net.minecraft.world.level.GameType.byId((int)packet.getParam());
+            }
+            case ClientboundUpdateMobEffectPacket packet -> {
+                if(packet.getEntityId()==entityId)nativeEffects.put(packet.getEffect().unwrapKey().orElseThrow().identifier().toString(),packet);
+            }
             case ClientboundPlayerPositionPacket position -> {
                 pose = PositionMoveRotation.calculateAbsolute(pose, position.change(), position.relatives());
                 acknowledge(position.id()); acknowledged=true; System.out.println("NATIVE_TELEPORT_ACK "+pose.position());
@@ -107,7 +134,7 @@ public final class OfflineLandingLogin implements AutoCloseable {
         connection.send(new ServerboundMovePlayerPacket.PosRot(pose.position(), pose.yRot(), pose.xRot(), false, false));
     }
 
-    private void awaitLogin(int expectedX,int expectedY,int expectedZ,boolean bag) throws InterruptedException {
+    private void awaitLogin(int expectedX,int expectedY,int expectedZ,boolean bag,boolean state) throws InterruptedException {
         long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(45);
         boolean loaded=false;
         while(System.nanoTime()<deadline){
@@ -132,7 +159,9 @@ public final class OfflineLandingLogin implements AutoCloseable {
                         }
                     }
                     if(!exact){Thread.sleep(25);continue;}
+                    if(state&&!fullGameplay()){Thread.sleep(25);continue;}
                     System.out.println("PASS all 46 native window slots, exact label, armor, offhand and selected hotbar");
+                    if(state)System.out.println("PASS actual gameplay packets: health=12.5 absorption=2.5 food=13 saturation=3.75 XP=7/0.375/133 mode=CREATIVE flight speeds=0.0625/0.125 + two exact vanilla effects");
                 }else if(selected!=0||inventory.stream().anyMatch(stack->!stack.isEmpty()))throw new AssertionError("Unexpected migrated inventory");
                 System.out.println("PASS native fresh landing "+actual+(bag?" archive backpack":" inventory empty"));
                 System.out.println("PASS native offline loopback login / teleport ack / chunks "+chunks+" / inventory "+inventory.size()+" / selected "+selected+" / UUID "+loginId);
@@ -143,6 +172,19 @@ public final class OfflineLandingLogin implements AutoCloseable {
             Thread.sleep(25);
         }
         throw new AssertionError("Login stalled play="+playing+" ack="+acknowledged+" chunks="+chunks+" inventory="+inventory.size()+" selected="+selected);
+    }
+    private boolean fullGameplay(){
+        var hp=nativeHealth;var xp=nativeXp;var abilities=nativeAbilities;
+        var vision=nativeEffects.get("minecraft:night_vision");var absorption=nativeEffects.get("minecraft:absorption");
+        return absorbed==2.5F&&hp!=null&&hp.getHealth()==12.5F&&hp.getFood()==13&&hp.getSaturation()==3.75F&&xp!=null
+                &&xp.getExperienceLevel()==7&&xp.getExperienceProgress()==0.375F&&xp.getTotalExperience()==133
+                &&gameMode==net.minecraft.world.level.GameType.CREATIVE&&abilities!=null&&abilities.isFlying()
+                &&abilities.canFly()&&abilities.canInstabuild()&&abilities.isInvulnerable()
+                &&abilities.getFlyingSpeed()==0.0625F&&abilities.getWalkingSpeed()==0.125F
+                &&vision!=null&&vision.getEffectAmplifier()==1&&vision.getEffectDurationTicks()==1100
+                &&!vision.isEffectAmbient()&&vision.isEffectVisible()&&vision.effectShowsIcon()
+                &&absorption!=null&&absorption.getEffectAmplifier()==0&&absorption.getEffectDurationTicks()==900
+                &&absorption.isEffectAmbient()&&!absorption.isEffectVisible()&&absorption.effectShowsIcon();
     }
     private static void verifyRefusal(InetSocketAddress addr,String profile)throws Exception{
         try(var c=new OfflineLandingLogin(addr,profile)){
@@ -156,13 +198,14 @@ public final class OfflineLandingLogin implements AutoCloseable {
     @Override public void close() { connection.disconnect(Component.literal("test finished")); }
 
     public static void main(String[] args)throws Exception{
-        boolean bag=args.length==5&&args[4].equals("backpack");
+        boolean state=args.length==5&&args[4].equals("gameplay");
+        boolean bag=state||args.length==5&&args[4].equals("backpack");
         if(args.length!=4&&!bag)throw new IllegalArgumentException("loopback port x y z");
         net.minecraft.SharedConstants.tryDetectVersion();
-        net.minecraft.server.Bootstrap.bootStrap();
+        net.minecraft.server.Bootstrap.bootStrap();resolveAbsorption();
         var address=new InetSocketAddress("127.0.0.1",Integer.parseInt(args[0]));
         if(bag)verifyRefusal(address,"WrongProbe");
-        try(var c=new OfflineLandingLogin(address,bag?"OlelandProbe":NAME)){c.awaitLogin(Integer.parseInt(args[1]),Integer.parseInt(args[2]),Integer.parseInt(args[3]),bag);}
+        try(var c=new OfflineLandingLogin(address,bag?"OlelandProbe":NAME)){c.awaitLogin(Integer.parseInt(args[1]),Integer.parseInt(args[2]),Integer.parseInt(args[3]),bag,state);}
         if(bag)verifyRefusal(address,"OlelandProbe");
         System.out.println("PASS disconnected");
         System.exit(0);

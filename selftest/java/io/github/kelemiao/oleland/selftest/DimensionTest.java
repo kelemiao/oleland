@@ -112,7 +112,7 @@ final class DimensionTest implements Stage {
                         && distance < 2.0, "after " + BACK_TICKS + " ticks: dimension="
                         + (mc.level == null ? "no level" : mc.level.dimension().identifier())
                         + ", " + distance + " blocks from the body's spot");
-                return null;
+                return new SourceDimensionTest(homeX, homeY, homeZ);
             }
         }
         return this;

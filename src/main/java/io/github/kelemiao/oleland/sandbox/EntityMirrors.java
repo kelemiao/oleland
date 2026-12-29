@@ -92,6 +92,7 @@ final class EntityMirrors {
     private static final EquipmentSlot[] EQUIPMENT_SLOTS = EquipmentSlot.values();
 
     private final List<Mirror> mirrors;
+    private final ClientLevel originalLevel;
     /** Taken down as the sandbox took over: what the real server made between the key and then, see {@link #catchUp}. Put back like the rest on leaving. */
     private final List<Mirror> late = new ArrayList<>();
     // Original screen identity by native source id; null values are deliberately kept
@@ -117,9 +118,10 @@ final class EntityMirrors {
     /** The registries as the client has them, which are the real server's: what was taken down is said in their terms. */
     private final HolderLookup.Provider clientRegistries;
 
-    private EntityMirrors(List<Mirror> mirrors, HolderLookup.Provider clientRegistries) {
+    private EntityMirrors(List<Mirror> mirrors, ClientLevel originalLevel) {
         this.mirrors = mirrors;
-        this.clientRegistries = clientRegistries;
+        this.originalLevel = originalLevel;
+        this.clientRegistries = originalLevel.registryAccess();
         this.sourceById = new it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap<>(mirrors.size());
         for (Mirror mirror : mirrors) {
             sourceById.put(mirror.id(), mirror.onScreen());
@@ -143,7 +145,7 @@ final class EntityMirrors {
                         entity.getType(), entity.getId(), failure);
             }
         }
-        EntityMirrors mirrors = new EntityMirrors(found, level.registryAccess());
+        EntityMirrors mirrors = new EntityMirrors(found, level);
         Entity vehicle = player.getVehicle();
         if (vehicle != null && mirrors.has(vehicle.getId())) {
             mirrors.playersVehicle = vehicle.getId();
@@ -519,41 +521,84 @@ final class EntityMirrors {
      * How many were is returned.
      */
     int restore(ClientLevel level) {
-        int back = 0;
+        return restore(level, () -> net.minecraft.client.Minecraft.getInstance().level == originalLevel);
+    }
+    // The outer native display transaction can revoke this lease reentrantly from a mod callback.
+    int restore(ClientLevel level, java.util.function.BooleanSupplier owns) {
+        if (level != originalLevel) throw new IllegalStateException("Entity rollback is bound to the original client world");
         List<Mirror> all = new ArrayList<>(mirrors.size() + late.size());
         all.addAll(mirrors);
         all.addAll(late);
+        // A mod callback failing on one entity must not abandon every remaining source object.
+        // Only bodies actually put back may be linked; never remount a recycled numeric id.
+        var failures = new io.github.kelemiao.oleland.kernel.NativeRestoreBatch.Failures();
+        var rejected = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<Entity,Boolean>());
+        int back = 0;
         for (Mirror mirror : all) {
-            Entity entity = mirror.onScreen();
-            Entity replacement = retracked.get(mirror.id());
-            if (replacement != null && replacement != entity && level.getEntity(mirror.id()) == replacement) {
-                // Roll back just the exact local native replacement before restoring the borrowed
-                // source entity. No source id is classified as a new sandbox-owned entity.
-                level.removeEntity(mirror.id(), Entity.RemovalReason.DISCARDED);
-            }
-            if (entity.isRemoved()) {
-                ((EntityAccessor) entity).oleland$unsetRemoved();
-                level.addEntity(entity);
-                back++;
-            }
-            entity.getEntityData().assignValues(mirror.data());
-            if (entity instanceof LivingEntity living) {
-                mirror.living().takeBack(living);
-                // However far it had got with dying or with being hurt in the sandbox, it was not.
-                living.deathTime = 0;
-                living.hurtTime = 0;
-                living.hurtDuration = 0;
-            }
-            mirror.stood().putBack(entity);
-        }
-        // Last, for being put back among the level's is being taken out of what it rode.
-        for (Mirror mirror : all) {
-            Entity entity = mirror.onScreen();
-            Entity vehicle = level.getEntity(mirror.vehicleId());
-            if (vehicle != null && vehicle != entity && entity.getVehicle() != vehicle) {
-                entity.startRiding(vehicle, true, false);
+            requireRestoreOwner(owns);
+            try {
+                if (restoreBody(level, mirror, owns)) back++;
+            } catch (RuntimeException error) {
+                rejected.add(mirror.onScreen());
+                failures.add("entity body", mirror.id(), error);
             }
         }
+        for (Mirror mirror : all) {
+            Entity entity = mirror.onScreen();
+            requireRestoreOwner(owns);
+            if (rejected.contains(entity)) continue;
+            try {
+                if (level.getEntity(mirror.id()) != entity) throw new IllegalStateException("rider no longer belongs to this source");
+                Entity intended = mirror.originalVehicle();
+                Entity actual = entity.getVehicle();
+                if (intended == null) {
+                    if (actual != null) entity.stopRiding();
+                } else {
+                    if (level.getEntity(mirror.vehicleId()) != intended || intended == entity || rejected.contains(intended))
+                        throw new IllegalStateException("original vehicle unavailable; numeric id not sufficient");
+                    if (actual != intended && !entity.startRiding(intended, true, false))
+                        throw new IllegalStateException("native source vehicle reattachment refused");
+                }
+            } catch (RuntimeException error) {
+                failures.add("entity mount", mirror.id(), error);
+            }
+        }
+        requireRestoreOwner(owns);
+        failures.throwIfAny();
+        return back;
+    }
+
+    private static void requireRestoreOwner(java.util.function.BooleanSupplier owns) {
+        if (!owns.getAsBoolean()) throw new IllegalStateException("Original native display was retired during entity restoration");
+    }
+    private boolean restoreBody(ClientLevel level, Mirror mirror, java.util.function.BooleanSupplier owns) {
+        Entity entity = mirror.onScreen(), current = level.getEntity(mirror.id());
+        if (entity.level() != level || originalScreen(mirror.id()) != entity)
+            throw new IllegalStateException("original entity no longer authorized");
+        if (current != null && current != entity) {
+            if (current != retracked.get(mirror.id())) throw new IllegalStateException("foreign occupant at original entity id");
+            level.removeEntity(mirror.id(), Entity.RemovalReason.DISCARDED);
+            requireRestoreOwner(owns);
+            if (level.getEntity(mirror.id()) != null) throw new IllegalStateException("native replacement did not retire");
+        }
+        boolean back = entity.isRemoved();
+        if (back) {
+            ((EntityAccessor) entity).oleland$unsetRemoved();
+            requireRestoreOwner(owns);
+            level.addEntity(entity);
+            requireRestoreOwner(owns);
+        }
+        if (level.getEntity(mirror.id()) != entity) throw new IllegalStateException("native registry did not return original entity");
+        entity.getEntityData().assignValues(mirror.data());
+        requireRestoreOwner(owns);
+        if (entity instanceof LivingEntity living) {
+            mirror.living().takeBack(living);
+            requireRestoreOwner(owns);
+            living.deathTime = mirror.living().sourceDeathTime();
+            living.hurtTime = mirror.living().sourceHurtTime();
+            living.hurtDuration = mirror.living().sourceHurtDuration();
+        }
+        mirror.stood().putBack(entity);
         return back;
     }
 
@@ -701,7 +746,7 @@ final class EntityMirrors {
      * had them, each a copy with every modifier, and what it wore and held in each slot.
      */
     private record Living(float yBodyRot, Map<Holder<Attribute>, AttributeSnapshot> attributes, Map<EquipmentSlot, ItemStack> equipment,
-                          List<MobEffectInstance> effects) {
+                          List<MobEffectInstance> effects, int sourceDeathTime, int sourceHurtTime, int sourceHurtDuration) {
         static Living of(LivingEntity entity) {
             Map<Holder<Attribute>, AttributeSnapshot> asTheyWere = new HashMap<>();
             for (AttributeInstance.Packed packed : entity.getAttributes().pack()) {
@@ -720,7 +765,8 @@ final class EntityMirrors {
             for (MobEffectInstance effect : entity.getActiveEffects()) {
                 under.add(new MobEffectInstance(effect));
             }
-            return new Living(entity.yBodyRot, Map.copyOf(asTheyWere), worn == null ? Map.of() : worn, List.copyOf(under));
+            return new Living(entity.yBodyRot, Map.copyOf(asTheyWere), worn == null ? Map.of() : worn, List.copyOf(under),
+                    entity.deathTime, entity.hurtTime, entity.hurtDuration);
         }
 
         /**
@@ -826,7 +872,7 @@ final class EntityMirrors {
      */
     private record Mirror(int id, EntityType<?> type, Entity onScreen, ClientboundAddEntityPacket spawn,
                           List<SynchedEntityData.DataValue<?>> data,
-                          Living living, int vehicleId, int leashHolderId, int ownerId, AsItStood stood, Untold untold,
+                          Living living, int vehicleId, Entity originalVehicle, int leashHolderId, int ownerId, AsItStood stood, Untold untold,
                           net.minecraft.world.item.DyeColor cushion) {
         static Mirror of(Entity entity) {
             ClientboundAddEntityPacket spawn = spawnPacketOf(entity);
@@ -839,7 +885,7 @@ final class EntityMirrors {
                     && entity.level() instanceof ClientLevel client
                     ? ViaEntities.capturedColor(client, falling) : null;
             return new Mirror(entity.getId(), entity.getType(), entity, spawn, data, living,
-                    vehicle == null ? NO_ENTITY : vehicle.getId(), holder == null ? NO_ENTITY : holder.getId(),
+                    vehicle == null ? NO_ENTITY : vehicle.getId(), vehicle, holder == null ? NO_ENTITY : holder.getId(),
                     owner == null ? NO_ENTITY : owner.getId(), AsItStood.of(entity), Untold.of(entity), cushion);
         }
 

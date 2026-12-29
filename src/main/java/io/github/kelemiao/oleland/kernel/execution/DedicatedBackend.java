@@ -81,7 +81,7 @@ public final class DedicatedBackend implements ExecutionBackend<DedicatedBackend
                 || Boolean.parseBoolean(settings.getProperty("enable-rcon"))
                 || Boolean.parseBoolean(settings.getProperty("management-server-enabled")))
             throw new IOException("A loopback-only test server with remote consoles disabled is required");
-        if (!"world".equals(settings.getProperty("level-name", "world")) || (Files.exists(directory.resolve("world"), LinkOption.NOFOLLOW_LINKS)&&(stage==null||(stage.terrain().isEmpty()&&stage.active()==null))))
+        if (!"world".equals(settings.getProperty("level-name", "world")) || (Files.exists(directory.resolve("world"), LinkOption.NOFOLLOW_LINKS)&&(stage==null||(stage.terrain().isEmpty()&&stage.active()==null&&!stage.savedWorld()))))
             throw new IOException("Expected an unused test directory without a world");
     }
 

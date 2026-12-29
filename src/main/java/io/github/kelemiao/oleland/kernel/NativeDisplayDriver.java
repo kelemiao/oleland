@@ -38,5 +38,22 @@ public final class NativeDisplayDriver<L,W,P,M> {
         stage=t==Target.ORIGINAL?Stage.RESTORING:Stage.CLOSED;
         return t;
     }
+    private boolean returnIssued;
+    /** Per-return, client-thread-only authority. Closing the local transport is expected before
+     * replay, so this lease lives across close(). Once observed, even a temporary ownership loss
+     * is final. No mod callback runs under a state lock. */
+    public static final class Restoration implements java.util.function.BooleanSupplier {
+        private final java.util.function.Supplier<Target> lookup;
+        private boolean revoked;
+        private Restoration(java.util.function.Supplier<Target> lookup){this.lookup=Objects.requireNonNull(lookup);}
+        public boolean getAsBoolean(){
+            if(!revoked && lookup.get()!=Target.ORIGINAL)revoked=true;
+            return !revoked;
+        }
+    }
+    public synchronized Restoration restoration(java.util.function.Supplier<Target> lookup){
+        if(stage!=Stage.RESTORING || returnIssued)throw new IllegalStateException("No unclaimed return");
+        var result=new Restoration(lookup);returnIssued=true;return result;
+    }
     public synchronized void close(){stage=Stage.CLOSED;}
 }

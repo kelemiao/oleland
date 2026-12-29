@@ -39,13 +39,13 @@ public final class PlatformOfflineLandingTest {
         Files.createDirectories(pool);
         // Create and retain an intact generated *production* recipe as source of
         // exactly reviewed artifacts. Do not edit it or claim it for offline launch.
-        boolean bag=plan.backpack()!=null;
+        boolean state=plan.gameplay()!=null,bag=plan.backpack()!=null||state;
         String name=bag?"OlelandProbe":NAME;
         var id=UUID.nameUUIDFromBytes(("OfflinePlayer:"+name).getBytes(StandardCharsets.UTF_8));
-        if(bag)check(id.equals(plan.backpack().profile()),"Synthetic target must use identical source UUID");
+        if(bag)check(id.equals(state?plan.gameplay().profile():plan.backpack().profile()),"Synthetic target must use identical source UUID");
         var reviewed=bag?installation.stageStaticTerrain(pool,installation.summary().digest(),plan,id,name)
                 :installation.stageStaticTerrain(pool,installation.summary().digest(),plan);
-        if(bag)check(new PlatformProcessBackend(reviewed,System.out::println).profile().capabilities().contains(ExecutionBackend.Capability.VERIFIED_BACKPACK)
+        if(bag)check(new PlatformProcessBackend(reviewed,System.out::println).profile().capabilities().contains(state?ExecutionBackend.Capability.VERIFIED_GAMEPLAY:ExecutionBackend.Capability.VERIFIED_BACKPACK)
                 &&Files.readString(reviewed.directory().resolve("whitelist.json")).contains(id.toString()),"Production identity/capability mismatch");
         var root=Files.createTempDirectory(pool,"offline-synthetic-");
         var stage=Files.createDirectory(root.resolve("server"));
@@ -79,14 +79,14 @@ public final class PlatformOfflineLandingTest {
         var serverLog=root.resolve("server.log");var clientLog=root.resolve("client.log");
         var args=root.resolve("native-client.args");
         Files.writeString(args,"-Djava.awt.headless=true\n-Xmx1G\n-cp\n"+arg(System.getProperty("java.class.path"))
-                +"\nOfflineLandingLogin\n"+port+"\n"+landing.x()+"\n"+landing.y()+"\n"+landing.z()+"\n"+(bag?"backpack\n":""),StandardOpenOption.CREATE_NEW);
+                +"\nOfflineLandingLogin\n"+port+"\n"+landing.x()+"\n"+landing.y()+"\n"+landing.z()+"\n"+(state?"gameplay\n":bag?"backpack\n":""),StandardOpenOption.CREATE_NEW);
         Process server=null,client=null;
         try(var listener=new ServerSocket(0,1,InetAddress.getByName("127.0.0.1"))){
-            listener.setSoTimeout(120000);var wire=bag?PlatformWire.freshBackpack(kind):PlatformWire.fresh(kind,true,true);
+            listener.setSoTimeout(120000);var wire=state?PlatformWire.freshGameplay(kind):bag?PlatformWire.freshBackpack(kind):PlatformWire.fresh(kind,true,true);
             var builder=new ProcessBuilder(javaExe,"-Djava.awt.headless=true","-Xmx2G","-jar","server.jar","--nogui")
                     .directory(stage.toFile()).redirectErrorStream(true).redirectOutput(serverLog.toFile());
             builder.environment().put(PlatformWire.ENV,wire.ticket(listener.getLocalPort()));
-            server=builder.start();System.out.println(kind+" synthetic offline fixture "+root+" exact server PID "+server.pid());
+            server=builder.start();System.out.println(kind+" synthetic offline fixture "+root+" exact server PID "+server.pid()+" gamePort="+port+" bridgePort="+listener.getLocalPort());
             try(var socket=listener.accept()){
                 socket.setSoTimeout(45000);socket.setTcpNoDelay(true);
                 var in=new DataInputStream(socket.getInputStream());var out=new DataOutputStream(new BufferedOutputStream(socket.getOutputStream()));
@@ -95,7 +95,7 @@ public final class PlatformOfflineLandingTest {
                     var actual=wire.verifyTerrain(in,out,proof);
                     check(actual.owned()&&actual.sha256().equals(proof.sha256()),"Actual offline control terrain mismatch");
                 }
-                check(wire.configureLanding(in,out,landing)&&(!bag||wire.configureBackpack(in,out,plan.backpack()))&&wire.confirmTerrain(in,out),"Native fresh spawn gate refused");
+                check(wire.configureLanding(in,out,landing)&&(!bag||(state?wire.configureGameplay(in,out,plan.gameplay()):wire.configureBackpack(in,out,plan.backpack())))&&wire.confirmTerrain(in,out),"Native fresh spawn gate refused");
                 client=new ProcessBuilder(javaExe,"@"+args.toAbsolutePath()).directory(root.toFile())
                         .redirectErrorStream(true).redirectOutput(clientLog.toFile()).start();
                 System.out.println(kind+" exact synthetic native client PID "+client.pid());
@@ -109,12 +109,21 @@ public final class PlatformOfflineLandingTest {
                 var nativeServer=Files.readString(serverLog);
                 check(nativeServer.contains("OLELAND explicit fresh native login landing supplied")
                         &&nativeServer.contains(name+" joined the game"),"Missing native fresh-player event/login");
-                if(bag){
+                if(state){
+                    var receipt=wire.gameplayReceipt(in,out);
+                    check(receipt.state()==PlatformBackpack.State.VERIFIED&&receipt.digest().equals(plan.gameplay().proof())
+                            &&nativeServer.contains("OLELAND native gameplay admission VERIFIED entityOwner=true")
+                            &&observed.contains("PASS actual gameplay packets"),"Missing exact gameplay owner SHA or packet proof");
+                    System.out.println(kind+" PASS actual gameplay owner readback SHA256="+receipt.digest()+" and independent native health, XP, mode/flight, effects and inventory packets");
+                }else if(bag){
                     check(wire.backpackState(in,out)==PlatformBackpack.State.VERIFIED&&nativeServer.contains("OLELAND native backpack admission VERIFIED entityOwner=true")
                             &&observed.contains("PASS all 46 native window slots, exact label, armor, offhand and selected hotbar"),"Missing owner and wire proof");
                     System.out.println(kind+" PASS real native same-identity migration: all 46 slots, held slot, literal label, armor and offhand");
                 }else System.out.println(kind+" PASS actual native fresh-player event and packet, independently observed empty inventory");
-                graceful(server);
+                if(state){
+                    try{wire.configureGameplay(in,out,plan.gameplay());throw new AssertionError("Repeated native gameplay control accepted after admission");}
+                    catch(IOException expected){System.out.println(kind+" PASS actual retired native gameplay control rejected");}
+                }else graceful(server);
                 check(server.waitFor(40,TimeUnit.SECONDS)&&server.exitValue()==0,"Native test process did not retire");
                 System.out.println(kind+" PASS both exact offline synthetic server/client process exits 0");
             }

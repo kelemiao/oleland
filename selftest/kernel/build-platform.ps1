@@ -1,6 +1,6 @@
 # Compile against the API and libraries embedded in an explicitly reviewed official Paper launcher.
 param([Parameter(Mandatory=$true)][string]$PaperJar,[Parameter(Mandatory=$true)][string]$ApprovedSha256,
-      [string]$JavaHome='C:\Program Files\Java\jdk-21.0.10',[string[]]$CompileOnly=@(),[string]$PaperRuntimeJar,[string]$PaperMojangBundle)
+      [string]$JavaHome='C:\Program Files\Java\jdk-21.0.10',[string[]]$CompileOnly=@(),[string]$PaperRuntimeJar,[string]$PaperMojangBundle,[string]$OutputDirectory)
 $ErrorActionPreference='Stop'
 $root=(Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')).Path
 $launcher=(Resolve-Path -LiteralPath $PaperJar).Path
@@ -39,7 +39,7 @@ try {
             $manifest=$bundle.GetEntry('META-INF/libraries.list');$reader=[IO.StreamReader]::new($manifest.Open())
             try{$libraryManifest=$reader.ReadToEnd() -split "`r?`n"}finally{$reader.Dispose()}
             $n=0
-            foreach($pattern in 'com/mojang/datafixerupper/','it/unimi/dsi/fastutil/'){
+            foreach($pattern in 'com/mojang/datafixerupper/','it/unimi/dsi/fastutil/','com/mojang/brigadier/'){
                 $matches=@($libraryManifest | Where-Object {($_ -split "`t").Count -eq 3 -and ($_ -split "`t")[2].StartsWith($pattern)})
                 if($matches.Count -ne 1){throw "Missing exact Mojang dependency $pattern"}
                 $fields=$matches[0] -split "`t";$library=$bundle.GetEntry('META-INF/libraries/'+$fields[2])
@@ -71,16 +71,16 @@ if($PaperRuntimeJar){$cp+=";$PaperRuntimeJar"}
 $kernel=Join-Path $root 'src/main/java/io/github/kelemiao/oleland/kernel/execution'
 $javac=Join-Path $JavaHome 'bin/javac.exe'
 $jar=Join-Path $JavaHome 'bin/jar.exe'
-$out=Join-Path $root "build/libs/$version/platform"
+$out=if($OutputDirectory){[IO.Path]::GetFullPath($OutputDirectory)}else{Join-Path $root "build/libs/$version/platform"}
 New-Item -ItemType Directory -Path $out -Force | Out-Null
 foreach($kind in 'platform','platformFixture'){
     $classes=Join-Path $work $kind
     New-Item -ItemType Directory -Path $classes | Out-Null
     $sources=@((Get-ChildItem -LiteralPath (Join-Path $root "bridge/src/$kind/java") -Recurse -Filter '*.java').FullName)
     if($kind -eq 'platform'){
-        $sources+=@("$kernel/PlatformWire.java","$kernel/PlatformBackpack.java","$kernel/SignalTrace.java","$kernel/TickCommand.java","$kernel/ChunkSnapshot.java","$kernel/StaticTerrainPlan.java","$kernel/StaticTerrainDigest.java","$kernel/PaperActivePlan.java","$kernel/WorldContext.java")
-        if($PaperRuntimeJar){$sources+=Join-Path $kernel '../nativeplay/NativePaperPhase.java'}
-        else{$sources=@($sources|Where-Object {$_ -notlike '*PaperActiveNativeBridge.java'})}
+        $sources+=@("$kernel/PlatformWire.java","$kernel/PlatformBackpack.java","$kernel/PlatformGameplay.java","$kernel/PlayerSnapshot.java","$kernel/SignalTrace.java","$kernel/TickCommand.java","$kernel/ChunkSnapshot.java","$kernel/StaticTerrainPlan.java","$kernel/StaticTerrainDigest.java","$kernel/PaperActivePlan.java","$kernel/WorldContext.java")
+        if($PaperRuntimeJar){$sources+=@((Join-Path $kernel '../nativeplay/NativePaperPhase.java'),(Join-Path $kernel '../nativeplay/NativePlayerData.java'),(Join-Path $kernel '../nativeplay/NativePlatformGameplay.java'))}
+        else{$sources=@($sources|Where-Object {$_ -notlike '*PaperActiveNativeBridge.java' -and $_ -notlike '*NativeGameplayAdmission.java'})}
     }
     & $javac --release 21 -encoding UTF-8 -proc:none -cp $cp -d $classes @sources
     if($LASTEXITCODE -ne 0){throw "Platform compilation failed: $kind"}

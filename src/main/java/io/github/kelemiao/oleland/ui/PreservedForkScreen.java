@@ -9,7 +9,7 @@ import net.minecraft.network.chat.Component;
 /** A real native pause screen in the source window. No keybind exports data or
  * disconnects the source. The source wire remains fenced until the child's retirement. */
 public final class PreservedForkScreen extends Screen {
-    private Button copy,stop;
+    private Button copy,stop,keep;
     public PreservedForkScreen(){super(Component.translatable("oleland.fork.title"));}
     @Override public boolean isPauseScreen(){return true;}
     @Override public boolean shouldCloseOnEsc(){return false;}
@@ -19,9 +19,11 @@ public final class PreservedForkScreen extends Screen {
         }).bounds(width/2-100,height/2+18,200,20).build());
         stop=addRenderableWidget(Button.builder(Component.translatable("oleland.fork.return"),b->PreservedFabricFork.exit())
                 .bounds(width/2-100,height/2+43,200,20).build());
+        keep=addRenderableWidget(Button.builder(Component.translatable("oleland.fork.keep"),b->PreservedFabricFork.keepAndExit())
+                .bounds(width/2-100,height/2+67,200,20).build());
         refresh();
     }
-    private void refresh(){copy.active=!PreservedFabricFork.address().isEmpty();stop.active=!"STOP".equals(PreservedFabricFork.status());}
+    private void refresh(){keep.active=keep.visible=PreservedFabricFork.canKeep();copy.active=!PreservedFabricFork.address().isEmpty();stop.active=!"STOP".equals(PreservedFabricFork.status());}
     @Override public void tick(){refresh();}
     @Override public void render(GuiGraphics g,int mx,int my,float dt){
         super.render(g,mx,my,dt);

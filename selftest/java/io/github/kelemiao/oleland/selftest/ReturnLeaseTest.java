@@ -1,0 +1,49 @@
+package io.github.kelemiao.oleland.selftest;
+
+import io.github.kelemiao.oleland.sandbox.SandboxManager;
+import io.github.kelemiao.oleland.sandbox.SandboxSession;
+import io.github.kelemiao.oleland.selftest.SelfTestRun.Stage;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.client.multiplayer.MultiPlayerGameMode;
+import net.minecraft.network.chat.Component;
+
+/** End-to-end reentrant native rollback, not a test hook in production. The isolated client's
+ * real setScreen(null) invokes this mod screen's removed(); the subsequent old body write
+ * must not touch the replacement view. The temporary controller is restored in this tick. */
+final class ReturnLeaseTest implements Stage {
+    private int ticks;
+    public String name(){return "dimension/return-lease-native";}
+    public long timeoutMillis(){return 180_000;}
+    public Stage tick(Minecraft mc,SelfTestRun run) {
+        if(++ticks==1) {
+            run.check("native-return-reentry-start",SandboxManager.enter(),"requested another real sandbox from the restored vanilla source");
+            return this;
+        }
+        if(ticks>900)throw new AssertionError("new native return fixture did not open: "+SandboxSession.lastFailure());
+        var session=SandboxSession.current();
+        if(session==null || !session.entryReady() || SandboxManager.state()!=SandboxManager.State.ACTIVE)return this;
+        var original=mc.gameMode;var source=mc.getConnection();var player=mc.player;
+        var replacement=new MultiPlayerGameMode(mc,source);
+        final float before=player.getYRot(),marker=16017.25F;int[] callbacks={0};
+        var screen=new Screen(Component.literal("isolated reentrant native return")) {
+            @Override public void removed() {
+                super.removed();callbacks[0]++;
+                mc.gameMode=replacement;player.setYRot(marker);
+            }
+        };
+        try {
+            mc.setScreen(screen);
+            session.returnToRemote();
+            run.check("native-return-screen-replaced-controller-mid-restore",callbacks[0]==1&&mc.gameMode==replacement&&mc.getConnection()==source,
+                    "real screen callback installed a different native controller on the same source wire");
+            run.check("native-return-no-old-pose-after-reentrant-callback",mc.player==player && player.getYRot()==marker && SandboxSession.current()==null,
+                    "actual remaining old body pose not applied after ownership loss; native link retired");
+        } finally {
+            if(mc.screen==screen)mc.setScreen(null);
+            if(mc.getConnection()==source && mc.gameMode==replacement)mc.gameMode=original;
+            if(mc.player==player)player.setYRot(before);
+        }
+        return null;
+    }
+}

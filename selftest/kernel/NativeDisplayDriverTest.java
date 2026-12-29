@@ -25,6 +25,21 @@ public final class NativeDisplayDriverTest {
             ok(target==(kind<2?DIFFERENT_WORLD:ORIGINAL_WORLD_ONLY));ok(displaced.stage()==CLOSED&&!displaced.visible());
             refused(()->displaced.publish(l,w,p,m));refused(()->displaced.returning(l,w,p,m));
         }
+        for(int kind=0;kind<4;kind++) {
+            Object[] view={l,w,p,m};
+            var owned=new NativeDisplayDriver<>(l,w,p,m);
+            refused(()->owned.restoration(()->ORIGINAL));
+            owned.capture(l,w,p,m);owned.publish(l,w,p,m);
+            owned.returning(l,w,p,m);
+            var lease=owned.restoration(()->owned.target(view[0],view[1],view[2],view[3]));
+            refused(()->owned.restoration(()->ORIGINAL));
+            ok(lease.getAsBoolean());owned.close();ok(lease.getAsBoolean()); // transport closed before native replay
+            int[] writes={0};if(lease.getAsBoolean()){writes[0]++;view[kind]=val();}
+            ok(!lease.getAsBoolean());
+            view[kind]=new Object[]{l,w,p,m}[kind]; // an observed loss cannot resurrect stale replay
+            if(lease.getAsBoolean())writes[0]++;
+            ok(writes[0]==1 && !lease.getAsBoolean());
+        }
         System.out.println("Native display ownership: "+checks+" checks PASS");
     }
 }

@@ -42,6 +42,9 @@ final class IngressNativeChecks {
 
     static void routes(SelfTestRun run, SandboxSession owner, ClientPacketListener real, String phase) {
         var installed = owner.sandboxListener();
+        run.check("native-resource-"+phase+"-owned-and-selected-pack",owner.ownsNativeRegistryPack()
+                        && owner.server().getPackRepository().getSelectedIds().contains("file/oleland-real-registries"),
+                "the real running server selected the generated source pack and the world still holds its lease");
         // The actual source listener is a valid native PLAY endpoint, but it can never authenticate
         // this session's secondary login. Null payload is deliberately unreadable if wrongly admitted.
         owner.loginArrived(real, null);
@@ -55,7 +58,19 @@ final class IngressNativeChecks {
                 "actual private server codec has a source-specific tag scope; original world registry has none");
         run.check("native-tags-"+phase+"-cross-generation-codec",io.github.kelemiao.oleland.sandbox.TagCodecNativeProof.separate(),
                 "real buffer same tag object: private missing=inline, known=by name, unowned=by name, missing again=inline");
+        // On the actual source PLAY wire this is a vanilla ping; the same value on the
+        // secondary wire is a refresh fence. Warm or already-ready only: never satisfy an in-flight fence.
+        if ("warm".equals(phase) || owner.entryReady()) {
+            var probe=new net.minecraft.network.protocol.common.ClientboundPingPacket(0x4F4C4E45);
+            var localPing=new AtomicInteger();var sourcePing=new AtomicInteger();
+            SandboxSession.dispatch(installed,probe,localPing::incrementAndGet);
+            SandboxSession.dispatch(real,probe,sourcePing::incrementAndGet);
+            run.check("native-packet-"+phase+"-same-ping-different-authority",localPing.get()==0 && sourcePing.get()==1,
+                    "the same real Minecraft packet class/id, distinct installed native PLAY wire");
+        }
         if ("active".equals(phase)) {
+            run.check("native-packet-initial-secondary-tickets-used",owner.completedSecondaryFlights()>0,
+                    "real secondary packets from capture/backlog passed their wire and PLAY-generation check: "+owner.completedSecondaryFlights());
             var mc=net.minecraft.client.Minecraft.getInstance();
             var previous=mc.gameMode;
             var replacement=new net.minecraft.client.multiplayer.MultiPlayerGameMode(mc,real);

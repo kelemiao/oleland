@@ -2,6 +2,7 @@ package io.github.kelemiao.oleland.kernel.execution;
 
 import java.io.DataInput;
 import java.io.DataOutput;
+import java.io.DataOutputStream;
 import java.io.IOException;
 import java.util.UUID;
 
@@ -51,6 +52,16 @@ public record PlayerSnapshot(UUID id, long gameTime, double x, double y, double 
         } catch (IllegalArgumentException invalid) {
             throw new IOException("Malformed player frame", invalid);
         }
+    }
+
+    /** Binds a native owner's entire most recently observed frame to a one-shot
+     * admission decision on the authenticated bridge. Not a player credential. */
+    public byte[] receipt() {
+        try {
+            var bytes=new java.io.ByteArrayOutputStream();
+            try(var out=new DataOutputStream(bytes)){write(out);}
+            return java.security.MessageDigest.getInstance("SHA-256").digest(bytes.toByteArray());
+        }catch(IOException|java.security.NoSuchAlgorithmException impossible){throw new AssertionError(impossible);}
     }
 
     public enum Status {

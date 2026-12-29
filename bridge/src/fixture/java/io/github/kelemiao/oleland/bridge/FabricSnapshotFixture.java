@@ -36,6 +36,14 @@ import net.minecraft.world.ticks.TickPriority;
 /** Opt-in fixture in a disposable installation. Only the source is populated. */
 public final class FabricSnapshotFixture implements DedicatedServerModInitializer {
     @Override public void onInitializeServer() {
+        if(java.nio.file.Files.isRegularFile(java.nio.file.Path.of("oleland-phase-observe.fixture"))){
+            if(System.getenv(ClockBridge.ENV)==null)PhaseObserveFixture.register();
+            return;
+        }
+        if(java.nio.file.Files.isRegularFile(java.nio.file.Path.of("oleland-rail-phase.fixture"))){
+            if(System.getenv(ClockBridge.ENV)!=null)RailPhaseFixture.register();
+            return;
+        }
         if(java.nio.file.Files.isRegularFile(java.nio.file.Path.of("oleland-phase-race.fixture"))){
             if(System.getenv(ClockBridge.ENV)!=null) PhaseRaceFixture.register();
             return;

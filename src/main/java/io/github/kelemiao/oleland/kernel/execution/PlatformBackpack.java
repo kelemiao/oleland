@@ -13,7 +13,7 @@ public record PlatformBackpack(UUID profile,int held,List<Slot> slots){
             "redstone","redstone_torch","repeater","comparator","observer","piston","sticky_piston",
             "hopper","barrel","chest","lever","target","redstone_lamp","redstone_block","quartz",
             "iron_ingot","gold_ingot","diamond","emerald","iron_helmet","iron_chestplate","iron_leggings","iron_boots",
-            "torch","bread","apple","oak_log","slime_block","honey_block");
+            "torch","bread","apple","oak_log","slime_block","honey_block","lapis_lazuli","ender_pearl");
     public record Slot(int index,String item,int amount,String label){
         public Slot{
             if(index<0||index>=SIZE||item==null||!item.startsWith("minecraft:")||!ITEMS.contains(item.substring(10))

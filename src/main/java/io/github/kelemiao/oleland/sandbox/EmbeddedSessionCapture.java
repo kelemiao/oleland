@@ -2,6 +2,7 @@ package io.github.kelemiao.oleland.sandbox;
 
 import io.github.kelemiao.oleland.kernel.execution.*;
 import io.github.kelemiao.oleland.kernel.nativeplay.NativePlayerData;
+import io.github.kelemiao.oleland.kernel.nativeplay.NativeRailPhase;
 import io.github.kelemiao.oleland.kernel.nativeplay.NativeWorldContext;
 import io.github.kelemiao.oleland.kernel.nativeplay.NativePaperArchive;
 import io.github.kelemiao.oleland.mixin.session.ServerLevelAccessor;
@@ -160,7 +161,7 @@ public final class EmbeddedSessionCapture {
             if(++count>MAX_ENTITIES||entity.tickCount<0||included.putIfAbsent(entity.getUUID(),entity)!=null)
                 throw new IOException("Too many or duplicate active entities");
             var type=entity.getType();
-            if(type!=EntityType.ITEM&&type!=EntityType.TNT&&type!=EntityType.FALLING_BLOCK)
+            if(type!=EntityType.ITEM&&type!=EntityType.TNT&&type!=EntityType.FALLING_BLOCK&&!NativeRailPhase.supported(entity))
                 throw new IOException("Unsupported entity: "+type);
             if(entity.isRemoved()||entity.isPassenger()||entity.isVehicle())
                 throw new IOException("Linked or removed entity");
@@ -187,6 +188,10 @@ public final class EmbeddedSessionCapture {
                 if(level.isOutsideBuildHeight(start.getY())||Math.abs((long)start.getX())>=30000000
                         ||Math.abs((long)start.getZ())>=30000000)throw new IOException("Invalid falling start");
                 row.putLong("fallingStart",start.asLong());
+            }
+            if(NativeRailPhase.supported(entity)){
+                var rail=NativeRailPhase.capture(entity);NativeRailPhase.validateArchive(data,rail);
+                NativeRailPhase.requireArchiveCoverage(data,owners);row.put(NativeRailPhase.KEY,rail);
             }
             row.put("data",data);group.add(row);
         }

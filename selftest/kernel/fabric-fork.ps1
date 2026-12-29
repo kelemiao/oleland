@@ -3,8 +3,9 @@
 param([Parameter(Mandatory)][string]$Template,[Parameter(Mandatory)][string]$BridgeJar,
       [Parameter(Mandatory)][string]$Java,[Parameter(Mandatory)][string]$DevClasspath,
       [Parameter(Mandatory)][string]$DevLaunchConfig,[string]$CompiledOverlay='',
-      [string]$PreparedLab='',[switch]$PrepareOnly)
+      [string]$PreparedLab='',[switch]$PrepareOnly,[switch]$SavedProof,[ValidateSet('approve','reject','timeout')][string]$SavedAdmission='')
 $ErrorActionPreference='Stop'
+if($SavedAdmission){$SavedProof=$true}
 $root=(Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 function Save([string]$path,[string]$data){[IO.File]::WriteAllText($path,$data,[Text.UTF8Encoding]::new($false))}
 function Q([string]$s){'"'+$s.Replace('\','/').Replace('"','\"')+'"'}
@@ -42,11 +43,14 @@ if(!$PreparedLab){
         $meta.entrypoints.client=@($meta.entrypoints.client)+@('io.github.kelemiao.oleland.selftest.SelfTest')
         Save $metaPath ($meta|ConvertTo-Json -Depth 16)
     }
+    Save (Join-Path $base 'fixture-template') $templatePath
+    Save (Join-Path $base 'fixture-bridge') $bridge
+    if($SavedAdmission){Save (Join-Path $base 'saved-admission') $SavedAdmission}
     $runtime=(@($module)+@($cp|Where-Object {$_ -ne $classes -and $_ -ne $res})) -join ';'
     $cfg=(Resolve-Path -LiteralPath $DevLaunchConfig).Path
     foreach($role in 'source','peer'){
         $dir=Join-Path $base $role;New-Item -ItemType Directory -Path $dir|Out-Null
-        $scenario=if($role -eq 'source'){'fabricfork'}else{'fabricforkpeer'}
+        $scenario=if($SavedProof -and $role -eq 'source'){'fabricfork-saved'}elseif($role -eq 'source'){'fabricfork'}elseif($SavedAdmission){'fabricfork-saved-admission'}else{'fabricforkpeer'}
         Save (Join-Path $dir 'oleland-selftest.properties') "scenario=$scenario`nport=$port`nresult=$base/$role-result.txt`nstatus=$base/$role-status.txt`ntimeoutSeconds=310`n"
         Save (Join-Path $dir 'options.txt') "version:4671`nonboardAccessibility:false`nmaxFps:35`npauseOnLostFocus:false`nrenderDistance:5`nsimulationDistance:5`nfullscreen:false`n"
         $javaArgs=@('-Xms256m','-Xmx1800m','-XX:ActiveProcessorCount=3','-Dfile.encoding=UTF-8',("-Doleland.fork.lab="+$base),
@@ -65,18 +69,53 @@ Write-Output "LAB=$base"
 if($PrepareOnly){return}
 $owned=@()
 try{
-    foreach($role in 'source','peer'){
+    foreach($role in $(if($SavedProof){'source'}else{'source','peer'})){
         $dir=Join-Path $base $role
         $owned+=Start-Process -FilePath (Resolve-Path -LiteralPath $Java) -ArgumentList '@client.args' -WorkingDirectory $dir -WindowStyle Hidden -RedirectStandardOutput (Join-Path $dir 'stdout.log') -RedirectStandardError (Join-Path $dir 'stderr.log') -PassThru
     }
     Save (Join-Path $base 'client-pids.txt') (($owned|ForEach-Object Id) -join "`n")
     $deadline=[DateTime]::UtcNow.AddSeconds(350)
     while([DateTime]::UtcNow -lt $deadline -and @($owned|Where-Object {!$_.HasExited}).Count){
-        foreach($role in 'source','peer'){$r=Join-Path $base "$role-result.txt";if((Test-Path -LiteralPath $r) -and (Get-Content $r -First 1) -eq 'FAIL'){throw "$role native test failed, see $r"}}
+        foreach($role in $(if($SavedProof){'source'}else{'source','peer'})){$r=Join-Path $base "$role-result.txt";if((Test-Path -LiteralPath $r) -and (Get-Content $r -First 1) -eq 'FAIL'){throw "$role native test failed, see $r"}}
         Start-Sleep -Seconds 1
     }
     foreach($p in $owned){if(!$p.HasExited -or $p.ExitCode -ne 0){throw 'Native client failed or timed out'}}
-    foreach($role in 'source','peer'){$r=Join-Path $base "$role-result.txt";if(!(Test-Path $r) -or (Get-Content $r -First 1) -ne 'PASS'){throw "Missing native $role PASS"};Get-Content $r}
+    foreach($role in $(if($SavedProof){'source'}else{'source','peer'})){$r=Join-Path $base "$role-result.txt";if(!(Test-Path $r) -or (Get-Content $r -First 1) -ne 'PASS'){throw "Missing native $role PASS"};Get-Content $r}
+    if($SavedAdmission){
+        # Separate already-offline fixture owns its own strict bridge process from inside the real peer GUI.
+        $world=Join-Path $base 'receiver/world';if(!(Test-Path -LiteralPath (Join-Path $world 'level.dat'))){throw 'Missing saved synthetic game data'}
+        $dir=Join-Path $base 'peer';$peer=Start-Process -FilePath (Resolve-Path -LiteralPath $Java) -ArgumentList '@client.args' -WorkingDirectory $dir -WindowStyle Hidden -RedirectStandardOutput (Join-Path $dir 'stdout.log') -RedirectStandardError (Join-Path $dir 'stderr.log') -PassThru
+        $owned+=@($peer);if(!$peer.WaitForExit(190000) -or $peer.ExitCode -ne 0){throw 'Strict saved admission fixture failed'}
+        $r=Join-Path $base 'peer-result.txt';if(!(Test-Path $r) -or (Get-Content $r -First 1) -ne 'PASS'){throw "Missing strict admission PASS: $r"};Get-Content $r
+    }elseif($SavedProof){
+        # Independent fixture; original online production stage is retired and its settings are NEVER edited.
+        $serverDir=Join-Path $base 'receiver';$world=Join-Path $serverDir 'world'
+        if(!(Test-Path -LiteralPath (Join-Path $world 'level.dat'))){throw 'Missing verified native saved-world game data'}
+        $info=[Diagnostics.ProcessStartInfo]::new()
+        $info.FileName=(Resolve-Path -LiteralPath $Java).Path;$info.WorkingDirectory=$serverDir;$info.Arguments='-Xms256M -Xmx1200M -XX:ActiveProcessorCount=3 -jar server.jar nogui'
+        $info.UseShellExecute=$false;$info.CreateNoWindow=$true;$info.RedirectStandardInput=$true
+        $info.RedirectStandardOutput=$true;$info.RedirectStandardError=$true
+        $serverProc=[Diagnostics.Process]::Start($info);$out=$serverProc.StandardOutput.ReadToEndAsync();$err=$serverProc.StandardError.ReadToEndAsync()
+        try{
+            $log=Join-Path $serverDir 'logs/latest.log';$limit=[DateTime]::UtcNow.AddSeconds(80)
+            while(!(Test-Path $log) -or !(Select-String -LiteralPath $log -Pattern 'Done \(' -Quiet)){
+                if($serverProc.HasExited -or [DateTime]::UtcNow -gt $limit){throw 'Saved offline fixture failed to start'}
+                Start-Sleep -Milliseconds 350
+            }
+            $port=(Get-Content (Join-Path $base 'port') -Raw).Trim();$mark=(Get-Content (Join-Path $base 'saved-marker') -Raw).Trim()
+            Save (Join-Path $base 'join.txt') "$port $mark";Save (Join-Path $base 'edit') 'go';Save (Join-Path $base 'leave') 'go';Save (Join-Path $base 'saved-peer') 'separate offline data-only replay'
+            $dir=Join-Path $base 'peer'
+            $peer=Start-Process -FilePath (Resolve-Path -LiteralPath $Java) -ArgumentList '@client.args' -WorkingDirectory $dir -WindowStyle Hidden -RedirectStandardOutput (Join-Path $dir 'stdout.log') -RedirectStandardError (Join-Path $dir 'stderr.log') -PassThru
+            $owned+=@($peer)
+            if(!$peer.WaitForExit(150000) -or $peer.ExitCode -ne 0){throw 'Cold target native user login failed or timed out'}
+            $r=Join-Path $base 'peer-result.txt';if(!(Test-Path $r) -or (Get-Content $r -First 1) -ne 'PASS'){throw "Missing real player replay PASS: $r"};Get-Content $r
+        }finally{
+            if(!$serverProc.HasExited){$serverProc.StandardInput.WriteLine('stop');$serverProc.StandardInput.Flush()
+                if(!$serverProc.WaitForExit(25000)){$serverProc.Kill();$serverProc.WaitForExit()}}
+            Save (Join-Path $base 'offline-server.log') $out.GetAwaiter().GetResult()
+            Save (Join-Path $base 'offline-server-errors.log') $err.GetAwaiter().GetResult()
+        }
+    }
 }finally{
     foreach($p in $owned){if(!$p.HasExited){$null=$p.CloseMainWindow();if(!$p.WaitForExit(12000)){$p.Kill()}}}
 }

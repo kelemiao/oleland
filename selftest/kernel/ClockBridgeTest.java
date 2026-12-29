@@ -327,7 +327,33 @@ public final class ClockBridgeTest {
         System.out.println("PASS context bit512 coexistence with combined recorder and legacy capability");
     }
 
+    private static void strictSavedAdmission()throws IOException{
+        var id=new java.util.UUID(101,202);
+        var p=ClockBridge.forSavedPlayer(id);
+        var ticket=p.ticket(1).split(":");long sid=Long.parseLong(ticket[1]);var key=Base64.getUrlDecoder().decode(ticket[2]);
+        var bytes=new ByteArrayOutputStream();var out=new DataOutputStream(bytes);
+        rejects(()->p.accept(hello(sid,key,1,1023),out));
+        if(bytes.size()!=0)throw new AssertionError("old peer acknowledged strict admission");
+        p.accept(hello(sid,key,1,2047),out);
+        if(java.nio.ByteBuffer.wrap(bytes.toByteArray()).getInt()!=1057)throw new AssertionError("strict capability selection");
+        var a=new PlayerSnapshot(id,44,1,64,2,0,0,5,new byte[]{2,4,8});
+        var b=new PlayerSnapshot(id,44,1,64,2,0,0,6,new byte[]{2,4,8});
+        if(java.security.MessageDigest.isEqual(a.receipt(),b.receipt()))throw new AssertionError("receipt ignored selected slot");
+        var sink=new ByteArrayOutputStream();
+        var ack=p.approvePlayer(reply(sid,1,20),new DataOutputStream(sink),a.receipt());
+        var frame=java.nio.ByteBuffer.wrap(sink.toByteArray());
+        var digest=new byte[32];
+        if(!ack.accepted()||frame.getLong()!=sid||frame.getLong()!=1||frame.get()!=10||frame.getInt()!=32)
+            throw new AssertionError("strict wire frame");
+        frame.get(digest);if(frame.hasRemaining()||!java.util.Arrays.equals(digest,a.receipt()))throw new AssertionError("strict wire digest");
+        rejects(()->p.approvePlayer(reply(sid,1,20),out,a.receipt()));
+        rejects(()->p.approvePlayer(reply(sid,3,20),out,new byte[31]));
+        rejects(()->ClockBridge.forPlayer(id).approvePlayer(reply(sid,1,20),out,a.receipt()));
+        System.out.println("PASS strict saved admission capability, old-peer refusal, exact digest, stale/size/legacy operation rejection");
+    }
+
     public static void main(String[] args) throws Exception {
+        strictSavedAdmission();
         worldContext();
         signals();
         playerFrames();

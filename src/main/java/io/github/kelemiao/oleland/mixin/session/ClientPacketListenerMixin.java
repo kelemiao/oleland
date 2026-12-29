@@ -29,6 +29,13 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  */
 @Mixin(ClientPacketListener.class)
 public abstract class ClientPacketListenerMixin {
+    @com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod(method="handleUpdateTags")
+    private void oleland$ownTagPublication(net.minecraft.network.protocol.common.ClientboundUpdateTagsPacket packet,
+                                           Operation<Void> nativeApply) {
+        io.github.kelemiao.oleland.sandbox.NativeWorldHandle.applyTags((ClientPacketListener)(Object)this,
+                ()->nativeApply.call(packet));
+    }
+
     @Inject(method = "getAdvancements", at = @At("HEAD"), cancellable = true)
     private void oleland$advancementView(CallbackInfoReturnable<ClientAdvancements> cir) {
         SandboxSession session = SandboxSession.current();

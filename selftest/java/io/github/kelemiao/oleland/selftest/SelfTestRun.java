@@ -91,6 +91,9 @@ final class SelfTestRun {
             }
             case "sync" -> JoinWorld.forGold(properties, new SyncTest(properties));
             case "routeprotection" -> JoinWorld.forGold(properties, new RouteProtectionTest());
+            case "phaseprobe" -> JoinWorld.forGold(properties,new PhaseProbeTest(io.github.kelemiao.oleland.kernel.nativeplay.NativePhaseWire.Status.OK));
+            case "phaseprobe-denied" -> JoinWorld.forGold(properties,new PhaseProbeTest(io.github.kelemiao.oleland.kernel.nativeplay.NativePhaseWire.Status.NOT_ALLOWED));
+            case "phaseprobe-disabled" -> JoinWorld.forGold(properties,new PhaseProbeTest(null));
             case "camera" -> JoinWorld.forGold(properties, new CameraTest());
             case "carpet" -> JoinWorld.forGold(properties, new CarpetTest());
             case "carpetplus" -> JoinWorld.forGold(properties, new CarpetPlusTest());
@@ -108,6 +111,8 @@ final class SelfTestRun {
             case "integratedarchive" -> new IntegratedArchiveTest();
             case "fabricfork" -> new IntegratedArchiveTest(true);
             case "fabricforkpeer" -> new ForkTargetTest();
+            case "fabricfork-saved-admission" -> new SavedAdmissionPeerTest();
+            case "fabricfork-saved" -> new IntegratedArchiveTest(true,true);
             case "platformterrainui" -> new PlatformTerrainUiTest();
             case "paperactiveui" -> new PaperActiveUiTest();
             case "litematica" -> JoinWorld.forGold(properties, new LitematicaTest());

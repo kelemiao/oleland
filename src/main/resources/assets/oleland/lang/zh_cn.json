@@ -1,4 +1,9 @@
 {
+  "oleland.message.dimension_choice": "自定义维度不会自动接管。若只需已加载地形，请输入 /oleland dimension-snapshot；不会复制原服生成器或模组逻辑。",
+  "oleland.message.dimension_snapshot": "正在打开 %s 的可见地形快照。不会复制原生成器、未见区块或自定义服务端规则。",
+  "oleland.message.dimension_normal": "标准维度请使用原有沙盒入口。",
+  "oleland.fork.saved_confirm": "现在用原版保存【原单人存档】，核验并复制主世界、下界、末地的持久化内容与本玩家数据到新的本机 Fabric 实例？这是原版保存再加载，不保证跨区块并列计划刻的原始先后。上限 512 MiB / 2048 个文件。原窗口保持暂停；不导入账号凭据、外部数据包或其他玩家，也不写回目标改动。需要另一个已独立登录的窗口。",
+  "oleland.fork.keep": "保留独立副本并结束",
   "oleland.kernel.phase.landing": "相位：仅落点队列来自单人原服，地形取自客户端。源区块 %s/9 已加载，%s 缺失，%s 未运行；%s 项无活动次序，%s 项并列次序不明。目标跳过：%s 项区块缺失、%s 项状态不符、%s 项已入队。",
   "oleland.kernel.phase.unobserved": "相位：仅有客户端观测，原服计划刻次序和随机状态未知。Servux 的 NBT 不是整台机器的精确快照。",
   "oleland.kernel.phase.pending": "相位：正在等单人原服的落点队列，尚未确认恢复。",
@@ -91,6 +96,8 @@
   "oleland.independent.terrain.landing.body": "档案 %s → %s，仅静态地形。请求全新玩家出生方块 X %s，Y %s，Z %s。源与目标原生核验必须确认完整安全地面和露天空间；不安全或活动地形拒绝。不迁移玩家或世界相位；第二次确认前原连接保留。",
   "oleland.independent.terrain.landing.verified": "隔离核心实际核验 %s 区块与全新原版出生点 X %s、Y %s、Z %s（重生半径0）。是否以全新原版在线玩家进入？只在明确同意后关闭原连接。不恢复原玩家状态、时钟或世界相位。",
   "oleland.independent.terrain.verified.title": "%s 原生静态地形核验通过",
+  "oleland.independent.gameplay.body": "将 %s 的静态地形和原生限定玩家数据（背包、末影箱、生命/饥饿/经验、原版效果及模式、飞行）复制到 %s 的安全落点 %s, %s, %s。不会复制原位置、权限、模组组件或世界相位。先核验，不断开原连接。",
+  "oleland.independent.gameplay.verified": "目标已经核验地形、落点 %s, %s, %s 和原生限定玩家数据。是否断开原连接，用同一身份登录一次性副本并应用？取消将保留原连接。",
   "oleland.independent.backpack.body": "把 %s 的静态地形、受支持的背包（含装备、副手和选中热栏）复制到 %s 的安全落点 %s, %s, %s。任何无法无损表示的物品都会拒绝整次导入。不带入生命值、末影箱、游戏模式、玩家位置、其他玩家状态或世界相位。现在只核验，不断开原连接。",
   "oleland.independent.backpack.verified": "目标已核验静态地形和安全落点 %s, %s, %s，并预检了你的背包。现在断开当前世界，用同一身份进入一次性副本并导入背包吗？取消将保留原连接。",
   "oleland.independent.terrain.verified.body": "隔离核心在启动时实际核验了 %s 区块（X %s 至 %s，Z %s 至 %s；外框可能有空缺）。是否以全新原生在线玩家进入？这将关闭原连接。不会恢复原玩家状态或世界相位，导入区块可能距离新出生点较远；退出不自动回原服。",

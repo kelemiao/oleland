@@ -33,6 +33,17 @@ public final class PreservedFabricFork {
     private final UUID profile;
     private final String profileName;
     private final int radius;
+    private final boolean saved;
+    private volatile boolean aborting;
+    private CompletableFuture<NativeSavedWorld.Barrier> barrier;
+    private CompletableFuture<Boolean> held;
+    private CompletableFuture<NativeSavedWorld.Capture> coldCapture;
+    private NativeSavedWorld.Capture cold;
+    private CompletableFuture<Void> cleaning,releaseWorld;
+    private volatile ServerInstallation.Stage savedStage;
+    private boolean keepSaved;
+    private record Reviewed(ServerInstallation install,String sha){}
+    private CompletableFuture<Reviewed> review;
     private final Path game,dir;
     private final PreservedForkScreen guard;
     private final ExecutorService executor=Executors.newVirtualThreadPerTaskExecutor();
@@ -49,8 +60,8 @@ public final class PreservedFabricFork {
     private long deadline=System.nanoTime()+START,poll,readDeadline;
     private String reason="";
     private record Prepared(FabricProcessBackend backend,int port){}
-    private PreservedFabricFork(Minecraft mc,int radius){
-        this.radius=radius;
+    private PreservedFabricFork(Minecraft mc,int radius,boolean saved){
+        this.radius=radius;this.saved=saved;
         server=mc.getSingleplayerServer();source=mc.getConnection();wire=source.getConnection();level=mc.level;
         profile=mc.player.getUUID();profileName=mc.getUser().getName();game=mc.gameDirectory.toPath();dir=IndependentExperiment.directory(mc);
         guard=new PreservedForkScreen();
@@ -73,7 +84,9 @@ public final class PreservedFabricFork {
                 &&mc.player.getUUID().equals(profile)&&mc.getUser().getProfileId().equals(profile)
                 &&wire.isConnected()&&!server.isPublished()&&!server.isShutdown();
     }
-    public static int open(int radius){
+    public static int open(int radius){return open(radius,false);}
+    public static int openSaved(){return open(1,true);}
+    private static int open(int radius,boolean saved){
         var mc=Minecraft.getInstance();
         if(radius<1||radius>3||!eligible(mc)){IndependentExperiment.message("仅支持未共享、当前身份一致的单人世界；不能与其他实验并用。");return 0;}
         var original=mc.getConnection();var level=mc.level;var server=mc.getSingleplayerServer();var back=mc.screen;
@@ -82,14 +95,14 @@ public final class PreservedFabricFork {
             if(!same)return;
             mc.setScreen(back);
             if(!accept||!eligible(mc))return;
-            var f=new PreservedFabricFork(mc,radius);active=f;
+            var f=new PreservedFabricFork(mc,radius,saved);active=f;
             try{
                 SandboxSession.giveUpTheReadyOne();
                 mc.setScreen(f.guard);
 
             }catch(RuntimeException failure){f.stop(failure.toString());}
         },Component.translatable("oleland.fork.title"),
-                Component.translatable("oleland.fork.confirm",(radius*2+1)*(radius*2+1))));
+                saved?Component.translatable("oleland.fork.saved_confirm"):Component.translatable("oleland.fork.confirm",(radius*2+1)*(radius*2+1))));
         return 1;
     }
     /** Guard only the exact source wire, from confirmation through actual child retirement.
@@ -113,6 +126,30 @@ public final class PreservedFabricFork {
             return new Prepared(backend,stage.port());
         }catch(Exception e){throw new CompletionException(e);}
     }
+    private Prepared prepareSaved(NativeSavedWorld.Capture c){
+        try{
+            var proof=NativeSavedWorld.verify(c);
+            var approved=review.join();
+            var stage=approved.install().stageSavedFabricFork(SavedWorldImage.checkedDirectory(dir.resolve("runs")),approved.sha(),c.image(),profileName);
+            savedStage=stage;
+            var backend=FabricProcessBackend.savedWorldProfile(stage,line->OlelandClient.LOGGER.debug("Saved fork: {}",line),profile);
+            OlelandClient.LOGGER.info("Verified saved Fabric fork: files={}, terrain={}, entity records={}, poi={}, native regions={}",
+                    c.image().entries().size(),proof.terrain(),proof.entities(),proof.poi(),proof.regions());
+            return new Prepared(backend,stage.port());
+        }catch(Exception e){throw new CompletionException(e);}
+        finally{discard(c);}
+    }
+    private static void discard(NativeSavedWorld.Capture c){
+        if(c==null)return;
+        try{c.image().discard();}catch(IOException e){OlelandClient.LOGGER.warn("Cannot remove temporary saved-world image",e);}
+    }
+    private static boolean samePlayer(Minecraft mc,PlayerSnapshot p,PlayerSnapshot actual)throws IOException{
+        if(!p.id().equals(actual.id())||p.gameTime()!=actual.gameTime()||p.selected()!=actual.selected()
+                ||p.x()!=actual.x()||p.y()!=actual.y()||p.z()!=actual.z()||p.yaw()!=actual.yaw()||p.pitch()!=actual.pitch())return false;
+        var expected=io.github.kelemiao.oleland.kernel.nativeplay.NativePlayerData.decode(p.inventory(),mc.level.registryAccess());
+        var tag=net.minecraft.nbt.NbtIo.read(new java.io.DataInputStream(new java.io.ByteArrayInputStream(actual.inventory())),net.minecraft.nbt.NbtAccounter.create(4L<<20));
+        return io.github.kelemiao.oleland.kernel.nativeplay.NativePlayerData.matches(expected,tag);
+    }
     public static void tick(Minecraft mc){
         var f=active;if(f==null)return;
         try{f.advance(mc);}
@@ -126,6 +163,42 @@ public final class PreservedFabricFork {
         }
         switch(phase){
             case CAPTURE -> {
+                if(saved){
+                    if(review==null){
+                        review=CompletableFuture.supplyAsync(()->{
+                            try{
+                                var cfg=IndependentExperiment.reviewedConfig(dir,ServerInstallation.Kind.FABRIC);
+                                return new Reviewed(IndependentExperiment.reviewedInstallation(ServerInstallation.Kind.FABRIC,game,cfg),cfg.getProperty("sha256"));
+                            }catch(Exception e){throw new CompletionException(e);}
+                        },executor);
+                    }
+                    if(!review.isDone())return;review.join(); // do not issue a native save without the reviewed profile
+                    if(barrier==null){
+                        if(!mc.isPaused())return;
+                        barrier=server.submit(()->{
+                            if(aborting||!server.isPaused())return null;
+                            long start=System.nanoTime();
+                            try{return NativeSavedWorld.save(server,profile);}
+                            catch(IOException e){throw new CompletionException(e);}
+                            finally{OlelandClient.LOGGER.info("Saved fork original native save+flush {}ms",(System.nanoTime()-start)/1_000_000);}
+                        });
+                    }
+                    if(!barrier.isDone())return;
+                    var b=barrier.join();if(b==null){barrier=null;return;}
+                    if(coldCapture==null){
+                        coldCapture=CompletableFuture.supplyAsync(()->{
+                            long start=System.nanoTime();
+                            try{return NativeSavedWorld.copy(b,game,dir,()->aborting);}
+                            catch(IOException e){throw new CompletionException(e);}
+                            finally{OlelandClient.LOGGER.info("Saved fork background copy+double hash {}ms",(System.nanoTime()-start)/1_000_000);}
+                        },executor);
+                    }
+                    if(!coldCapture.isDone())return;cold=coldCapture.join();
+                    if(held==null)held=server.submit(()->NativeSavedWorld.held(server,b.player()));
+                    if(!held.isDone())return;if(!held.join())throw new IOException("原世界在复制期间已变化");
+                    final var original=cold;
+                    preparation=CompletableFuture.supplyAsync(()->prepareSaved(original),executor);phase=Phase.PREPARE;return;
+                }
                 if(capture==null){
                     if(!mc.isPaused())return;
                     capture=server.submit(()->{
@@ -142,7 +215,8 @@ public final class PreservedFabricFork {
             }
             case PREPARE -> {
                 if(!preparation.isDone())return;prepared=preparation.join();
-                run=BackendRun.start(prepared.backend(),executor,ExecutionBackend.Capability.FROZEN_SESSION,ExecutionBackend.Capability.WORLD_CONTEXT);
+                run=saved?BackendRun.start(prepared.backend(),executor,ExecutionBackend.Capability.PLAYER_ADMISSION):
+                        BackendRun.start(prepared.backend(),executor,ExecutionBackend.Capability.FROZEN_SESSION,ExecutionBackend.Capability.WORLD_CONTEXT);
                 phase=Phase.START;deadline=System.nanoTime()+START;
             }
             case START -> {
@@ -162,6 +236,11 @@ public final class PreservedFabricFork {
                 }
                 if(phase==Phase.JOIN&&o.status()==PlayerSnapshot.Status.CAPTURED){
                     if(!profile.equals(o.snapshot().id()))throw new IOException("登录身份不一致");
+                    if(saved){
+                        if(!samePlayer(mc,cold.player(),o.snapshot()))throw new IOException("原生加载的玩家或保存时刻与源不符，拒绝放行");
+                        resumed=host.approveSavedPlayer(o.snapshot()).toCompletableFuture();phase=Phase.RESUME;deadline=System.nanoTime()+IO;
+                        cold=null;coldCapture=null;return;
+                    }
                     verified=host.captureSession(frame.positions()).toCompletableFuture();phase=Phase.VERIFY;deadline=System.nanoTime()+IO;
                 }
             }
@@ -181,7 +260,22 @@ public final class PreservedFabricFork {
                 frame=null;verified=null;capture=null;phase=Phase.ACTIVE;
             }
             case STOP -> {
+                if(barrier!=null&&!barrier.isDone()&&sameSource(mc))return;
+                if(coldCapture!=null&&preparation==null){
+                    if(!coldCapture.isDone())return;
+                    if(!coldCapture.isCompletedExceptionally()){
+                        var orphan=coldCapture.join();cleaning=CompletableFuture.runAsync(()->discard(orphan),executor);
+                    }
+                    coldCapture=null;
+                }
+                if((cleaning!=null&&!cleaning.isDone())||(review!=null&&!review.isDone()))return;
                 if((capture!=null&&!capture.isDone())||(preparation!=null&&!preparation.isDone())||(run!=null&&!run.isRetired()))return;
+                if(savedStage!=null&&!keepSaved){
+                    if(releaseWorld==null)releaseWorld=CompletableFuture.runAsync(()->{try{savedStage.discardSavedForkData();}catch(IOException e){throw new CompletionException(e);}},executor);
+                    if(!releaseWorld.isDone())return;
+                    try{releaseWorld.join();}catch(CompletionException failed){reason+="; 临时实验目录未能完全清理："+failed.getCause();}
+                }
+                if(keepSaved&&savedStage!=null)reason+="；独立世界保留在 "+savedStage.directory().resolve("world");
                 if(run!=null)try{run.awaitRetired(0);}catch(RuntimeException e){reason+="; "+e.getMessage();}
                 if(mc.screen==guard)mc.setScreen(null);
                 executor.shutdown();active=null;
@@ -191,16 +285,25 @@ public final class PreservedFabricFork {
     }
     private void stop(String why){
         if(phase==Phase.STOP)return;
-        reason=why;phase=Phase.STOP;
+        reason=why;aborting=true;phase=Phase.STOP;
         if(run!=null)run.close();
         // Do not cancel an in-flight staging copy: wait for its actual worker to finish.
         // Only START owns a process lease; a late stage cannot launch after STOP.
     }
+    public static boolean canKeep(){
+        var f=active;return f!=null&&f.savedStage!=null&&f.saved&&f.phase!=Phase.STOP&&f.host!=null&&f.host.readyForLogin();
+    }
+    public static int keepAndExit(){var f=active;if(!canKeep())return 0;f.keepSaved=true;f.stop("主动保留已创建的独立副本");return 1;}
     public static int exit(){var f=active;if(f==null)return 0;f.stop("从原窗口结束");return 1;}
     public static void shutdown(){
         var f=active;if(f==null)return;
         f.stop("原客户端关闭");
+        if(f.coldCapture!=null&&f.preparation==null)f.coldCapture.thenAccept(PreservedFabricFork::discard);
         try{if(f.run!=null&&!f.run.awaitRetired(15000))OlelandClient.LOGGER.warn("Preserved independent process retirement pending");}
-        finally{f.executor.shutdown();active=null;}
+        finally{
+            if(!f.keepSaved&&f.preparation!=null&&(f.run==null||f.run.isRetired())&&f.releaseWorld==null)
+                f.preparation.whenComplete((unused,error)->{if(f.savedStage!=null)try{f.savedStage.discardSavedForkData();}catch(IOException e){OlelandClient.LOGGER.warn("Cannot retire saved fork data",e);}});
+            f.executor.shutdown();active=null;
+        }
     }
 }

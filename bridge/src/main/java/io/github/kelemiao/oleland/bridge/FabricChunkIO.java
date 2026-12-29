@@ -81,6 +81,11 @@ final class FabricChunkIO {
             var owner = new ChunkPos(x, z);
             events.attach(owner, tag);
             entities.attach(owner, tag);
+            for(var raw:tag.getCompoundOrEmpty(FabricActiveEntities.KEY).getListOrEmpty("entries")){
+                var row=(CompoundTag)raw;
+                if(row.contains(io.github.kelemiao.oleland.kernel.nativeplay.NativeRailPhase.KEY))
+                    io.github.kelemiao.oleland.kernel.nativeplay.NativeRailPhase.requireArchiveCoverage(row.getCompoundOrEmpty("data"),owners);
+            }
             phase.add(tag);
             if (check != null) check.checkChunk(server, x, z, tag);
             return encode(x, z, tag);
@@ -256,6 +261,10 @@ final class FabricChunkIO {
         var plan = new Import();
         for (var frame : batch.frames()) tags.add(validateInput(server, frame, plan));
         plan.ticks.validate(); // refuse ambiguous/missing tie order before creating any region file
+        var scope=new HashSet<ChunkPos>();
+        for(var frame:batch.frames())scope.add(new ChunkPos(frame.x(),frame.z()));
+        for(var row:plan.entities.entities())if(row.railPhase()!=null)
+            io.github.kelemiao.oleland.kernel.nativeplay.NativeRailPhase.requireArchiveCoverage(row.data(),scope);
         if (playerId != null)
             for (var entity : plan.entities.entities())
                 check(!entity.id().equals(playerId), "player UUID also present in active entities");

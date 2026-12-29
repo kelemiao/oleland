@@ -84,7 +84,10 @@ public final class PlatformTerrainTest {
         try{NativeStaticTerrain.prepareArchive(archive,"0".repeat(64),SYNTHETIC,captured.registries(),scratch,SCOPE);
             throw new AssertionError("Incorrect source review accepted");}
         catch(IOException expected){System.out.println("PASS wrong source archive review rejected");}
-        boolean bag=args.length==12&&args[11].equals("backpack");
+        boolean gameplay=args.length==12&&(args[11].equals("gameplay")||args[11].equals("all-player"));
+        boolean all=gameplay&&args[11].equals("all-player");
+        boolean bag=gameplay||args.length==12&&args[11].equals("backpack");
+        var mode=gameplay?StaticTerrainPlan.Scope.TERRAIN_WITH_GAMEPLAY_DISCARD_WORLD_PHASE:StaticTerrainPlan.Scope.TERRAIN_WITH_BACKPACK_DISCARD_OTHER_PLAYER_AND_WORLD_PHASE;
         if(!bag)try{NativeStaticTerrain.prepareArchive(Path.of(args[9]),args[10],SYNTHETIC,captured.registries(),scratch,SCOPE);
             throw new AssertionError("Active actual terrain archive accepted");}
         catch(IOException expected){System.out.println("PASS actual prior active machine archive refused: "+expected.getMessage());}
@@ -98,10 +101,28 @@ public final class PlatformTerrainTest {
         System.out.println("TERRAIN-ONLY source player/world phase explicitly not imported, chunk proofs="+plan.chunks());
         if(bag){
             var full=NativeStaticTerrain.prepareArchive(archive,review,SYNTHETIC,captured.registries(),scratch,
-                    StaticTerrainPlan.Scope.TERRAIN_WITH_BACKPACK_DISCARD_OTHER_PLAYER_AND_WORLD_PHASE,landing);
-            check(full.backpack().slots().size()==5&&full.backpack().held()==6&&full.backpack().profile().equals(SYNTHETIC),"Original native backpack lost");
+                    mode,landing);
+            if(gameplay){
+                var g=full.gameplay();check(g!=null&&g.held()==6&&g.profile().equals(SYNTHETIC)
+                        &&Arrays.equals(g.payload(),captured.frame().player().inventory()),"Native gameplay payload changed");
+                var nativeTag=io.github.kelemiao.oleland.kernel.nativeplay.NativePlatformGameplay.verify(g,captured.registries()).canonical();
+                var reordered=new net.minecraft.nbt.CompoundTag();
+                var keys=new ArrayList<>(nativeTag.keySet());keys.sort(Comparator.reverseOrder());
+                for(var key:keys)reordered.put(key,nativeTag.get(key).copy());
+                check(g.proof().equals(io.github.kelemiao.oleland.kernel.nativeplay.NativePlatformGameplay.proof(g.profile(),g.held(),reordered)),
+                        "Native proof depends on implementation-specific compound ordering");
+                check(!g.proof().equals(io.github.kelemiao.oleland.kernel.nativeplay.NativePlatformGameplay.proof(g.profile(),(g.held()+1)%9,reordered)),
+                        "Native proof lost selected slot");
+                var fields=reordered.getCompoundOrEmpty(io.github.kelemiao.oleland.kernel.nativeplay.NativePlayerData.STATE);
+                fields.putInt("XpTotal",134);
+                check(!g.proof().equals(io.github.kelemiao.oleland.kernel.nativeplay.NativePlatformGameplay.proof(g.profile(),g.held(),reordered)),
+                        "Native proof lost gameplay value");
+                try{io.github.kelemiao.oleland.kernel.nativeplay.NativePlatformGameplay.verify(new PlatformGameplay(g.profile(),g.held(),g.payload(),"a".repeat(64)),captured.registries());
+                    throw new AssertionError("Forged canonical source proof accepted");}catch(IOException expected){}
+                System.out.println("PASS canonical native proof stable under compound key order but identity/selected/typed values bound");
+            }else check(full.backpack().slots().size()==5&&full.backpack().held()==6&&full.backpack().profile().equals(SYNTHETIC),"Original native backpack lost");
             try{NativeStaticTerrain.prepareArchive(archive,review,UUID.randomUUID(),captured.registries(),scratch,
-                    StaticTerrainPlan.Scope.TERRAIN_WITH_BACKPACK_DISCARD_OTHER_PLAYER_AND_WORLD_PHASE,landing);
+                    mode,landing);
                 throw new AssertionError("Different source identity accepted");}catch(IOException expected){}
             var nativeFrame=captured.frame();var p=nativeFrame.player();
             var raw=new java.io.DataInputStream(new java.io.ByteArrayInputStream(p.inventory()));
@@ -114,14 +135,59 @@ public final class PlatformTerrainTest {
                     .filter(c->c.x()==x&&c.z()==z).findFirst().orElseThrow());
             var badArchive=work.resolve("unrepresentable.oleland");SessionArchive.writeNew(badArchive,review,invalid);
             try{NativeStaticTerrain.prepareArchive(badArchive,review,SYNTHETIC,captured.registries(),scratch,
-                    StaticTerrainPlan.Scope.TERRAIN_WITH_BACKPACK_DISCARD_OTHER_PLAYER_AND_WORLD_PHASE,landing);
+                    mode,landing);
                 throw new AssertionError("Unsupported component/item silently imported");}catch(IOException expected){}
-            byte[] original=MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(archive));plan=full;
+            if(gameplay){
+                byte[] changed=Files.readAllBytes(archive);changed[changed.length-1]^=1;
+                var tampered=work.resolve("changed-payload.oleland");Files.write(tampered,changed,StandardOpenOption.CREATE_NEW);
+                try{NativeStaticTerrain.prepareArchive(tampered,review,SYNTHETIC,captured.registries(),scratch,mode,landing);
+                    throw new AssertionError("Tampered native archive accepted");}catch(IOException expected){}
+                var old=io.github.kelemiao.oleland.kernel.nativeplay.NativePlayerData.decode(p.inventory(),captured.registries()).canonical().copy();
+                old.remove(io.github.kelemiao.oleland.kernel.nativeplay.NativePlayerData.STATE);
+                try{io.github.kelemiao.oleland.kernel.nativeplay.NativePlatformGameplay.decode(new PlatformGameplay(SYNTHETIC,6,
+                        io.github.kelemiao.oleland.kernel.nativeplay.NativePlayerData.bytes(old)),captured.registries());throw new AssertionError("Legacy downgrade");}catch(IOException expected){}
+                var extra=io.github.kelemiao.oleland.kernel.nativeplay.NativePlayerData.decode(p.inventory(),captured.registries()).canonical().copy();
+                extra.getCompoundOrEmpty(io.github.kelemiao.oleland.kernel.nativeplay.NativePlayerData.STATE).putInt("permissionLevel",4);
+                try{io.github.kelemiao.oleland.kernel.nativeplay.NativePlatformGameplay.decode(new PlatformGameplay(SYNTHETIC,6,
+                        io.github.kelemiao.oleland.kernel.nativeplay.NativePlayerData.bytes(extra)),captured.registries());throw new AssertionError("Unknown authority field");}catch(IOException expected){}
+                var decorated=io.github.kelemiao.oleland.kernel.nativeplay.NativePlayerData.decode(p.inventory(),captured.registries()).canonical().copy();
+                var componentData=new net.minecraft.nbt.CompoundTag();componentData.put("minecraft:custom_data",new net.minecraft.nbt.CompoundTag());
+                ((net.minecraft.nbt.CompoundTag)decorated.getListOrEmpty("Inventory").get(0)).put("components",componentData);
+                try{io.github.kelemiao.oleland.kernel.nativeplay.NativePlatformGameplay.decode(new PlatformGameplay(SYNTHETIC,6,
+                        io.github.kelemiao.oleland.kernel.nativeplay.NativePlayerData.bytes(decorated)),captured.registries());throw new AssertionError("Nested item data admitted");}catch(IOException expected){}
+                var nested=io.github.kelemiao.oleland.kernel.nativeplay.NativePlayerData.decode(p.inventory(),captured.registries()).canonical().copy();
+                var effect=(net.minecraft.nbt.CompoundTag)nested.getCompoundOrEmpty(io.github.kelemiao.oleland.kernel.nativeplay.NativePlayerData.STATE)
+                        .getListOrEmpty("Effects").get(0);
+                for(int depth=0;depth<9;depth++){
+                    var inner=new net.minecraft.nbt.CompoundTag();inner.putInt("duration",1200);effect.put("hidden_effect",inner);effect=inner;
+                }
+                try{io.github.kelemiao.oleland.kernel.nativeplay.NativePlatformGameplay.decode(new PlatformGameplay(SYNTHETIC,6,
+                        io.github.kelemiao.oleland.kernel.nativeplay.NativePlayerData.bytes(nested)),captured.registries());throw new AssertionError("Unbounded hidden effect chains admitted");}catch(IOException expected){}
+                System.out.println("PASS native gameplay archive tamper, legacy downgrade, unknown authority, nested components, hidden effect depth and unsupported item refused");
+            }
+            byte[] original=MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(archive));var oldLanding=plan;plan=full;
             for(var kind:List.of(ServerInstallation.Kind.PAPER,ServerInstallation.Kind.FOLIA)){
                 var install=ServerInstallation.inspect(kind,java,Path.of(kind==ServerInstallation.Kind.PAPER?args[5]:args[6]),Path.of(args[7]),2048);
                 try{install.stageStaticTerrain(work.resolve("wrong-profile"),install.summary().digest(),plan,UUID.randomUUID(),"OlelandProbe");
                     throw new AssertionError("Mismatched target identity accepted");}catch(IOException expected){}
+                if(gameplay){
+                    var tamperedStage=install.stageStaticTerrain(work.resolve(kind.name()+"-tampered-profile"),install.summary().digest(),plan,SYNTHETIC,"OlelandProbe");
+                    Files.writeString(tamperedStage.directory().resolve("whitelist.json"),"[]",StandardOpenOption.TRUNCATE_EXISTING);
+                    try(var executor=Executors.newVirtualThreadPerTaskExecutor()){
+                        var trial=BackendRun.start(new PlatformProcessBackend(tamperedStage,System.out::println),executor,ExecutionBackend.Capability.VERIFIED_GAMEPLAY);
+                        try(trial){try{trial.host();throw new AssertionError("Tampered native authority stage launched");}catch(CompletionException expected){}}
+                        finally{check(trial.awaitRetired(30000),"Tampered stage not retired");}
+                    }
+                    check(!Files.exists(tamperedStage.directory().resolve("world/level.dat")),"Tampered stage started native world");
+                    System.out.println(kind+" PASS tampered production whitelist refused before actual native launch");
+                }
                 PlatformOfflineLandingTest.run(install,work.resolve(kind.name()),plan,java.toString());
+                if(all){
+                    var oldBag=NativeStaticTerrain.prepareArchive(archive,review,SYNTHETIC,captured.registries(),scratch,
+                            StaticTerrainPlan.Scope.TERRAIN_WITH_BACKPACK_DISCARD_OTHER_PLAYER_AND_WORLD_PHASE,landing);
+                    PlatformOfflineLandingTest.run(install,work.resolve(kind.name()+"-legacy-backpack"),oldBag,java.toString());
+                    PlatformOfflineLandingTest.run(install,work.resolve(kind.name()+"-legacy-landing"),oldLanding,java.toString());
+                }
             }
             check(MessageDigest.isEqual(original,MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(archive))),"Source archive changed");
             System.out.println("PASS source archive unchanged; exact identities, separate layouts, source and two targets retired");return;

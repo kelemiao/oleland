@@ -29,7 +29,7 @@ public final class FabricBridge implements DedicatedServerModInitializer {
 
     @Override public void onInitializeServer() {
         String ticket = System.getenv(ClockBridge.ENV);
-        if (ticket == null) return;
+        if (ticket == null) { LivePhaseObserver.register(); return; }
         String version = FabricLoader.getInstance().getModContainer("minecraft").orElseThrow()
                 .getMetadata().getVersion().getFriendlyString();
         if (!version.equals("1.21.11")) throw new IllegalStateException("Mismatched test server version");
@@ -46,7 +46,7 @@ public final class FabricBridge implements DedicatedServerModInitializer {
                 if(startupContext!=null)NativeWorldContext.prepare(server,startupContext);
                 if (peer.playerId() != null) {
                     var target = peer.initialPlayer();
-                    players = new FabricPlayerTransfer(server, peer.playerId(), target, peer.combined(), peer.initial(),peer.worldContext(),startupContext);
+                    players = new FabricPlayerTransfer(server, peer.playerId(), target, peer.combined(), peer.initial(),peer.worldContext(),startupContext,peer.playerAdmission());
                     if (target != null) awaited = List.of(new ChunkPos(net.minecraft.core.BlockPos.containing(
                             target.x(), target.y(), target.z())));
                 }
@@ -79,6 +79,7 @@ public final class FabricBridge implements DedicatedServerModInitializer {
             }
         });
         ServerTickEvents.END_SERVER_TICK.register(server -> {
+            if(players!=null&&ready&&!rejected)players.expireAdmission();
             if (signals != null && ready && !rejected) signals.tick(server);
             if (deadline == 0) return;
             var world = server.overworld();
@@ -134,7 +135,7 @@ public final class FabricBridge implements DedicatedServerModInitializer {
                             public io.github.kelemiao.oleland.kernel.execution.SignalTrace read() throws Exception {
                                 return server.submit(() -> signals.read(server)).get(5, TimeUnit.SECONDS);
                             }
-                        });
+                        }, !peer.playerAdmission()?null:digest->server.submit(()->admitPlayer(server,digest)).get(5,TimeUnit.SECONDS));
             } catch (Exception closed) {
                 if (server.isRunning()) server.halt(false);
             }
@@ -157,6 +158,16 @@ public final class FabricBridge implements DedicatedServerModInitializer {
         if (peer == null && failure instanceof java.net.ConnectException)
             log.info("Bridge controller unavailable, stopping");
         else log.warn("Bridge startup rejected during " + stage, failure);
+    }
+
+    private ClockBridge.State admitPlayer(MinecraftServer server,byte[] receipt){
+        if(!server.isSameThread())throw new IllegalStateException("Not the simulation thread");
+        if(players==null||!players.approve(receipt)){
+            var state=onServer(server,null);
+            server.halt(false);
+            return new ClockBridge.State(false,state.gameTime(),state.frozen(),state.stepping(),state.rate());
+        }
+        return onServer(server,TickCommand.RESUME);
     }
 
     private ClockBridge.State onServer(MinecraftServer server, TickCommand command) {

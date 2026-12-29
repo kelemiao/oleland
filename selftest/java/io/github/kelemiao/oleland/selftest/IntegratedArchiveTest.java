@@ -33,9 +33,10 @@ import java.util.concurrent.CompletableFuture;
 final class IntegratedArchiveTest implements SelfTestRun.Stage {
     private enum Part{TITLE,LOAD,SETUP,FILE,VERIFY,CLOSE,RELOAD,VERIFY_RELOAD,DONE}
     private Part part=Part.TITLE;
-    private final boolean fork;
+    private final boolean fork,savedFork;
     IntegratedArchiveTest(){this(false);}
-    IntegratedArchiveTest(boolean fork){this.fork=fork;}
+    IntegratedArchiveTest(boolean fork){this(fork,false);}
+    IntegratedArchiveTest(boolean fork,boolean savedFork){this.fork=fork;this.savedFork=savedFork;}
     private int ticks;
     private final String id=UUID.randomUUID().toString().replace("-","");
     private final String world="oleland-integrated-"+id;
@@ -177,6 +178,7 @@ final class IntegratedArchiveTest implements SelfTestRun.Stage {
                                         &&mc.getSingleplayerServer()==source&&mc.player!=null,
                                 "original native GT "+archiveTime+" -> "+after.gameTime()+", no freeze or writeback");
                         go(Part.CLOSE);
+                        if(savedFork)return new SavedForkTest(this,marker);
                         if(fork)return new ForkSourceTest(this,marker);
                         mc.disconnectFromWorld(Component.literal("Isolated direct archive test complete"));
                     }

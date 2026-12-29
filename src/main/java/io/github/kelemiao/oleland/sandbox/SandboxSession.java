@@ -6,6 +6,9 @@ import io.github.kelemiao.oleland.compat.OlelandHurtScreen;
 import io.github.kelemiao.oleland.kernel.ConnectionScope;
 import io.github.kelemiao.oleland.kernel.NativeConnectionDriver;
 import io.github.kelemiao.oleland.kernel.NativeDisplayDriver;
+import io.github.kelemiao.oleland.kernel.NativePacketDriver;
+import io.github.kelemiao.oleland.kernel.NativePacketDriver.Kind;
+import io.github.kelemiao.oleland.kernel.NativePacketDriver.Origin;
 import io.github.kelemiao.oleland.kernel.SessionPool;
 import io.github.kelemiao.oleland.kernel.InboundAuthority;
 import io.github.kelemiao.oleland.kernel.EntryHandoff;
@@ -484,6 +487,7 @@ public final class SandboxSession {
 
     private volatile GameType sandboxMode;
     private Throwable loginFailure;
+    private volatile boolean localProtocolFinished;
 
     private final EntryHandoff handoff = new EntryHandoff();
     private volatile EntryHandoff.Timing entryTiming;
@@ -580,6 +584,7 @@ public final class SandboxSession {
     private ClientboundCommandsPacket commandsFromTheSandbox;
     /** The real server's command tree, to be put back when the sandbox is left. Used on the client thread only. */
     private CommandDispatcher<ClientSuggestionProvider> realCommands;
+    private CommandDispatcher<ClientSuggestionProvider> installedSandboxCommands;
     /**
      * Greater than zero while a packet or an outgoing packet is being handled for the real server on
      * purpose (a real packet shown to the screen for a sync setting, or a command or chat sent as the
@@ -675,7 +680,7 @@ public final class SandboxSession {
         return !nextWorld.isEmpty();
     }
     /** The real server's request to have the client move to another server: followed once the player is back. */
-    private volatile Runnable keptTransfer;
+    private volatile Early keptTransfer;
     /** How long the steps of the entry took on the client's thread; for the log. */
     private volatile long launchNanos;
     /** How long the client's thread was busy taking over the server that the loading thread started, see {@link #advance}. */
@@ -782,7 +787,36 @@ public final class SandboxSession {
     private static volatile long lastExitNanos;
 
     /** One packet of the sandbox from before it was in charge, and what shows it. */
-    private record Early(Packet<?> packet, Runnable show) {
+    private static final class Early extends NativePacketDriver.Flight<Connection,ClientPacketListener,Packet<?>> {
+        Early(Origin origin,ClientPacketListener listener,Packet<?> packet,Runnable nativeCall) {
+            super(origin,listener.getConnection(),listener,packet,nativeCall);
+        }
+    }
+    private int completedSecondaryFlights;
+    public int completedSecondaryFlights(){return completedSecondaryFlights;}
+    /** The native world load has its own valid OS-backed registry pack lease. */
+    public boolean ownsNativeRegistryPack(){return world.holdsPack();}
+    private void playbackSecondary(Early captured) {
+        var wire=link.wire();
+        if (!captured.deliver(Origin.SECONDARY,wire,wire==null?null:installedNativePlay(wire),
+                wire!=null && wire.isConnected() && !returning && !localProtocolFinished && displayTarget(Minecraft.getInstance())==NativeDisplayDriver.Target.ORIGINAL,
+                this::show)) {
+            failSecondaryPlayback("Queued local packet lost its original protocol or display");
+        } else completedSecondaryFlights++;
+    }
+    private boolean playbackSource(Early captured) {
+        var client=Minecraft.getInstance();
+        return captured.deliver(Origin.SOURCE,realConnection,installedNativePlay(realConnection),
+                realConnection.isConnected() && client.getConnection()==real,
+                (packet,call)->{ noteId(packet);call.run(); });
+    }
+    private void failSecondaryPlayback(String reason) {
+        if(loginFailure==null)loginFailure=new IllegalStateException(reason);
+        if(POOL.active()==this) SandboxManager.requestReturn();
+    }
+    private void holdLocal(ClientPacketListener listener,Packet<?> packet,Runnable call) {
+        if(early.size()>=65536) { failSecondaryPlayback("Parked local packet queue reached the entry limit"); return; }
+        early.add(new Early(Origin.SECONDARY,listener,packet,call));
     }
 
     private SandboxSession(ClientPacketListener real, int playerId, ClientLevel level) {
@@ -829,7 +863,7 @@ public final class SandboxSession {
      * {@link #isActive()} becomes {@code false} in the same or the next tick, and {@link #lastFailure()}
      * says why.
      */
-    static void open() {
+    static void open(NativeDimensionPlan.Grant dimensionRequest) {
         Minecraft mc = Minecraft.getInstance();
         if (!mc.isSameThread()) {
             throw new IllegalStateException("The sandbox must be opened on the client thread");
@@ -841,8 +875,8 @@ public final class SandboxSession {
         if (player == null || mc.level == null || mc.getConnection() == null) {
             throw new IllegalStateException("The sandbox needs a connection to a remote server");
         }
-        checkDimensionIsVanilla();
 
+        NativeDimensionPlan.checkRequest(mc,dimensionRequest);
         SandboxSession ready = POOL.promoteWarm(candidate -> !candidate.returning && candidate.stillWanted(mc));
         if (ready != null) {
             ready.openedNanos = System.nanoTime();
@@ -1759,7 +1793,7 @@ public final class SandboxSession {
                 continue;
             }
             long one = System.nanoTime();
-            show(packet.packet(), packet.show());
+            playbackSecondary(packet);
             long[] cost = earlyCost.computeIfAbsent(packet.packet().getClass().getSimpleName(), name -> new long[2]);
             cost[0]++;
             cost[1] += System.nanoTime() - one;
@@ -1872,7 +1906,7 @@ public final class SandboxSession {
                 throw new IllegalStateException("Initial tracking playback timed out");
             boolean drained=initialPlayback.drain(512,INITIAL_PLAYBACK_BUDGET,packet->{
                 replayingInitial=true;
-                try{show(packet.packet(),packet.show());}
+                try{playbackSecondary(packet);}
                 finally{replayingInitial=false;}
             });
             if(drained){
@@ -1926,7 +1960,7 @@ public final class SandboxSession {
     }
 
     private boolean stillWanted(Minecraft mc) {
-        return displayTarget(mc)==NativeDisplayDriver.Target.ORIGINAL && realConnection.isConnected()
+        return displayTarget(mc)==NativeDisplayDriver.Target.ORIGINAL && world.current() && realConnection.isConnected()
                 && mc.player != null && mc.player.getId() == playerId;
     }
 
@@ -1980,133 +2014,80 @@ public final class SandboxSession {
     // ---------------------------------------------------------------- sandbox to client
 
     /** A packet of the sandbox's server. {@code show} hands it to the client as vanilla would. */
-    private void fromSandbox(Packet<?> packet, Runnable show) {
-        if (returning) {
-            // Nothing of the sandbox is shown once leaving has begun.
-            return;
-        }
-        if (isXaeroPacket(packet)) {
-            return;
-        }
-        if (packet instanceof ClientboundCustomPayloadPacket custom && Neb.isNebPayload(custom.payload())) {
-            // NEB is not spoken to on the sandbox's memory connection: its client handlers reach for
-            // {@code context.player().connection.connection}, which while a sandbox is open is still
-            // the real connection, and would reset the real server's zstd stream and chunk cache with
-            // the sandbox's handshake. NEB never wraps a local connection's packets anyway.
-            return;
-        }
-        if (packet instanceof ClientboundChunkBatchStartPacket || packet instanceof ClientboundChunkBatchFinishedPacket) {
-            chunkBatchesFromSandbox++;
-            // Answered to the sandbox's server as vanilla would, even while it merely waits in the
-            // background: without the acknowledgement of each batch its chunk sender stops after the
-            // first one, so after a command teleports the player out of the snapshot it would never
-            // send the new terrain chunks.
-            show.run();
-            return;
-        }
-        if (packet instanceof ClientboundCommandsPacket commands) {
-            // The sandbox's own listener reads it once, here, even while the sandbox only waits in the
-            // background: its command tree is the screen's from the moment it is in charge, and the real
-            // listener is given that same tree then (see showTheCommandsOfTheSandbox). Reading it as it
-            // comes takes the work off the key.
-            commandsFromTheSandbox = commands;
-            show.run();
-            if (display.visible()) {
-                showTheCommandsOfTheSandbox();
+    private static Kind localKind(Packet<?> packet) {
+        if (isXaeroPacket(packet) || packet instanceof ClientboundCustomPayloadPacket custom && Neb.isNebPayload(custom.payload()))
+            return Kind.FORBIDDEN_MOD;
+        if(packet instanceof ClientboundChunkBatchStartPacket || packet instanceof ClientboundChunkBatchFinishedPacket)return Kind.CHUNK_BATCH;
+        if(packet instanceof ClientboundCommandsPacket)return Kind.COMMANDS;
+        if(packet instanceof ClientboundPingPacket p) return p.getId()==SETTLED?Kind.SETTLED:p.getId()==NATIVE_REFRESHED?Kind.REFRESH:Kind.PROTOCOL;
+        if(packet instanceof ClientboundKeepAlivePacket)return Kind.PROTOCOL;
+        if(packet instanceof ClientboundLoginPacket)return Kind.LOGIN;
+        if(packet instanceof ClientboundPlayerPositionPacket)return Kind.POSITION;
+        if(packet instanceof ClientboundRespawnPacket)return Kind.RESPAWN;
+        if(packet instanceof ClientboundStartConfigurationPacket)return Kind.RECONFIGURE;
+        if(packet instanceof ClientboundLevelChunkWithLightPacket)return Kind.CHUNK;
+        if(packet instanceof ClientboundCustomPayloadPacket)return Kind.MOD;
+        return saysTheWorld(packet)?Kind.WORLD_PREAMBLE:Kind.ORDINARY;
+    }
+    private static Kind sourceKind(Packet<?> packet) {
+        if(packet instanceof ClientboundKeepAlivePacket || packet instanceof ClientboundPingPacket)return Kind.PROTOCOL;
+        if(packet instanceof ClientboundLoginPacket)return Kind.LOGIN;
+        if(packet instanceof ClientboundRespawnPacket)return Kind.RESPAWN;
+        if(packet instanceof ClientboundStartConfigurationPacket)return Kind.RECONFIGURE;
+        if(packet instanceof ClientboundTransferPacket)return Kind.TRANSFER;
+        return Kind.ORDINARY;
+    }
+
+    /** Native side effects of decisions, not another owner inferred from the displayed screen. */
+    private void fromSandbox(ClientPacketListener listener,Packet<?> packet,Runnable show) {
+        var action=NativePacketDriver.secondary(localKind(packet),returning||localProtocolFinished||loginFailure!=null,display.visible(),
+                handoff.holding(),crossedIntoTheSnapshot,initialPlaying&&!replayingInitial);
+        switch(action) {
+            case DROP -> {}
+            case NATIVE -> show.run();
+            case COUNT_BATCH -> { chunkBatchesFromSandbox++;show.run(); }
+            case READ_COMMANDS -> {
+                commandsFromTheSandbox=(ClientboundCommandsPacket)packet;show.run();
+                if(display.visible())showTheCommandsOfTheSandbox();
             }
-            return;
-        }
-        if (packet instanceof ClientboundPingPacket ping && ping.getId() == NATIVE_REFRESHED) {
-            receiveInitialRefreshFence();
-            return;
-        }
-        if (!display.visible()) {
-            if (packet instanceof ClientboundPingPacket ping && ping.getId() == SETTLED) {
-                // Acknowledge the local server. Never switch connections in a packet callback.
-                Connection local = link.wire();
-                if (local != null) {
-                    local.send(new ServerboundPongPacket(ping.getId()));
+            case REFRESH_FENCE -> receiveInitialRefreshFence();
+            case CONFIRM_LANDING -> {
+                listener.getConnection().send(new ServerboundPongPacket(((ClientboundPingPacket)packet).getId()));
+                handoff.acknowledge(ticks,System.nanoTime());
+            }
+            case CONFIRM_POSITION -> listener.getConnection().send(new ServerboundAcceptTeleportationPacket(
+                    ((ClientboundPlayerPositionPacket)packet).id()));
+            case CROSSED -> crossedIntoTheSnapshot=true;
+            case OMIT_WAITING_CHUNK -> {
+                var chunk=(ClientboundLevelChunkWithLightPacket)packet;
+                if(++waitingChunksLeftOut<=3) OlelandClient.LOGGER.info("Sandbox: waiting dimension chunk {} {} left out (#{})",
+                        chunk.getX(),chunk.getZ(),waitingChunksLeftOut);
+            }
+            case DELIVER_PARKED_MOD -> { if(!payWhileWaiting(packet,show)) holdLocal(listener,packet,show); }
+            case HOLD -> holdLocal(listener,packet,show);
+            case HOLD_BULK_MOD -> {
+                if(afterTakeOver.size()>=65536) failSecondaryPlayback("Initial mod playback overflow");
+                else afterTakeOver.add(new Early(Origin.SECONDARY,listener,packet,show));
+            }
+            case HOLD_BULK_WORLD -> {
+                try{initialPlayback.offer(new Early(Origin.SECONDARY,listener,packet,show));}
+                catch(IllegalStateException overflow){failSecondaryPlayback(overflow.getMessage());}
+            }
+            case DISPLAY -> show(packet,show);
+            case END_PROTOCOL -> {
+                localProtocolFinished=true;
+                if(packet instanceof ClientboundRespawnPacket respawn) {
+                    OlelandClient.LOGGER.info("Sandbox: its player has gone to another dimension ({}), leaving the sandbox",
+                            respawn.commonPlayerSpawnInfo().dimension().identifier());
+                    localFailure=new DisconnectionDetails(Component.translatable("oleland.message.sandbox_left_dimension"));
+                } else {
+                    OlelandClient.LOGGER.info("Sandbox: its server starts over ({}) and is left",packet.getClass().getSimpleName());
+                    localFailure=new DisconnectionDetails(Component.literal("The sandbox started over"));
                 }
-                handoff.acknowledge(ticks, System.nanoTime());
-                return;
+                if(display.visible()) SandboxManager.requestReturn();
+                else failSecondaryPlayback("Secondary native play generation ended during preparation");
             }
-            if (packet instanceof ClientboundKeepAlivePacket || packet instanceof ClientboundPingPacket) {
-                // The sandbox's server asks every little while, and would drop its player without an
-                // answer. The answer goes back on the sandbox's own connection.
-                show.run();
-                return;
-            }
-            if (packet instanceof ClientboundLoginPacket) {
-                // Of the login packet only what the sandbox's server wants of its player is kept, see the
-                // listener's mixin; nothing else of it comes to the player.
-                show.run();
-                return;
-            }
-            if (packet instanceof ClientboundPlayerPositionPacket) {
-                // Where the sandbox's server has its player: waiting, or at the body's feet.
-                show(packet, show);
-                return;
-            }
-            if (packet instanceof ClientboundRespawnPacket) {
-                // The way in: the sandbox's server moved its player from where they waited into the
-                // snapshot's dimension. The client has been in that world all along.
-                crossedIntoTheSnapshot = true;
-                return;
-            }
-            if (packet instanceof ClientboundLevelChunkWithLightPacket chunk && !crossedIntoTheSnapshot) {
-                // The sandbox's server has not moved its player in yet: the player still waits in the
-                // world's small waiting dimension, and this is a chunk around there. The screen is in
-                // the snapshot's dimension all along and its chunk sections have that dimension's height;
-                // read into them, a chunk of the waiting dimension runs past the end of its buffer and
-                // takes the connection down (the litematica self-test's first run, where with the
-                // projection every chunk the sandbox sends is shown).
-                waitingChunksLeftOut++;
-                if (waitingChunksLeftOut <= 3) {
-                    OlelandClient.LOGGER.info("Sandbox: chunk {} {} of the waiting dimension left out (#{})",
-                            chunk.getX(), chunk.getZ(), waitingChunksLeftOut);
-                }
-                return;
-            }
-            if (!handoff.holding()) {
-                if (packet instanceof ClientboundCustomPayloadPacket) {
-                    // What mods have to say on the sandbox's own connection is theirs to handle, and is
-                    // handled as it comes while the sandbox waits: what they answer goes to the sandbox, not
-                    // the real server (see toTheSandbox and speakingForMods). One that cannot be shown yet, a mod's
-                    // handler wanting the sandbox to have joined first, waits for the change.
-                    if (!payWhileWaiting(packet, show)) {
-                        early.add(new Early(packet, show));
-                    }
-                }
-                // Everything else is of the sandbox's own session while it waits, and means nothing in
-                // the real world: were it shown when the sandbox is entered, it would set the player
-                // back to how they were when the sandbox was made ready.
-                return;
-            }
-            if (saysTheWorld(packet)) {
-                // Left out. The sandbox's server says what its world is like as it moves its player there,
-                // as it does to anyone who changes dimension. It was given the screen's world before it
-                // did, and its word of the time is from before the few ticks the way in took.
-                return;
-            }
-            // On the way in: said between the key and the sandbox being in charge, and kept for then.
-            early.add(new Early(packet, show));
-            return;
         }
-        if(initialPlaying&&!replayingInitial){
-            if(packet instanceof ClientboundKeepAlivePacket||packet instanceof ClientboundPingPacket){
-                show.run();
-            }else if(packet instanceof ClientboundCustomPayloadPacket){
-                if(afterTakeOver.size()>=65536){
-                    loginFailure=new IllegalStateException("Initial mod playback overflow");
-                    SandboxManager.requestReturn();
-                }else afterTakeOver.add(new Early(packet,show));
-            }else{
-                try{initialPlayback.offer(new Early(packet,show));}
-                catch(IllegalStateException overflow){loginFailure=overflow;SandboxManager.requestReturn();}
-            }
-            return;
-        }
-        show(packet, show);
     }
 
     /**
@@ -2130,6 +2111,7 @@ public final class SandboxSession {
         }
         CommandDispatcher<ClientSuggestionProvider> merged = mergeTheCommands(realCommands, sandboxCommands);
         ((ClientPacketListenerAccessor) real).oleland$commands(merged);
+        installedSandboxCommands=merged;
         OlelandClient.LOGGER.info("Sandbox: the screen's commands are the real server's, its client commands and the sandbox's now: {} of the real server, {} of the sandbox, /op among them: {}",
                 realCommands.getRoot().getChildren().size(), sandboxCommands.getRoot().getChildren().size(),
                 merged.getRoot().getChild("op") != null);
@@ -2209,8 +2191,12 @@ public final class SandboxSession {
             CONNECTIONS.replyFor(this, show);
             return true;
         } catch (RuntimeException failure) {
-            OlelandClient.LOGGER.warn("Sandbox: a custom payload of its server could not be shown while it waits; it is shown once the sandbox is in charge", failure);
-            return false;
+            // The handler already ran and may have published actions before throwing. It is never
+            // safe to invoke that same native callback again merely because the screen later changes.
+            OlelandClient.LOGGER.warn("Sandbox: parked native mod callback failed; not replaying a partially applied callback",failure);
+            loginFailure=failure;
+            if(POOL.active()==this) SandboxManager.requestReturn();
+            return true;
         }
     }
 
@@ -2227,7 +2213,7 @@ public final class SandboxSession {
         long until = System.nanoTime() + MIRROR_MAKING_NANOS;
         while (!afterTakeOver.isEmpty()) {
             Early packet = afterTakeOver.peek();
-            show(packet.packet(), packet.show());
+            playbackSecondary(packet);
             afterTakeOver.poll();
             if (System.nanoTime() >= until) {
                 break;
@@ -2237,11 +2223,12 @@ public final class SandboxSession {
 
     /** Gives the real listener back the commands of the real server, as they were before the sandbox. */
     private void putTheRealCommandsBack() {
-        if (realCommands != null) {
-            ((ClientPacketListenerAccessor) real).oleland$commands(realCommands);
-            realCommands = null;
-        }
-        commandsFromTheSandbox = null;
+        var nativeSource=(ClientPacketListenerAccessor)real;
+        // A new native command tree may have been installed by a callback. We may take back
+        // our own dispatcher, not replace the successor's tree with a stale snapshot.
+        if(realCommands!=null && nativeSource.oleland$commands()==installedSandboxCommands)
+            nativeSource.oleland$commands(realCommands);
+        realCommands=null;installedSandboxCommands=null;commandsFromTheSandbox=null;
     }
 
     private void show(Packet<?> packet, Runnable show) {
@@ -2261,36 +2248,8 @@ public final class SandboxSession {
         if (itsPlayerDied) {
             return;
         }
-        if (packet instanceof ClientboundKeepAlivePacket || packet instanceof ClientboundPingPacket) {
-            show.run();
-            return;
-        }
-        if (packet instanceof ClientboundPlayerPositionPacket position && !display.visible()) {
-            // A statement of where the sandbox's server has its player, waiting or at the body's feet. Only
-            // its question is answered; setting the player there again would cost them their speed.
-            Connection local = link.wire();
-            if (local != null) {
-                local.send(new ServerboundAcceptTeleportationPacket(position.id()));
-            }
-            return;
-        }
-        if (packet instanceof ClientboundRespawnPacket respawn) {
-            // The sandbox's player has gone to another dimension: a portal in the sandbox world, or a command
-            // such as {@code /execute in minecraft:the_nether run tp @s}. The snapshot holds only the dimension
-            // the sandbox began in; the others are a bare floor or void. The session ends here.
-            ResourceKey<Level> dimension = respawn.commonPlayerSpawnInfo().dimension();
-            OlelandClient.LOGGER.info("Sandbox: its player has gone to another dimension ({}), leaving the sandbox", dimension.identifier());
-            localFailure = new DisconnectionDetails(Component.translatable("oleland.message.sandbox_left_dimension"));
-            SandboxManager.requestReturn();
-            return;
-        }
-        if (packet instanceof ClientboundStartConfigurationPacket) {
-            // The sandbox's server replaces its world or its data, as {@code /reload} does. It is left.
-            OlelandClient.LOGGER.info("Sandbox: its server starts over ({}) and is left", packet.getClass().getSimpleName());
-            localFailure = new DisconnectionDetails(Component.literal("The sandbox started over"));
-            SandboxManager.requestReturn();
-            return;
-        }
+        // Transport controls and protocol replacement are decided before any initial/backlog
+        // enqueue. A replay ticket cannot introduce them here under some later native generation.
         if (packet instanceof ClientboundGameEventPacket event && SESSION_EVENTS.contains(event.getEvent())) {
             return;
         }
@@ -2496,11 +2455,26 @@ public final class SandboxSession {
     // ---------------------------------------------------------------- real server to client
 
     /** A packet of the real server. {@code show} hands it to the client as vanilla would. */
-    private void fromReal(Packet<?> packet, Runnable show) {
-        if (replacingWorld()) {
-            nextWorld.addLast(new Early(packet, show));
+    private void fromReal(ClientPacketListener listener,Packet<?> packet, Runnable show) {
+        var decision=NativePacketDriver.source(sourceKind(packet),replacingWorld(),inCharge(),handoff.holding()||takingInFrozen);
+        if(decision==NativePacketDriver.Source.APPEND_REPLACEMENT || decision==NativePacketDriver.Source.BEGIN_REPLACEMENT) {
+            nextWorld.addLast(new Early(Origin.SOURCE,listener,packet,show));
+            if(decision==NativePacketDriver.Source.BEGIN_REPLACEMENT) {
+                OlelandClient.LOGGER.info("Sandbox: leaving before real world change {}",packet.type());
+                SandboxManager.requestReturn();
+            }
             return;
         }
+        if(decision==NativePacketDriver.Source.DEFER_TRANSFER) {
+            // The first source request is followed only after a normal return, if the same PLAY
+            // protocol is still installed when the client executes its queued task.
+            if(keptTransfer==null) {
+                keptTransfer=new Early(Origin.SOURCE,listener,packet,show);
+                notifyLocal(Component.translatable("oleland.message.transfer_deferred"));
+            }
+            return;
+        }
+        if(decision==NativePacketDriver.Source.NATIVE) {noteId(packet);show.run();return;}
         if (inCharge() && ticks - ticksAtTakeOver <= MachineRegions.OBSERVATION_TICKS && machines.waiting()) {
             if (packet instanceof ClientboundSectionBlocksUpdatePacket section) {
                 machines.beginFrame(ticks - ticksAtTakeOver);
@@ -2515,26 +2489,24 @@ public final class SandboxSession {
             realDayTimeGoes = time.tickDayTime();
             timeKeptAtTick = ticks;
         }
-        if (!inCharge()) {
-            if (handoff.holding() || takingInFrozen) {
-                if (packet instanceof ClientboundPlayerPositionPacket
-                        || packet instanceof ClientboundPlayerRotationPacket
-                        || packet instanceof ClientboundOpenScreenPacket) {
-                    // The real server moved or turned the body, or opened a container for them, just as the
-                    // sandbox was to take the player in. The sandbox has its player where the body was and
-                    // has no such container; the entry is given up rather than have two places to put the
-                    // player back to, or a container that is one server's and used with the other, see advance.
-                    wayInDisturbed = true;
-                }
-                if (previousCycle != null && ticks - sampleStarted <= 8) {
-                    if (packet instanceof ClientboundSectionBlocksUpdatePacket section) {
-                        previousCycle.observe(section, snapshot);
-                    } else if (packet instanceof ClientboundBlockUpdatePacket update) {
-                        previousCycle.observe(update.getPos(), update.getBlockState(), snapshot);
-                    }
-                }
-                catchUpOnTheWayIn(packet);
+        if (decision==NativePacketDriver.Source.CAPTURE_AND_NATIVE) {
+            if (packet instanceof ClientboundPlayerPositionPacket
+                    || packet instanceof ClientboundPlayerRotationPacket
+                    || packet instanceof ClientboundOpenScreenPacket) {
+                // The real server moved or turned the body, or opened a container for them, just as the
+                // sandbox was to take the player in. The sandbox has its player where the body was and
+                // has no such container; the entry is given up rather than have two places to put the
+                // player back to, or a container that is one server's and used with the other, see advance.
+                wayInDisturbed = true;
             }
+            if (previousCycle != null && ticks - sampleStarted <= 8) {
+                if (packet instanceof ClientboundSectionBlocksUpdatePacket section) {
+                    previousCycle.observe(section, snapshot);
+                } else if (packet instanceof ClientboundBlockUpdatePacket update) {
+                    previousCycle.observe(update.getPos(), update.getBlockState(), snapshot);
+                }
+            }
+            catchUpOnTheWayIn(packet);
             noteId(packet);
             show.run();
             return;
@@ -2542,19 +2514,6 @@ public final class SandboxSession {
         if (packet instanceof ClientboundHurtAnimationPacket || packet instanceof ClientboundDamageEventPacket
                 || packet instanceof ClientboundSetEntityMotionPacket || packet instanceof ClientboundPlayerCombatKillPacket) {
             theBodyIsThreatenedOnTheRealServer(packet);
-        }
-        if (packet instanceof ClientboundKeepAlivePacket || packet instanceof ClientboundPingPacket) {
-            // The real server would kick the player without an answer, and asks every few seconds.
-            show.run();
-            return;
-        }
-        if (packet instanceof ClientboundRespawnPacket || packet instanceof ClientboundStartConfigurationPacket
-                || packet instanceof ClientboundLoginPacket) {
-            // The real server replaces the world, or its data. That is for once the player is back.
-            OlelandClient.LOGGER.info("Sandbox: leaving before real world change {}", packet.type());
-            nextWorld.addLast(new Early(packet, show));
-            SandboxManager.requestReturn();
-            return;
         }
         if (packet instanceof ClientboundUpdateAdvancementsPacket update) {
             // Freeze the previous baseline before vanilla applies the real delta.
@@ -2649,16 +2608,6 @@ public final class SandboxSession {
             applyRealWorldChange(packet, show);
         }
         if (RemoteTransient.is(packet)) {
-            return;
-        }
-        if (packet instanceof ClientboundTransferPacket) {
-            // Following the transfer now would do away with the connection the world belongs to. The
-            // sandbox goes on; it is followed once the player is back, after everything else the server
-            // sent is handed over, see returnToRemote.
-            notifyLocal(Component.translatable("oleland.message.transfer_deferred"));
-            if (keptTransfer == null) {
-                keptTransfer = show;
-            }
             return;
         }
         if (packet instanceof ClientboundRemoveEntitiesPacket removed) {
@@ -4423,7 +4372,7 @@ public final class SandboxSession {
             if (!(answered.theirs() instanceof DiscardedPayload)) {
                 // Preserve the original mod's own decoded payload through the SAME chosen native route.
                 var forwarded = new ClientboundCustomPayloadPacket(answered.theirs());
-                forward(authority, forwarded, () -> ((Packet) forwarded).handle(listener));
+                forward(authority,listener, forwarded, () -> ((Packet) forwarded).handle(listener));
             }
             return;
         }
@@ -4431,7 +4380,7 @@ public final class SandboxSession {
                 && Neb.isAggregation(custom.payload())) {
             if (!installedPlay(listener) || Neb.hear(authority.source(), listener, custom.payload())) return;
         }
-        forward(authority, packet, show);
+        forward(authority,listener, packet, show);
     }
 
     private static InboundAuthority.Decision<SandboxSession> inbound(PacketListener listener) {
@@ -4491,12 +4440,12 @@ public final class SandboxSession {
                 && listener == source && installedPlay(listener);
     }
 
-    private static void forward(InboundAuthority.Decision<SandboxSession> authority, Packet<?> packet, Runnable show) {
+    private static void forward(InboundAuthority.Decision<SandboxSession> authority, PacketListener listener, Packet<?> packet, Runnable show) {
         switch (authority.route()) {
             case DROP -> { }
             case LOCAL_CONFIG -> CONNECTIONS.handle(true, show);
-            case LOCAL_PLAY -> CONNECTIONS.handle(false, () -> authority.owner().fromSandbox(packet, show));
-            case REAL_SOURCE -> authority.owner().fromReal(packet, show);
+            case LOCAL_PLAY -> CONNECTIONS.handle(false, () -> authority.owner().fromSandbox((ClientPacketListener)listener,packet, show));
+            case REAL_SOURCE -> authority.owner().fromReal((ClientPacketListener)listener,packet, show);
             case NATIVE -> { noteId(packet); show.run(); }
         }
     }
@@ -4698,6 +4647,7 @@ public final class SandboxSession {
             return false;
         }
         var client=Minecraft.getInstance();
+        if(session.localProtocolFinished && !answersTheProtocol(packet))return true;
         if(client.isSameThread() && session.displayTarget(client)!=NativeDisplayDriver.Target.ORIGINAL)
             return !answersTheProtocol(packet); // no sandbox input may escape to a persistent successor
         // Also fence raw command packets from mods that bypass ClientPacketListener.sendCommand.
@@ -5414,7 +5364,7 @@ public final class SandboxSession {
         returning=true;
         outbox.discard();
         if (target==NativeDisplayDriver.Target.ORIGINAL_WORLD_ONLY) {
-            if (undo!=null) attempt(undo::restoreTerrainOnly,"restore original terrain without touching replacement player/entities");
+            if (undo!=null) attempt(()->undo.restoreTerrainOnly(()->displayTarget(Minecraft.getInstance())!=NativeDisplayDriver.Target.DIFFERENT_WORLD),"restore original terrain without touching replacement player/entities");
             attempt(this::putTheRealCommandsBack,"restore commands to unchanged source listener");
         }
         if (deferred!=null) deferred.clear();
@@ -5454,6 +5404,7 @@ public final class SandboxSession {
             leaveReplacedDisplay(destination);
             return;
         }
+        var lease=display.restoration(()->displayTarget(mc));
         long exitStarted = System.nanoTime();
         returning = true;
         SandboxEdges.refresh(mc, snapshot, false);
@@ -5462,40 +5413,43 @@ public final class SandboxSession {
         boolean clean = true;
         long restored = exitStarted;
         try {
-            clean &= attempt(() -> {
+            clean &= attempt(lease,() -> {
                 LocalPlayer player = mc.player;
                 // A container the sandbox opened is closed on the client only: the real server has none to close.
                 if (player.containerMenu != player.inventoryMenu) {
                     player.clientSideCloseContainer();
                 }
+                if(!lease.getAsBoolean())return;
                 mc.gameMode.stopDestroyBlock();
+                if(!lease.getAsBoolean())return;
                 // 沙盒里骑的生物带不出去：沙盒新建的离开时会被移除（移除会顺带 stopRiding，并留下 60 拍
                 // boardingCooldown），真世界的镜像则会让客户端出去后仍“坐”在那只真实生物上，视角跟着它走。
                 // 先下来；真实身体骑的是什么，由 PlayerState.restore 放回去。
                 if (player.isPassenger()) {
                     player.stopRiding();
                 }
-                if (entryCenter != null) mc.level.getChunkSource().updateViewCenter(entryCenter.x, entryCenter.z);
+                if (lease.getAsBoolean() && entryCenter != null) mc.level.getChunkSource().updateViewCenter(entryCenter.x, entryCenter.z);
             }, "prepare the real world cache for restoration");
-            clean &= attempt(undo::restore, "restore changed chunks and remove sandbox-only entities");
+            clean &= attempt(lease,()->undo.restore(lease), "restore changed chunks and remove sandbox-only entities");
             EntityMirrors given = mirrors;
             mirrors = null;
-            clean &= attempt(() -> {
+            clean &= attempt(lease,() -> {
                 if (given != null) {
                     // The entities of the real world as the screen had them when the sandbox took over, before
                     // the player is put back in one of them: being put back among the level's takes them out of what they rode.
-                    int back = given.restore(mc.level);
+                    int back = given.restore(levelAtSnapshot,lease);
                     OlelandClient.LOGGER.info("Sandbox: {} put back as they were on leaving{}, {} ms after leaving was asked for",
                             given.size(), back == 0 ? "" : ", " + back + " of them back among the level's", millisSince(exitStarted));
                 }
             }, "restore the real world's entity mirrors");
-            clean &= attempt(() -> playerState.restore(mc), "restore the player's saved state");
-            clean &= attempt(() -> {
+            clean &= attempt(lease,() -> playerState.restore(mc,lease), "restore the player's saved state");
+            clean &= attempt(lease,() -> {
                 LocalPlayer player = mc.player;
                 // 关界面放在恢复玩家之后：玩家若正半死不活（血量 0），setScreen(null) 会再造一个死亡界面。
                 if (mc.screen != null) {
                     mc.setScreen(null);
                 }
+                if(!lease.getAsBoolean())return;
                 if (screenState != null) {
                     // The weather and the difficulty of the screen are what they were when the sandbox took
                     // over; what the real server said of them since comes with its kept packets, next.
@@ -5504,6 +5458,7 @@ public final class SandboxSession {
                 // The body: where it stood and where it looked when the sandbox took over. The way of
                 // looking is set apart from the place: vanilla's absSnapTo with it takes the angle modulo
                 // 360°, and a player who has turned three times looks at 400°.
+                if(!lease.getAsBoolean())return;
                 player.absSnapTo(body.x(), body.y(), body.z());
                 player.setYRot(body.yRot());
                 player.yRotO = body.yRot();
@@ -5539,6 +5494,7 @@ public final class SandboxSession {
             caughtUpBlocksOnTheWayIn.clear();
             caughtUpBlockEntitiesOnTheWayIn.clear();
             afterTakeOver.clear();
+            // This only removes our own dispatcher from this exact listener.
             putTheRealCommandsBack();
         } finally {
             server = null;
@@ -5555,7 +5511,8 @@ public final class SandboxSession {
         // word, up to 19 ticks later. It is handed over as of now, and the clock goes on.
         long waited = timeKeptAtTick < 0 ? 0L : ticks - timeKeptAtTick;
         boolean noWordOfTheTime = timeKeptAtTick < 0;
-        clean &= attempt(() -> deferred.replay(packet -> {
+        clean &= attempt(lease,() -> deferred.replay(packet -> {
+            if(!lease.getAsBoolean() || installedNativePlay(realConnection)!=real || !realConnection.isConnected())return;
             if (packet instanceof ClientboundSetTimePacket time && deferred.lastClockObservation(time)) {
                 packet = new ClientboundSetTimePacket(time.gameTime() + waited, time.dayTime() + (time.tickDayTime() ? waited : 0L),
                         time.tickDayTime());
@@ -5573,15 +5530,15 @@ public final class SandboxSession {
             long gone = ticks - ticksAtTakeOver;
             long gameTime = screenState.gameTime() + gone;
             long dayTime = screenState.dayTime() + (screenState.dayTimeGoes() ? gone : 0L);
-            clean &= attempt(() -> real.handleSetTime(new ClientboundSetTimePacket(gameTime, dayTime, screenState.dayTimeGoes())),
+            clean &= attempt(lease,() -> real.handleSetTime(new ClientboundSetTimePacket(gameTime, dayTime, screenState.dayTimeGoes())),
                     "set the clock to the real server's");
         }
         deferred.clear();
-        Runnable after = keptTransfer;
+        Early after = keptTransfer;
         keptTransfer = null;
         undo.reportIfIncomplete();
         LocalPlayer restoredPlayer = mc.player;
-        if (restoredPlayer != null && restoredPlayer.level() == levelAtSnapshot && body != null) {
+        if (lease.getAsBoolean() && restoredPlayer != null && restoredPlayer.level() == levelAtSnapshot && body != null) {
             Vec3 velocity = restoredPlayer.getDeltaMovement();
             if (!Double.isFinite(velocity.lengthSqr())) {
                 restoredPlayer.setDeltaMovement(Vec3.ZERO);
@@ -5593,6 +5550,15 @@ public final class SandboxSession {
                 restoredPlayer.absSnapTo(body.x(), body.y(), body.z(), body.yRot(), body.xRot());
                 OlelandClient.LOGGER.warn("Sandbox: restored body pose after non-finite replay");
             }
+        }
+        // A mod changed the native view during a restoration step or a deferred packet. Local
+        // transport teardown above is unconditional; no old pose, input window, queued transfer,
+        // disconnect screen or protocol callback may be installed into the successor.
+        if(!lease.getAsBoolean()) {
+            nextWorld.clear();keptTransfer=null;outbox.discard();
+            POOL.releaseActive(this);lastExitNanos=System.nanoTime()-exitStarted;
+            OlelandClient.LOGGER.warn("Sandbox: native return ownership changed during a callback; stopped restoring the outgoing view");
+            return;
         }
         movesToTrace = 4;
         returnedConnection = new WeakReference<>(realConnection);
@@ -5621,12 +5587,14 @@ public final class SandboxSession {
             OlelandClient.LOGGER.info("Sandbox: handing {} world-change packets to vanilla in order", nextWorld.size());
             while (!nextWorld.isEmpty() && realConnection.isConnected() && mc.getConnection() == real) {
                 Early entry = nextWorld.removeFirst();
-                noteId(entry.packet());
-                entry.show().run();
+                if(!playbackSource(entry)) {
+                    OlelandClient.LOGGER.info("Sandbox: source protocol changed; did not replay retired PLAY callbacks");
+                    break;
+                }
             }
             nextWorld.clear();
         } else if (after != null) {
-            mc.execute(after);
+            mc.execute(()->{if(lease.getAsBoolean())playbackSource(after);});
         }
     }
 
@@ -6096,7 +6064,7 @@ public final class SandboxSession {
         long now = System.nanoTime();
         SandboxSession active = POOL.active();
         boolean connected = listener != null && mc.player != null && mc.level != null
-                && mc.isRunning() && listener.getConnection().isConnected();
+                && mc.isRunning() && listener.getConnection().isConnected() && !NativeDimensionPlan.requiresChoice(mc.level);
         var decision = POOL.warmDecision(listener, now, IndependentExperiment.busy(), connected,
                 active != null && active.entryReady(), active == null ? 0 : now - active.activeNanos,
                 ready -> !ready.returning && ready.stillWanted(mc));
@@ -6529,6 +6497,11 @@ public final class SandboxSession {
         notifyLocal(Component.translatable("oleland.message.remote_disconnected", details.reason()));
     }
 
+    private static boolean attempt(NativeDisplayDriver.Restoration lease,Runnable action,String what) {
+        if(!lease.getAsBoolean())return false;
+        boolean success=attempt(action,what);
+        return lease.getAsBoolean() && success;
+    }
     private static boolean attempt(Runnable action, String what) {
         try {
             action.run();
@@ -6545,23 +6518,6 @@ public final class SandboxSession {
 
     private static long millisBetween(long fromNanos, long toNanos) {
         return (toNanos - fromNanos) / 1_000_000L;
-    }
-
-    /**
-     * The snapshot fits the section layout of the vanilla dimension types. A server that uses a dimension
-     * type of its own may have another layout, which would place the blocks at the wrong heights.
-     */
-    private static void checkDimensionIsVanilla() {
-        Minecraft mc = Minecraft.getInstance();
-        ResourceKey<Level> dimension = mc.level.dimension();
-        ResourceKey<DimensionType> expected = dimension.equals(Level.NETHER) ? BuiltinDimensionTypes.NETHER
-                : dimension.equals(Level.END) ? BuiltinDimensionTypes.END : BuiltinDimensionTypes.OVERWORLD;
-        var ops = mc.level.registryAccess().createSerializationContext(JsonOps.INSTANCE);
-        Holder<DimensionType> builtin = mc.level.registryAccess().lookupOrThrow(Registries.DIMENSION_TYPE).getOrThrow(expected);
-        if (!Objects.equals(DimensionType.NETWORK_CODEC.encodeStart(ops, builtin.value()).getOrThrow(),
-                DimensionType.NETWORK_CODEC.encodeStart(ops, mc.level.dimensionType()).getOrThrow())) {
-            throw new UnsupportedOperationException("The sandbox supports the vanilla dimension types only");
-        }
     }
 
 }

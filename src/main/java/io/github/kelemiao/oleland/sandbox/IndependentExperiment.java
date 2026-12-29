@@ -303,7 +303,12 @@ public final class IndependentExperiment {
         catch(IllegalArgumentException invalid){message(invalid.getMessage());return 0;}
     }
     private static int terrain(String requested,String kindName,StaticTerrainPlan.Landing landing){return terrain(requested,kindName,landing,false);}
-    private static int terrain(String requested,String kindName,StaticTerrainPlan.Landing landing,boolean backpack){
+    public static int terrainGameplay(String requested,String kind,int x,int y,int z){
+        try{return terrain(requested,kind,new StaticTerrainPlan.Landing(x,y,z),false,true);}
+        catch(IllegalArgumentException invalid){message(invalid.getMessage());return 0;}
+    }
+    private static int terrain(String requested,String kindName,StaticTerrainPlan.Landing landing,boolean backpack){return terrain(requested,kindName,landing,backpack,false);}
+    private static int terrain(String requested,String kindName,StaticTerrainPlan.Landing landing,boolean backpack,boolean gameplay){
         Minecraft mc=Minecraft.getInstance();
         final String archive;final ServerInstallation.Kind kind;
         try{archive=name(requested);kind=platform(kindName);}
@@ -314,8 +319,9 @@ public final class IndependentExperiment {
         var prior=mc.screen;var source=mc.getConnection();var level=mc.level;
         mc.setScreen(new ConfirmScreen(accepted->{
             mc.setScreen(prior);
-            if(accepted&&mc.getConnection()==source&&mc.level==level&&canReviewTerrain(mc))begin(mc,archive,kind,landing,false,backpack);
+            if(accepted&&mc.getConnection()==source&&mc.level==level&&canReviewTerrain(mc))begin(mc,archive,kind,landing,false,backpack,gameplay);
         },Component.translatable("oleland.independent.terrain.title",kind.name()),
+                gameplay?Component.translatable("oleland.independent.gameplay.body",archive,kind.name(),landing.x(),landing.y(),landing.z()):
                 backpack?Component.translatable("oleland.independent.backpack.body",archive,kind.name(),landing.x(),landing.y(),landing.z()):
                 landing==null?Component.translatable("oleland.independent.terrain.body",archive,kind.name()):
                         Component.translatable("oleland.independent.terrain.landing.body",archive,kind.name(),landing.x(),landing.y(),landing.z())));
@@ -383,6 +389,7 @@ public final class IndependentExperiment {
         var platform=(PlatformProcessBackend)plan.backend();
         var proofs=platform.terrainProofs();var landing=platform.freshLanding();
         boolean backpack=run.profile().capabilities().contains(ExecutionBackend.Capability.VERIFIED_BACKPACK);
+        boolean gameplay=run.profile().capabilities().contains(ExecutionBackend.Capability.VERIFIED_GAMEPLAY);
         long minX=proofs.stream().mapToLong(v->(long)v.x()*16).min().orElseThrow(),maxX=proofs.stream().mapToLong(v->(long)v.x()*16+15).max().orElseThrow();
         long minZ=proofs.stream().mapToLong(v->(long)v.z()*16).min().orElseThrow(),maxZ=proofs.stream().mapToLong(v->(long)v.z()*16+15).max().orElseThrow();
         var prompt=new ConfirmScreen(accepted->{
@@ -394,6 +401,7 @@ public final class IndependentExperiment {
                 connectPrepared(mc);
             }catch(Exception failure){message("实验未能完成: "+failure.getMessage());stop(mc,false);}
         },Component.translatable("oleland.independent.terrain.verified.title",plan.kind().name()),
+                gameplay?Component.translatable("oleland.independent.gameplay.verified",landing.x(),landing.y(),landing.z()):
                 backpack?Component.translatable("oleland.independent.backpack.verified",landing.x(),landing.y(),landing.z()):
                 landing==null?Component.translatable("oleland.independent.terrain.verified.body",proofs.size(),minX,maxX,minZ,maxZ):
                         Component.translatable("oleland.independent.terrain.landing.verified",proofs.size(),landing.x(),landing.y(),landing.z()));
@@ -419,11 +427,13 @@ public final class IndependentExperiment {
     private static void begin(Minecraft mc,String archive,ServerInstallation.Kind kind,StaticTerrainPlan.Landing landing,
                               boolean paperPhase){begin(mc,archive,kind,landing,paperPhase,false);}
     private static void begin(Minecraft mc,String archive,ServerInstallation.Kind kind,StaticTerrainPlan.Landing landing,
-                              boolean paperPhase,boolean backpack){
+                              boolean paperPhase,boolean backpack){begin(mc,archive,kind,landing,paperPhase,backpack,false);}
+    private static void begin(Minecraft mc,String archive,ServerInstallation.Kind kind,StaticTerrainPlan.Landing landing,
+                              boolean paperPhase,boolean backpack,boolean gameplay){
         if(busy()||SandboxManager.isActive())return;
         boolean platformArchive=archive!=null&&kind!=ServerInstallation.Kind.FABRIC;
         boolean terrain=platformArchive&&!paperPhase;
-        if(backpack&&(landing==null||!terrain)||platformArchive&&!canReviewTerrain(mc)||landing!=null&&!terrain
+        if((backpack||gameplay)&&(landing==null||!terrain)||platformArchive&&!canReviewTerrain(mc)||landing!=null&&!terrain
                 ||paperPhase&&(!platformArchive||kind!=ServerInstallation.Kind.PAPER))return;
         var access=platformArchive?mc.level.registryAccess():null;
         var dir=directory(mc);var game=mc.gameDirectory.toPath();var player=mc.getUser().getProfileId();var playerName=mc.getUser().getName();
@@ -453,7 +463,7 @@ public final class IndependentExperiment {
                         stage=profile.stageActivePaper(dir.resolve("runs"),sha,activePlan);
                     }else{
                         var staticPlan=NativeStaticTerrain.prepareArchive(dir.resolve(archive+".oleland"),sourceSha,player,access,scratch,
-                                backpack?StaticTerrainPlan.Scope.TERRAIN_WITH_BACKPACK_DISCARD_OTHER_PLAYER_AND_WORLD_PHASE:StaticTerrainPlan.Scope.TERRAIN_ONLY_DISCARD_PLAYER_AND_WORLD_PHASE,landing);
+                                gameplay?StaticTerrainPlan.Scope.TERRAIN_WITH_GAMEPLAY_DISCARD_WORLD_PHASE:backpack?StaticTerrainPlan.Scope.TERRAIN_WITH_BACKPACK_DISCARD_OTHER_PLAYER_AND_WORLD_PHASE:StaticTerrainPlan.Scope.TERRAIN_ONLY_DISCARD_PLAYER_AND_WORLD_PHASE,landing);
                         stage=profile.stageStaticTerrain(dir.resolve("runs"),sha,staticPlan,player,playerName);
                     }
                 }else stage=frame==null?profile.stageForProfile(dir.resolve("runs"),sha,player,playerName):profile.stage(dir.resolve("runs"),sha);
@@ -466,7 +476,7 @@ public final class IndependentExperiment {
                     backend.profile().require(ExecutionBackend.Capability.SIGNAL_RECORDER);
                     if(frame.context()!=null)backend.profile().require(ExecutionBackend.Capability.WORLD_CONTEXT);
                 }
-                else backend.profile().require(backpack?ExecutionBackend.Capability.VERIFIED_BACKPACK:paperPhase?ExecutionBackend.Capability.ACTIVE_PAPER_PHASE:
+                else backend.profile().require(gameplay?ExecutionBackend.Capability.VERIFIED_GAMEPLAY:backpack?ExecutionBackend.Capability.VERIFIED_BACKPACK:paperPhase?ExecutionBackend.Capability.ACTIVE_PAPER_PHASE:
                         terrain?ExecutionBackend.Capability.STATIC_TERRAIN_IMPORT:ExecutionBackend.Capability.REGION_OBSERVATION);
                 return new Plan(backend,frame,stage.port(),kind,sha);
             }catch(Exception failure){throw new CompletionException(failure);}
@@ -533,18 +543,20 @@ public final class IndependentExperiment {
                 case CONNECTING -> {
                     if(run.isRetired()||expired())throw new IOException("独立玩家登录未完成");
                     if(plan.frame()==null){
-                        if(connected(mc)&&mc.level!=null&&mc.player!=null){
-                            if(run.profile().capabilities().contains(ExecutionBackend.Capability.VERIFIED_BACKPACK)){
+                        boolean gameplay=run.profile().capabilities().contains(ExecutionBackend.Capability.VERIFIED_GAMEPLAY);
+                        if(gameplay||run.profile().capabilities().contains(ExecutionBackend.Capability.VERIFIED_BACKPACK)){
                                 if(request==null&&System.nanoTime()>=nextPoll){
-                                    request=((PlatformProcessBackend.Link)host).backpackState().toCompletableFuture();
+                                    request=(gameplay?((PlatformProcessBackend.Link)host).gameplayState():((PlatformProcessBackend.Link)host).backpackState()).toCompletableFuture();
                                     nextPoll=System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(150);
                                 }
                                 if(request==null||!request.isDone())return;
                                 var receipt=(PlatformBackpack.State)request.join();request=null;
                                 if(receipt==PlatformBackpack.State.WAITING)return;
-                                if(receipt!=PlatformBackpack.State.VERIFIED)throw new IOException("目标玩家所属区域拒绝背包，未完成接管");
-                                phase=Phase.RUNNING;message(plan.kind()+" 已核对安全落点、全部背包槽位和选中热栏；未导入其他玩家状态或世界相位。");return;
-                            }
+                                if(receipt!=PlatformBackpack.State.VERIFIED)throw new IOException("目标玩家所属区域拒绝玩家数据，未完成接管");
+                                if(!connected(mc)||mc.level==null||mc.player==null)return;
+                                phase=Phase.RUNNING;message(plan.kind()+(gameplay?" 已核对安全落点与原生限定玩家数据（背包、末影箱、状态效果、生命/饥饿/经验和标准能力）；世界相位未迁移。":" 已核对安全落点、全部背包槽位和选中热栏；未导入其他玩家状态或世界相位。"));return;
+                        }
+                        if(connected(mc)&&mc.level!=null&&mc.player!=null){
                             phase=Phase.RUNNING;
                             message(plan.kind()+(staticTerrain()?" 静态地形实验已连接；新玩家，无原世界相位。":" 新建原版实验已连接；不导入原世界。")+" Folia 不提供全局暂停/单步。");
                         }

@@ -29,7 +29,9 @@ final class FabricPlayerTransfer {
     private final UUID profile;
     private ServerGamePacketListenerImpl connection;
     private boolean verified;
-    private final boolean combined,worldContext;
+    private final boolean combined,worldContext,strictAdmission;
+    private byte[] lastObservation;
+    private long admissionDeadline;
     private WorldContext expectedContext;
     private final List<ChunkBatch.Position> required;
     private Status status = Status.WAITING;
@@ -38,8 +40,13 @@ final class FabricPlayerTransfer {
     private FabricChunkIO.Imported expectedWorld;
 
     FabricPlayerTransfer(MinecraftServer server, UUID profile, PlayerSnapshot input, boolean combined,
-                         ChunkBatch terrain,boolean worldContext,WorldContext expectedContext) throws IOException {
+                         ChunkBatch terrain,boolean worldContext,WorldContext expectedContext,boolean strictAdmission) throws IOException {
         this.server = server;
+        this.strictAdmission=strictAdmission;
+        if(strictAdmission){
+            if(input!=null||combined||terrain!=null||worldContext)throw new IOException("Strict admission requires native saved-player mode");
+            PlayerTransferHold.fence(profile);
+        }
         this.combined = combined;
         this.worldContext=worldContext;
         this.expectedContext=expectedContext;
@@ -78,6 +85,7 @@ final class FabricPlayerTransfer {
             status = Status.SYNCING;
             try {
                 PlayerTransferHold.begin(handler.player);
+                if(strictAdmission)admissionDeadline=System.nanoTime()+java.util.concurrent.TimeUnit.SECONDS.toNanos(30);
                 if (initial != null) restore(handler.player);
             } catch (IOException | RuntimeException invalid) {
                 reject(handler);
@@ -102,6 +110,32 @@ final class FabricPlayerTransfer {
     boolean canAdvance() {
         return verified && status != Status.DEPARTED && status != Status.REJECTED
                 && connection != null && connection.isAcceptingMessages();
+    }
+
+    void expireAdmission(){
+        if(strictAdmission&&!verified&&admissionDeadline!=0&&System.nanoTime()-admissionDeadline>=0){
+            admissionDeadline=0;
+            if(connection!=null)reject(connection);
+            server.halt(false);
+        }
+    }
+
+    /** Authenticated receipt has to refer to the same last-observed, native current
+     * held player and identical frame, not simply the selected UUID or a client claim. */
+    boolean approve(byte[] receipt){
+        if(!strictAdmission||!server.isSameThread()||verified||connection==null||status!=Status.CAPTURED
+                ||admissionDeadline==0||System.nanoTime()-admissionDeadline>=0||lastObservation==null
+                ||!java.security.MessageDigest.isEqual(lastObservation,receipt)){
+            if(strictAdmission&&connection!=null)reject(connection);
+            return false;
+        }
+        var fresh=observe();
+        if(fresh.status()!=Status.CAPTURED||!java.security.MessageDigest.isEqual(receipt,fresh.snapshot().receipt())){
+            reject(connection);return false;
+        }
+        confirm();admissionDeadline=0;lastObservation=null;
+        PlayerTransferHold.admit(profile);
+        return true;
     }
 
     private void reject(ServerGamePacketListenerImpl handler) {
@@ -204,7 +238,8 @@ final class FabricPlayerTransfer {
                 return state(Status.REJECTED);
             }
         }
-        if (!combined) confirm();
+        if(strictAdmission&&!verified)lastObservation=frame.receipt();
+        else if (!combined) confirm();
         status = Status.CAPTURED;
         return new Observation(status, frame);
     }

@@ -213,6 +213,7 @@ final class ReleaseTest implements Stage {
         }
     }
 
+    private final NativeEdgeProbe nativeEdge = Boolean.getBoolean("oleland.selftest.nativeEdge") ? new NativeEdgeProbe() : null;
     private BlockPos edgeProbe;
     private int missingX, missingZ;
     private boolean addedLight;
@@ -664,13 +665,15 @@ final class ReleaseTest implements Stage {
                 if (entry == 1 && partTicks >= LOOK_FOR_TWO_FROM_TICKS && sandboxServersRunning() > 1) {
                     twoBeside = true;
                 }
-                if (partTicks == (entry == 1 ? stayTicks : IN_SANDBOX_TICKS) - 3) {
+                if ((entry != 1 || nativeEdge == null) && partTicks == (entry == 1 ? stayTicks : IN_SANDBOX_TICKS) - 3) {
                     // Exercise the shared player's rotation delta cache before returning.
                     mc.player.setYRot(mc.player.getYRot() + 123.0f);
                 }
+                if (entry == 1 && nativeEdge != null && !nativeEdge.tick(mc, run, realLevel)) break;
                 if (partTicks < (entry == 1 ? stayTicks : IN_SANDBOX_TICKS)) {
                     break;
                 }
+                if (entry == 1 && nativeEdge != null) mc.player.setYRot(mc.player.getYRot()+123.0f);
                 SandboxServer server = SandboxSession.current().server();
                 String suffix = entry == 1 ? "" : "-again";
                 if (entry == 1) {
@@ -771,6 +774,7 @@ final class ReleaseTest implements Stage {
                     break;
                 }
                 checkBoundary(mc, run, false);
+                if (nativeEdge != null) nativeEdge.returned(mc,run);
                 run.check("back-in-the-real-world", mc.level == realLevel && mc.player == realPlayer && mc.getConnection() == realListener
                         && mc.getSingleplayerServer() == null && mc.screen == null && !SandboxManager.isActive(), "level is the real one="
                         + (mc.level == realLevel) + ", player=" + (mc.player == realPlayer) + ", listener=" + (mc.getConnection() == realListener)

@@ -8,6 +8,7 @@ import com.mojang.serialization.DataResult;
 import com.mojang.serialization.JsonOps;
 import com.mojang.serialization.Lifecycle;
 import io.github.kelemiao.oleland.OlelandClient;
+import io.github.kelemiao.oleland.kernel.NativeRegistryPool;
 import io.github.kelemiao.oleland.mixin.session.RegistryIdsAccessor;
 import net.minecraft.core.Holder;
 import net.minecraft.core.HolderLookup;
@@ -53,10 +54,7 @@ import java.util.stream.Stream;
  */
 final class RealRegistriesPack {
     private static final String PACK_NAME = "oleland-real-registries";
-    private record Cached(RegistryAccess source, Path root, Path directory) {}
-    private static final Map<net.minecraft.client.multiplayer.ClientPacketListener, Cached> CACHED =
-            new com.google.common.collect.MapMaker().weakKeys().makeMap();
-    private static boolean staleCacheCleaned;
+    private static final NativeRegistryPool POOL=new NativeRegistryPool(2);
     private static final String PACK_META =
             "{\"pack\": {\"description\": \"The real server's data-driven registries, for the sandbox\", "
                     + "\"min_format\": 94, \"max_format\": 94}}";
@@ -114,35 +112,13 @@ final class RealRegistriesPack {
      * the pack for a sandbox pack repository. Reusing the pack outside the disposable world keeps
      * later sandboxes from rewriting hundreds of files while the player is already in the world.
      */
-    static synchronized Path prepare(NativeWorldHandle owner, Path sandboxRoot) {
-        RegistryAccess source = owner.registries;
-        if (source == null) {
-            return null;
-        }
-        Cached known = CACHED.get(owner.listener);
-        if (known != null && known.source()==source && known.root().equals(sandboxRoot)
-                && Files.isRegularFile(known.directory().resolve(PACK_NAME).resolve("pack.mcmeta"))) {
-            return known.directory();
-        }
-        Path cacheRoot = sandboxRoot.resolve("real-registries-cache");
+    static NativeRegistryPool.Use acquire(NativeWorldHandle owner,Path sandboxRoot) {
+        owner.requireCurrent();
         try {
-            Files.createDirectories(cacheRoot);
-            if (!staleCacheCleaned) {
-                staleCacheCleaned = true;
-                try (Stream<Path> old = Files.list(cacheRoot)) {
-                    for (Path path : old.toList()) {
-                        deleteTree(path);
-                    }
-                }
-            }
-            Path result = Files.createTempDirectory(cacheRoot, "real-registries-");
-            write(source, result);
-            CACHED.put(owner.listener, new Cached(source,sandboxRoot,result));
-            return result;
-        } catch (IOException failure) {
-            OlelandClient.LOGGER.warn("Sandbox: the real server's registry pack could not be prepared", failure);
-            return null;
-        }
+            return POOL.acquire(sandboxRoot,owner.listener,owner.registries,owner.generation,path->{
+                owner.requireCurrent();write(owner.registries,path);owner.requireCurrent();
+            });
+        } catch(IOException failure){throw new UncheckedIOException("Cannot publish the source registry pack",failure);}
     }
 
     /**
@@ -185,8 +161,7 @@ final class RealRegistriesPack {
         // tag in the sandbox's packs, the enchantment itself fails to parse even though it was copied.
         tags += writeStaticTags(pack, source);
         try {
-            Files.createDirectories(pack);
-            Files.writeString(pack.resolve("pack.mcmeta"), PACK_META, StandardCharsets.UTF_8);
+            NativeRegistryPool.writeUtf8(pack, pack.resolve("pack.mcmeta"), PACK_META);
         } catch (IOException failure) {
             OlelandClient.LOGGER.warn("Sandbox: the real server's registry pack could not be completed", failure);
             return;
@@ -399,8 +374,7 @@ final class RealRegistriesPack {
     }
 
     private static Path tagFile(Path pack, Identifier registry, Identifier tag) {
-        return pack.resolve("data").resolve(tag.getNamespace()).resolve("tags")
-                .resolve(registry.getPath()).resolve(tag.getPath() + ".json");
+        return NativeRegistryPool.jsonFile(pack,tag.getNamespace(),registry.getPath(),tag.getPath(),true);
     }
 
     private static TagWritten writeTag(Path pack, Identifier registry, HolderSet.Named<?> set) {
@@ -431,14 +405,9 @@ final class RealRegistriesPack {
 
     private static void writeJson(Path pack, Identifier registry, Identifier entry, JsonElement json, boolean tag)
             {
-        Path file = pack.resolve("data").resolve(entry.getNamespace());
-        if (tag) {
-            file = file.resolve("tags");
-        }
-        file = file.resolve(registry.getPath()).resolve(entry.getPath() + ".json");
+        Path file=NativeRegistryPool.jsonFile(pack,entry.getNamespace(),registry.getPath(),entry.getPath(),tag);
         try {
-            Files.createDirectories(file.getParent());
-            Files.writeString(file, json.toString(), StandardCharsets.UTF_8);
+            NativeRegistryPool.writeUtf8(pack,file,json.toString());
         } catch (IOException failure) {
             throw new UncheckedIOException(failure);
         }
@@ -473,17 +442,4 @@ final class RealRegistriesPack {
         FAILED
     }
 
-    private static void deleteTree(Path directory) {
-        try (Stream<Path> paths = Files.walk(directory)) {
-            paths.sorted(java.util.Comparator.reverseOrder()).forEach(path -> {
-                try {
-                    Files.deleteIfExists(path);
-                } catch (IOException ignored) {
-                    // A stale cache is harmless; it is cleaned again at the next client start.
-                }
-            });
-        } catch (IOException ignored) {
-            // The cache is disposable, so cleaning it is best effort.
-        }
-    }
 }

@@ -236,6 +236,18 @@ public final class ServerInstallation {
         return stage(pool,approvedDigest,profile,name,null,null);
     }
 
+    /** Only already-reviewed native game data enters the already-isolated stage.
+     * Its full content inventory is checked again immediately before process launch. */
+    public Stage stageSavedFabricFork(Path pool,String review,SavedWorldImage image,String name)throws IOException{
+        var fresh=stageFabricFork(pool,review,image.profile(),name);
+        var files=image.install(fresh.root.resolve("world"));
+        var generated=new TreeMap<String,Entry>();
+        for(var row:files.entrySet()){
+            var value=row.getValue();generated.put(row.getKey(),new Entry(fresh.root.resolve(row.getKey()),value.size(),value.sha256()));
+        }
+        return new Stage(fresh.root,fresh.port,fresh.settings,fresh.whitelist,List.of(),null,null,generated);
+    }
+
     /** Native online-only admission for the explicit fresh platform UI. Folia
      * 1.21.11 counts one connection in login and configuration separately, so
      * max-players=1 rejects the first connection. Permit two reservations only
@@ -261,10 +273,18 @@ public final class ServerInstallation {
             throw new IOException("Explicit terrain-only scope and distinct source/target review required");
         if((profile==null)!=(name==null)||(name!=null&&!name.matches("[A-Za-z0-9_]{1,16}")))
             throw new IOException("Expected a separately chosen native profile or no login");
-        if(terrain.backpack()!=null){
+        if(terrain.backpack()!=null||terrain.gameplay()!=null){
             String launcher=summary.kind()==Kind.PAPER?PaperActivePlan.VERIFIED_PAPER_SHA256:"f52c408490a0225611e67907a3ca19f7e6da2c6bc899e715d5f46844e7103c39";
-            if(!terrain.backpack().profile().equals(profile)||!launcher.equals(files.get("server.jar").digest()))
-                throw new IOException("Native backpack requires archived profile and exact reviewed platform build");
+            if(!(terrain.backpack()!=null?terrain.backpack().profile():terrain.gameplay().profile()).equals(profile)||!launcher.equals(files.get("server.jar").digest()))
+                throw new IOException("Native player handoff requires archived profile and exact reviewed platform build");
+            if(terrain.gameplay()!=null&&terrain.gameplay().proof().equals("0".repeat(64)))
+                throw new IOException("Missing canonical native gameplay proof");
+            if(terrain.gameplay()!=null&&files.keySet().stream().anyMatch(path->path.startsWith("plugins/")&&!path.equals(PLATFORM_BRIDGE)))
+                throw new IOException("Native gameplay migration requires a clean platform template (only reviewed Oleland plugin)");
+            if(terrain.gameplay()!=null)try(var plugin=new ZipFile(bridge.toFile())){
+                if(plugin.getEntry("io/github/kelemiao/oleland/platform/NativeGameplayAdmission.class")==null)
+                    throw new IOException("Missing exact native gameplay adapter");
+            }
         }
         return stage(pool,approvedDigest,profile,name,terrain,null);
     }
@@ -337,7 +357,7 @@ public final class ServerInstallation {
                 generated.put("world/region/"+region.name(),new Entry(path,Files.size(path),digest(path)));
             }
         }
-        return new Stage(root, port, digest(settings),admission,terrain==null?List.of():terrain.chunks(),terrain==null?null:terrain.landing(),terrain==null?null:terrain.backpack(),active,generated);
+        return new Stage(root, port, digest(settings),admission,terrain==null?List.of():terrain.chunks(),terrain==null?null:terrain.landing(),terrain==null?null:terrain.backpack(),terrain==null?null:terrain.gameplay(),active,generated);
     }
 
     /** Opaque per-run handle. Never point a launch at the original template. */
@@ -347,18 +367,20 @@ public final class ServerInstallation {
         private final String settings, whitelist;
         private final List<StaticTerrainPlan.ChunkProof> terrain;
         private final StaticTerrainPlan.Landing landing;
+        private final PlatformGameplay gameplay;
+        public PlatformGameplay gameplay(){return gameplay;}
         private final PlatformBackpack backpack;
         public PlatformBackpack backpack(){return backpack;}
         private final PaperActivePlan active;
         private final Map<String,Entry> generated;
         private boolean claimed;
 
-        private Stage(Path root, int port, String settings,String whitelist,List<StaticTerrainPlan.ChunkProof> terrain,StaticTerrainPlan.Landing landing,PlatformBackpack backpack,PaperActivePlan active,Map<String,Entry> generated) {
+        private Stage(Path root, int port, String settings,String whitelist,List<StaticTerrainPlan.ChunkProof> terrain,StaticTerrainPlan.Landing landing,PlatformBackpack backpack,PlatformGameplay gameplay,PaperActivePlan active,Map<String,Entry> generated) {
             this.root = root;
             this.port = port;
             this.settings = settings;
             this.whitelist=whitelist;
-            this.terrain=List.copyOf(terrain);this.landing=landing;this.backpack=backpack;this.active=active;this.generated=Map.copyOf(generated);
+            this.terrain=List.copyOf(terrain);this.landing=landing;this.backpack=backpack;this.gameplay=gameplay;this.active=active;this.generated=Map.copyOf(generated);
         }
 
         public Summary profile() { return summary; }
@@ -367,6 +389,13 @@ public final class ServerInstallation {
         public List<StaticTerrainPlan.ChunkProof> terrain(){return terrain;}
         public StaticTerrainPlan.Landing landing(){return landing;}
         public PaperActivePlan active(){return active;}
+        public boolean savedWorld(){return profile().kind()==Kind.FABRIC&&generated.containsKey("world/level.dat");}
+
+        /** Only after the owner proves this child has never launched or is retired. */
+        public void discardSavedForkData()throws IOException{
+            if(!savedWorld()||!root.getFileName().toString().startsWith("oleland-"))throw new IOException("Not a saved-world stage");
+            SavedWorldImage.deleteNewTree(root.resolve("world"),root);
+        }
 
         synchronized void claimForLaunch() throws IOException {
             if (claimed) throw new IOException("Staged installation already used");

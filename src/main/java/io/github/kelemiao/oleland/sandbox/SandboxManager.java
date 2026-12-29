@@ -102,7 +102,16 @@ public final class SandboxManager {
      *         player in mid-air may ask for the sandbox too: the body's own motion goes on being told to
      *         the real server until it comes to rest there.
      */
-    public static boolean enter() {
+    public static boolean enter() {return enter(null);}
+    private static NativeDimensionPlan.Grant requestedDimension;
+    /** Explicit one-shot user command, never a standing permission for the next wire or world. */
+    public static boolean enterDimensionSnapshot() {
+        Minecraft mc=Minecraft.getInstance();
+        if(mc.level==null || !NativeDimensionPlan.requiresChoice(mc.level)) {feedback("oleland.message.dimension_normal");return false;}
+        feedback("oleland.message.dimension_snapshot",mc.level.dimension().identifier());
+        return enter(NativeDimensionPlan.request(mc));
+    }
+    private static boolean enter(NativeDimensionPlan.Grant grant) {
         Minecraft mc = Minecraft.getInstance();
         if(IndependentExperiment.busy()){
             feedback("oleland.independent.active");
@@ -115,6 +124,9 @@ public final class SandboxManager {
         if (mc.player == null || mc.getConnection() == null) {
             feedback("oleland.message.not_in_world");
             return false;
+        }
+        if(NativeDimensionPlan.requiresChoice(mc.level) && (grant==null || !grant.owns(mc))) {
+            feedback("oleland.message.dimension_choice");return false;
         }
         // 单人存档（自带整合服务器）不需要飞行检查：个人存档里任何情况都能开沙盒。多人服务器才检查——
         // 留在真实服务器的肉体由 BodyMotion 模拟，滑翔或半空悬停的玩家无法被模拟得对。
@@ -145,6 +157,7 @@ public final class SandboxManager {
         }
         Action start = lifecycle.begin(animation == OlelandConfig.Animation.HEAVEN);
         if (start == Action.NONE) return false;
+        requestedDimension=grant;
         if (start == Action.START_SPIN) {
             HeavenAnimation.begin(true);
             return true;
@@ -156,7 +169,8 @@ public final class SandboxManager {
     private static boolean openTheSandbox() {
         SandboxSession.clearFailure();
         try {
-            SandboxSession.open();
+            var request=requestedDimension;requestedDimension=null;
+            SandboxSession.open(request);
         } catch (RuntimeException | Error failure) {
             SandboxSession.fail(failure);
         }

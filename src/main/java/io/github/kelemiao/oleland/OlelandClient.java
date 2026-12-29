@@ -60,6 +60,7 @@ public final class OlelandClient implements ClientModInitializer {
     private static boolean entryWarmPending = true;
     @Override
     public void onInitializeClient() {
+        io.github.kelemiao.oleland.sandbox.PhaseProbeClient.init();
         LOGGER.info("Oleland {} for Minecraft {} initialising", VERSION, MINECRAFT_VERSION);
         OlelandConfig.load();
         FieldType.prepare();
@@ -148,6 +149,13 @@ public final class OlelandClient implements ClientModInitializer {
                                                                                 com.mojang.brigadier.arguments.StringArgumentType.getString(c,"kind"),
                                                                                 com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(c,"x"),
                                                                                 com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(c,"y"),
+                                                                                com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(c,"z"))))
+                                                                .then(ClientCommandManager.literal("gameplay")
+                                                                        .executes(c->io.github.kelemiao.oleland.sandbox.IndependentExperiment.terrainGameplay(
+                                                                                com.mojang.brigadier.arguments.StringArgumentType.getString(c,"archive"),
+                                                                                com.mojang.brigadier.arguments.StringArgumentType.getString(c,"kind"),
+                                                                                com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(c,"x"),
+                                                                                com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(c,"y"),
                                                                                 com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(c,"z"))))))))));
     }
     private static void registerOlelandCommands(CommandDispatcher<FabricClientCommandSource> dispatcher){
@@ -156,6 +164,8 @@ public final class OlelandClient implements ClientModInitializer {
                             Minecraft.getInstance().execute(OlelandClient::openSettings);
                             return 1;
                         })
+                        .then(ClientCommandManager.literal("dimension-snapshot").executes(context ->
+                                io.github.kelemiao.oleland.sandbox.SandboxManager.enterDimensionSnapshot()?1:0))
                         .then(ClientCommandManager.literal("independent")
                                 .executes(context -> {
                                     context.getSource().sendFeedback(Component.literal("Independent Fabric: " + io.github.kelemiao.oleland.sandbox.IndependentExperiment.status()));
@@ -179,6 +189,8 @@ public final class OlelandClient implements ClientModInitializer {
                                                                         com.mojang.brigadier.arguments.StringArgumentType.getString(c,"archive"),
                                                                         com.mojang.brigadier.arguments.StringArgumentType.getString(c,"sha256"),
                                                                         com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(c,"radius")))))))
+                                .then(ClientCommandManager.literal("fork-saved")
+                                        .executes(c->io.github.kelemiao.oleland.sandbox.PreservedFabricFork.openSaved()))
                                 .then(ClientCommandManager.literal("fork")
                                         .executes(c->io.github.kelemiao.oleland.sandbox.PreservedFabricFork.open(1))
                                         .then(ClientCommandManager.argument("radius",com.mojang.brigadier.arguments.IntegerArgumentType.integer(1,3))
@@ -263,6 +275,8 @@ public final class OlelandClient implements ClientModInitializer {
                                                                                 com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(c,"z"))))))))
                                 .then(ClientCommandManager.literal("exit")
                                         .executes(c -> io.github.kelemiao.oleland.sandbox.IndependentExperiment.exit())))
+                        .then(ClientCommandManager.literal("phaseprobe").executes(context ->
+                                io.github.kelemiao.oleland.sandbox.PhaseProbeClient.request()))
                         .then(ClientCommandManager.literal("kernel").executes(context -> {
                             var session = SandboxSession.current();
                             var backend = session == null ? SandboxServer.PROFILE : session.backendProfile();

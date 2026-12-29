@@ -87,23 +87,29 @@ record PlayerState(List<ItemStack> inventory, int selectedSlot, ItemStack carrie
      * Sets the player up again. A container the sandbox opened is closed on the client side only: the
      * real server has none to close.
      */
-    void restore(Minecraft mc) {
+    void restore(Minecraft mc, java.util.function.BooleanSupplier owns) {
+        if(!owns.getAsBoolean())return;
         LocalPlayer player = mc.player;
         if (player.containerMenu != player.inventoryMenu) {
             player.clientSideCloseContainer();
         }
+        if(!owns.getAsBoolean())return;
         if (player.isUsingItem()) {
             player.stopUsingItem();
         }
 
+        if(!owns.getAsBoolean())return;
         Inventory slots = player.getInventory();
         for (int i = 0; i < slots.getContainerSize(); i++) {
+            if(!owns.getAsBoolean())return;
             slots.setItem(i, inventory.get(i).copy());
         }
+        if(!owns.getAsBoolean())return;
         slots.setSelectedSlot(selectedSlot);
         player.inventoryMenu.setCarried(carried.copy());
         slots.setChanged();
 
+        if(!owns.getAsBoolean())return;
         player.setHealth(health);
         player.setAbsorptionAmount(absorption);
         player.getFoodData().setFoodLevel(food);
@@ -115,13 +121,16 @@ record PlayerState(List<ItemStack> inventory, int selectedSlot, ItemStack carrie
         player.totalExperience = totalExperience;
         player.removeAllEffects();
         for (MobEffectInstance effect : effects) {
+            if(!owns.getAsBoolean())return;
             player.forceAddEffect(effect, player);
         }
         // Pose, sprinting, sneaking, air, fire, name: all the server keeps in the player's synced data.
+        if(!owns.getAsBoolean())return;
         player.getEntityData().assignValues(entityData);
         // 沙盒里死过一瞬的玩家：死亡计时归零，否则死亡姿态会留下（血量已由上面的 synced data 恢复）。
         player.deathTime = 0;
 
+        if(!owns.getAsBoolean())return;
         mc.gameMode.setLocalMode(mode);
         Abilities target = player.getAbilities();
         target.invulnerable = abilities.invulnerable;
@@ -137,7 +146,9 @@ record PlayerState(List<ItemStack> inventory, int selectedSlot, ItemStack carrie
         live.clear();
         live.putAll(cooldowns);
 
+        if(!owns.getAsBoolean())return;
         mc.setCameraEntity(restoreCamera && camera != null && !camera.isRemoved() ? camera : player);
+        if(!owns.getAsBoolean())return;
         if (vehicle != null && !vehicle.isRemoved() && vehicle != player) {
             // The real server still has the body in it; the client gets back in on its own.
             // force: leaving the sandbox called stopRiding, which leaves 60 ticks of boardingCooldown behind.
@@ -146,6 +157,7 @@ record PlayerState(List<ItemStack> inventory, int selectedSlot, ItemStack carrie
 
         // What was said in the sandbox was said in the sandbox. With the real server's chat kept
         // in sync (0.2.15) the chat log is shared, so what came and went stays.
+        if(!owns.getAsBoolean())return;
         if (!OlelandConfig.chatSync()) {
             ChatComponentAccessor chat = (ChatComponentAccessor) (Object) mc.gui.getChat();
             chat.oleland$allMessages().clear();

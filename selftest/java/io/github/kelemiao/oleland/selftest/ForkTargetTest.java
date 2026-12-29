@@ -32,6 +32,8 @@ final class ForkTargetTest implements SelfTestRun.Stage {
             }
             case PLAY->{
                 if(mc.level==null||mc.player==null||!Files.exists(lab.resolve("edit")))break;
+                if(Files.exists(lab.resolve("saved-peer"))&&(mc.screen!=null||!mc.level.getBlockState(marker).is(Blocks.REDSTONE_BLOCK)
+                        ||!mc.player.getInventory().getItem(8).is(Items.BRICK)))break;
                 var addr=(java.net.InetSocketAddress)mc.getConnection().getConnection().getRemoteAddress();
                 r.check("fork-peer-real-native-game",addr.getAddress().isLoopbackAddress()&&addr.getPort()==port&&mc.getSingleplayerServer()==null&&mc.player.getUUID().equals(mc.getUser().getProfileId()),"second actual Minecraft instance and dedicated server socket");
                 r.check("fork-peer-real-world-player",mc.level.getBlockState(marker).is(Blocks.REDSTONE_BLOCK)&&mc.player.getInventory().getItem(8).is(Items.BRICK)&&mc.player.getInventory().getItem(8).getCount()==7,"dedicated instance restored native source terrain + player inventory");

@@ -70,7 +70,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File selftest\run-selftest.ps1 -S
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('smoke', 'sandbox', 'soak', 'sync', 'disconnect', 'camera', 'carpet', 'carpetplus', 'heavy', 'singleplayer', 'export', 'litematica', 'dimension', 'tntdupe', 'redstoneclock', 'pistonclock', 'ui', 'nativearchive', 'independententry', 'via26', 'integratedarchive', 'routeprotection', 'platformterrainui', 'paperactiveui')]
+    [ValidateSet('smoke', 'sandbox', 'soak', 'sync', 'disconnect', 'camera', 'carpet', 'carpetplus', 'heavy', 'singleplayer', 'export', 'litematica', 'dimension', 'tntdupe', 'redstoneclock', 'pistonclock', 'ui', 'nativearchive', 'independententry', 'via26', 'integratedarchive', 'routeprotection', 'platformterrainui', 'paperactiveui', 'phaseprobe', 'phaseprobe-denied', 'phaseprobe-disabled')]
     [string]$Scenario = 'smoke',
 
     [ValidateRange(60, 7200)]
@@ -96,6 +96,9 @@ param(
     # A fresh loopback fixture, with an existing accepted test EULA.
     [switch]$FreshServer,
 
+    [string]$ObservationTemplate = '',
+    [string]$ObservationBridge = '',
+    [string]$ObservationFixture = '',
     [string]$ServerJar = '',
 
     [string]$JavaExe = '',
@@ -107,7 +110,7 @@ $ErrorActionPreference = 'Stop'
 if ($Scenario -eq 'pistonclock' -and !$PSBoundParameters.ContainsKey('Iterations')) { $Iterations = 1 }
 
 # The scenarios that exist so far. Later milestones extend this table.
-$implementedScenarios = @('smoke', 'sandbox', 'soak', 'sync', 'disconnect', 'camera', 'carpet', 'carpetplus', 'heavy', 'export', 'singleplayer', 'litematica', 'dimension', 'tntdupe', 'redstoneclock', 'pistonclock', 'ui', 'nativearchive', 'independententry', 'via26', 'integratedarchive', 'routeprotection', 'platformterrainui', 'paperactiveui')
+$implementedScenarios = @('smoke', 'sandbox', 'soak', 'sync', 'disconnect', 'camera', 'carpet', 'carpetplus', 'heavy', 'export', 'singleplayer', 'litematica', 'dimension', 'tntdupe', 'redstoneclock', 'pistonclock', 'ui', 'nativearchive', 'independententry', 'via26', 'integratedarchive', 'routeprotection', 'platformterrainui', 'paperactiveui', 'phaseprobe', 'phaseprobe-denied', 'phaseprobe-disabled')
 if ($implementedScenarios -notcontains $Scenario) {
     throw "Scenario '$Scenario' does not exist yet. Available: $($implementedScenarios -join ', ')."
 }
@@ -115,8 +118,12 @@ if ($implementedScenarios -notcontains $Scenario) {
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $workDir = Join-Path $root 'run-selftest'
 $serverDir = Join-Path $workDir 'server'
-if ($FreshServer -or $Scenario -in @('nativearchive','independententry','via26')) {
+if ($FreshServer -or $Scenario -in @('nativearchive','independententry','via26','dimension','phaseprobe','phaseprobe-denied','phaseprobe-disabled')) {
     $accepted = Join-Path $serverDir 'eula.txt'
+    if($Scenario -like 'phaseprobe*'){
+        if(!$ObservationTemplate){throw 'Explicit authorized Fabric loopback fixture template required'}
+        $accepted=Join-Path (Resolve-Path -LiteralPath $ObservationTemplate).Path 'eula.txt'
+    }
     if (!(Test-Path -LiteralPath $accepted) -or
             !(Select-String -LiteralPath $accepted -Pattern '^eula=true$' -Quiet)) {
         throw 'Manually accepted isolated test EULA required at run-selftest/server/eula.txt'
@@ -125,6 +132,24 @@ if ($FreshServer -or $Scenario -in @('nativearchive','independententry','via26')
     New-Item -ItemType Directory -Path (Join-Path $serverDir 'world/datapacks') -Force | Out-Null
     Copy-Item -LiteralPath $accepted -Destination (Join-Path $serverDir 'eula.txt')
 }
+# Ordinary opt-in multiplayer test. Only copy the trusted runtime, never an existing world.
+if($Scenario -like 'phaseprobe*'){
+    if(!$ObservationTemplate -or !$ObservationBridge -or !$ObservationFixture -or $ServerJar){throw 'Explicit reviewed loopback Fabric template, bridge and test fixture required'}
+    $source=(Resolve-Path -LiteralPath $ObservationTemplate).Path
+    foreach($name in 'server.jar','.fabric','versions','libraries'){Copy-Item -LiteralPath (Join-Path $source $name) -Destination $serverDir -Recurse}
+    $mods=Join-Path $serverDir 'mods';New-Item $mods -ItemType Directory | Out-Null
+    $api=@(Get-ChildItem -LiteralPath (Join-Path $source 'mods') -File -Filter 'fabric-api-*.jar');if($api.Count -ne 1){throw 'Single reviewed Fabric API required'}
+    Copy-Item -LiteralPath $api[0].FullName -Destination $mods
+    Copy-Item -LiteralPath $ObservationBridge -Destination (Join-Path $mods 'oleland-fabric-bridge.jar')
+    Copy-Item -LiteralPath $ObservationFixture -Destination (Join-Path $mods 'oleland-bridge-fixture.jar')
+    if($Scenario -ne 'phaseprobe-disabled'){
+        # Synthetic offline game name only. In the denied case a different profile was permitted.
+        $allowed=if($Scenario -eq 'phaseprobe'){'51c7d055-2916-39b4-8d49-6249e6216edf'}else{'00000000-0000-0000-0000-000000000001'}
+        Set-Content -LiteralPath (Join-Path $serverDir 'oleland-phase-observe.uuid') -Value $allowed -Encoding Ascii
+    }
+    New-Item -ItemType File -Path (Join-Path $serverDir 'oleland-phase-observe.fixture') | Out-Null
+    $ServerJar=Join-Path $serverDir 'server.jar'
+} elseif($ObservationTemplate -or $ObservationBridge -or $ObservationFixture){throw 'Observation inputs require phaseprobe scenario'}
 $clientDir = Join-Path $workDir 'client'
 $logDir = Join-Path $workDir 'logs'
 $artifactDir = Join-Path (Join-Path $root 'build') 'selftest'
@@ -1132,10 +1157,24 @@ $exitCode = 1
 $server = $null
 try {
     Write-Log "Oleland self-test: scenario '$Scenario', Minecraft $minecraftVersion"
+    if ($Scenario -eq 'dimension') {
+        # This scenario always owns a new, GUID-scoped world; never replace other datapacks.
+        $source = Join-Path $PSScriptRoot 'datapacks/oleland-layout-test'
+        $target = Join-Path $serverDir 'world/datapacks/oleland-layout-test'
+        if (Test-Path -LiteralPath $target) { throw "Unexpected existing dimension fixture: $target" }
+        Copy-Item -LiteralPath $source -Destination $target -Recurse
+        & (Join-Path $PSScriptRoot 'materialize-layout-type.ps1') -FixturePack $target -ServerJar $ServerJar -GameVersion $minecraftVersion
+    }
     if ($Scenario -eq 'soak') { Install-SoakDataPack }
     if ($Scenario -eq 'sandbox' -or $Scenario -eq 'soak' -or $Scenario -eq 'sync') { Install-RegistryTestDataPack }
     if ($Scenario -notin @('singleplayer','integratedarchive','platformterrainui','paperactiveui') -or $ServerOnly) {
         $server = Start-TestServer $ServerJar $javaPath
+    }
+
+    if ($Scenario -eq 'dimension') {
+        $server.Send('datapack list enabled')
+        [void]$server.WaitForOutput('oleland-layout-test', 30)
+        Write-Log "The isolated test server selected the source dimension datapack."
     }
 
     if ($Scenario -eq 'soak') {

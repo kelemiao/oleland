@@ -13,6 +13,7 @@ public final class PlatformProcessBackend implements ExecutionBackend<PlatformPr
     private final PlatformWire.Kind kind;
     private final java.util.List<StaticTerrainPlan.ChunkProof> terrain;
     private final StaticTerrainPlan.Landing landing;
+    private final PlatformGameplay gameplay;
     private final PlatformBackpack backpack;
     private final PaperActivePlan activePlan;
     private final Consumer<String> log;
@@ -27,7 +28,7 @@ public final class PlatformProcessBackend implements ExecutionBackend<PlatformPr
             default -> throw new IllegalArgumentException("Paper or Folia installation required");
         };
         process=DedicatedBackend.platformChild(stage, log);
-        backpack=stage.backpack();terrain=stage.terrain();landing=stage.landing();activePlan=stage.active();this.log=Objects.requireNonNull(log);
+        gameplay=stage.gameplay();backpack=stage.backpack();terrain=stage.terrain();landing=stage.landing();activePlan=stage.active();this.log=Objects.requireNonNull(log);
     }
 
     public StaticTerrainPlan.Landing freshLanding(){return landing;}
@@ -35,6 +36,9 @@ public final class PlatformProcessBackend implements ExecutionBackend<PlatformPr
     public java.util.List<StaticTerrainPlan.ChunkProof> terrainProofs(){return java.util.List.copyOf(terrain);}
 
     public Profile profile() {
+        if(gameplay!=null)return kind==PlatformWire.Kind.PAPER
+                ?new Profile("paper-static-gameplay",Deployment.PROCESS,Scheduling.SINGLE,Set.of(Capability.STATIC_TERRAIN_IMPORT,Capability.VERIFIED_GAMEPLAY,Capability.GLOBAL_CLOCK,Capability.REGION_OBSERVATION))
+                :new Profile("folia-static-gameplay",Deployment.PROCESS,Scheduling.REGIONS,Set.of(Capability.STATIC_TERRAIN_IMPORT,Capability.VERIFIED_GAMEPLAY,Capability.REGION_OBSERVATION));
         if(backpack!=null)return kind==PlatformWire.Kind.PAPER
                 ?new Profile("paper-static-backpack",Deployment.PROCESS,Scheduling.SINGLE,Set.of(Capability.STATIC_TERRAIN_IMPORT,Capability.VERIFIED_BACKPACK,Capability.GLOBAL_CLOCK,Capability.REGION_OBSERVATION))
                 :new Profile("folia-static-backpack",Deployment.PROCESS,Scheduling.REGIONS,Set.of(Capability.STATIC_TERRAIN_IMPORT,Capability.VERIFIED_BACKPACK,Capability.REGION_OBSERVATION));
@@ -51,7 +55,7 @@ public final class PlatformProcessBackend implements ExecutionBackend<PlatformPr
     }
 
     public void prepare() throws IOException {
-        process.prepare(); wire=backpack!=null?PlatformWire.freshBackpack(kind):activePlan==null?PlatformWire.fresh(kind,!terrain.isEmpty(),landing!=null):PlatformWire.freshActivePaper();
+        process.prepare(); wire=gameplay!=null?PlatformWire.freshGameplay(kind):backpack!=null?PlatformWire.freshBackpack(kind):activePlan==null?PlatformWire.fresh(kind,!terrain.isEmpty(),landing!=null):PlatformWire.freshActivePaper();
         listener=new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"));
         listener.setSoTimeout(120000);
     }
@@ -59,7 +63,7 @@ public final class PlatformProcessBackend implements ExecutionBackend<PlatformPr
     public Link launch() throws IOException {
         var child=process.launch(PlatformWire.ENV, wire.ticket(listener.getLocalPort()));
         try {
-            link=new Link(child, listener, wire, kind,terrain,landing,backpack,activePlan,log);
+            link=new Link(child, listener, wire, kind,terrain,landing,backpack,gameplay,activePlan,log);
             link.start();
             return link;
         } catch (RuntimeException | Error failure) {
@@ -89,7 +93,8 @@ public final class PlatformProcessBackend implements ExecutionBackend<PlatformPr
         private final PlatformWire.Kind kind;
         private final java.util.List<StaticTerrainPlan.ChunkProof> terrain;
         private final StaticTerrainPlan.Landing landing;
-        private final PlatformBackpack backpack;
+        private final PlatformGameplay gameplay;
+    private final PlatformBackpack backpack;
     private final PaperActivePlan activePlan;
         private final Consumer<String> log;
         private final ArrayBlockingQueue<Request<?>> requests=new ArrayBlockingQueue<>(32);
@@ -97,8 +102,8 @@ public final class PlatformProcessBackend implements ExecutionBackend<PlatformPr
         private volatile boolean ready, closing;
         private volatile Throwable failure;
 
-        Link(DedicatedBackend.ConsoleHost child, ServerSocket listener, PlatformWire wire, PlatformWire.Kind kind,java.util.List<StaticTerrainPlan.ChunkProof> terrain,StaticTerrainPlan.Landing landing,PlatformBackpack backpack,PaperActivePlan activePlan,Consumer<String> log) {
-            this.backpack=backpack;this.terrain=terrain;this.landing=landing;this.activePlan=activePlan;this.log=log;
+        Link(DedicatedBackend.ConsoleHost child, ServerSocket listener, PlatformWire wire, PlatformWire.Kind kind,java.util.List<StaticTerrainPlan.ChunkProof> terrain,StaticTerrainPlan.Landing landing,PlatformBackpack backpack,PlatformGameplay gameplay,PaperActivePlan activePlan,Consumer<String> log) {
+            this.backpack=backpack;this.gameplay=gameplay;this.terrain=terrain;this.landing=landing;this.activePlan=activePlan;this.log=log;
             this.child=child; this.listener=listener; this.wire=wire; this.kind=kind;
             exit=child.termination().whenComplete((value,error)->{
                 if (!closing) stop(error!=null?error:new IOException("Platform server exited before retirement"));
@@ -127,9 +132,10 @@ public final class PlatformProcessBackend implements ExecutionBackend<PlatformPr
                     }
                     if(landing!=null){
                         if(!wire.configureLanding(in,out,landing))throw new IOException("Native fresh landing refused");
-                        log.accept("VERIFIED native fresh spawn with radius zero at "+landing+"; no source player state imported");
+                        log.accept("VERIFIED native fresh spawn with radius zero at "+landing+"; native player state not applied before login");
                     }
                     if(backpack!=null&&!wire.configureBackpack(in,out,backpack))throw new IOException("Target refused exact backpack before native login");
+                    if(gameplay!=null&&!wire.configureGameplay(in,out,gameplay))throw new IOException("Target refused native gameplay before login");
                     if(!wire.confirmTerrain(in,out))throw new IOException("Platform static terrain admission refused");
                     accepted.setSoTimeout(10000);
                 }
@@ -210,6 +216,15 @@ public final class PlatformProcessBackend implements ExecutionBackend<PlatformPr
         public CompletionStage<PaperActivePlan.Reading> readActivePhase(){
             if(activePlan==null)throw new UnsupportedOperationException("No native active Paper phase");
             return submit((in,out)->wire.readActive(in,out));
+        }
+        public CompletionStage<PlatformBackpack.State> gameplayState(){
+            if(gameplay==null)throw new UnsupportedOperationException("No explicit gameplay scope");
+            return submit((in,out)->{
+                var receipt=wire.gameplayReceipt(in,out);
+                if(receipt.state()==PlatformBackpack.State.VERIFIED&&!receipt.digest().equals(gameplay.proof()))
+                    throw new IOException("Native target gameplay SHA differs from approved source payload");
+                return receipt.state();
+            });
         }
         public CompletionStage<PlatformBackpack.State> backpackState(){
             if(backpack==null)throw new UnsupportedOperationException("No explicit backpack scope");

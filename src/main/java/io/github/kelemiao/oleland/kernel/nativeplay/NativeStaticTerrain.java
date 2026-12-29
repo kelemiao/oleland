@@ -219,6 +219,13 @@ public final class NativeStaticTerrain {
                 backpack=new PlatformBackpack(frame.id(),frame.selected(),slots);
             }catch(RuntimeException unsupported){throw new IOException("Backpack contents not representable",unsupported);}
         }
+        PlatformGameplay gameplay=null;
+        if(scope==StaticTerrainPlan.Scope.TERRAIN_WITH_GAMEPLAY_DISCARD_WORLD_PHASE){
+            require(landing!=null,"Gameplay requires explicit safe landing");
+            var frame=source.player();
+            try{gameplay=NativePlatformGameplay.prepare(frame,access);}
+            catch(RuntimeException unsupported){throw new IOException("Unsupported native gameplay state",unsupported);}
+        }
         var validated=new ArrayList<Validated>();
         try{for(var frame:source.chunks().frames())validated.add(validate(frame,access,landing));}
         catch(RuntimeException invalid){throw new IOException("Native static chunk validation rejected",invalid);}
@@ -247,7 +254,7 @@ public final class NativeStaticTerrain {
             }
         }
         return new StaticTerrainPlan(scope,sourceReview,source.player().gameTime(),source.context()!=null,
-                validated.stream().map(Validated::proof).toList(),regions,landing,backpack);
+                validated.stream().map(Validated::proof).toList(),regions,landing,backpack,gameplay);
         }finally{
             // Region bytes have been defensively copied. Clean only this exact
             // native helper-owned direct child, never the caller scratch parent.

@@ -193,7 +193,7 @@ if (sc.current.version == "1.21.11") {
         javaCompiler.set(compiler)
         options.encoding = "UTF-8"
         options.release.set(21)
-        source(rootProject.file("bridge/src/main/java"), protocolSources, rootProject.file("src/main/java/io/github/kelemiao/oleland/kernel/nativeplay/NativeScheduledPhase.java"), rootProject.file("src/main/java/io/github/kelemiao/oleland/kernel/nativeplay/NativePlayerData.java"), rootProject.file("src/main/java/io/github/kelemiao/oleland/kernel/nativeplay/NativeWorldContext.java"), rootProject.file("src/main/java/io/github/kelemiao/oleland/kernel/nativeplay/NativeWeatherAccess.java"))
+        source(rootProject.file("bridge/src/main/java"), protocolSources, rootProject.file("src/main/java/io/github/kelemiao/oleland/kernel/nativeplay/NativePhaseWire.java"), rootProject.file("src/main/java/io/github/kelemiao/oleland/kernel/nativeplay/NativeRailPhase.java"), rootProject.file("src/main/java/io/github/kelemiao/oleland/kernel/nativeplay/NativeScheduledPhase.java"), rootProject.file("src/main/java/io/github/kelemiao/oleland/kernel/nativeplay/NativePlayerData.java"), rootProject.file("src/main/java/io/github/kelemiao/oleland/kernel/nativeplay/NativeWorldContext.java"), rootProject.file("src/main/java/io/github/kelemiao/oleland/kernel/nativeplay/NativeWeatherAccess.java"))
         classpath = gameClasspath
         destinationDirectory.set(layout.buildDirectory.dir("classes/bridge"))
     }

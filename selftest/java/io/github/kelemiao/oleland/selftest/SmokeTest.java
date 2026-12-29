@@ -59,6 +59,13 @@ final class SmokeTest implements Stage {
                             "Fabric " + loaded + ", display " + OlelandClient.VERSION);
                     replayProbe=io.github.kelemiao.oleland.sandbox.DeferredPacketChecks.actualSignEditor(mc);
                     run.check("native-ordered-sign-editor",true,"real sign GUI opened before the native replacement at "+replayProbe);
+                    var entities=io.github.kelemiao.oleland.sandbox.NativeEntityReturnProof.run(mc);
+                    run.check("return-refuses-foreign-native-entity-id",entities.refused() && entities.foreignIntact(),
+                            "unowned same-id native entity left untouched; incomplete restoration reported");
+                    run.check("return-restores-other-entities-after-refusal",entities.healthy(),
+                            "other borrowed native entity returns to its pre-existing position and hurt timers");
+                    run.check("return-does-not-mount-a-recycled-id",entities.mount(),
+                            "recycled vehicle id did not gain the original passenger; originally unmounted entity dismounted");
                     timeRequested = true;
                     requestTime(mc, run);
                 } else {

@@ -80,6 +80,24 @@ public final class PlatformWireTest {
             try{new PlatformBackpack.Slot(41,"minecraft:redstone",1,null);throw new AssertionError("Slot overflow");}catch(IllegalArgumentException ok){}
             try{new PlatformBackpack.Slot(0,"minecraft:redstone",65,null);throw new AssertionError("Count overflow");}catch(IllegalArgumentException ok){}
         }
+        for(var kind:PlatformWire.Kind.values()){
+            var gameplay=PlatformWire.freshGameplay(kind);var parts=gameplay.ticket(1).split(":");
+            if(!"gameplay6".equals(parts[3]))throw new AssertionError("Gameplay wire downgraded");
+            long owner=Long.parseLong(parts[1]);var auth=Base64.getUrlDecoder().decode(parts[2]);
+            gameplay.accept(hello(owner,auth,kind.ordinal(),6),out);
+            rejects(()->gameplay.accept(hello(owner,auth,kind.ordinal(),5),out));
+            var pack=new PlatformGameplay(java.util.UUID.randomUUID(),7,new byte[]{1,2,3});
+            var bytes6=new ByteArrayOutputStream();pack.write(new DataOutputStream(bytes6));
+            var encoded=bytes6.toByteArray();
+            if(!PlatformGameplay.read(new DataInputStream(new ByteArrayInputStream(encoded))).digest().equals(pack.digest()))throw new AssertionError("Gameplay codec");
+            encoded[encoded.length-1]^=1;
+            rejects(()->PlatformGameplay.read(new DataInputStream(new ByteArrayInputStream(encoded))));
+            encoded[encoded.length-1]^=1;encoded[0]^=1;
+            rejects(()->PlatformGameplay.read(new DataInputStream(new ByteArrayInputStream(encoded))));
+            encoded[0]^=1;encoded[16]^=1;
+            rejects(()->PlatformGameplay.read(new DataInputStream(new ByteArrayInputStream(encoded))));
+            rejects(()->landing.configureGameplay(new DataInputStream(InputStream.nullInputStream()),out,pack));
+        }
         var active=PlatformWire.freshActivePaper();
         String[] activeTicket=active.ticket(1).split(":");
         if(!activeTicket[3].equals("paperphase4"))throw new AssertionError("Active Paper wire downgrade");

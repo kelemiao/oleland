@@ -29,6 +29,9 @@ public final class ClockBridge {
     // combination. This distinct capability prevents a false negotiation.
     private static final int SESSION_SIGNALS = 256;
     private static final int WORLD_CONTEXT = 512;
+    // Strict, native player admission after external verification of actual saved state.
+    // Distinct from old PLAYER observations, which alone accepted a player.
+    private static final int PLAYER_ADMISSION = 1024;
     private static final int TERRAIN = SNAPSHOT | BLOCK_EVENTS | ACTIVE_ENTITIES;
     private static final int COMBINED = CLOCK | TERRAIN | BATCH | PLAYER | SESSION;
     private static final int SECRET_BYTES = 32;
@@ -70,7 +73,7 @@ public final class ClockBridge {
     private final boolean batch;
     private long sequence;
     private UUID player;
-    private boolean signals,worldContext;
+    private boolean signals,worldContext,playerAdmission;
     private long signalGeneration;
     private List<SignalTrace.Point> signalPoints = List.of();
 
@@ -105,6 +108,14 @@ public final class ClockBridge {
         return bridge;
     }
 
+    static ClockBridge forSavedPlayer(UUID id) {
+        var bridge=forPlayer(id);
+        bridge.playerAdmission=true;
+        return bridge;
+    }
+
+    public boolean playerAdmission(){return playerAdmission;}
+
     static ClockBridge forSession(UUID id) {return forSession(id,false);}
 
     static ClockBridge forSession(UUID id,boolean worldContext) {
@@ -135,7 +146,7 @@ public final class ClockBridge {
         out.writeInt(VERSION);
         out.writeLong(session);
         out.write(secret);
-        out.writeInt(COMBINED | SIGNALS | SESSION_SIGNALS | WORLD_CONTEXT);
+        out.writeInt(COMBINED | SIGNALS | SESSION_SIGNALS | WORLD_CONTEXT | PLAYER_ADMISSION);
         out.flush();
     }
 
@@ -151,6 +162,7 @@ public final class ClockBridge {
             if(chunks&&player!=null)required|=SESSION_SIGNALS;
         }
         if(worldContext){require(chunks&&player!=null);required|=WORLD_CONTEXT;}
+        if(playerAdmission){require(player!=null&&!chunks&&!signals&&!worldContext);required|=PLAYER_ADMISSION;}
         int common = in.readInt() & required;
         require(common == required);
         out.writeInt(common);
@@ -256,6 +268,15 @@ public final class ClockBridge {
         return PlayerSnapshot.Observation.read(in, player);
     }
 
+    State approvePlayer(DataInputStream in,DataOutputStream out,byte[] receipt)throws IOException{
+        require(playerAdmission&&receipt.length==32);
+        out.writeLong(session);out.writeLong(++sequence);out.writeByte(10);out.writeInt(32);out.write(receipt);out.flush();
+        require(in.readLong()==session&&in.readLong()==sequence);
+        State state=new State(in.readBoolean(),in.readLong(),in.readBoolean(),in.readBoolean(),in.readFloat());
+        require(Float.isFinite(state.rate())&&state.rate()>0);
+        return state;
+    }
+
     FrozenSession captureSession(DataInputStream in, DataOutputStream out, List<ChunkBatch.Position> positions)
             throws IOException {
         require(chunks && player != null);
@@ -279,6 +300,10 @@ public final class ClockBridge {
 
     @FunctionalInterface public interface SessionReader {
         FrozenSession capture(List<ChunkBatch.Position> positions) throws Exception;
+    }
+
+    @FunctionalInterface public interface PlayerAdmission {
+        State approve(byte[] digest)throws Exception;
     }
 
     @FunctionalInterface public interface PlayerReader {
@@ -382,7 +407,9 @@ public final class ClockBridge {
             int requested = in.readInt();
             bridge.signals = (requested & SIGNALS) != 0;
             bridge.worldContext=(requested&WORLD_CONTEXT)!=0;
-            int capabilities = requested & ~(SIGNALS|SESSION_SIGNALS|WORLD_CONTEXT);
+            bridge.playerAdmission=(requested&PLAYER_ADMISSION)!=0;
+            int capabilities = requested & ~(SIGNALS|SESSION_SIGNALS|WORLD_CONTEXT|PLAYER_ADMISSION);
+            require(!bridge.playerAdmission||(capabilities==(CLOCK|PLAYER)&&!bridge.signals&&!bridge.worldContext));
             require(!bridge.worldContext||capabilities==COMBINED);
             // A combined recorder must explicitly negotiate the new bit. Legacy
             // clock/session/recorder-only peers keep their original semantics.
@@ -396,6 +423,7 @@ public final class ClockBridge {
                 require(in.readLong() == bridge.session && in.readLong() == 0);
                 bridge.player = new UUID(in.readLong(), in.readLong());
                 if (in.readBoolean()) {
+                    require(!bridge.playerAdmission);
                     if (chunks) {
                         var frame = FrozenSession.read(in, bridge.player,bridge.worldContext);
                         initialContext=frame.context();
@@ -412,6 +440,7 @@ public final class ClockBridge {
             }
         }
 
+        public boolean playerAdmission(){return bridge.playerAdmission;}
         public boolean combined() { return chunks && bridge.player != null; }
         public boolean signals() { return bridge.signals; }
         public boolean worldContext(){return bridge.worldContext;}
@@ -467,13 +496,25 @@ public final class ClockBridge {
 
         public void serve(Handler handler, Reader reader, PlayerReader players, SessionReader sessions,
                           SignalReader signalReader) throws Exception {
+            serve(handler,reader,players,sessions,signalReader,null);
+        }
+
+        public void serve(Handler handler,Reader reader,PlayerReader players,SessionReader sessions,
+                          SignalReader signalReader,PlayerAdmission admission)throws Exception {
+            require((admission!=null)==bridge.playerAdmission);
             require(booted && (players != null) == (bridge.player != null) && combined() == (sessions != null)
                     && (signalReader != null) == bridge.signals);
             while (true) {
                 require(in.readLong() == bridge.session && in.readLong() == ++bridge.sequence);
                 int opcode = in.readUnsignedByte();
                 int value = in.readInt();
-                if (opcode == 8) {
+                if(opcode==10){
+                    require(bridge.playerAdmission&&admission!=null&&value==32);
+                    var digest=new byte[32];in.readFully(digest);
+                    State reply=admission.approve(digest);
+                    header();out.writeBoolean(reply.accepted());out.writeLong(reply.gameTime());
+                    out.writeBoolean(reply.frozen());out.writeBoolean(reply.stepping());out.writeFloat(reply.rate());
+                } else if (opcode == 8) {
                     require(bridge.signals && value >= 0 && value <= SignalTrace.CHANNELS);
                     try {
                         var points = new java.util.ArrayList<SignalTrace.Point>(value);

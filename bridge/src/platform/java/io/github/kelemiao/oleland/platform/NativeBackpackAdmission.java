@@ -11,14 +11,14 @@ import org.bukkit.inventory.ItemStack;
 import net.kyori.adventure.text.Component;
 
 /** One profile, one fresh login, one attempt on the real player entity owner. */
-final class NativeBackpackAdmission {
+final class NativeBackpackAdmission implements NativePlayerAdmission {
     final UUID id;
     private final int held;
     private final ItemStack[] expected=new ItemStack[PlatformBackpack.SIZE];
     private final AtomicBoolean claimed=new AtomicBoolean();
     private volatile boolean spawnSelected;
     private volatile String reason="";
-    String reason(){return reason;}
+    public String reason(){return reason;}
     private volatile PlatformBackpack.State state=PlatformBackpack.State.WAITING;
 
     NativeBackpackAdmission(PlatformBackpack bag)throws IOException{
@@ -36,10 +36,10 @@ final class NativeBackpackAdmission {
             expected[slot.index()]=stack;
         }
     }
-    boolean allowed(UUID profile){return id.equals(profile)&&!claimed.get()&&state==PlatformBackpack.State.WAITING;}
-    void selected(UUID profile,boolean fresh){if(allowed(profile)&&fresh)spawnSelected=true;}
-    PlatformBackpack.State state(){return state;}
-    void join(Player player,Location landing,boolean owner){
+    public boolean allowed(UUID profile){return id.equals(profile)&&!claimed.get()&&state==PlatformBackpack.State.WAITING;}
+    public void selected(UUID profile,boolean fresh){if(allowed(profile)&&fresh)spawnSelected=true;}
+    public PlatformBackpack.State state(){return state;}
+    public void join(Player player,Location landing,boolean owner){
         // A rejoin or an unrelated identity can never obtain supplies or overwrite the receipt.
         if(!allowed(player.getUniqueId())||!claimed.compareAndSet(false,true)){
             player.kick(Component.text("This transfer is not available for this login"));return;

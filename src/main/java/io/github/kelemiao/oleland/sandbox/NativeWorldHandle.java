@@ -20,16 +20,23 @@ import net.minecraft.world.level.storage.WorldData;
 /** Per-source world load request and native result factory. A loader never finds its source
  * by asking which world happens to be displayed. Ordinary vanilla factories remain untouched. */
 public final class NativeWorldHandle implements WorldLoader.ResultFactory<WorldData,WorldStem> {
+    private static final java.util.concurrent.ConcurrentMap<ClientPacketListener,io.github.kelemiao.oleland.kernel.NativeRegistryPool.Epoch> EPOCHS=
+            new com.google.common.collect.MapMaker().weakKeys().makeMap();
+    private final io.github.kelemiao.oleland.kernel.NativeRegistryPool.Epoch epoch;
+    final Object generation;
+    private volatile io.github.kelemiao.oleland.kernel.NativeRegistryPool.Use pack;
     private final TagsApart.Names names=new TagsApart.Names();
     final ClientPacketListener listener;
     final ClientLevel level;
     final RegistryAccess registries;
     final ResourceKey<Level> dimension;
-    final DimensionType type;
+    final NativeDimensionPlan layout;
     final int viewDistance, simulationDistance;
     private NativeWorldHandle(ClientPacketListener listener, ClientLevel level, int view, int simulation) {
         this.listener=listener; this.level=level; registries=level.registryAccess();
-        dimension=level.dimension(); type=level.dimensionType(); viewDistance=view; simulationDistance=simulation;
+        epoch=EPOCHS.computeIfAbsent(listener,unused->new io.github.kelemiao.oleland.kernel.NativeRegistryPool.Epoch());
+        generation=epoch.capture();
+        dimension=level.dimension(); layout=new NativeDimensionPlan(level); viewDistance=view; simulationDistance=simulation;
     }
     static NativeWorldHandle capture(Minecraft mc, ClientPacketListener source, ClientLevel level) {
         if (!mc.isSameThread() || source==null || level==null || mc.level!=level || mc.getConnection()!=source
@@ -39,6 +46,29 @@ public final class NativeWorldHandle implements WorldLoader.ResultFactory<WorldD
         int simulation=((ClientPacketListenerAccessor)source).oleland$serverSimulationDistance();
         return new NativeWorldHandle(source,level,view>0?view:mc.options.renderDistance().get(),
                 simulation>0?simulation:mc.options.simulationDistance().get());
+    }
+    synchronized java.nio.file.Path acquirePack(java.nio.file.Path root) {
+        requireCurrent();
+        if(pack!=null)throw new IllegalStateException("Native world already has a registry pack");
+        pack=RealRegistriesPack.acquire(this,root);
+        requireCurrent(); // caller's backend disposal owns this lease even if publication is refused
+        return pack.path();
+    }
+    synchronized void releasePack(boolean nativeClosed)throws java.io.IOException {
+        var previous=pack;pack=null;
+        if(previous!=null){if(nativeClosed)previous.close();else previous.uncertain();}
+    }
+    boolean holdsPack(){return pack!=null;}
+    boolean current() {return epoch.current(generation);}
+    void requireCurrent(){if(!current())throw new IllegalStateException("Source native registry/tag generation changed");}
+    /** Wrap the real native apply, not network arrival: a deferred tag packet has not changed
+     * the source's registries. A local/retired listener must not invalidate somebody else's cache. */
+    public static void applyTags(ClientPacketListener origin,Runnable vanilla) {
+        Minecraft mc=Minecraft.getInstance();
+        if(mc.isSameThread() && mc.getConnection()==origin && origin.getConnection().isConnected()
+                && SandboxSession.installedNativePlay(origin.getConnection())==origin)
+            EPOCHS.computeIfAbsent(origin,unused->new io.github.kelemiao.oleland.kernel.NativeRegistryPool.Epoch()).update(vanilla);
+        else vanilla.run();
     }
     public WorldStem create(CloseableResourceManager manager, ReloadableServerResources data,
                             LayeredRegistryAccess<RegistryLayer> registries, WorldData world) {

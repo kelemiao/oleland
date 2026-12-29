@@ -2,6 +2,7 @@ package io.github.kelemiao.oleland.bridge;
 
 import io.github.kelemiao.oleland.bridge.mixin.EntityIdAccessor;
 import io.github.kelemiao.oleland.bridge.mixin.EntityTickListAccessor;
+import io.github.kelemiao.oleland.kernel.nativeplay.NativeRailPhase;
 import java.io.IOException;
 import java.util.*;
 import net.minecraft.core.BlockPos;
@@ -23,7 +24,7 @@ import net.minecraft.world.level.storage.TagValueOutput;
 import net.minecraft.world.phys.Vec2;
 import net.minecraft.world.phys.Vec3;
 
-/** Limited to independent item, TNT and plain falling material in a frozen dedicated world. */
+/** Limited to independent item, TNT, plain falling material and restricted vanilla minecarts in a frozen dedicated world. */
 final class FabricActiveEntities {
     static final String KEY = "oleland:active_entities";
     private static final int MAX_TICKING_ENTITIES = 16384;
@@ -43,7 +44,7 @@ final class FabricActiveEntities {
 
     private static CompoundTag save(Entity entity) throws IOException {
         if ((entity.getType() != EntityType.ITEM && entity.getType() != EntityType.TNT
-                && entity.getType() != EntityType.FALLING_BLOCK)
+                && entity.getType() != EntityType.FALLING_BLOCK && !NativeRailPhase.supported(entity))
                 || entity.isRemoved() || entity.isVehicle() || entity.isPassenger())
             throw new IOException("Unsupported entity or passenger relationship");
         if (entity instanceof FallingBlockEntity falling && (falling.forceTickAfterTeleportToDuplicate || falling.blockData != null))
@@ -81,6 +82,7 @@ final class FabricActiveEntities {
                         || time.intValue() < 0 || time.intValue() > 600 || data.getBooleanOr("HurtEntities",true)
                         || data.contains("TileEntityData")) throw new IOException("Unsupported falling material or state");
             }
+            case "minecraft:minecart","minecraft:chest_minecart","minecraft:hopper_minecart" -> {}
             default -> throw new IOException("Unsupported active entity type");
         }
         var pos = data.read("Pos", Vec3.CODEC).orElseThrow(() -> new IOException("Missing position"));
@@ -121,7 +123,11 @@ final class FabricActiveEntities {
                     if (!validStart(start, entity.level())) throw new IOException("Invalid falling start");
                     entry.putLong("fallingStart", start.asLong());
                 }
-                entry.put("data", save(entity));
+                var data=save(entity);
+                if(NativeRailPhase.supported(entity)){
+                    var phase=NativeRailPhase.capture(entity);NativeRailPhase.validateArchive(data,phase);entry.put(NativeRailPhase.KEY,phase);
+                }
+                entry.put("data", data);
                 entries.add(entry);
             }
             var metadata = new CompoundTag();
@@ -168,7 +174,7 @@ final class FabricActiveEntities {
                 && Math.abs((long)pos.getZ()) < 30000000L;
     }
 
-    record Saved(UUID id, int ticks, int itemPhase, BlockPos fallingStart, CompoundTag data) {}
+    record Saved(UUID id, int ticks, int itemPhase, BlockPos fallingStart, CompoundTag railPhase, CompoundTag data) {}
 
     static final class Import {
         private UUID epoch;
@@ -208,8 +214,13 @@ final class FabricActiveEntities {
                     fallingStart = BlockPos.of(start.longValue());
                     if (!validStart(fallingStart, height)) throw new IOException("Invalid falling start");
                 } else if (tag.contains("fallingStart")) throw new IOException("Unexpected falling start");
+                CompoundTag rail=null;
+                if(NativeRailPhase.supported(entity)){
+                    rail=tag.getCompound(NativeRailPhase.KEY).orElseThrow(()->new IOException("Missing native rail phase"));
+                    NativeRailPhase.validateArchive(entity,rail);
+                }else if(tag.contains(NativeRailPhase.KEY))throw new IOException("Unexpected native rail metadata");
                 if (index <= last || index >= MAX_TICKING_ENTITIES || !ids.add(id)
-                        || ordered.putIfAbsent(index, new Saved(id, ticks.intValue(), phase, fallingStart, entity)) != null)
+                        || ordered.putIfAbsent(index, new Saved(id, ticks.intValue(), phase, fallingStart, rail, entity)) != null)
                     throw new IOException("Duplicate entity or invalid order");
                 last = index;
             }
@@ -256,6 +267,10 @@ final class FabricActiveEntities {
                 if (saved.fallingStart() == null) throw new IOException("Missing falling start");
                 falling.setStartPos(saved.fallingStart());
             }
+            if(NativeRailPhase.supported(entity)){
+                NativeRailPhase.requireArchiveCoverage(saved.data(),targets);
+                NativeRailPhase.restore(entity,saved.railPhase());
+            }
             if (!errors.isEmpty() || !saved.id().equals(entity.getUUID()) || !targets.contains(entity.chunkPosition())
                     || !save(entity).equals(saved.data())) throw new IOException("Lossy entity reload");
             alignItemPhase(entity, saved.itemPhase());
@@ -273,6 +288,7 @@ final class FabricActiveEntities {
                     || level.getEntity(entity.getId()) != entity
                     || (entity instanceof ItemEntity && (entity.getId() & 3) != saved.itemPhase())
                     || (entity instanceof FallingBlockEntity falling && !falling.getStartPos().equals(saved.fallingStart()))
+                    || (NativeRailPhase.supported(entity) && !NativeRailPhase.capture(entity).equals(saved.railPhase()))
                     || !save(entity).equals(saved.data())) throw new IOException("Entity changed on activation");
         }
         System.out.println("VERIFIED active entities=" + actual.size());

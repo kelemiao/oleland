@@ -3,13 +3,13 @@ param(
  [Parameter(Mandatory=$true)][string]$FabricFixture,[Parameter(Mandatory=$true)][string]$PaperTemplate,
  [Parameter(Mandatory=$true)][string]$FoliaTemplate,[Parameter(Mandatory=$true)][string]$PlatformBridge,
  [string]$ActiveArchive,[string]$ActiveReview,
- [switch]$OfflineSyntheticLogin,[switch]$Backpack,[string]$MappedCache,[string]$JavaHome='C:\Program Files\Java\jdk-21.0.10'
+ [switch]$OfflineSyntheticLogin,[switch]$Backpack,[switch]$Gameplay,[switch]$AllPlayerModes,[string]$MappedCache,[string]$JavaHome='C:\Program Files\Java\jdk-21.0.10'
 )
 $ErrorActionPreference='Stop'
 $root=(Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')).Path
 $work=Join-Path $root ('build/kernel-tests/static-terrain-'+[guid]::NewGuid().ToString('N'))
-if($Backpack){
- if($OfflineSyntheticLogin){throw 'Choose one scope per run'}
+if($Backpack -or $Gameplay -or $AllPlayerModes){
+ if((@($Backpack,$Gameplay,$AllPlayerModes) | Where-Object {$_}).Count -gt 1 -or $OfflineSyntheticLogin){throw 'Choose one scope per run'}
  $ActiveArchive='unused';$ActiveReview='unused'
 }elseif(!$ActiveArchive -or !$ActiveReview){throw 'Reviewed active archive required for the existing terrain negative control'}
 $source=Join-Path $work 'source'
@@ -44,10 +44,10 @@ $prior=$env:CLASSPATH; $java=Join-Path $JavaHome 'bin/java.exe'
 Push-Location -LiteralPath $work
 try {
  $env:CLASSPATH="$classes;$($mapped.FullName);"+(Get-Content -LiteralPath $deps -Raw).Trim()
- & (Join-Path $JavaHome 'bin/javac.exe') --release 21 -proc:none -encoding UTF-8 -d $classes "$kernel/ServerLane.java" @files "$kernel/nativeplay/NativePlayerData.java" "$kernel/nativeplay/NativeScheduledPhase.java" "$kernel/nativeplay/NativeStaticTerrain.java" "$PSScriptRoot/PlayerProcessTest.java" "$PSScriptRoot/SessionTrace.java" "$PSScriptRoot/PlatformTerrainTest.java" "$PSScriptRoot/PlatformOfflineLandingTest.java" "$PSScriptRoot/OfflineLandingLogin.java"
+ & (Join-Path $JavaHome 'bin/javac.exe') --release 21 -proc:none -encoding UTF-8 -d $classes "$kernel/ServerLane.java" @files "$kernel/nativeplay/NativePlayerData.java" "$kernel/nativeplay/NativeScheduledPhase.java" "$kernel/nativeplay/NativeStaticTerrain.java" "$kernel/nativeplay/NativePlatformGameplay.java" "$PSScriptRoot/PlayerProcessTest.java" "$PSScriptRoot/SessionTrace.java" "$PSScriptRoot/PlatformTerrainTest.java" "$PSScriptRoot/PlatformOfflineLandingTest.java" "$PSScriptRoot/OfflineLandingLogin.java"
  if($LASTEXITCODE -ne 0){throw 'Static native test compile failed'}
  Write-Output "Static terrain work=$work port=$port"
- $optional=@();if($Backpack){$optional+="backpack"}elseif($OfflineSyntheticLogin){$optional+= "offline-synthetic"}
+ $optional=@();if($AllPlayerModes){$optional+="all-player"}elseif($Gameplay){$optional+="gameplay"}elseif($Backpack){$optional+="backpack"}elseif($OfflineSyntheticLogin){$optional+= "offline-synthetic"}
  & $java PlatformTerrainTest $java $source $port $FabricTemplate $FabricBridge $PaperTemplate $FoliaTemplate $PlatformBridge $work $ActiveArchive $ActiveReview @optional |
   Tee-Object -FilePath "$work/probe.log"
  if($LASTEXITCODE -ne 0){throw 'Static native process test failed'}

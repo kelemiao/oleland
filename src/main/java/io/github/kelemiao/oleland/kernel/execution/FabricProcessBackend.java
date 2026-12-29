@@ -20,6 +20,8 @@ public final class FabricProcessBackend implements ExecutionBackend<FabricProces
             Scheduling.SINGLE, Set.of(Capability.GLOBAL_CLOCK, Capability.CHUNK_SNAPSHOT));
     private static final Profile PLAYERS = new Profile("fabric-player-probe", Deployment.PROCESS,
             Scheduling.SINGLE, Set.of(Capability.GLOBAL_CLOCK, Capability.PLAYER_SNAPSHOT));
+    private static final Profile SAVED_PLAYERS=new Profile("fabric-saved-player-admission",Deployment.PROCESS,Scheduling.SINGLE,
+            Set.of(Capability.GLOBAL_CLOCK,Capability.PLAYER_SNAPSHOT,Capability.PLAYER_ADMISSION));
     private static final Profile SESSIONS = new Profile("fabric-session-probe", Deployment.PROCESS,
             Scheduling.SINGLE, Set.of(Capability.GLOBAL_CLOCK, Capability.PLAYER_SNAPSHOT, Capability.FROZEN_SESSION));
     private static final Profile SESSION_INSTRUMENTED = new Profile("fabric-session-instrumented",Deployment.PROCESS,
@@ -32,6 +34,7 @@ public final class FabricProcessBackend implements ExecutionBackend<FabricProces
             Set.of(Capability.GLOBAL_CLOCK,Capability.PLAYER_SNAPSHOT,Capability.FROZEN_SESSION,Capability.WORLD_CONTEXT,Capability.SIGNAL_RECORDER));
     private final UUID player;
     private final boolean worldContext;
+    private boolean savedAdmission;
     private WorldContext initialContext;
     private final boolean signals;
     private PlayerSnapshot initialPlayer;
@@ -72,6 +75,22 @@ public final class FabricProcessBackend implements ExecutionBackend<FabricProces
         Objects.requireNonNull(profile);
         if (initial != null && !initial.id().equals(profile)) throw new IllegalArgumentException("Wrong player");
         return new FabricProcessBackend(new DedicatedBackend(java, directory, log), false, null, profile, initial);
+    }
+
+    /** Already-persisted player/world from vanilla storage, not a region import.
+     * The bridge holds the real joining player and supplies the genuine owner-thread snapshot. */
+    public static FabricProcessBackend savedWorldProfile(ServerInstallation.Stage stage,Consumer<String> log,UUID player){
+        if(!stage.savedWorld())throw new IllegalArgumentException("Require reviewed native saved-world stage");
+        return strictSavedPlayer(new DedicatedBackend(stage,log),player);
+    }
+
+    /** Bounded development receiver: caller owns a separately prepared synthetic game directory. */
+    public static FabricProcessBackend savedPlayerProbe(Path java,Path directory,Consumer<String> log,UUID player){
+        return strictSavedPlayer(new DedicatedBackend(java,directory,log),player);
+    }
+    private static FabricProcessBackend strictSavedPlayer(DedicatedBackend process,UUID player){
+        var backend=new FabricProcessBackend(process,false,null,Objects.requireNonNull(player),null);
+        backend.savedAdmission=true;return backend;
     }
 
     /** Combined mode never accepts independently sampled player and chunk frames. */
@@ -154,6 +173,7 @@ public final class FabricProcessBackend implements ExecutionBackend<FabricProces
     }
 
     @Override public Profile profile() {
+        if(savedAdmission)return SAVED_PLAYERS;
         if(worldContext)return signals?CONTEXT_INSTRUMENTED:CONTEXT_SESSION;
         if (signals && player!=null && snapshots) return SESSION_INSTRUMENTED;
         if (signals) return INSTRUMENTED;
@@ -163,7 +183,8 @@ public final class FabricProcessBackend implements ExecutionBackend<FabricProces
 
     @Override public void prepare() throws IOException {
         process.prepare();
-        if (signals && player!=null && snapshots) protocol=ClockBridge.forSessionSignals(player,worldContext);
+        if(savedAdmission)protocol=ClockBridge.forSavedPlayer(player);
+        else if (signals && player!=null && snapshots) protocol=ClockBridge.forSessionSignals(player,worldContext);
         else if (signals) protocol = ClockBridge.forSignals();
         else if (player != null) protocol = snapshots ? ClockBridge.forSession(player,worldContext) : ClockBridge.forPlayer(player);
         else protocol = ClockBridge.fresh(snapshots, initial != null && initial.frames().size() > 1);
@@ -333,6 +354,13 @@ public final class FabricProcessBackend implements ExecutionBackend<FabricProces
         public CompletionStage<PlayerSnapshot.Observation> observePlayer() {
             if (playerPort == 0) throw new UnsupportedOperationException("Player support was not requested");
             return request(protocol::observePlayer);
+        }
+
+        /** Approve exactly the native observed frame, and resume atomically on its owning thread. */
+        public CompletionStage<ClockBridge.State> approveSavedPlayer(PlayerSnapshot observed){
+            if(!protocol.playerAdmission())throw new UnsupportedOperationException("Strict saved-player admission not negotiated");
+            var receipt=Objects.requireNonNull(observed).receipt();
+            return request((in,out)->protocol.approvePlayer(in,out,receipt));
         }
 
         public CompletionStage<Optional<FrozenSession>> captureSession(List<ChunkBatch.Position> requested) {

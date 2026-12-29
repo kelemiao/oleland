@@ -107,17 +107,18 @@ final class WorldUndo {
     }
 
     /** Puts the changed chunks back as they were and takes the sandbox's entities out. */
-    void restore() { restore(true); }
-    void restoreTerrainOnly() { restore(false); }
-    private void restore(boolean entities) {
+    void restore(java.util.function.BooleanSupplier owns) { restore(true,owns); }
+    void restoreTerrainOnly(java.util.function.BooleanSupplier owns) { restore(false,owns); }
+    private void restore(boolean entities, java.util.function.BooleanSupplier owns) {
         journal.restore((key, original) -> {
+            if(!owns.getAsBoolean())return;
             if (original.isPresent()) {
                 listener.handleLevelChunkWithLight(original.orElseThrow());
             } else if (projection) {
                 listener.handleForgetLevelChunk(new ClientboundForgetLevelChunkPacket(
                         new ChunkPos(ChunkPos.getX(key), ChunkPos.getZ(key))));
             }
-        }, ids -> { if (entities) listener.handleRemoveEntities(new ClientboundRemoveEntitiesPacket(new IntArrayList(ids))); });
+        }, ids -> { if (entities && owns.getAsBoolean()) listener.handleRemoveEntities(new ClientboundRemoveEntitiesPacket(new IntArrayList(ids))); });
     }
 
     /** Says what was kept, for the log. */
