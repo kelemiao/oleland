@@ -14,7 +14,7 @@ public final class NativeHostAdmission<C> {
             if(name==null||name.isBlank())throw new IllegalArgumentException("Missing local login name");
         }
     }
-    public enum Stage { CAPTURED, HELLO, ADMITTED, RETIRED }
+    public enum Stage { CAPTURED, HELLO, ADMITTED, COMMITTED, DETACHED, RETIRED }
     private record Binding<C>(Stage stage,C client,C server) {}
     private final Profile profile;
     private volatile Binding<C> binding=new Binding<>(Stage.CAPTURED,null,null);
@@ -36,12 +36,46 @@ public final class NativeHostAdmission<C> {
                 ||!physicalPeers||!exactSourceCurrent||!matches(id,name))return false;
         binding=new Binding<>(Stage.ADMITTED,client,server);return true;
     }
+    public C admittedClient(){return binding.client();}
     public C admittedServer(){return binding.server();}
-    /** Actual accepted native server wire, plus exact UUID/name, remains the owner across
-     * vanilla respawn of that player. Another object using their UUID is not sufficient. */
-    public boolean ownsHost(C server,UUID id,String name,boolean exactSourceCurrent){
+    private boolean exactPair(Binding<C> held,C client,C server,boolean physicalPeers){
+        return physicalPeers&&client!=null&&server!=null&&client==held.client()&&server==held.server();
+    }
+    /** Publish independent local execution only after the actual native refresh fence,
+     * while the exact original source and the admitted local pair are still valid. */
+    public synchronized boolean commit(C client,C server,boolean physicalPeers,boolean exactSourceCurrent){
         var held=binding;
-        return held.stage()==Stage.ADMITTED&&server!=null&&server==held.server()&&exactSourceCurrent&&matches(id,name);
+        if(held.stage()!=Stage.ADMITTED||!exactSourceCurrent||!exactPair(held,client,server,physicalPeers))return false;
+        binding=new Binding<>(Stage.COMMITTED,client,server);return true;
+    }
+    /** An explicit onDisconnect of the exact original source can detach only the
+     * already committed local pair. A warm/unfinished, replaced, dead local or
+     * retired generation can never acquire offline owner authority. */
+    public synchronized boolean detach(C client,C server,boolean physicalPeers,boolean exactOriginalLoss){
+        var held=binding;
+        if(held.stage()!=Stage.COMMITTED||!exactOriginalLoss||!exactPair(held,client,server,physicalPeers))return false;
+        binding=new Binding<>(Stage.DETACHED,client,server);return true;
+    }
+    private boolean authorized(Binding<C> held,C client,C server,boolean physicalPeers,
+                               boolean exactSourceCurrent,boolean exactOriginalLoss,boolean exactActiveDisplay){
+        return switch(held.stage()){
+            case CAPTURED,HELLO,ADMITTED -> exactSourceCurrent;
+            case COMMITTED -> exactActiveDisplay&&exactSourceCurrent&&exactPair(held,client,server,physicalPeers);
+            case DETACHED -> exactActiveDisplay&&!exactSourceCurrent&&exactOriginalLoss&&exactPair(held,client,server,physicalPeers);
+            case RETIRED -> false;
+        };
+    }
+    public boolean permissionsAllowed(C client,C server,boolean physicalPeers,boolean exactSourceCurrent,boolean exactOriginalLoss,boolean exactActiveDisplay){
+        return authorized(binding,client,server,physicalPeers,exactSourceCurrent,exactOriginalLoss,exactActiveDisplay);
+    }
+    /** Actual accepted server wire and local native listener, not a bare UUID.
+     * The same exact pair may continue after the original source is explicitly lost. */
+    public boolean ownsHost(C client,C server,UUID id,String name,boolean physicalPeers,
+                            boolean exactSourceCurrent,boolean exactOriginalLoss,boolean exactActiveDisplay){
+        var held=binding;
+        return server!=null&&exactPair(held,client,server,physicalPeers)&&matches(id,name)
+                &&(held.stage()==Stage.ADMITTED||held.stage()==Stage.COMMITTED||held.stage()==Stage.DETACHED)
+                &&authorized(held,client,server,physicalPeers,exactSourceCurrent,exactOriginalLoss,exactActiveDisplay);
     }
     public synchronized void retire(){binding=new Binding<>(Stage.RETIRED,null,null);}
 }

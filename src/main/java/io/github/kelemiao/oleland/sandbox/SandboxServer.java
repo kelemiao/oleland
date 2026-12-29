@@ -559,7 +559,7 @@ public final class SandboxServer extends IntegratedServer implements ExecutionBa
     public LevelBasedPermissionSet getProfilePermissions(NameAndId player) {
         // An integrated server's allowCommandsForAllPlayers / isSingleplayerOwner
         // are not authority to elevate arbitrary synthetic or actual profiles.
-        if(admission==null||player==null||!sourceWorld.sourceCurrent()||admission.stage()==NativeHostAdmission.Stage.RETIRED)
+        if(admission==null||player==null||!sourceWorld.nativeAuthorityCurrent())
             return LevelBasedPermissionSet.ALL;
         if(admission.grantsOwner(player.id(),player.name()))return LevelBasedPermissionSet.OWNER;
         // Keep actual vanilla /op and /deop behavior for other deliberately granted profiles.

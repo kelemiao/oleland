@@ -19,7 +19,6 @@ import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.phys.Vec3;
 
-import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -419,12 +418,7 @@ final class JoinWorld implements Stage {
     }
 
     static String disconnectReason(DisconnectedScreen screen) {
-        try {
-            Field details = DisconnectedScreen.class.getDeclaredField("details");
-            details.setAccessible(true);
-            return String.valueOf(details.get(screen));
-        } catch (ReflectiveOperationException e) {
-            return "reason unavailable (" + e + "), title=" + screen.getTitle();
-        }
+        // Vanilla's narration includes the native details.reason(), not merely the screen title.
+        return screen.getNarrationMessage().getString();
     }
 }

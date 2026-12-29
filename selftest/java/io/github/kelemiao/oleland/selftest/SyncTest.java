@@ -9,6 +9,7 @@ import io.github.kelemiao.oleland.sandbox.SandboxServer;
 import io.github.kelemiao.oleland.sandbox.SandboxSession;
 import io.github.kelemiao.oleland.selftest.SelfTestRun.Stage;
 import com.mojang.authlib.GameProfile;
+import io.netty.buffer.Unpooled;
 import net.minecraft.client.GuiMessage;
 import net.minecraft.client.Minecraft;
 import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
@@ -19,8 +20,10 @@ import net.minecraft.core.SectionPos;
 import net.minecraft.core.RegistryAccess;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.NbtOps;
+import net.minecraft.network.RegistryFriendlyByteBuf;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.ComponentSerialization;
+import net.minecraft.network.codec.ByteBufCodecs;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.game.ClientboundAddEntityPacket;
 import net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket;
@@ -893,7 +896,7 @@ final class SyncTest implements Stage {
                         sendPlayerInfoUpdate();
                         sendPacket(new ClientboundAddEntityPacket(phantomEntityId, phantomId, phantomStart.x, phantomStart.y,
                                 phantomStart.z, 0.0F, 0.0F, EntityType.PLAYER, 0, Vec3.ZERO, 0.0));
-                    } catch (ReflectiveOperationException failure) {
+                    } catch (RuntimeException failure) {
                         run.check("other-player-info-made", false, "could not make a player info update packet: " + failure);
                     }
                     Entity phantom = mc.level.getEntity(phantomEntityId);
@@ -1557,7 +1560,7 @@ final class SyncTest implements Stage {
                             sendPacket(new ClientboundAddEntityPacket(phantomEntityId, phantomId,
                                     movingRealPlayerStart.x, movingRealPlayerStart.y, movingRealPlayerStart.z,
                                     0.0F, 0.0F, EntityType.PLAYER, 0, Vec3.ZERO, 0.0));
-                        } catch (ReflectiveOperationException problem) {
+                        } catch (RuntimeException problem) {
                             run.check("moving-remote-player-created", false, problem.toString());
                         }
                         return this;
@@ -1690,19 +1693,31 @@ final class SyncTest implements Stage {
         SandboxSession.dispatch(realListener, packet, () -> raw.handle(realListener));
     }
 
-    @SuppressWarnings("unchecked")
-    private void sendPlayerInfoUpdate() throws ReflectiveOperationException {
-        ClientboundPlayerInfoUpdatePacket packet = new ClientboundPlayerInfoUpdatePacket(
-                EnumSet.of(ClientboundPlayerInfoUpdatePacket.Action.ADD_PLAYER),
-                List.<net.minecraft.server.level.ServerPlayer>of());
-        ClientboundPlayerInfoUpdatePacket.Entry entry = new ClientboundPlayerInfoUpdatePacket.Entry(phantomId,
-                new GameProfile(phantomId, "OlelandPhantom"), true, 0, GameType.SURVIVAL, null, true, 0, null);
-        Field actions = ClientboundPlayerInfoUpdatePacket.class.getDeclaredField("actions");
-        Field entries = ClientboundPlayerInfoUpdatePacket.class.getDeclaredField("entries");
-        actions.setAccessible(true);
-        entries.setAccessible(true);
-        actions.set(packet, EnumSet.of(ClientboundPlayerInfoUpdatePacket.Action.ADD_PLAYER));
-        entries.set(packet, List.of(entry));
+    /** Construct the synthetic remote ADD_PLAYER as a real vanilla wire packet, even in a remapped release client. */
+    private void sendPlayerInfoUpdate() {
+        var actions = EnumSet.of(ClientboundPlayerInfoUpdatePacket.Action.ADD_PLAYER);
+        var profile = new GameProfile(phantomId, "OlelandPhantom");
+        ClientboundPlayerInfoUpdatePacket packet;
+        var frame = Unpooled.buffer();
+        try {
+            var wire = new RegistryFriendlyByteBuf(frame, realListener.registryAccess());
+            // Native packet layout: action set, list of UUID-prefixed entries, ADD_PLAYER's
+            // actual player-name and property-map codecs. No reflective field names or fake ServerPlayer.
+            wire.writeEnumSet(actions, ClientboundPlayerInfoUpdatePacket.Action.class);
+            wire.writeCollection(List.of(profile), (buffer, entry) -> {
+                buffer.writeUUID(entry.id());
+                ByteBufCodecs.PLAYER_NAME.encode(buffer, entry.name());
+                ByteBufCodecs.GAME_PROFILE_PROPERTIES.encode(buffer, entry.properties());
+            });
+            packet = ClientboundPlayerInfoUpdatePacket.STREAM_CODEC.decode(wire);
+            if (wire.isReadable() || !packet.actions().equals(actions) || packet.entries().size() != 1
+                    || !packet.entries().getFirst().profileId().equals(phantomId)
+                    || !profile.equals(packet.entries().getFirst().profile())) {
+                throw new IllegalStateException("native ADD_PLAYER codec changed the synthetic remote profile");
+            }
+        } finally {
+            frame.release();
+        }
         sendPacket(packet);
     }
 

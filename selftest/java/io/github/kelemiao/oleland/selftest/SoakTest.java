@@ -1,5 +1,6 @@
 package io.github.kelemiao.oleland.selftest;
 
+import io.github.kelemiao.oleland.mixin.session.ChatComponentAccessor;
 import io.github.kelemiao.oleland.mixin.session.FabricAddonAccessor;
 import io.github.kelemiao.oleland.sandbox.SandboxManager;
 import io.github.kelemiao.oleland.sandbox.SandboxServer;
@@ -7,11 +8,11 @@ import io.github.kelemiao.oleland.sandbox.SandboxSession;
 import io.github.kelemiao.oleland.selftest.JoinWorld.Marker;
 import io.github.kelemiao.oleland.selftest.SelfTestRun.Stage;
 import net.fabricmc.fabric.impl.networking.client.ClientNetworkingImpl;
+import net.fabricmc.loader.api.FabricLoader;
 import net.fabricmc.fabric.impl.networking.client.ClientPlayNetworkAddon;
 import net.minecraft.client.GuiMessage;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Gui;
-import net.minecraft.client.gui.components.ChatComponent;
 import net.minecraft.client.gui.screens.DisconnectedScreen;
 import net.minecraft.client.gui.screens.ConnectScreen;
 import net.minecraft.client.multiplayer.ClientLevel;
@@ -42,6 +43,7 @@ import net.minecraft.world.phys.Vec3;
 
 import java.io.IOException;
 import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -420,9 +422,18 @@ final class SoakTest implements Stage {
                     }
                     // The real server is gone. The sandbox's own server is asked to remove the gold marker,
                     // to see that it answers without the real one.
+                    NativeHostChecks.detached(run,SandboxSession.current(),realListener);
                     askedOfSandbox = markers.get(0).pos();
-                    mc.player.connection.sendCommand("setblock " + askedOfSandbox.getX() + " " + askedOfSandbox.getY() + " " + askedOfSandbox.getZ()
-                            + " minecraft:air");
+                    boolean priorSync=io.github.kelemiao.oleland.OlelandConfig.syncServerCommands();
+                    try {
+                        // Even an explicitly enabled remote command-sync option must
+                        // now operate only on the admitted local host, never the dead source.
+                        io.github.kelemiao.oleland.OlelandConfig.setSyncServerCommands(true);
+                        mc.player.connection.sendCommand("setblock " + askedOfSandbox.getX() + " " + askedOfSandbox.getY() + " " + askedOfSandbox.getZ()
+                                + " minecraft:air");
+                    } finally {
+                        io.github.kelemiao.oleland.OlelandConfig.setSyncServerCommands(priorSync);
+                    }
                     dayTimeWhenAsked = mc.level.getDayTime();
                     sandboxAnswerAt = partTicks + SERVER_ANSWER_TICKS;
                     kickNoted = partTicks;
@@ -811,17 +822,12 @@ final class SoakTest implements Stage {
 
     /** The texts of the chat on screen, including what has faded. */
     private static List<String> chat() {
-        try {
-            Field messages = ChatComponent.class.getDeclaredField("allMessages");
-            messages.setAccessible(true);
-            List<String> texts = new ArrayList<>();
-            for (GuiMessage message : (List<GuiMessage>) messages.get(Minecraft.getInstance().gui.getChat())) {
-                texts.add(message.content().getString());
-            }
-            return texts;
-        } catch (ReflectiveOperationException e) {
-            return List.of("<chat not readable: " + e + ">");
+        List<String> texts = new ArrayList<>();
+        // The existing formal mixin accessor maps the real native chat list in every runtime namespace.
+        for (GuiMessage message : ((ChatComponentAccessor) (Object) Minecraft.getInstance().gui.getChat()).oleland$allMessages()) {
+            texts.add(message.content().getString());
         }
+        return texts;
     }
 
     /** The texts of the chat on screen, the newest ones first: enough to see what came last. */
@@ -837,15 +843,32 @@ final class SoakTest implements Stage {
         List<String> shown = new ArrayList<>();
         try {
             Gui gui = mc.gui;
-            for (String name : List.of("title", "subtitle", "overlayMessageString")) {
-                Field field = Gui.class.getDeclaredField(name);
+            List<String> names = List.of("title", "subtitle", "overlayMessageString");
+            // These three exact intermediary fields are from 1.21.11 vanilla's matching Tiny mapping.
+            // Native named/dev and unobfuscated nodes use the actual named fields. No heuristic fallback.
+            List<String> intermediaryFields = List.of("field_2016", "field_2039", "field_2018");
+            var mappings = FabricLoader.getInstance().getMappingResolver();
+            String intermediaryOwner = "net.minecraft.class_329";
+            boolean named = Gui.class.getName().equals("net.minecraft.client.gui.Gui");
+            if (!named && !mappings.mapClassName("intermediary", intermediaryOwner).equals(Gui.class.getName())) {
+                throw new IllegalStateException("native Gui runtime namespace does not match the audited owner");
+            }
+            Set<Field> seen = new HashSet<>();
+            for (int i = 0; i < names.size(); i++) {
+                String name = names.get(i);
+                String runtimeName = named ? name : mappings.mapFieldName("intermediary", intermediaryOwner,
+                        intermediaryFields.get(i), "Lnet/minecraft/class_2561;");
+                Field field = Gui.class.getDeclaredField(runtimeName);
+                if (field.getType() != Component.class || Modifier.isStatic(field.getModifiers()) || !seen.add(field)) {
+                    throw new IllegalStateException("native Gui text field did not match its exact mapping: " + name);
+                }
                 field.setAccessible(true);
                 Object value = field.get(gui);
                 if (value instanceof Component component && !component.getString().isEmpty()) {
                     shown.add(name + "=" + component.getString());
                 }
             }
-        } catch (ReflectiveOperationException e) {
+        } catch (ReflectiveOperationException | RuntimeException e) {
             return "<not readable: " + e + ">";
         }
         return String.join(", ", shown);

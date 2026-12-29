@@ -27,6 +27,7 @@ public final class NativeWorldHandle implements WorldLoader.ResultFactory<WorldD
     private final io.github.kelemiao.oleland.kernel.NativeRegistryPool.Epoch epoch;
     final Object generation;
     private volatile io.github.kelemiao.oleland.kernel.NativeRegistryPool.Use pack;
+    private volatile java.util.function.BooleanSupplier activeDisplay;
     private final TagsApart.Names names=new TagsApart.Names();
     final ClientPacketListener listener;
     final ClientLevel level;
@@ -71,8 +72,31 @@ public final class NativeWorldHandle implements WorldLoader.ResultFactory<WorldD
     }
     boolean holdsPack(){return pack!=null;}
     boolean current() {return epoch.current(generation);}
-    boolean sourceCurrent(){return listener.getLevel()==level&&listener.getConnection().isConnected()
+    boolean sourceIdentity(){return listener.getLevel()==level
             &&SandboxSession.physicalListener(listener.getConnection())==listener;}
+    boolean sourceCurrent(){return sourceIdentity()&&listener.getConnection().isConnected();}
+    boolean sourceLost(){return sourceIdentity()&&!listener.getConnection().isConnected();}
+
+    /** The actual already-admitted native host still lives on the same memory-channel pair.
+     * Native server listener identity and profile (not just UUID) survive ordinary respawn. */
+    boolean nativeHostPeer(){
+        var client=admission.admittedClient();var accepted=admission.admittedServer();
+        if(!SandboxSession.nativeMemoryPeers(client,accepted)
+                ||!(SandboxSession.physicalListener(accepted) instanceof net.minecraft.server.network.ServerGamePacketListenerImpl play)
+                ||play.player==null||play.player.connection!=play)return false;
+        var identity=play.player.getGameProfile();
+        return admission.matches(identity.id(),identity.name());
+    }
+    /** Bound once by the owning session, using its captured native client objects. */
+    synchronized void bindActiveDisplay(java.util.function.BooleanSupplier lease){
+        if(activeDisplay!=null)throw new IllegalStateException("Native display lease already bound");
+        activeDisplay=java.util.Objects.requireNonNull(lease);
+    }
+    boolean activeDisplayCurrent(){var lease=activeDisplay;return lease!=null&&lease.getAsBoolean();}
+    boolean nativeAuthorityCurrent(){
+        return admission.permissionsAllowed(admission.admittedClient(),admission.admittedServer(),
+                nativeHostPeer(),sourceCurrent(),sourceLost(),activeDisplayCurrent());
+    }
     void requireCurrent(){if(!current())throw new IllegalStateException("Source native registry/tag generation changed");}
     /** Wrap the real native apply, not network arrival: a deferred tag packet has not changed
      * the source's registries. A local/retired listener must not invalidate somebody else's cache. */

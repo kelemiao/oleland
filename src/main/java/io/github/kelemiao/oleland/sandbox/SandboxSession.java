@@ -830,6 +830,11 @@ public final class SandboxSession {
         this.link = new NativeConnectionDriver<>(realConnection,real,level);
         var client=Minecraft.getInstance();
         this.display = new NativeDisplayDriver<>(real,level,client.player,client.gameMode);
+        // Do not re-resolve a global profile or another display on the server thread.
+        // Native permission may check this captured session's exact identity without
+        // mutating the client; a replaced controller/player is never the old lease.
+        world.bindActiveDisplay(()->!returning&&POOL.active()==this&&display.visible()
+                &&displayTarget(client)==NativeDisplayDriver.Target.ORIGINAL);
     }
 
     public static SandboxSession current() {
@@ -1893,6 +1898,9 @@ public final class SandboxSession {
         if(!awaitingInitialRefresh||!inCharge())return;
         if(initialRefreshFailure!=null)throw new IllegalStateException("Native takeover refresh failed",initialRefreshFailure);
         if(initialPlaying||takingInFrozen||!refreshFenceReceived)return;
+        if(!world.admission.commit(link.wire(),world.admission.admittedServer(),
+                world.nativeHostPeer(),sourceAdmissionCurrent()&&world.activeDisplayCurrent()))
+            throw new IllegalStateException("Native refresh lost exact source or admitted local host before commit");
         takingInFreezeDeadlineNanos=0L;
         awaitingInitialRefresh=false;
         int input=resolveInput(true);
@@ -4657,6 +4665,7 @@ public final class SandboxSession {
         Connection scopedWire=scopedLocal?scoped.link.wire():null;
         boolean scopeAvailable=scopedLocal&&!scoped.returning&&!scoped.localProtocolFinished
                 &&scoped.outbound.source(connection,physicalListener(connection) instanceof ClientPacketListener play?play:null)
+                &&(connection.isConnected()||scoped.detachedLocalCurrent())
                 &&scopedWire!=null&&scoped.link.owns(scopedWire)&&scopedWire.isConnected()
                 &&(!onClient||scoped.displayTarget(client)==NativeDisplayDriver.Target.ORIGINAL);
         var localLink=source?session.link.snapshot():null;
@@ -4673,7 +4682,8 @@ public final class SandboxSession {
         var route=NativeOutboundDriver.decide(new NativeOutboundDriver.State(source,physical,
                 !source||!onClient||session.displayTarget(client)==NativeDisplayDriver.Target.ORIGINAL,
                 source&&session.localProtocolFinished,source&&session.returning,active,holding,refresh,
-                source&&session.localSave,scopedLocal,scopeAvailable,localAvailable,returned,bodyWord),kind,permit,finite);
+                source&&session.localSave,scopedLocal,scopeAvailable,localAvailable,returned,bodyWord,
+                source&&session.detachedLocalCurrent()),kind,permit,finite);
         switch(route){
             case WIRE -> {return false;}
             case DROP_INVALID_MOVE -> {
@@ -4983,7 +4993,8 @@ public final class SandboxSession {
     public static boolean chatToTheSandbox(ClientPacketListener listener, String message) {
         SandboxSession active=POOL.active();
         if(active!=null&&active.real==listener&&active.sourcePermit(listener.getConnection())==Permit.NONE
-                &&(active.returning||physicalListener(listener.getConnection())!=listener))return true;
+                &&(active.returning||physicalListener(listener.getConnection())!=listener
+                ||!listener.getConnection().isConnected()&&!active.detachedLocalCurrent()))return true;
         SandboxSession session=forTheSandbox(listener);
         if (session == null) {
             return false;
@@ -4996,7 +5007,8 @@ public final class SandboxSession {
     public static boolean commandToTheSandbox(ClientPacketListener listener, String command) {
         SandboxSession session = POOL.active();
         if(session!=null&&session.real==listener&&session.sourcePermit(listener.getConnection())==Permit.NONE
-                &&(session.returning||physicalListener(listener.getConnection())!=listener))return true;
+                &&(session.returning||physicalListener(listener.getConnection())!=listener
+                ||!listener.getConnection().isConnected()&&!session.detachedLocalCurrent()))return true;
         // A user can type immediately after asking to enter, before login and snapshot capture.
         if (session != null && session.localSave && session.real == listener && !session.inCharge()) {
             if (!session.returning) session.say(true, command);
@@ -5021,6 +5033,8 @@ public final class SandboxSession {
                     &&displayTarget(client)==NativeDisplayDriver.Target.ORIGINAL)say(command,words);});
             return;
         }
+        if(!realConnection.isConnected()&&(!detachedLocalCurrent()
+                ||displayTarget(client)!=NativeDisplayDriver.Target.ORIGINAL))return;
         if(command&&CommandRoute.clientOnly(words)){OlelandClient.executeLocalCommand(real,words);return;}
         if (command && CommandRoute.leaves(words,nativeCommandRoots(words))) {
             // design.md: /stop typed in the sandbox is taken as leaving the sandbox. Neither the real
@@ -5052,6 +5066,9 @@ public final class SandboxSession {
      * @return whether it went to the real server
      */
     private boolean sayToTheReal(boolean command, String words) {
+        // Once explicitly detached all ordinary commands and chat belong to the
+        // committed local server even if the source sync settings were enabled.
+        if(detachedLocalCurrent())return false;
         var roots=command?nativeCommandRoots(words):List.<String>of();
         boolean carpet=command&&link.play()!=null&&link.play().getCommands().getRoot().getChild("player")!=null
                 &&net.fabricmc.loader.api.FabricLoader.getInstance().isModLoaded("carpet");
@@ -5172,6 +5189,7 @@ public final class SandboxSession {
         SandboxSession session = POOL.active();
         return session!=null&&listener==session.real&&session.sourcePermit(listener.getConnection())==Permit.NONE
                 &&physicalListener(listener.getConnection())==listener&&!session.returning
+                &&(listener.getConnection().isConnected()||session.detachedLocalCurrent())
                 &&(session.inCharge()||session.handoff.holding())&&session.link.wire()!=null ? session : null;
     }
 
@@ -5226,9 +5244,14 @@ public final class SandboxSession {
         return !returning&&world.sourceCurrent();
     }
 
+    private boolean detachedLocalCurrent(){
+        return world.admission.stage()==NativeHostAdmission.Stage.DETACHED&&!returning&&remoteFailure!=null
+                &&POOL.active()==this&&entryReady()&&world.nativeAuthorityCurrent();
+    }
+
     // Compare actual concurrently bound native LocalChannel endpoints in both directions.
     // No screen, logical username, remote original-server address or current global user proves the pair.
-    private static boolean nativeMemoryPeers(Connection client,Connection server){
+    static boolean nativeMemoryPeers(Connection client,Connection server){
         if(client==null||server==null||client==server||!client.isMemoryConnection()||!server.isMemoryConnection())return false;
         var a=((Wire)client).oleland$nativeChannel();
         var b=((Wire)server).oleland$nativeChannel();
@@ -5243,7 +5266,8 @@ public final class SandboxSession {
         Connection accepted=world.admission.admittedServer();
         var identity=new net.minecraft.server.players.NameAndId(player.getGameProfile());
         return accepted!=null&&accepted.isConnected()&&physicalListener(accepted)==player.connection
-                &&world.admission.ownsHost(accepted,identity.id(),identity.name(),sourceAdmissionCurrent());
+                &&world.admission.ownsHost(link.wire(),accepted,identity.id(),identity.name(),world.nativeHostPeer(),
+                        sourceAdmissionCurrent(),!returning&&world.sourceLost(),world.activeDisplayCurrent());
     }
 
     private ServerPlayer hostPlayer(SandboxServer started){
@@ -5349,8 +5373,8 @@ public final class SandboxSession {
      */
     private void giveUp() {
         nativeWork.retire();
-        returning = true;
         world.admission.retire();
+        returning = true;
         display.close();
         Minecraft current=Minecraft.getInstance();
         if(displayTarget(current)!=NativeDisplayDriver.Target.ORIGINAL) outbox.discard();
@@ -5386,8 +5410,8 @@ public final class SandboxSession {
      * or overwrite that player. Report the limited restore rather than declaring a full return. */
     private void leaveReplacedDisplay(NativeDisplayDriver.Target target) {
         nativeWork.retire();
-        returning=true;
         world.admission.retire();
+        returning=true;
         outbox.discard();
         if (target==NativeDisplayDriver.Target.ORIGINAL_WORLD_ONLY) {
             if (undo!=null) attempt(()->undo.restoreTerrainOnly(()->displayTarget(Minecraft.getInstance())!=NativeDisplayDriver.Target.DIFFERENT_WORLD),"restore original terrain without touching replacement player/entities");
@@ -5433,8 +5457,8 @@ public final class SandboxSession {
         var lease=display.restoration(()->displayTarget(mc));
         long exitStarted = System.nanoTime();
         nativeWork.retire();
-        returning = true;
         world.admission.retire();
+        returning = true;
         SandboxEdges.refresh(mc, snapshot, false);
         discardTakeInRuntimeState();
         endAsking();
@@ -6255,11 +6279,22 @@ public final class SandboxSession {
     }
 
     /** The real server disconnected while the sandbox was in charge; its screen is kept for when the player is back. */
-    public void remoteDisconnected(DisconnectionDetails details, Screen screen) {
+    public boolean remoteDisconnected(PacketListener origin,DisconnectionDetails details,Screen screen) {
+        var mc=Minecraft.getInstance();
+        if(origin!=real||POOL.active()!=this||returning||!inCharge()||!mc.isSameThread()
+                ||!world.sourceLost()||displayTarget(mc)!=NativeDisplayDriver.Target.ORIGINAL)return false;
         OlelandClient.LOGGER.warn("Sandbox: real connection lost {} ticks after takeover, {} body updates, {} mapped teleports, Servux {}",
                 ticks - ticksAtTakeOver, idleMovesSentToTheRealServer, mappedRealTeleports, inFull());
-        remoteFailure = details;
-        remoteDisconnectScreen = screen;
+        remoteFailure=details;
+        remoteDisconnectScreen=screen;
+        // The real disconnect callback itself grants nothing to an unfinished
+        // handoff. Only a previously committed, exact active local native pair
+        // may continue independently.
+        if(world.admission.stage()!=NativeHostAdmission.Stage.DETACHED
+                &&(!entryReady()||!world.admission.detach(link.wire(),world.admission.admittedServer(),world.nativeHostPeer(),world.sourceLost()))){
+            SandboxManager.requestReturn();
+        }
+        return true;
     }
 
     /** The game is closing: stop the sandboxes without showing anything. */
@@ -6307,8 +6342,8 @@ public final class SandboxSession {
     /** Stops one sandbox, open or made ready, as fast as can be; whether nothing is left behind. */
     private static boolean close(SandboxSession session) {
         session.nativeWork.retire();
-        session.returning = true;
         session.world.admission.retire();
+        session.returning = true;
         session.display.close();
         session.discardTakeInRuntimeState();
         session.endAsking();

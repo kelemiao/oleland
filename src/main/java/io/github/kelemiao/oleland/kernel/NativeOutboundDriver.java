@@ -24,7 +24,7 @@ public final class NativeOutboundDriver<C,L> {
                         boolean protocolFinished,boolean returning,boolean active,
                         boolean holding,boolean refreshing,boolean persistentSave,
                         boolean scopedLocal,boolean scopeAvailable,boolean localAvailable,
-                        boolean justReturned,boolean bodyWord) {}
+                        boolean justReturned,boolean bodyWord,boolean detachedLocal) {}
     private final C sourceWire;
     private final L sourceListener;
     private final InboundAuthority.Scope<Permit> permits=new InboundAuthority.Scope<>();
@@ -49,11 +49,25 @@ public final class NativeOutboundDriver<C,L> {
         }
         // Opaque NEB wrappers have already advanced this specific wire's native compression
         // stream. Neither ownership decisions nor protocol transitions may reroute them.
-        if(k==Kind.OPAQUE_WIRE)return Route.WIRE;
+        if(k==Kind.OPAQUE_WIRE)return s.sessionSource&&s.detachedLocal?Route.DROP:Route.WIRE;
         // A direct Fabric response made by the exact secondary native endpoint stays there,
         // unless the synchronous original source explicitly owns this particular response.
         if(s.scopedLocal&&permit==Permit.NONE)return s.scopeAvailable?Route.LOCAL_SCOPED:Route.DROP;
         if(!s.sessionSource)return Route.WIRE;
+        // Once the actual original source disconnected after the native fence, the
+        // committed pair still owns local gameplay, never the dead wire. Protocol
+        // replies, real Servux questions, body keepalives and stale source permits
+        // must not be interpreted as local gameplay.
+        if(s.detachedLocal){
+            if(s.physicalSource||!s.displayCurrent||s.protocolFinished||s.returning||!s.active
+                    ||s.holding||s.refreshing||!s.localAvailable||s.bodyWord||permit!=Permit.NONE)return Route.DROP;
+            return switch(k){
+                case PROTOCOL,SERVUX_QUERY,OPAQUE_WIRE,UNCERTAIN_INTERACT -> Route.DROP;
+                case RAW_COMMAND -> Route.COMMAND;
+                case OTHER_PLAYER -> Route.OTHER_PLAYER;
+                case MOVE,INPUT,SUGGESTION,TELEPORT_ACK -> Route.LOCAL;
+            };
+        }
         if(!s.physicalSource||!s.displayCurrent||s.protocolFinished&&permit==Permit.NONE)
             return k==Kind.PROTOCOL?Route.WIRE:Route.DROP;
         // An integrated save's commands never escape as a raw original-server action,

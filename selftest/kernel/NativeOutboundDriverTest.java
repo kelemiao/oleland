@@ -11,9 +11,14 @@ public final class NativeOutboundDriverTest {
     static State state(Phase phase,boolean persistent,boolean scoped,boolean scopedAvailable,boolean available,boolean body,boolean after){
         return new State(phase!=Phase.NATIVE,phase!=Phase.PROTOCOL_REPLACED,phase!=Phase.REPLACED,phase==Phase.LOCAL_RETIRED,
                 phase==Phase.RETURN,phase==Phase.LIVE||phase==Phase.REFRESH,
-                phase==Phase.HOLD,phase==Phase.REFRESH,persistent,scoped,scopedAvailable,available,after,body);
+                phase==Phase.HOLD,phase==Phase.REFRESH,persistent,scoped,scopedAvailable,available,after,body,false);
     }
     static State state(Phase phase){return state(phase,false,false,false,true,false,false);}
+    static State detached(boolean physicalSource,boolean display,boolean returning,boolean active,boolean refreshing,
+                          boolean available,boolean body,boolean scoped,boolean scopeAvailable){
+        return new State(true,physicalSource,display,false,returning,active,false,refreshing,false,
+                scoped,scopeAvailable,available,false,body,true);
+    }
     static State body(Phase phase){return state(phase,false,false,false,true,true,false);}
     static State persistent(Phase phase){return state(phase,true,false,false,true,false,false);}
     static void ok(boolean value){if(!value)throw new AssertionError("outbound check "+checks);checks++;}
@@ -84,6 +89,29 @@ public final class NativeOutboundDriverTest {
         }));
         io.join(5000);ok(!io.isAlive()&&driver.permit(wire,listener)==Permit.NONE);
         route(Phase.RETURN,Kind.TELEPORT_ACK,Route.DROP);
+        // Real source kick after native commit: normal input and command completion
+        // must use the exact secondary wire, never source acknowledgements or stale permits.
+        var lost=detached(false,true,false,true,false,true,false,false,false);
+        for(var k:List.of(Kind.MOVE,Kind.INPUT,Kind.SUGGESTION,Kind.TELEPORT_ACK))
+            route(lost,k,Permit.NONE,Route.LOCAL);
+        route(lost,Kind.RAW_COMMAND,Permit.NONE,Route.COMMAND);
+        route(lost,Kind.OTHER_PLAYER,Permit.NONE,Route.OTHER_PLAYER);
+        for(var k:List.of(Kind.PROTOCOL,Kind.OPAQUE_WIRE,Kind.SERVUX_QUERY,Kind.UNCERTAIN_INTERACT))
+            route(lost,k,Permit.NONE,Route.DROP);
+        for(var permit:List.of(Permit.SOURCE_CALLBACK,Permit.RETURN_TELEPORT,Permit.CANCELLED_REMOTE_INPUT))
+            route(lost,Kind.INPUT,permit,Route.DROP);
+        route(detached(false,true,false,true,false,true,true,false,false),Kind.MOVE,Permit.NONE,Route.DROP);
+        route(detached(false,true,false,true,false,true,false,true,true),Kind.INPUT,Permit.NONE,Route.LOCAL_SCOPED);
+        route(detached(false,true,false,true,false,true,false,true,false),Kind.INPUT,Permit.NONE,Route.DROP);
+        for(var bad:List.of(detached(true,true,false,true,false,true,false,false,false),
+                detached(false,false,false,true,false,true,false,false,false),
+                detached(false,true,true,true,false,true,false,false,false),
+                detached(false,true,false,false,false,true,false,false,false),
+                detached(false,true,false,true,true,true,false,false,false),
+                detached(false,true,false,true,false,false,false,false,false)))
+            route(bad,Kind.INPUT,Permit.NONE,Route.DROP);
+        route(Phase.PROTOCOL_REPLACED,Kind.INPUT,Route.DROP);
+        ok(NativeOutboundDriver.decide(lost,Kind.MOVE,Permit.NONE,false)==Route.DROP_INVALID_MOVE);
         // Native sends may reenter the session, and another producer may run while this
         // callback is blocked. The outbox has already consumed its contents and lock.
         var outbox=new EntryOutbox<String>(false);outbox.packet("interaction");outbox.text(true,"words");

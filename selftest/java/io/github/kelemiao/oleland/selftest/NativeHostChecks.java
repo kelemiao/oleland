@@ -10,6 +10,27 @@ import java.util.concurrent.TimeUnit;
 
 /** Native server thread proof using only synthetic fixture identities. */
 final class NativeHostChecks {
+    static void detached(SelfTestRun run,SandboxSession session,ClientPacketListener real) {
+        run.check("native-detached-exact-original-closed",
+                session!=null&&session.entryReady()&&Minecraft.getInstance().getConnection()==real
+                        &&session.realListener()==real&&!real.getConnection().isConnected(),
+                "actual committed sandbox still displays its exact original, disconnected source");
+        // Test the same native host, wrong identity/wire and native op/deop against
+        // the still-running *actual* disposable server while its real wire is dead.
+        active(run,session,real);
+        var mc=Minecraft.getInstance();var original=mc.gameMode;
+        var expected=new NameAndId(mc.getUser().getProfileId(),mc.getUser().getName());
+        // An actual replacement native controller is insufficient even with the
+        // same dead original listener, exact local wire and matching profile.
+        mc.gameMode=new net.minecraft.client.multiplayer.MultiPlayerGameMode(mc,real);
+        try {
+            boolean refused=session.server().submit(()->session.server().getProfilePermissions(expected)
+                    ==LevelBasedPermissionSet.ALL).get(5,TimeUnit.SECONDS);
+            run.check("native-detached-replaced-view-not-owner",refused,
+                    "actual replacement controller cannot acquire old local owner permission");
+        } catch(Exception failure){throw new IllegalStateException("Actual detached view permission proof failed",failure);}
+        finally{mc.gameMode=original;}
+    }
     static void active(SelfTestRun run,SandboxSession session,ClientPacketListener real) {
         var mc=Minecraft.getInstance();
         var expected=new NameAndId(mc.getUser().getProfileId(),mc.getUser().getName());
