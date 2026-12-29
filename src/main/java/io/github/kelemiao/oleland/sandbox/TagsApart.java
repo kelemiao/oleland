@@ -11,13 +11,12 @@ import net.minecraft.resources.ResourceKey;
 import net.minecraft.tags.TagKey;
 
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.Set;
-import java.util.WeakHashMap;
-import java.util.function.BiConsumer;
+import java.util.Objects;
+import java.util.function.BooleanSupplier;
+import java.lang.ref.WeakReference;
 
 /**
  * The tags a sandbox's world is read against, and what becomes of them.
@@ -46,11 +45,38 @@ import java.util.function.BiConsumer;
  * {@link #asTheClientCanRead}.
  */
 public final class TagsApart {
-    // Only private pending sets whose name our exact source cannot decode need an override.
-    // Identity-weak keys do not pin source worlds or change normal vanilla sets by value equality.
+    /** Identity and members of a newly bound private native tag, not a mutable source set. */
+    private record PrivateTag(TagKey<?> key,List<Holder<?>> values) {}
+
     static final class Names {
-        private final Map<HolderSet.Named<?>,Boolean> direct=new com.google.common.collect.MapMaker().weakKeys().makeMap();
-        void direct(HolderSet.Named<?> set) { direct.put(set,Boolean.TRUE); }
+        private final WeakReference<net.minecraft.core.RegistryAccess> source;
+        private final BooleanSupplier current;
+        private final Map<HolderSet.Named<?>,PrivateTag> privateSets=new com.google.common.collect.MapMaker().weakKeys().makeMap();
+        private volatile boolean retired;
+
+        Names(net.minecraft.core.RegistryAccess source,BooleanSupplier current) {
+            this.source=new WeakReference<>(Objects.requireNonNull(source));
+            this.current=Objects.requireNonNull(current);
+        }
+
+        void remember(HolderSet.Named<?> set,TagKey<?> key,List<Holder<?>> values) {
+            if(retired || !set.isBound() || !set.key().equals(key))
+                throw new IllegalStateException("Invalid private native tag publication: "+key);
+            var previous=privateSets.putIfAbsent(set,new PrivateTag(key,List.copyOf(values)));
+            if(previous!=null) throw new IllegalStateException("Private native tag already registered: "+key);
+        }
+
+        net.minecraft.core.RegistryAccess requireSource() {
+            var access=source.get();
+            if(retired || access==null || !current.getAsBoolean())
+                throw new IllegalStateException("Native tag encoder source generation is retired or stale");
+            return access;
+        }
+
+        void retire() {
+            retired=true;
+            privateSets.clear();
+        }
     }
     // The real decorated packet buffer supplies the private server registry, not the current GUI
     // world. Reuse of a HolderSet by a mod across loads cannot grant or remove another world's name.
@@ -91,9 +117,10 @@ public final class TagsApart {
                     HolderLookup.RegistryLookup<?> origin = known.isPresent()
                             ? (HolderLookup.RegistryLookup<?>) source.lookup((ResourceKey) entry.getKey().registry()).orElseThrow()
                             : pending.lookup();
-                    ((HolderSetNamedAccessor)set).oleland$bind(NativeTagValues.canonical(entry.getKey(), origin, values));
+                    var canonical=NativeTagValues.canonical(entry.getKey(), origin, values);
+                    ((HolderSetNamedAccessor)set).oleland$bind(canonical);
+                    names.remember(set,entry.getKey(),canonical);
                 }
-                if (known.isEmpty()) names.direct(set);
             }
             apart.add(new NotWritten<>(pending));
         }
@@ -104,17 +131,58 @@ public final class TagsApart {
      * The name a holder set is written into a packet under, if any: vanilla writes a tag's set under
      * the tag's name, for a server has told the client its tags before anything else crosses to it.
      * The sandbox's server has not: the client keeps the real server's tags, and would fail to read a
-     * name among those the server has not got. So a set that came out of a sandbox's loading, under a
-     * name the client has not got, is written by what it holds.
+     * name among those the server has not got. So a private set whose current captured source no longer knows its name is written by
+     * its captured, verified native holder IDs.
      *
      * @param set the set about to be written
      * @param name its tag's name if it is a tag's, as vanilla would write it
      * @return what it is to be written under: the name, or nothing for what the set holds
      */
+    @SuppressWarnings({"unchecked","rawtypes"})
     public static Optional<TagKey<?>> asTheClientCanRead(net.minecraft.core.RegistryAccess target, HolderSet<?> set, Optional<TagKey<?>> name) {
-        if (name.isEmpty()) return name;
-        var owner = TARGETS.get(target);
-        return owner!=null && owner.direct.containsKey(set) ? Optional.empty() : name;
+        var owner=TARGETS.get(target);
+        if(owner==null) return name; // Unmanaged vanilla connections keep their native encoding.
+        var source=owner.requireSource();
+        if(name.isEmpty()) return name;
+        TagKey<?> key=name.orElseThrow();
+        Registry<?> receiver=registry(source,key);
+        // A warm world may be loaded before the real listener removes this tag. Do not
+        // reuse a load-time decision to write a name the current real registry cannot read.
+        var named=((Registry)receiver).get((TagKey)key);
+        if(named.isPresent() && ((HolderSet.Named<?>)named.get()).isBound()) {
+            owner.requireSource();
+            return name;
+        }
+        PrivateTag captured=set instanceof HolderSet.Named<?> nativeSet?owner.privateSets.get(nativeSet):null;
+        if(captured==null || !captured.key().equals(key))
+            throw new IllegalStateException("Unowned native tag cannot be written as private holder IDs: "+key);
+        List<? extends Holder<?>> actual=set.stream().toList();
+        if(actual.size()!=captured.values().size())
+            throw new IllegalStateException("Private native tag size changed: "+key);
+        Registry<?> sender=registry(target,key);
+        for(int i=0;i<actual.size();i++) {
+            Holder<?> holder=actual.get(i);
+            if(holder!=captured.values().get(i) || !holder.isBound())
+                throw new IllegalStateException("Private native tag membership changed: "+key);
+            var member=holder.unwrapKey().orElseThrow(()->new IllegalStateException("Unkeyed private tag holder"));
+            if(!member.isFor(key.registry())) throw new IllegalStateException("Foreign private tag registry: "+member);
+            Holder<?> local=(Holder<?>)((Registry)sender).get((ResourceKey)member).orElse(null);
+            Holder<?> remote=(Holder<?>)((Registry)receiver).get((ResourceKey)member).orElse(null);
+            if(local==null || remote==null)
+                throw new IllegalStateException("Unknown sender or receiver tag member: "+member);
+            int id=((Registry)sender).asHolderIdMap().getId(holder);
+            if(id<0 || sender.get(id).orElse(null)!=local || receiver.get(id).orElse(null)!=remote)
+                throw new IllegalStateException("Native tag member IDs differ between sender and receiver: "+member);
+        }
+        owner.requireSource(); // A concurrent native apply or retirement invalidates this decision.
+        return Optional.empty();
+    }
+
+    @SuppressWarnings({"unchecked","rawtypes"})
+    private static Registry<?> registry(net.minecraft.core.RegistryAccess access,TagKey<?> key) {
+        Registry<?> registry=(Registry<?>)access.lookup((ResourceKey)key.registry()).orElse(null);
+        if(registry==null) throw new IllegalStateException("Native tag registry unavailable: "+key.registry());
+        return registry;
     }
 
     @SuppressWarnings({"unchecked","rawtypes"})

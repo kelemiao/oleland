@@ -105,8 +105,18 @@ final class ServerWithoutTags {
         blockTags = takenDown(blocks);
         if (planks) {
             MappedRegistry<Item> items = (MappedRegistry<Item>) BuiltInRegistries.ITEM;
+            var control = new io.github.kelemiao.oleland.sandbox.NativeTagEncodingChecks(
+                    net.minecraft.client.Minecraft.getInstance().level.registryAccess());
+            run.check("native-tag-encoder-named-while-source-present", control.namedBefore(),
+                    "private target keeps the exact readable native source name");
             lack(items, ITEMS);
             itemTags = takenDown(items);
+            var result = control.afterSourceLacksTag();
+            run.check("native-tag-encoder-direct-after-source-removes-name", result.directAfter() && result.sourceUnchanged(),
+                    "same private native tag, actual source name absent, legal holder list untouched");
+            run.check("native-tag-encoder-owner-epoch-id-rejections",
+                    result.wrongOwner() && result.staleAndRetired() && result.invalidId(),
+                    "other target not granted, stale and retired rejected, unknown and mismatched real native IDs refused");
         }
         List<String> still = new ArrayList<>();
         BLOCKS.forEach(tag -> {

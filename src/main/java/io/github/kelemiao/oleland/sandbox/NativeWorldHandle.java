@@ -28,7 +28,7 @@ public final class NativeWorldHandle implements WorldLoader.ResultFactory<WorldD
     final Object generation;
     private volatile io.github.kelemiao.oleland.kernel.NativeRegistryPool.Use pack;
     private volatile java.util.function.BooleanSupplier activeDisplay;
-    private final TagsApart.Names names=new TagsApart.Names();
+    private final TagsApart.Names names;
     final ClientPacketListener listener;
     final ClientLevel level;
     final RegistryAccess registries;
@@ -41,6 +41,11 @@ public final class NativeWorldHandle implements WorldLoader.ResultFactory<WorldD
         this.listener=listener; this.level=level; registries=level.registryAccess();
         epoch=EPOCHS.computeIfAbsent(listener,unused->new io.github.kelemiao.oleland.kernel.NativeRegistryPool.Epoch());
         generation=epoch.capture();
+        var weakOwner=new java.lang.ref.WeakReference<>(this);
+        names=new TagsApart.Names(registries,()->{
+            var owner=weakOwner.get();
+            return owner!=null && owner.current() && owner.sourceIdentity();
+        });
         admission=new NativeHostAdmission<>(profile);
         this.localGameProfile=localGameProfile;
         dimension=level.dimension(); layout=new NativeDimensionPlan(level); viewDistance=view; simulationDistance=simulation;
@@ -67,6 +72,7 @@ public final class NativeWorldHandle implements WorldLoader.ResultFactory<WorldD
         return pack.path();
     }
     synchronized void releasePack(boolean nativeClosed)throws java.io.IOException {
+        names.retire();
         var previous=pack;pack=null;
         if(previous!=null){if(nativeClosed)previous.close();else previous.uncertain();}
     }
