@@ -26,10 +26,13 @@ public final class PlatformProcessBackend implements ExecutionBackend<PlatformPr
             case PAPER -> PlatformWire.Kind.PAPER;
             case FOLIA -> PlatformWire.Kind.FOLIA;
             case PURPUR -> PlatformWire.Kind.PURPUR;
+            case NEOFORGE -> PlatformWire.Kind.NEOFORGE;
             default -> throw new IllegalArgumentException("Reviewed native platform installation required");
         };
         process=DedicatedBackend.platformChild(stage, log);
         gameplay=stage.gameplay();backpack=stage.backpack();terrain=stage.terrain();landing=stage.landing();activePlan=stage.active();this.log=Objects.requireNonNull(log);
+        if(kind==PlatformWire.Kind.NEOFORGE&&(gameplay!=null||backpack!=null||!terrain.isEmpty()||activePlan!=null))
+            throw new IllegalArgumentException("NeoForge native fresh diagnostics do not support archive handoff");
     }
 
     public StaticTerrainPlan.Landing freshLanding(){return landing;}

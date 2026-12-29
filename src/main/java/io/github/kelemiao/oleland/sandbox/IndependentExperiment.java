@@ -116,7 +116,7 @@ public final class IndependentExperiment {
     private static ServerInstallation.Kind platform(String name){
         var kind=ServerInstallation.Kind.valueOf(name.toUpperCase(Locale.ROOT));
         if(!kind.platform())
-            throw new IllegalArgumentException("Fresh platform experiment requires paper, folia or purpur");
+            throw new IllegalArgumentException("Fresh platform experiment requires paper, folia, purpur or neoforge");
         return kind;
     }
     private static String configName(ServerInstallation.Kind kind){
@@ -287,6 +287,68 @@ public final class IndependentExperiment {
         return 1;
     }
 
+    /** User-selected custom descriptor, first read-only review; no arbitrary code launch. */
+    public static int customReview(String descriptor){
+        var mc=Minecraft.getInstance();var game=mc.gameDirectory.toPath();
+        Thread.startVirtualThread(()->{
+            try{
+                var review=CustomCoreReview.inspect(Path.of(descriptor),javaExe());review.requireIndependentOf(game);
+                message("自定义核心 "+review.name()+"；"+(review.adapted()?review.launch()+" / "+review.capabilities():"仅静态摘要诊断，无原生适配器、不会运行")
+                        +"；审核 SHA256="+review.digest());
+            }catch(Exception failure){message("自定义核心审核拒绝: "+failure.getMessage());}
+        });
+        return 1;
+    }
+
+    /** Explicit approved descriptor digest, same real native login path after owner readiness. */
+    public static int customFresh(String descriptor,String approved){
+        var mc=Minecraft.getInstance();
+        if(busy()||SandboxManager.isActive()){message("请先退出当前实验");return 0;}
+        try{digest(approved);}catch(RuntimeException invalid){message(invalid.getMessage());return 0;}
+        var prior=mc.screen;var source=mc.getConnection();var level=mc.level;var game=mc.gameDirectory.toPath();
+        Thread.startVirtualThread(()->{
+            try{
+                var reviewed=CustomCoreReview.inspect(Path.of(descriptor),javaExe());reviewed.requireIndependentOf(game);
+                if(!reviewed.adapted()||!reviewed.digest().equals(approved))throw new IOException("没有已审核原生适配器或描述器摘要不匹配");
+                var nativeKind=reviewed.installation().summary().kind();
+                mc.execute(()->{
+                    boolean chatClosed=prior instanceof net.minecraft.client.gui.screens.ChatScreen&&mc.screen==null;
+                    if(busy()||SandboxManager.isActive()||(!chatClosed&&mc.screen!=prior)||mc.getConnection()!=source||mc.level!=level){
+                        message("原连接或界面已变化；没有启动自定义核心。");return;
+                    }
+                    var back=mc.screen;
+                    mc.setScreen(new ConfirmScreen(accepted->{
+                        mc.setScreen(back);
+                        if(accepted&&mc.getConnection()==source&&mc.level==level)beginCustom(mc,descriptor,approved,nativeKind);
+                    },Component.literal("新建独立自定义核心："+reviewed.name()+" · "+nativeKind),
+                            Component.literal("仅使用已审核的原生适配器及固定启动参数。能力："+reviewed.capabilities()
+                                    +"。不迁移当前世界/玩家；真实原生核心就绪后才会切换连接。")));
+                });
+            }catch(Exception failure){message("自定义核心拒绝: "+failure.getMessage());}
+        });
+        return 1;
+    }
+    private static void beginCustom(Minecraft mc,String descriptor,String approved,ServerInstallation.Kind kind){
+        if(busy()||SandboxManager.isActive())return;
+        var dir=directory(mc);var game=mc.gameDirectory.toPath();
+        var player=mc.getUser().getProfileId();var playerName=mc.getUser().getName();
+        departingConnection=mc.getConnection();departingLevel=mc.level;
+        phase=Phase.PREPARING;deadline=System.nanoTime()+START_TIMEOUT;
+        worker=Executors.newVirtualThreadPerTaskExecutor();SandboxSession.giveUpTheReadyOne();
+        preparation=CompletableFuture.supplyAsync(()->{
+            try{
+                var selected=CustomCoreReview.inspect(Path.of(descriptor),javaExe());selected.requireIndependentOf(game);
+                var installed=selected.installation().summary();
+                if(installed.kind()!=kind||!selected.digest().equals(approved))throw new IOException("已确认自定义核心在准备阶段变化");
+                var stage=selected.stageForProfile(dir.resolve("runs"),approved,player,playerName);
+                var backend=selected.backend(stage,line->OlelandClient.LOGGER.debug("Independent custom local: {}",line));
+                backend.profile().require(ExecutionBackend.Capability.REGION_OBSERVATION);
+                return new Plan(backend,null,stage.port(),kind,installed.digest());
+            }catch(Exception failed){throw new CompletionException(failed);}
+        },worker);
+        message("审核并启动已选独立自定义适配器；原连接尚未断开。");
+    }
+
     /** Native static terrain is an explicitly narrower operation than restoring
      * a Fabric session. A live same-version registry is required for codec
      * validation; the source player, world phase and rules are never applied. */
@@ -315,6 +377,9 @@ public final class IndependentExperiment {
         final String archive;final ServerInstallation.Kind kind;
         try{archive=name(requested);kind=platform(kindName);}
         catch(RuntimeException invalid){message(invalid.getMessage());return 0;}
+        if(kind==ServerInstallation.Kind.NEOFORGE){
+            message("NeoForge 目前只支持全新原生独立实验、原生时钟和所有者点观测，不支持档案迁移");return 0;
+        }
         if(!canReviewTerrain(mc)||!profileExists(mc,kind)){
             message("静态地形需要当前同版原版世界的注册表、已审核的源 Fabric 和目标核心，且未进入其他实验");return 0;
         }

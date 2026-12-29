@@ -219,6 +219,17 @@ public final class OlelandClient implements ClientModInitializer {
                                                                                         com.mojang.brigadier.arguments.StringArgumentType.getString(c,"bridge"),
                                                                                         com.mojang.brigadier.arguments.StringArgumentType.getString(c,"sha256"),
                                                                                         com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(c,"heap")))))))))
+                                .then(ClientCommandManager.literal("custom")
+                                        .then(ClientCommandManager.literal("review")
+                                                .then(ClientCommandManager.argument("descriptor",com.mojang.brigadier.arguments.StringArgumentType.string())
+                                                        .executes(c->io.github.kelemiao.oleland.sandbox.IndependentExperiment.customReview(
+                                                                com.mojang.brigadier.arguments.StringArgumentType.getString(c,"descriptor")))))
+                                        .then(ClientCommandManager.literal("fresh")
+                                                .then(ClientCommandManager.argument("descriptor",com.mojang.brigadier.arguments.StringArgumentType.string())
+                                                        .then(ClientCommandManager.argument("review",com.mojang.brigadier.arguments.StringArgumentType.word())
+                                                                .executes(c->io.github.kelemiao.oleland.sandbox.IndependentExperiment.customFresh(
+                                                                        com.mojang.brigadier.arguments.StringArgumentType.getString(c,"descriptor"),
+                                                                        com.mojang.brigadier.arguments.StringArgumentType.getString(c,"review")))))))
                                 .then(terrainCommand())
                                 .then(ClientCommandManager.literal("paperphase")
                                         .then(ClientCommandManager.literal("capture")

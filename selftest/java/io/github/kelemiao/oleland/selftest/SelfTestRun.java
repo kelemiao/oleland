@@ -116,6 +116,7 @@ final class SelfTestRun {
             case "fabricfork-saved-admission" -> new SavedAdmissionPeerTest();
             case "fabricfork-saved" -> new IntegratedArchiveTest(true,true);
             case "platformterrainui" -> new PlatformTerrainUiTest();
+            case "customcoreui" -> new CustomCoreUiTest();
             case "paperactiveui" -> new PaperActiveUiTest();
             case "litematica" -> JoinWorld.forGold(properties, new LitematicaTest());
             case "dimension" -> JoinWorld.forGold(properties, new DimensionTest());

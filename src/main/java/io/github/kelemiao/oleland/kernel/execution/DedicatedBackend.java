@@ -8,6 +8,8 @@ import java.nio.file.LinkOption;
 import java.util.Objects;
 import java.util.Properties;
 import java.util.Set;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
@@ -72,7 +74,7 @@ public final class DedicatedBackend implements ExecutionBackend<DedicatedBackend
     }
 
     @Override public void prepare() throws IOException {
-        if (!Files.isRegularFile(java) || !Files.isRegularFile(directory.resolve("server.jar")))
+        if (!Files.isRegularFile(java) || !Files.isRegularFile(directory.resolve(stage!=null&&stage.profile().kind()==ServerInstallation.Kind.NEOFORGE?NeoForgeRelease.args():"server.jar")))
             throw new IOException("Missing Java or staged server.jar");
         if (!"true".equals(read("eula.txt").getProperty("eula"))) throw new IOException("Existing EULA acceptance required");
         var settings = read("server.properties");
@@ -100,15 +102,27 @@ public final class DedicatedBackend implements ExecutionBackend<DedicatedBackend
         prepare();
         if (stage != null) stage.claimForLaunch();
         int heap = stage == null ? 2048 : stage.profile().heapMiB();
-        ProcessBuilder builder = new ProcessBuilder(java.toString(), "-Xms256M", "-Xmx" + heap + "M",
-                "-Dfile.encoding=UTF-8", "-Dstdout.encoding=UTF-8", "-Dstderr.encoding=UTF-8",
-                "-jar", "server.jar", "nogui")
-                .directory(directory.toFile()).redirectErrorStream(true);
+        boolean neo=stage!=null&&stage.profile().kind()==ServerInstallation.Kind.NEOFORGE;
+        var command=new ArrayList<>(List.of(java.toString(),"-Xms256M","-Xmx"+heap+"M",
+                "-Dfile.encoding=UTF-8","-Dstdout.encoding=UTF-8","-Dstderr.encoding=UTF-8"));
+        Path isolatedHome=null,isolatedTmp=null;
+        if(neo){
+            isolatedHome=Files.createDirectory(directory.resolve("isolated-home"));
+            isolatedTmp=Files.createDirectory(directory.resolve("isolated-tmp"));
+            command.add("-Duser.home="+isolatedHome);command.add("-Djava.io.tmpdir="+isolatedTmp);
+            command.add("@"+NeoForgeRelease.args());
+        }else{command.add("-jar");command.add("server.jar");}
+        command.add("nogui");
+        ProcessBuilder builder=new ProcessBuilder(command).directory(directory.toFile()).redirectErrorStream(true);
         if (stage != null || ticket != null) {
             // A bridge probe can also start from a manually staged disposable directory.
             // Do not forward the controller classpath, launcher tokens or JVM injection variables.
             var allowed = Set.of("SYSTEMROOT", "WINDIR", "OS", "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL", "TZ");
             builder.environment().keySet().removeIf(key -> !allowed.contains(key.toUpperCase(Locale.ROOT)));
+        }
+        if(neo){
+            for(String name:List.of("HOME","USERPROFILE","APPDATA","LOCALAPPDATA"))builder.environment().put(name,isolatedHome.toString());
+            for(String name:List.of("TEMP","TMP","TMPDIR"))builder.environment().put(name,isolatedTmp.toString());
         }
         builder.environment().remove(ClockBridge.ENV);
         builder.environment().remove(PlatformWire.ENV);

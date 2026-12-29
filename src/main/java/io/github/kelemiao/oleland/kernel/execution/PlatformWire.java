@@ -14,7 +14,7 @@ import java.util.Base64;
 public final class PlatformWire {
     public static final String ENV = "OLELAND_PLATFORM_BRIDGE_V1";
     private static final int MAGIC = 0x4f4c5042, VERSION = 1, TERRAIN_VERSION=2, LANDING_VERSION=3, ACTIVE_VERSION=4, BACKPACK_VERSION=5, GAMEPLAY_VERSION=6, SECRET = 32;
-    public enum Kind { PAPER, FOLIA, PURPUR;
+    public enum Kind { PAPER, FOLIA, PURPUR, NEOFORGE;
         public boolean singleClock(){return this!=FOLIA;}
     }
     public record Clock(boolean accepted, long gameTime, boolean frozen, boolean stepping, float rate) {
@@ -67,6 +67,7 @@ public final class PlatformWire {
     private long sequence;
 
     private PlatformWire(Kind kind,long session,byte[] secret,boolean terrain,boolean landing,boolean active,boolean backpack,boolean gameplay) {
+        if(kind==Kind.NEOFORGE&&(terrain||landing||active||backpack||gameplay))throw new IllegalArgumentException("NeoForge native v1 fresh diagnostics only");
         if(landing&&!terrain)throw new IllegalArgumentException("Landing requires terrain");
         if(active&&(kind!=Kind.PAPER||terrain||landing))throw new IllegalArgumentException("Distinct Paper-only active phase");
         if(backpack&&!landing)throw new IllegalArgumentException("Backpack requires verified native landing");

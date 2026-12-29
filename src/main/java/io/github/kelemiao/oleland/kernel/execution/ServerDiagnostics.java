@@ -27,12 +27,26 @@ public final class ServerDiagnostics {
             runSessionCommand(args);
             return;
         }
+        if(args.length>0&&(args[0].equals("custom-inspect")||args[0].equals("custom-probe"))){
+            boolean probeCustom=args[0].equals("custom-probe");
+            if(args.length!=(probeCustom?4:2))throw new IllegalArgumentException("custom-inspect DESCRIPTOR | custom-probe DESCRIPTOR APPROVED_DESCRIPTOR_SHA256 RUN_PARENT");
+            var reviewed=CustomCoreReview.inspect(Path.of(args[1]),Path.of(ProcessHandle.current().info().command().orElseThrow()));
+            System.out.printf("custom=%s adapted=%s launch=%s scheduling=%s capabilities=%s review=%s%n",
+                    reviewed.name(),reviewed.adapted(),reviewed.launch(),reviewed.scheduling(),reviewed.capabilities(),reviewed.digest());
+            if(!probeCustom)return;
+            var stage=reviewed.stage(Path.of(args[3]),args[2]);
+            var backend=reviewed.backend(stage,System.out::println);
+            try(var loader=Executors.newVirtualThreadPerTaskExecutor()){runPlatform(backend,loader);}
+            System.out.println("PASS explicitly reviewed known custom adapter native readiness and retreat; no player connected");
+            return;
+        }
         boolean inspect = args.length == 5 && "inspect".equals(args[0]);
         boolean probe = args.length == 7 && "probe".equals(args[0]);
         boolean trace = args.length >= 9 && args.length <= 8 + SignalTrace.CHANNELS && "trace".equals(args[0]);
         if (!inspect && !probe && !trace) throw new IllegalArgumentException(
-                "(inspect|probe) (vanilla|fabric|paper|folia|purpur) TEMPLATE HEAP_MIB (BRIDGE_JAR|-) [APPROVED_SHA256 RUN_PARENT]\n"
-                        + "trace fabric TEMPLATE HEAP_MIB BRIDGE_JAR APPROVED_SHA256 RUN_PARENT (1|10|100) X,Y,Z [X,Y,Z ...]");
+                "(inspect|probe) (vanilla|fabric|paper|folia|purpur|neoforge) TEMPLATE HEAP_MIB (BRIDGE_JAR|-) [APPROVED_SHA256 RUN_PARENT]\n"
+                        + "trace fabric TEMPLATE HEAP_MIB BRIDGE_JAR APPROVED_SHA256 RUN_PARENT (1|10|100) X,Y,Z [X,Y,Z ...]\n"
+                        + "custom-inspect DESCRIPTOR | custom-probe DESCRIPTOR APPROVED_DESCRIPTOR_SHA256 RUN_PARENT");
         var kind = ServerInstallation.Kind.valueOf(args[1].toUpperCase(Locale.ROOT));
         int ticks = 0;
         List<SignalTrace.Point> points = List.of();

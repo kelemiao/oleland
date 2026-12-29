@@ -1,0 +1,21 @@
+modLoader="javafml"
+loaderVersion="[3,)"
+license="MIT"
+
+[[mods]]
+modId="oleland_neoforge_bridge"
+version="%VERSION%"
+displayName="Oleland Native NeoForge Bridge"
+description="Authenticated disposable local NeoForge owner-thread diagnostics; no network channels or arbitrary snapshots."
+[[dependencies.oleland_neoforge_bridge]]
+modId="neoforge"
+type="required"
+versionRange="[21.11.48]"
+ordering="NONE"
+side="SERVER"
+[[dependencies.oleland_neoforge_bridge]]
+modId="minecraft"
+type="required"
+versionRange="[1.21.11]"
+ordering="NONE"
+side="SERVER"

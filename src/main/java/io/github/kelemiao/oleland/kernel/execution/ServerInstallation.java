@@ -16,6 +16,8 @@ public final class ServerInstallation {
     public static final String GAME = "1.21.11";
     private static final String BRIDGE = "mods/oleland-fabric-bridge.jar";
     private static final String BRIDGE_CLASS = "io/github/kelemiao/oleland/bridge/FabricBridge.class";
+    private static final String NEO_BRIDGE="mods/oleland-neoforge-bridge.jar";
+    private static final String NEO_CLASS="io/github/kelemiao/oleland/neoforge/NeoForgeNativeBridge.class";
     private static final String PLATFORM_BRIDGE = "plugins/oleland-platform-bridge.jar";
     private static final String PLATFORM_CLASS = "io/github/kelemiao/oleland/platform/PlatformBridgePlugin.class";
     private static final String PLATFORM_FIXTURE = "io/github/kelemiao/oleland/platform/PlatformFixturePlugin.class";
@@ -26,8 +28,9 @@ public final class ServerInstallation {
     private static final List<String> BASE = List.of("server.jar", "eula.txt");
     private static final List<String> FABRIC = List.of("libraries", "versions", ".fabric", "mods", "config");
 
-    public enum Kind { VANILLA, FABRIC, PAPER, FOLIA, PURPUR;
-        public boolean platform(){return this==PAPER||this==FOLIA||this==PURPUR;}
+    public enum Kind { VANILLA, FABRIC, PAPER, FOLIA, PURPUR, NEOFORGE;
+        public boolean bukkit(){return this==PAPER||this==FOLIA||this==PURPUR;}
+        public boolean platform(){return bukkit()||this==NEOFORGE;}
     }
 
     public record Summary(Kind kind, String game, String loader, Path executable, int heapMiB,
@@ -87,7 +90,7 @@ public final class ServerInstallation {
                     throw new IOException("Expected vanilla " + GAME + " bundler");
                 return "vanilla";
             }
-            if (kind.platform()) {
+            if (kind.bukkit()) {
                 String stem = kind.name().toLowerCase(Locale.ROOT);
                 String[] fields = metadata(jar, "META-INF/versions.list").strip().split("\\t");
                 String api = switch(kind){case PAPER -> "io/papermc/paper/paper-api";case FOLIA -> "dev/folia/folia-api";case PURPUR -> "org/purpurmc/purpur/purpur-api";default -> throw new IOException("Unexpected platform");};
@@ -150,15 +153,32 @@ public final class ServerInstallation {
         regular(java);
         if (!Files.isExecutable(java)) throw new IOException("Java executable unavailable");
         var input = new TreeMap<String, Path>();
-        for (String name : BASE) {
+        for (String name : kind==Kind.NEOFORGE?List.of("eula.txt"):BASE) {
             regular(root.resolve(name));
             input.put(name, root.resolve(name));
         }
         var eula = new Properties();
         try (var stream = Files.newInputStream(input.get("eula.txt"))) { eula.load(stream); }
         if (!"true".equals(eula.getProperty("eula"))) throw new IOException("Missing prior EULA acceptance");
-        String loader = version(kind, input.get("server.jar"));
-        if (kind == Kind.FABRIC) {
+        String loader = kind==Kind.NEOFORGE?"neoforge-"+NeoForgeRelease.VERSION:version(kind,input.get("server.jar"));
+        if(kind==Kind.NEOFORGE){
+            if(bridge==null)throw new IOException("Explicit reviewed NeoForge server-only bridge required");
+            try(var entries=Files.list(root)){
+                if(!Set.copyOf(entries.map(p->p.getFileName().toString()).toList()).equals(Set.of("eula.txt","libraries","config")))
+                    throw new IOException("NeoForge template must contain only fixed installed libraries, prior EULA and disabled version check config");
+            }
+            tree(input,root,root.resolve("libraries"));tree(input,root,root.resolve("config"));
+            if(!input.keySet().stream().filter(p->p.startsWith("config/")).toList().equals(List.of(NeoForgeRelease.CONFIG)))
+                throw new IOException("Only fixed NeoForge version checker config is allowed");
+            NeoForgeRelease.verifyConfig(input.get(NeoForgeRelease.CONFIG));NeoForgeRelease.verifyLibraries(input);
+            bridge=bridge.toAbsolutePath().normalize();regular(bridge);
+            try(var jar=new ZipFile(bridge.toFile())){
+                if(jar.getEntry(NEO_CLASS)==null||jar.getEntry(BRIDGE_CLASS)!=null||jar.getEntry(PLATFORM_CLASS)!=null
+                        ||!metadata(jar,"META-INF/neoforge.mods.toml").contains("modId=\"oleland_neoforge_bridge\""))
+                    throw new IOException("Expected exact server-only NeoForge bridge, never substitute Fabric or Bukkit");
+            }
+            input.put(NEO_BRIDGE,bridge);
+        }else if (kind == Kind.FABRIC) {
             if (bridge == null) throw new IOException("Explicit Fabric bridge required");
             bridge = bridge.toAbsolutePath().normalize();
             regular(bridge);
@@ -183,7 +203,7 @@ public final class ServerInstallation {
                 }
             }
             input.put(BRIDGE, bridge);
-        } else if (kind.platform()) {
+        } else if (kind.bukkit()) {
             if (bridge == null) throw new IOException("Explicit Paper/Folia bridge required");
             bridge = bridge.toAbsolutePath().normalize();
             regular(bridge);
@@ -318,8 +338,8 @@ public final class ServerInstallation {
     }
 
     public Stage stageStaticTerrain(Path pool,String approvedDigest,StaticTerrainPlan terrain,UUID profile,String name)throws IOException{
-        if(!summary.kind().platform())
-            throw new IOException("Static platform terrain requires a reviewed native platform");
+        if(!summary.kind().bukkit())
+            throw new IOException("Static archive unsupported on this platform; only fresh NeoForge native execution is available");
         if(terrain==null||terrain.sourceReview().equals(approvedDigest))
             throw new IOException("Explicit terrain-only scope and distinct source/target review required");
         if((profile==null)!=(name==null)||(name!=null&&!name.matches("[A-Za-z0-9_]{1,16}")))
@@ -378,6 +398,8 @@ public final class ServerInstallation {
             port = listener.getLocalPort();
         }
         var settings = root.resolve("server.properties");
+        // A fresh NeoForge diagnostic without a chosen online profile must stay closed.
+        boolean admissionRequired=profile!=null||terrain!=null||active!=null||summary.kind()==Kind.NEOFORGE;
         Files.writeString(settings, """
                 server-ip=127.0.0.1
                 server-port=%d
@@ -394,9 +416,9 @@ public final class ServerInstallation {
                 white-list=%s
                 enforce-whitelist=%s
                 """.formatted(port,profile!=null&&summary.kind()==Kind.FOLIA?2:1,
-                        profile!=null||terrain!=null||active!=null,profile!=null||terrain!=null||active!=null)+((active!=null||summary.kind()==Kind.VANILLA&&profile!=null)?"pause-when-empty-seconds=-1\n":""), StandardOpenOption.CREATE_NEW);
+                        admissionRequired,admissionRequired)+((active!=null||summary.kind()==Kind.VANILLA&&profile!=null)?"pause-when-empty-seconds=-1\n":""), StandardOpenOption.CREATE_NEW);
         String admission=null;
-        if(profile!=null||terrain!=null||active!=null){
+        if(admissionRequired){
             var whitelist=root.resolve("whitelist.json");
             Files.writeString(whitelist,profile==null?"[]":"[{\"uuid\":\""+profile+"\",\"name\":\""+name+"\"}]",
                     StandardOpenOption.CREATE_NEW);

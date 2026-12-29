@@ -65,6 +65,7 @@ public final class PlatformWireTest {
         rejects(()->terrain.configureLanding(new DataInputStream(InputStream.nullInputStream()),out,freshPoint));
         try{new StaticTerrainPlan.Landing(3,Integer.MAX_VALUE,4);throw new AssertionError("Landing y overflow");}catch(IllegalArgumentException expectedFailure){}
         for(var kind:PlatformWire.Kind.values()){
+            if(kind==PlatformWire.Kind.NEOFORGE)continue;
             var bags=PlatformWire.freshBackpack(kind);var parts=bags.ticket(1).split(":");
             if(!"backpack5".equals(parts[3]))throw new AssertionError("Backpack wire downgraded");
             long owner=Long.parseLong(parts[1]);var auth=Base64.getUrlDecoder().decode(parts[2]);
@@ -81,6 +82,7 @@ public final class PlatformWireTest {
             try{new PlatformBackpack.Slot(0,"minecraft:redstone",65,null);throw new AssertionError("Count overflow");}catch(IllegalArgumentException ok){}
         }
         for(var kind:PlatformWire.Kind.values()){
+            if(kind==PlatformWire.Kind.NEOFORGE)continue;
             var gameplay=PlatformWire.freshGameplay(kind);var parts=gameplay.ticket(1).split(":");
             if(!"gameplay6".equals(parts[3]))throw new AssertionError("Gameplay wire downgraded");
             long owner=Long.parseLong(parts[1]);var auth=Base64.getUrlDecoder().decode(parts[2]);
@@ -103,6 +105,13 @@ public final class PlatformWireTest {
         purpur.accept(hello(pid,pk,PlatformWire.Kind.PURPUR.ordinal()),out);
         rejects(()->purpur.accept(hello(pid,pk,PlatformWire.Kind.PAPER.ordinal()),out));
         rejects(()->purpur.accept(hello(pid,pk,PlatformWire.Kind.FOLIA.ordinal()),out));
+        var neo=PlatformWire.fresh(PlatformWire.Kind.NEOFORGE);
+        String[] nt=neo.ticket(1).split(":");long nid=Long.parseLong(nt[1]);var nk=Base64.getUrlDecoder().decode(nt[2]);
+        neo.accept(hello(nid,nk,PlatformWire.Kind.NEOFORGE.ordinal()),out);
+        rejects(()->neo.accept(hello(nid,nk,PlatformWire.Kind.PURPUR.ordinal()),out));
+        try{PlatformWire.freshGameplay(PlatformWire.Kind.NEOFORGE);throw new AssertionError("NeoForge advertised unsupported gameplay");}catch(IllegalArgumentException expectedNeo){}
+        try{PlatformWire.fresh(PlatformWire.Kind.NEOFORGE,true);throw new AssertionError("NeoForge advertised unsupported terrain");}catch(IllegalArgumentException expectedNeo){}
+        System.out.println("PASS distinct NeoForge native v1 kind, wrong brand and unsupported archive negotiation refused");
         var active=PlatformWire.freshActivePaper();
         String[] activeTicket=active.ticket(1).split(":");
         if(!activeTicket[3].equals("paperphase4"))throw new AssertionError("Active Paper wire downgrade");
