@@ -3,6 +3,7 @@ package io.github.kelemiao.oleland.sandbox;
 import com.mojang.serialization.Lifecycle;
 import io.github.kelemiao.oleland.mixin.session.HolderSetNamedAccessor;
 import net.minecraft.core.Holder;
+import net.minecraft.core.HolderOwner;
 import net.minecraft.core.HolderSet;
 import net.minecraft.core.MappedRegistry;
 import net.minecraft.core.Registry;
@@ -33,12 +34,24 @@ public final class NativeTagEncodingChecks {
         Registry<Item> registry=source.lookupOrThrow(Registries.ITEM);
         holders=NativeTagValues.canonical(ItemTags.PLANKS,registry,registry.getOrThrow(ItemTags.PLANKS).stream().toList());
         target=new RegistryAccess.ImmutableRegistryAccess(List.of(registry));
-        set=HolderSet.emptyNamed(registry,ItemTags.PLANKS);
+        set=newNamed(registry,ItemTags.PLANKS);
         ((HolderSetNamedAccessor)set).oleland$bind(holders);
         names=new TagsApart.Names(source,valid::get);
         TagsApart.publish(target,names);
         names.remember(set,ItemTags.PLANKS,holders);
         before=TagsApart.asTheClientCanRead(target,set,tag).equals(tag);
+    }
+
+    /** Use the real native Named constructor, not the intentionally unreadable emptyNamed sentinel. */
+    @SuppressWarnings("unchecked")
+    private static <T> HolderSet.Named<T> newNamed(HolderOwner<T> owner, TagKey<T> key) {
+        try {
+            var constructor=HolderSet.Named.class.getDeclaredConstructor(HolderOwner.class,TagKey.class);
+            constructor.setAccessible(true);
+            return (HolderSet.Named<T>)constructor.newInstance(owner,key);
+        } catch(ReflectiveOperationException failure) {
+            throw new IllegalStateException("Cannot construct actual private native Named control",failure);
+        }
     }
 
     public boolean namedBefore() {return before;}
@@ -76,7 +89,7 @@ public final class NativeTagEncodingChecks {
         Registry.register(remapped,oak.key(),oak.value());
         remapped.freeze();
         RegistryAccess wrongIds=new RegistryAccess.ImmutableRegistryAccess(List.of(remapped));
-        var one=HolderSet.emptyNamed(registry,ItemTags.PLANKS);
+        var one=newNamed(registry,ItemTags.PLANKS);
         List<Holder<?>> oneValue=List.of(oak);
         ((HolderSetNamedAccessor)one).oleland$bind(oneValue);
         var shifted=new TagsApart.Names(source,()->true);
