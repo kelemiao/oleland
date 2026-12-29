@@ -45,11 +45,11 @@ public final class PhaseProbeClient {
             if(reply.gameTime()>=0&&(!reply.dimension().equals(request.endpoint.dimension)
                     ||reply.centerX()!=request.endpoint.center.x||reply.centerZ()!=request.endpoint.center.z))return;
             pending=null;observed=new Observation(request.endpoint,reply,System.nanoTime());
-            feedback(context.client(),Component.literal(describe(reply)));
+            feedback(context.client(),localized(reply));
         });
         ClientTickEvents.END_CLIENT_TICK.register(mc->{
             if(pending!=null&&(!pending.endpoint.same(mc)||System.nanoTime()>pending.deadline)){
-                if(pending.endpoint.same(mc))feedback(mc,Component.literal("Native phase probe: source did not answer in time; no phase known"));
+                if(pending.endpoint.same(mc))feedback(mc,Component.translatable("oleland.kernel.phase.probe.timeout"));
                 pending=null;
             }
             if(observed!=null&&(!observed.endpoint.same(mc)||System.nanoTime()-observed.at>OBSERVATION_LIFE))observed=null;
@@ -59,22 +59,32 @@ public final class PhaseProbeClient {
     public static int request(){
         var mc=Minecraft.getInstance();var l=mc.getConnection();
         if(mc.player==null||mc.level==null||l==null||mc.hasSingleplayerServer()||SandboxManager.state()!=SandboxManager.State.IDLE
-                ||SandboxSession.current()!=null){feedback(mc,Component.literal("Native phase probe: leave the sandbox and use the real multiplayer connection"));return 0;}
-        var addon=ClientNetworkingImpl.getAddon(l);if(addon==null){feedback(mc,Component.literal("Native phase probe: source not available"));return 0;}
+                ||SandboxSession.current()!=null){feedback(mc,Component.translatable("oleland.kernel.phase.probe.leave"));return 0;}
+        var addon=ClientNetworkingImpl.getAddon(l);if(addon==null){feedback(mc,Component.translatable("oleland.kernel.phase.probe.unavailable"));return 0;}
         var endpoint=new Endpoint(l,l.getConnection(),addon,mc.level.dimension().identifier().toString(),mc.player.chunkPosition());
         if(!endpoint.same(mc)||!ClientPlayNetworking.canSend(Request.TYPE)){
-            feedback(mc,Component.literal("Native phase probe: this source has not opted in; scheduler and RNG remain unknown"));return 0;}
+            feedback(mc,Component.translatable("oleland.kernel.phase.probe.noopt"));return 0;}
         var now=System.nanoTime();
         if(pending!=null||lastEndpoint!=null&&lastEndpoint.wire==endpoint.wire&&now-lastSent<COOLDOWN){
-            feedback(mc,Component.literal("Native phase probe: wait before another request"));return 0;
+            feedback(mc,Component.translatable("oleland.kernel.phase.probe.wait"));return 0;
         }
         long nonce=ThreadLocalRandom.current().nextLong();pending=new Pending(endpoint,nonce,now+TIMEOUT);
         lastEndpoint=endpoint;lastSent=now;observed=null;
         l.send(new ServerboundCustomPayloadPacket(new Request(nonce)));
-        feedback(mc,Component.literal("Native phase probe: requested read-only native source observation"));return 1;
+        feedback(mc,Component.translatable("oleland.kernel.phase.probe.requested"));return 1;
     }
     public static Reply observation(){
         var v=observed;return v==null||System.nanoTime()-v.at>OBSERVATION_LIFE||!v.endpoint.same(Minecraft.getInstance())?null:v.report;
+    }
+    /** Existing kernel diagnostics may consume only this identity- and freshness-checked
+     * report. A queue digest provides no authority to synthesize or migrate missing state. */
+    public static Component diagnostic(){
+        var r=observation();
+        return r==null?Component.translatable("oleland.kernel.phase.probe.none"):localized(r);
+    }
+    private static Component localized(Reply r){
+        if(r.status()!=Status.OK)return Component.translatable("oleland.kernel.phase.probe.denied",r.status().name(),r.missing(),r.inactive());
+        return Component.translatable("oleland.kernel.phase.probe.observed",r.gameTime(),r.dimension(),r.centerX(),r.centerZ(),r.blocks(),r.fluids(),r.events(),r.digest());
     }
     public static String describe(Reply r){
         if(r.status()!=Status.OK)return "Native phase probe: "+r.status()+"; missing="+r.missing()+" inactive="+r.inactive()+", no exact queue digest";

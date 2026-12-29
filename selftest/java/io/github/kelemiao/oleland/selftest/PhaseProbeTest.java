@@ -44,6 +44,9 @@ final class PhaseProbeTest implements SelfTestRun.Stage {
             run.check("native-source-counts",actual.blocks()==2&&actual.fluids()==1&&actual.events()==1&&actual.centerX()==-1&&actual.centerZ()==-1
                     &&actual.missing()==0&&actual.inactive()==0,PhaseProbeClient.describe(actual));
             run.check("independent-native-order-oracle",actual.digest().equals(digest(actual.gameTime())),actual.digest());
+            run.check("existing-kernel-source-evidence",PhaseProbeClient.diagnostic().getString().contains(actual.digest()),
+                    "kernel diagnostic consumes the same authoritative source report");
+            mc.player.connection.sendCommand("oleland kernel");
             first=actual;run.note("source fixture gt="+actual.gameTime()+" digest="+actual.digest());
         }
         if(first!=null&&repeated==0&&ticks-sent>=80){

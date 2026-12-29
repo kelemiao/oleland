@@ -1,4 +1,13 @@
 {
+  "oleland.kernel.phase.probe.none": "Native source phase: no current approved observation. Run /oleland phaseprobe on an opted-in origin.",
+  "oleland.kernel.phase.probe.denied": "Native source phase: %s; missing chunks %s, inactive %s; no exact native queue digest.",
+  "oleland.kernel.phase.probe.observed": "Native source phase at server GT %s %s (%s,%s), 3x3: block ticks %s, fluid ticks %s, events %s, SHA256 %s. Read-only queue evidence, not a restorable frame or RNG.",
+  "oleland.kernel.phase.probe.timeout": "Native phase probe: source did not answer in time; no phase known.",
+  "oleland.kernel.phase.probe.leave": "Native phase probe: leave the sandbox and use the real multiplayer connection.",
+  "oleland.kernel.phase.probe.unavailable": "Native phase probe: source unavailable.",
+  "oleland.kernel.phase.probe.noopt": "Native phase probe: source hasn't opted in; scheduler and RNG remain unknown.",
+  "oleland.kernel.phase.probe.wait": "Native phase probe: wait before another request.",
+  "oleland.kernel.phase.probe.requested": "Native phase probe: requested a read-only source observation.",
   "oleland.message.dimension_choice": "This custom dimension needs an explicit choice. /oleland dimension-snapshot copies only loaded terrain; it does not transfer the source generator or mod logic.",
   "oleland.message.dimension_snapshot": "Opening a visible-terrain snapshot of %s. Its original terrain generator, unseen chunks and custom server rules are not copied.",
   "oleland.message.dimension_normal": "Use the normal sandbox entry in a standard source dimension.",

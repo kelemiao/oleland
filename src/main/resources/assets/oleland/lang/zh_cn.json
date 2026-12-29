@@ -1,4 +1,13 @@
 {
+  "oleland.kernel.phase.probe.none": "原服相位：当前无获准的权威观测。在明确启用的原服执行 /oleland phaseprobe。",
+  "oleland.kernel.phase.probe.denied": "原服相位：%s；缺失区块 %s，未活动区块 %s；无精确原生队列摘要。",
+  "oleland.kernel.phase.probe.observed": "原服相位：服务端 GT %s %s (%s,%s)，3×3 区块：方块计划刻 %s，流体计划刻 %s，待发事件 %s，SHA256 %s。只读队列证据，不是可恢复存档或随机数状态。",
+  "oleland.kernel.phase.probe.timeout": "原服相位探测：来源未及时回应，不能确认相位。",
+  "oleland.kernel.phase.probe.leave": "原服相位探测：先离开沙盒，使用真正的多人原服连接。",
+  "oleland.kernel.phase.probe.unavailable": "原服相位探测：来源不可用。",
+  "oleland.kernel.phase.probe.noopt": "原服相位探测：来源没有明确开启，计划刻和随机数状态未知。",
+  "oleland.kernel.phase.probe.wait": "原服相位探测：稍后再请求。",
+  "oleland.kernel.phase.probe.requested": "原服相位探测：已请求原服只读观测。",
   "oleland.message.dimension_choice": "自定义维度不会自动接管。若只需已加载地形，请输入 /oleland dimension-snapshot；不会复制原服生成器或模组逻辑。",
   "oleland.message.dimension_snapshot": "正在打开 %s 的可见地形快照。不会复制原生成器、未见区块或自定义服务端规则。",
   "oleland.message.dimension_normal": "标准维度请使用原有沙盒入口。",

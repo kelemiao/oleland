@@ -323,6 +323,8 @@ public final class OlelandClient implements ClientModInitializer {
                                     }
                                 }
                             }
+                            if(session==null&&Minecraft.getInstance().level!=null&&!Minecraft.getInstance().hasSingleplayerServer())
+                                report+="\n"+io.github.kelemiao.oleland.sandbox.PhaseProbeClient.diagnostic().getString();
                             context.getSource().sendFeedback(Component.literal(report));
                             return 1;
                         }))
