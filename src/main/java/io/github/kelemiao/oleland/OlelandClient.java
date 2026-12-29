@@ -141,7 +141,14 @@ public final class OlelandClient implements ClientModInitializer {
                                                                         com.mojang.brigadier.arguments.StringArgumentType.getString(c,"kind"),
                                                                         com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(c,"x"),
                                                                         com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(c,"y"),
-                                                                        com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(c,"z")))))))));
+                                                                        com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(c,"z")))
+                                                                .then(ClientCommandManager.literal("backpack")
+                                                                        .executes(c->io.github.kelemiao.oleland.sandbox.IndependentExperiment.terrainBackpack(
+                                                                                com.mojang.brigadier.arguments.StringArgumentType.getString(c,"archive"),
+                                                                                com.mojang.brigadier.arguments.StringArgumentType.getString(c,"kind"),
+                                                                                com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(c,"x"),
+                                                                                com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(c,"y"),
+                                                                                com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(c,"z"))))))))));
     }
     private static void registerOlelandCommands(CommandDispatcher<FabricClientCommandSource> dispatcher){
         dispatcher.register(ClientCommandManager.literal("oleland")
@@ -172,6 +179,10 @@ public final class OlelandClient implements ClientModInitializer {
                                                                         com.mojang.brigadier.arguments.StringArgumentType.getString(c,"archive"),
                                                                         com.mojang.brigadier.arguments.StringArgumentType.getString(c,"sha256"),
                                                                         com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(c,"radius")))))))
+                                .then(ClientCommandManager.literal("fork")
+                                        .executes(c->io.github.kelemiao.oleland.sandbox.PreservedFabricFork.open(1))
+                                        .then(ClientCommandManager.argument("radius",com.mojang.brigadier.arguments.IntegerArgumentType.integer(1,3))
+                                                .executes(c->io.github.kelemiao.oleland.sandbox.PreservedFabricFork.open(com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(c,"radius")))))
                                 .then(ClientCommandManager.literal("export-integrated")
                                         .then(ClientCommandManager.argument("archive",com.mojang.brigadier.arguments.StringArgumentType.word())
                                                 .then(ClientCommandManager.argument("sha256",com.mojang.brigadier.arguments.StringArgumentType.word())
@@ -280,6 +291,11 @@ public final class OlelandClient implements ClientModInitializer {
                                     if (restored != null) report += "\nLanding @GT " + restored.tick()
                                             + " blocks=" + restored.blocks() + " fluids=" + restored.fluids()
                                             + " events=" + restored.events() + " skipped=" + restored.skipped();
+                                    if(restored!=null)report+="\n"+Component.translatable("oleland.kernel.phase.landing",
+                                            restored.loadedSourceChunks(),restored.missingSourceChunks(),restored.inactiveSourceChunks(),
+                                            restored.sourcePendingWithoutOrder(),restored.sourceAmbiguousOrders(),
+                                            restored.targetMissing(),restored.targetMismatch(),restored.targetOverlap()).getString();
+                                    else report+="\n"+Component.translatable(localTicks==null?"oleland.kernel.phase.unobserved":"oleland.kernel.phase.pending").getString();
                                     if (info.servux() || localTicks != null) {
                                         var blocks = inputs.blocks();
                                         var entities = inputs.entities();

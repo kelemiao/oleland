@@ -192,6 +192,10 @@ final class SingleplayerTest implements Stage {
                     var restored = s.restoredTicks();
                     if (restored == null || restored.blocks() < 1 || !level.getBlockTicks().hasScheduledTick(scheduled, Blocks.GLASS))
                         return "missing scheduled tick " + restored;
+                    if(restored.loadedSourceChunks()+restored.missingSourceChunks()!=9||restored.loadedSourceChunks()<1
+                            ||restored.inactiveSourceChunks()>restored.loadedSourceChunks()||restored.sourcePendingWithoutOrder()<0
+                            ||restored.sourceAmbiguousOrders()<0||restored.skipped()!=restored.targetMissing()+restored.targetMismatch()+restored.targetOverlap())
+                        return "inconsistent authoritative landing coverage "+restored;
                     if (restored.fluids() < 1 || !level.getFluidTicks().hasScheduledTick(water, Fluids.WATER))
                         return "missing scheduled fluid " + restored;
                     var data = level.getBlockEntity(barrel);

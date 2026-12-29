@@ -30,6 +30,7 @@ final class SmokeTest implements Stage {
     private int partTicks;
     private boolean timeRequested;
     private long timeTarget;
+    private net.minecraft.core.BlockPos replayProbe;
 
     SmokeTest(SelfTestProperties properties) {
         this.stayTicks = properties.stayTicks();
@@ -56,6 +57,8 @@ final class SmokeTest implements Stage {
                             .orElseThrow().getMetadata().getVersion().getFriendlyString();
                     run.check("display-version-matches-fabric", loaded.equals(OlelandClient.VERSION),
                             "Fabric " + loaded + ", display " + OlelandClient.VERSION);
+                    replayProbe=io.github.kelemiao.oleland.sandbox.DeferredPacketChecks.actualSignEditor(mc);
+                    run.check("native-ordered-sign-editor",true,"real sign GUI opened before the native replacement at "+replayProbe);
                     timeRequested = true;
                     requestTime(mc, run);
                 } else {
@@ -88,6 +91,8 @@ final class SmokeTest implements Stage {
         long current = mc.level.getDayTime();
         timeTarget = ((current / TIME_TOLERANCE_TICKS + 60L) * TIME_TOLERANCE_TICKS) % DAY_LENGTH_TICKS;
         run.note("requesting day time " + timeTarget + " (currently " + current + ")");
-        mc.player.connection.sendCommand("time set " + timeTarget);
+        // Server acknowledges only if none of the local replay edits affected its world.
+        mc.player.connection.sendCommand("execute if block "+replayProbe.getX()+" "+replayProbe.getY()+" "
+                +replayProbe.getZ()+" minecraft:air run time set "+timeTarget);
     }
 }

@@ -4,10 +4,14 @@ $output = Join-Path $PSScriptRoot ([guid]::NewGuid().ToString('N'))
 $classes = New-Item -Path $output -ItemType Directory
 try {
     $files = (Get-ChildItem -LiteralPath "$kernel/execution" -Filter '*.java').FullName
-    $tests = 'DisposableWorldStoreTest', 'SessionPoolTest', 'PlayAddonOwnershipTest', 'InboundAuthorityTest', 'TerrainHandoffTest', 'CommandRouteTest', 'SessionArchiveTest', 'InitialPlaybackTest', 'RollbackJournalTest', 'ReturnJournalTest', 'EntryHandoffTest', 'InputEvidenceTest', 'KernelTest', 'BackendTest', 'ClockBridgeTest', 'PlatformWireTest', 'InstallationTest', 'ProcessFailureTest' |
+    $tests = 'NativeDisplayDriverTest', 'NativeConnectionDriverTest', 'DisposableWorldStoreTest', 'SessionPoolTest', 'PlayAddonOwnershipTest', 'InboundAuthorityTest', 'TerrainHandoffTest', 'CommandRouteTest', 'SessionArchiveTest', 'InitialPlaybackTest', 'RollbackJournalTest', 'ReturnJournalTest', 'EntryHandoffTest', 'InputEvidenceTest', 'KernelTest', 'BackendTest', 'ClockBridgeTest', 'PlatformWireTest', 'InstallationTest', 'ProcessFailureTest' |
         ForEach-Object { Join-Path $PSScriptRoot "$_.java" }
-    javac --release 21 -encoding UTF-8 -d $output "$kernel/DisposableWorldStore.java" "$kernel/SessionPool.java" "$kernel/PlayAddonOwnership.java" "$kernel/InboundAuthority.java" "$kernel/TerrainHandoff.java" "$kernel/CommandRoute.java" "$kernel/InitialPlayback.java" "$kernel/RollbackJournal.java" "$kernel/ReturnJournal.java" "$kernel/EntryHandoff.java" "$kernel/EntryOutbox.java" "$kernel/ServerLane.java" "$kernel/SessionLifecycle.java" "$kernel/InputEvidence.java" @tests @files
+    javac --release 21 -encoding UTF-8 -d $output "$kernel/NativeDisplayDriver.java" "$kernel/NativeConnectionDriver.java" "$kernel/DisposableWorldStore.java" "$kernel/SessionPool.java" "$kernel/PlayAddonOwnership.java" "$kernel/InboundAuthority.java" "$kernel/TerrainHandoff.java" "$kernel/CommandRoute.java" "$kernel/InitialPlayback.java" "$kernel/RollbackJournal.java" "$kernel/ReturnJournal.java" "$kernel/EntryHandoff.java" "$kernel/EntryOutbox.java" "$kernel/ServerLane.java" "$kernel/SessionLifecycle.java" "$kernel/InputEvidence.java" @tests @files
     if ($LASTEXITCODE -ne 0) { throw 'Kernel test compilation failed' }
+    java -cp $output NativeDisplayDriverTest
+    if ($LASTEXITCODE -ne 0) { throw 'Native display driver test failed' }
+    java -cp $output NativeConnectionDriverTest
+    if ($LASTEXITCODE -ne 0) { throw 'Native connection driver test failed' }
     java -cp $output DisposableWorldStoreTest
     if ($LASTEXITCODE -ne 0) { throw 'Disposable world ownership test failed' }
     java -cp $output SessionPoolTest

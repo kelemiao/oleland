@@ -228,6 +228,14 @@ public final class ServerInstallation {
         return stage(pool,approvedDigest,null,null,null,null);
     }
 
+    /** A real second client authenticates normally; the native whitelist and the
+     * transfer bridge both admit only the one explicitly reviewed source profile. */
+    public Stage stageFabricFork(Path pool,String approvedDigest,UUID profile,String name)throws IOException{
+        if(summary.kind()!=Kind.FABRIC||profile==null||name==null||!name.matches("[A-Za-z0-9_]{1,16}"))
+            throw new IOException("A named native Fabric profile is required");
+        return stage(pool,approvedDigest,profile,name,null,null);
+    }
+
     /** Native online-only admission for the explicit fresh platform UI. Folia
      * 1.21.11 counts one connection in login and configuration separately, so
      * max-players=1 rejects the first connection. Permit two reservations only
@@ -249,10 +257,15 @@ public final class ServerInstallation {
     public Stage stageStaticTerrain(Path pool,String approvedDigest,StaticTerrainPlan terrain,UUID profile,String name)throws IOException{
         if(summary.kind()!=Kind.PAPER&&summary.kind()!=Kind.FOLIA)
             throw new IOException("Static platform terrain requires Paper or Folia");
-        if(terrain==null||terrain.sourceReview().equals(approvedDigest)||terrain.scope()!=StaticTerrainPlan.Scope.TERRAIN_ONLY_DISCARD_PLAYER_AND_WORLD_PHASE)
+        if(terrain==null||terrain.sourceReview().equals(approvedDigest))
             throw new IOException("Explicit terrain-only scope and distinct source/target review required");
         if((profile==null)!=(name==null)||(name!=null&&!name.matches("[A-Za-z0-9_]{1,16}")))
             throw new IOException("Expected a separately chosen native profile or no login");
+        if(terrain.backpack()!=null){
+            String launcher=summary.kind()==Kind.PAPER?PaperActivePlan.VERIFIED_PAPER_SHA256:"f52c408490a0225611e67907a3ca19f7e6da2c6bc899e715d5f46844e7103c39";
+            if(!terrain.backpack().profile().equals(profile)||!launcher.equals(files.get("server.jar").digest()))
+                throw new IOException("Native backpack requires archived profile and exact reviewed platform build");
+        }
         return stage(pool,approvedDigest,profile,name,terrain,null);
     }
 
@@ -324,7 +337,7 @@ public final class ServerInstallation {
                 generated.put("world/region/"+region.name(),new Entry(path,Files.size(path),digest(path)));
             }
         }
-        return new Stage(root, port, digest(settings),admission,terrain==null?List.of():terrain.chunks(),terrain==null?null:terrain.landing(),active,generated);
+        return new Stage(root, port, digest(settings),admission,terrain==null?List.of():terrain.chunks(),terrain==null?null:terrain.landing(),terrain==null?null:terrain.backpack(),active,generated);
     }
 
     /** Opaque per-run handle. Never point a launch at the original template. */
@@ -334,16 +347,18 @@ public final class ServerInstallation {
         private final String settings, whitelist;
         private final List<StaticTerrainPlan.ChunkProof> terrain;
         private final StaticTerrainPlan.Landing landing;
+        private final PlatformBackpack backpack;
+        public PlatformBackpack backpack(){return backpack;}
         private final PaperActivePlan active;
         private final Map<String,Entry> generated;
         private boolean claimed;
 
-        private Stage(Path root, int port, String settings,String whitelist,List<StaticTerrainPlan.ChunkProof> terrain,StaticTerrainPlan.Landing landing,PaperActivePlan active,Map<String,Entry> generated) {
+        private Stage(Path root, int port, String settings,String whitelist,List<StaticTerrainPlan.ChunkProof> terrain,StaticTerrainPlan.Landing landing,PlatformBackpack backpack,PaperActivePlan active,Map<String,Entry> generated) {
             this.root = root;
             this.port = port;
             this.settings = settings;
             this.whitelist=whitelist;
-            this.terrain=List.copyOf(terrain);this.landing=landing;this.active=active;this.generated=Map.copyOf(generated);
+            this.terrain=List.copyOf(terrain);this.landing=landing;this.backpack=backpack;this.active=active;this.generated=Map.copyOf(generated);
         }
 
         public Summary profile() { return summary; }

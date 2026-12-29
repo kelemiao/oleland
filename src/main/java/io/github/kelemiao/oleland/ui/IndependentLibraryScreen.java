@@ -53,6 +53,7 @@ public final class IndependentLibraryScreen extends FieldScreen {
         offset=Math.max(0,Math.min(offset,index));
         if(index>=offset+6)offset=index-5;
     }
+    private static boolean mcLocalSource(){var s=Minecraft.getInstance().getSingleplayerServer();return s!=null&&!s.isPublished();}
     private void launch(){
         var name=selectedArchive();
         if(name!=null&&!IndependentExperiment.busy())IndependentExperiment.launch(name);
@@ -85,7 +86,11 @@ public final class IndependentLibraryScreen extends FieldScreen {
         String phase=IndependentExperiment.status();
         String ready=(fabric?tr("Fabric 已审核","Fabric reviewed"):tr("Fabric 缺审核配置","Fabric review missing"))
                 +"  /  "+phase;
-        c.label(ready,x+10,y+6,12,fabric?MINT:WARN,w-20);
+        boolean sourceFork=mcLocalSource()&&fabric&&!IndependentExperiment.busy();
+        int forkWidth=Math.min(128,w/3);
+        c.label(ready,x+10,y+6,12,fabric?MINT:WARN,w-20-(sourceFork?forkWidth:0));
+        if(sourceFork)button(c,tr("双窗口 · 保留原服","Keep source · fork"),x+w-forkWidth,y,forkWidth,25,
+                PANEL,MINT,()->io.github.kelemiao.oleland.sandbox.PreservedFabricFork.open(1));
         y+=33;
         boolean live=Minecraft.getInstance().level!=null;
         int rows=Math.max(1,Math.min(6,(c.h-y-(live?111:81))/28));

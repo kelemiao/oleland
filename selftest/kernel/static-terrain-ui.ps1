@@ -4,7 +4,7 @@ param(
  [Parameter(Mandatory=$true)][string]$FabricTemplate,[Parameter(Mandatory=$true)][string]$FabricBridge,
  [Parameter(Mandatory=$true)][string]$PaperTemplate,[Parameter(Mandatory=$true)][string]$FoliaTemplate,
  [Parameter(Mandatory=$true)][string]$PlatformBridge,
- [Parameter(Mandatory=$true)][string]$Java
+ [Parameter(Mandatory=$true)][string]$Java,[switch]$BackpackOnly
 )
 $ErrorActionPreference='Stop'
 $root=(Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')).Path
@@ -23,6 +23,7 @@ $values=@{
 foreach($template in @($values.fabricTemplate,$values.paperTemplate,$values.foliaTemplate)){
  if(!(Select-String -LiteralPath (Join-Path $template 'eula.txt') -Pattern '^eula=true$' -Quiet)){throw 'Already accepted loopback test EULA required'}
 }
+if($BackpackOnly){$values.backpackOnly='true'}
 $prior=$env:JAVA_TOOL_OPTIONS
 try{
  $env:JAVA_TOOL_OPTIONS=($values.GetEnumerator()|ForEach-Object{' "-Doleland.test.'+$_.Key+'='+$_.Value+'"'}) -join ''

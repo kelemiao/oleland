@@ -13,7 +13,7 @@ import java.util.Base64;
  */
 public final class PlatformWire {
     public static final String ENV = "OLELAND_PLATFORM_BRIDGE_V1";
-    private static final int MAGIC = 0x4f4c5042, VERSION = 1, TERRAIN_VERSION=2, LANDING_VERSION=3, ACTIVE_VERSION=4, SECRET = 32;
+    private static final int MAGIC = 0x4f4c5042, VERSION = 1, TERRAIN_VERSION=2, LANDING_VERSION=3, ACTIVE_VERSION=4, BACKPACK_VERSION=5, SECRET = 32;
     public enum Kind { PAPER, FOLIA }
     public record Clock(boolean accepted, long gameTime, boolean frozen, boolean stepping, float rate) {
         public Clock {
@@ -48,6 +48,8 @@ public final class PlatformWire {
         Reading observe(SignalTrace.Point point) throws Exception;
         default TerrainReading terrain(int x,int z)throws Exception{throw new UnsupportedOperationException("No terrain capability");}
         default boolean configureLanding(StaticTerrainPlan.Landing landing)throws Exception{return false;}
+        default boolean configureBackpack(PlatformBackpack pack)throws Exception{return false;}
+        default PlatformBackpack.State backpackState()throws Exception{return PlatformBackpack.State.FAILED;}
         default boolean confirmTerrain()throws Exception{return false;}
         default PaperActivePlan.Reading prepareActive(int x,int z,WorldContext context,java.util.List<PaperActivePlan.Event> events)throws Exception{throw new UnsupportedOperationException("No active Paper phase");}
         default boolean confirmActive()throws Exception{return false;}
@@ -55,15 +57,16 @@ public final class PlatformWire {
     }
 
     private final Kind kind;
-    private final boolean terrain, landing, active;
+    private final boolean terrain, landing, active, backpack;
     private final long session;
     private final byte[] secret;
     private long sequence;
 
-    private PlatformWire(Kind kind,long session,byte[] secret,boolean terrain,boolean landing,boolean active) {
+    private PlatformWire(Kind kind,long session,byte[] secret,boolean terrain,boolean landing,boolean active,boolean backpack) {
         if(landing&&!terrain)throw new IllegalArgumentException("Landing requires terrain");
         if(active&&(kind!=Kind.PAPER||terrain||landing))throw new IllegalArgumentException("Distinct Paper-only active phase");
-        this.terrain=terrain;this.landing=landing;this.active=active;
+        if(backpack&&!landing)throw new IllegalArgumentException("Backpack requires verified native landing");
+        this.backpack=backpack;this.terrain=terrain;this.landing=landing;this.active=active;
         this.kind = kind;
         this.session = session;
         this.secret = secret.clone();
@@ -74,16 +77,21 @@ public final class PlatformWire {
     static PlatformWire fresh(Kind kind,boolean terrain,boolean landing) {
         var random = new SecureRandom();
         byte[] secret = new byte[SECRET]; random.nextBytes(secret);
-        return new PlatformWire(kind, random.nextLong(), secret,terrain,landing,false);
+        return new PlatformWire(kind, random.nextLong(), secret,terrain,landing,false,false);
     }
 
     static PlatformWire freshActivePaper(){
         var random=new SecureRandom();byte[] secret=new byte[SECRET];random.nextBytes(secret);
-        return new PlatformWire(Kind.PAPER,random.nextLong(),secret,false,false,true);
+        return new PlatformWire(Kind.PAPER,random.nextLong(),secret,false,false,true,false);
     }
 
+    static PlatformWire freshBackpack(Kind kind){
+        var random=new SecureRandom();byte[] secret=new byte[SECRET];random.nextBytes(secret);
+        return new PlatformWire(kind,random.nextLong(),secret,true,true,false,true);
+    }
+    private int version(){return backpack?BACKPACK_VERSION:active?ACTIVE_VERSION:landing?LANDING_VERSION:terrain?TERRAIN_VERSION:VERSION;}
     String ticket(int port) {
-        return port + ":" + session + ":" + Base64.getUrlEncoder().withoutPadding().encodeToString(secret)+(active?":paperphase4":landing?":terrain3":terrain?":terrain2":"");
+        return port + ":" + session + ":" + Base64.getUrlEncoder().withoutPadding().encodeToString(secret)+(backpack?":backpack5":active?":paperphase4":landing?":terrain3":terrain?":terrain2":"");
     }
 
     private static void require(boolean valid) throws IOException {
@@ -91,7 +99,7 @@ public final class PlatformWire {
     }
 
     void accept(DataInputStream in, DataOutputStream out) throws IOException {
-        require(in.readInt()==MAGIC && in.readInt()==(active?ACTIVE_VERSION:landing?LANDING_VERSION:terrain?TERRAIN_VERSION:VERSION) && in.readLong()==session);
+        require(in.readInt()==MAGIC && in.readInt()==version() && in.readLong()==session);
         byte[] supplied = new byte[SECRET];
         in.readFully(supplied);
         require(MessageDigest.isEqual(secret, supplied) && in.readUnsignedByte()==kind.ordinal());
@@ -146,6 +154,13 @@ public final class PlatformWire {
         return accepted;
     }
 
+    boolean configureBackpack(DataInputStream in,DataOutputStream out,PlatformBackpack value)throws IOException{
+        require(backpack);header(out,9);value.write(out);out.flush();reply(in);return in.readBoolean();
+    }
+    PlatformBackpack.State backpackState(DataInputStream in,DataOutputStream out)throws IOException{
+        require(backpack);header(out,10);out.flush();reply(in);int status=in.readUnsignedByte();
+        require(status<PlatformBackpack.State.values().length);return PlatformBackpack.State.values()[status];
+    }
     boolean confirmTerrain(DataInputStream in,DataOutputStream out)throws IOException{
         require(terrain);header(out,4);out.flush();reply(in);return in.readBoolean();
     }
@@ -172,17 +187,17 @@ public final class PlatformWire {
 
     public static Peer connect(String ticket, Kind kind) throws IOException {
         String[] parts=ticket.split(":", -1);
-        require(parts.length==3||(parts.length==4&&(parts[3].equals("terrain2")||parts[3].equals("terrain3")||parts[3].equals("paperphase4"))));
-        boolean active=parts.length==4&&parts[3].equals("paperphase4"),terrain=parts.length==4&&!active,landing=terrain&&parts[3].equals("terrain3");
+        require(parts.length==3||(parts.length==4&&(parts[3].equals("terrain2")||parts[3].equals("terrain3")||parts[3].equals("paperphase4")||parts[3].equals("backpack5"))));
+        boolean active=parts.length==4&&parts[3].equals("paperphase4"),terrain=parts.length==4&&!active,backpack=terrain&&parts[3].equals("backpack5"),landing=terrain&&(parts[3].equals("terrain3")||backpack);
         require(!active||kind==Kind.PAPER);
         byte[] secret=Base64.getUrlDecoder().decode(parts[2]); require(secret.length==SECRET);
-        var wire=new PlatformWire(kind, Long.parseLong(parts[1]), secret,terrain,landing,active);
+        var wire=new PlatformWire(kind, Long.parseLong(parts[1]), secret,terrain,landing,active,backpack);
         var socket=new Socket();
         try {
             socket.connect(new InetSocketAddress("127.0.0.1", Integer.parseInt(parts[0])), 5000);
             socket.setTcpNoDelay(true); socket.setSoTimeout(15000);
             var peer=new Peer(wire, socket);
-            peer.out.writeInt(MAGIC); peer.out.writeInt(active?ACTIVE_VERSION:landing?LANDING_VERSION:terrain?TERRAIN_VERSION:VERSION); peer.out.writeLong(wire.session);
+            peer.out.writeInt(MAGIC); peer.out.writeInt(wire.version()); peer.out.writeLong(wire.session);
             peer.out.write(wire.secret); peer.out.writeByte(kind.ordinal()); peer.out.flush();
             require(peer.in.readBoolean());
             return peer;
@@ -202,7 +217,7 @@ public final class PlatformWire {
             out=new DataOutputStream(new BufferedOutputStream(socket.getOutputStream()));
         }
         public void serve(Handler handler) throws Exception {
-            var verifiedChunks=new java.util.HashSet<String>();boolean terrainConfirmed=false,landingConfigured=false,activePrepared=false,activeConfirmed=false;
+            var verifiedChunks=new java.util.HashSet<String>();boolean terrainConfirmed=false,landingConfigured=false,backpackConfigured=false,activePrepared=false,activeConfirmed=false;
             while (true) {
                 require(in.readLong()==wire.session && in.readLong()==++wire.sequence);
                 int opcode=in.readUnsignedByte();
@@ -230,7 +245,7 @@ public final class PlatformWire {
                         out.writeInt(x);out.writeInt(z);out.writeLong(reading.gameTime());out.writeBoolean(true);out.writeUTF(reading.sha256());
                     }
                     case 4 -> {
-                        require(wire.terrain&&!terrainConfirmed&&!verifiedChunks.isEmpty()&&(!wire.landing||landingConfigured));
+                        require(wire.terrain&&!terrainConfirmed&&!verifiedChunks.isEmpty()&&(!wire.landing||landingConfigured)&&(!wire.backpack||backpackConfigured));
                         terrainConfirmed=handler.confirmTerrain();out.writeBoolean(terrainConfirmed);
                     }
                     case 5 -> {
@@ -256,6 +271,13 @@ public final class PlatformWire {
                     }
                     case 8 -> {
                         require(wire.active&&activeConfirmed);handler.readActive().write(out);
+                    }
+                    case 9 -> {
+                        require(wire.backpack&&landingConfigured&&!terrainConfirmed&&!backpackConfigured);
+                        backpackConfigured=handler.configureBackpack(PlatformBackpack.read(in));out.writeBoolean(backpackConfigured);
+                    }
+                    case 10 -> {
+                        require(wire.backpack&&terrainConfirmed&&backpackConfigured);out.writeByte(handler.backpackState().ordinal());
                     }
                     default -> throw new IOException("Unsupported platform operation");
                 }

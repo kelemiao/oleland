@@ -11,7 +11,7 @@ import java.util.concurrent.CompletionStage;
 public interface ExecutionBackend<H extends ExecutionBackend.Host> {
     enum Deployment { EMBEDDED, PROCESS }
     enum Scheduling { SINGLE, REGIONS }
-    enum Capability { LOCAL_HANDOFF, GLOBAL_CLOCK, SIGNAL_RECORDER, CHUNK_SNAPSHOT, PLAYER_SNAPSHOT, FROZEN_SESSION, WORLD_CONTEXT, STATIC_TERRAIN_IMPORT, ACTIVE_PAPER_PHASE, REGION_OBSERVATION }
+    enum Capability { LOCAL_HANDOFF, GLOBAL_CLOCK, SIGNAL_RECORDER, CHUNK_SNAPSHOT, PLAYER_SNAPSHOT, FROZEN_SESSION, WORLD_CONTEXT, STATIC_TERRAIN_IMPORT, ACTIVE_PAPER_PHASE, REGION_OBSERVATION, VERIFIED_BACKPACK }
 
     record Profile(String id, Deployment deployment, Scheduling scheduling, Set<Capability> capabilities) {
         public Profile {

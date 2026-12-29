@@ -2,12 +2,16 @@ param(
  [Parameter(Mandatory=$true)][string]$FabricTemplate,[Parameter(Mandatory=$true)][string]$FabricBridge,
  [Parameter(Mandatory=$true)][string]$FabricFixture,[Parameter(Mandatory=$true)][string]$PaperTemplate,
  [Parameter(Mandatory=$true)][string]$FoliaTemplate,[Parameter(Mandatory=$true)][string]$PlatformBridge,
- [Parameter(Mandatory=$true)][string]$ActiveArchive,[Parameter(Mandatory=$true)][string]$ActiveReview,
- [switch]$OfflineSyntheticLogin,[string]$JavaHome='C:\Program Files\Java\jdk-21.0.10'
+ [string]$ActiveArchive,[string]$ActiveReview,
+ [switch]$OfflineSyntheticLogin,[switch]$Backpack,[string]$MappedCache,[string]$JavaHome='C:\Program Files\Java\jdk-21.0.10'
 )
 $ErrorActionPreference='Stop'
 $root=(Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')).Path
 $work=Join-Path $root ('build/kernel-tests/static-terrain-'+[guid]::NewGuid().ToString('N'))
+if($Backpack){
+ if($OfflineSyntheticLogin){throw 'Choose one scope per run'}
+ $ActiveArchive='unused';$ActiveReview='unused'
+}elseif(!$ActiveArchive -or !$ActiveReview){throw 'Reviewed active archive required for the existing terrain negative control'}
 $source=Join-Path $work 'source'
 New-Item -ItemType Directory -Path $source|Out-Null
 $FabricTemplate=(Resolve-Path -LiteralPath $FabricTemplate).Path
@@ -30,7 +34,7 @@ Copy-Item -LiteralPath $FabricBridge -Destination "$source/mods/oleland-fabric-b
 Copy-Item -LiteralPath $FabricFixture -Destination "$source/mods/oleland-bridge-fixture.jar"
 New-Item -ItemType File -Path "$source/oleland-static-terrain.fixture"|Out-Null
 $kernel=Join-Path $root 'src/main/java/io/github/kelemiao/oleland/kernel'
-$cache=Join-Path $root '.gradle/loom-cache'
+$cache=if($MappedCache){(Resolve-Path -LiteralPath $MappedCache).Path}else{Join-Path $root '.gradle/loom-cache'}
 $mapped=Get-ChildItem $cache -Recurse -Filter 'minecraft-merged*1.21.11*.jar'|Where Name -notmatch 'sources|javadoc'|Select -First 1
 $deps=Join-Path $cache 'projects/1.21.11/remapClasspath.txt'
 if(!$mapped -or !(Test-Path $deps)){throw 'No mapped 1.21.11 classpath'}
@@ -40,10 +44,10 @@ $prior=$env:CLASSPATH; $java=Join-Path $JavaHome 'bin/java.exe'
 Push-Location -LiteralPath $work
 try {
  $env:CLASSPATH="$classes;$($mapped.FullName);"+(Get-Content -LiteralPath $deps -Raw).Trim()
- & (Join-Path $JavaHome 'bin/javac.exe') --release 21 -proc:none -encoding UTF-8 -d $classes "$kernel/ServerLane.java" @files "$kernel/nativeplay/NativePlayerData.java" "$kernel/nativeplay/NativeStaticTerrain.java" "$PSScriptRoot/PlayerProcessTest.java" "$PSScriptRoot/SessionTrace.java" "$PSScriptRoot/PlatformTerrainTest.java" "$PSScriptRoot/PlatformOfflineLandingTest.java" "$PSScriptRoot/OfflineLandingLogin.java"
+ & (Join-Path $JavaHome 'bin/javac.exe') --release 21 -proc:none -encoding UTF-8 -d $classes "$kernel/ServerLane.java" @files "$kernel/nativeplay/NativePlayerData.java" "$kernel/nativeplay/NativeScheduledPhase.java" "$kernel/nativeplay/NativeStaticTerrain.java" "$PSScriptRoot/PlayerProcessTest.java" "$PSScriptRoot/SessionTrace.java" "$PSScriptRoot/PlatformTerrainTest.java" "$PSScriptRoot/PlatformOfflineLandingTest.java" "$PSScriptRoot/OfflineLandingLogin.java"
  if($LASTEXITCODE -ne 0){throw 'Static native test compile failed'}
  Write-Output "Static terrain work=$work port=$port"
- $optional=@();if($OfflineSyntheticLogin){$optional+= "offline-synthetic"}
+ $optional=@();if($Backpack){$optional+="backpack"}elseif($OfflineSyntheticLogin){$optional+= "offline-synthetic"}
  & $java PlatformTerrainTest $java $source $port $FabricTemplate $FabricBridge $PaperTemplate $FoliaTemplate $PlatformBridge $work $ActiveArchive $ActiveReview @optional |
   Tee-Object -FilePath "$work/probe.log"
  if($LASTEXITCODE -ne 0){throw 'Static native process test failed'}

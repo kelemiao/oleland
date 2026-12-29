@@ -41,6 +41,36 @@ final class IngressNativeChecks {
     }
 
     static void routes(SelfTestRun run, SandboxSession owner, ClientPacketListener real, String phase) {
+        var installed = owner.sandboxListener();
+        // The actual source listener is a valid native PLAY endpoint, but it can never authenticate
+        // this session's secondary login. Null payload is deliberately unreadable if wrongly admitted.
+        owner.loginArrived(real, null);
+        run.check("native-link-"+phase+"-source-cannot-log-in-secondary",
+                owner.isReady() && installed!=null && installed==owner.sandboxListener()
+                        && installed.getConnection().getPacketListener()==installed && !owner.ownsLocal(real.getConnection()),
+                "foreign native login rejected; exact installed secondary play link retained");
+        run.check("native-tags-"+phase+"-server-registry-owned",
+                io.github.kelemiao.oleland.sandbox.TagsApart.ownsEncoder(owner.server().registryAccess())
+                        && !io.github.kelemiao.oleland.sandbox.TagsApart.ownsEncoder(net.minecraft.client.Minecraft.getInstance().level.registryAccess()),
+                "actual private server codec has a source-specific tag scope; original world registry has none");
+        run.check("native-tags-"+phase+"-cross-generation-codec",io.github.kelemiao.oleland.sandbox.TagCodecNativeProof.separate(),
+                "real buffer same tag object: private missing=inline, known=by name, unowned=by name, missing again=inline");
+        if ("active".equals(phase)) {
+            var mc=net.minecraft.client.Minecraft.getInstance();
+            var previous=mc.gameMode;
+            var replacement=new net.minecraft.client.multiplayer.MultiPlayerGameMode(mc,real);
+            var localWhileReplaced=new AtomicInteger(); var realWhileReplaced=new AtomicInteger();
+            var harmless=new net.minecraft.network.protocol.game.ClientboundSetActionBarTextPacket(
+                    net.minecraft.network.chat.Component.literal("view-proof"));
+            try {
+                mc.gameMode=replacement; // two actual controllers; same native world, listener and player
+                SandboxSession.dispatch(installed,harmless,localWhileReplaced::incrementAndGet);
+                SandboxSession.dispatch(real,harmless,realWhileReplaced::incrementAndGet);
+            } finally { mc.gameMode=previous; }
+            run.check("native-view-replacement-does-not-receive-sandbox-display",localWhileReplaced.get()==0
+                            && realWhileReplaced.get()==1 && owner.inCharge() && mc.gameMode==previous,
+                    "same physical world: replacement native controller rejects sandbox render; current source handled as native");
+        }
         var origin = addon(real);
         var local = addon(owner.sandboxListener());
         run.check("ingress-"+phase+"-native-addons",origin!=null && local!=null && origin!=local,

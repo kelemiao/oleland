@@ -47,7 +47,7 @@ public abstract class ConnectionMixin implements SandboxSession.Wire {
     @Inject(method = "send(Lnet/minecraft/network/protocol/Packet;Lio/netty/channel/ChannelFutureListener;Z)V", at = @At("HEAD"), cancellable = true)
     private void oleland$outbound(Packet<?> packet, ChannelFutureListener listener, boolean flush, CallbackInfo ci) {
         Connection connection = (Connection) (Object) this;
-        if (SandboxSession.toTheSandbox(connection, packet)) {
+        if (io.github.kelemiao.oleland.sandbox.PreservedFabricFork.blocks(connection, packet) || SandboxSession.toTheSandbox(connection, packet)) {
             ci.cancel();
         } else if (packet instanceof ServerboundAcceptTeleportationPacket ack) {
             // Remember only packets actually routed to THIS wire. The local server

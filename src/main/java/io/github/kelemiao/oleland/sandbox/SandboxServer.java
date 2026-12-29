@@ -108,12 +108,6 @@ public final class SandboxServer extends IntegratedServer implements ExecutionBa
     public final ViaBlocks viaBlocks = new ViaBlocks();
     private static final String WORLD_NAME = "Oleland sandbox";
     /**
-     * How the loaded data of a sandbox world becomes its stem. It is an object of its own, so that a
-     * sandbox's world being loaded can be told from any other, see {@code WorldLoaderMixin}.
-     */
-    private static final WorldLoader.ResultFactory<WorldData, WorldStem> STEM_FACTORY =
-            WorldStem::new;
-    /**
      * How far around the player, in chunks, this server loads before placing them; vanilla loads three.
      * Everything else is generated once the player is placed and their chunks are asked for.
      */
@@ -297,11 +291,6 @@ public final class SandboxServer extends IntegratedServer implements ExecutionBa
                 .resolve("oleland").resolve("sandboxes");
     }
 
-    /** The factory a sandbox's world is loaded with; the last step of the load can be told by it. */
-    public static WorldLoader.ResultFactory<WorldData, WorldStem> stemFactory() {
-        return STEM_FACTORY;
-    }
-
     public static final ExecutionBackend.Profile PROFILE = new ExecutionBackend.Profile(
             "vanilla", ExecutionBackend.Deployment.EMBEDDED, ExecutionBackend.Scheduling.SINGLE,
             java.util.Set.of(ExecutionBackend.Capability.LOCAL_HANDOFF, ExecutionBackend.Capability.GLOBAL_CLOCK,
@@ -334,12 +323,8 @@ public final class SandboxServer extends IntegratedServer implements ExecutionBa
 
     /** Only this adapter constructs a local Minecraft world. Capture client objects before leaving the client thread. */
     private static final class VanillaBackend implements ExecutionBackend<SandboxServer> {
-        private final ResourceKey<Level> dimension;
-        private final int viewDistance;
-        private final int simulationDistance;
+        private final NativeWorldHandle world;
         private final Path root;
-        private final DimensionType dimensionType;
-        private final RegistryAccess clientRegistries;
         private final AtomicReference<SnapshotChunkGenerator> generator = new AtomicReference<>();
         private Path directory;
         private DisposableWorldStore.Lease disposableWorld;
@@ -348,15 +333,7 @@ public final class SandboxServer extends IntegratedServer implements ExecutionBa
         private WorldStem loaded;
         private boolean transferred;
 
-        VanillaBackend(ResourceKey<Level> dimension, int viewDistance, int simulationDistance, Path root,
-                       DimensionType dimensionType, RegistryAccess clientRegistries) {
-            this.dimension = dimension;
-            this.viewDistance = viewDistance;
-            this.simulationDistance = simulationDistance;
-            this.root = root;
-            this.dimensionType = dimensionType;
-            this.clientRegistries = clientRegistries;
-        }
+        VanillaBackend(NativeWorldHandle world, Path root) { this.world=world; this.root=root; }
 
         @Override public Profile profile() { return PROFILE; }
 
@@ -369,7 +346,7 @@ public final class SandboxServer extends IntegratedServer implements ExecutionBa
 
         @Override public SandboxServer launch() {
             SandboxServer host = MinecraftServer.spin(thread -> new SandboxServer(thread, storage, packs,
-                    loaded, dimension, directory, generator.get(), viewDistance, simulationDistance));
+                    loaded, world.dimension, directory, generator.get(), world.viewDistance, world.simulationDistance));
             transferred = true;
             return host;
         }
@@ -394,19 +371,8 @@ public final class SandboxServer extends IntegratedServer implements ExecutionBa
         }
     }
 
-    static BackendRun<SandboxServer> startLoading(ResourceKey<Level> dimension) {
-        Minecraft mc = Minecraft.getInstance();
-        // The world on the screen, as the real server has it: its height may not be the sandbox's own.
-        DimensionType dimensionType = mc.level == null ? null : mc.level.dimensionType();
-        RegistryAccess registries = mc.level == null ? null : mc.level.registryAccess();
-        // What the real server said when the client logged in to it.
-        int realViewDistance = ((OptionsAccessor) mc.options).oleland$serverRenderDistance();
-        int realSimulationDistance = mc.getConnection() instanceof ClientPacketListenerAccessor listener
-                ? listener.oleland$serverSimulationDistance() : 0;
-        int viewDistance = realViewDistance > 0 ? realViewDistance : mc.options.renderDistance().get();
-        int simulationDistance = realSimulationDistance > 0 ? realSimulationDistance : mc.options.simulationDistance().get();
-        return BackendRun.start(new VanillaBackend(dimension, viewDistance, simulationDistance, root(), dimensionType, registries),
-                LOADER, ExecutionBackend.Capability.LOCAL_HANDOFF);
+    static BackendRun<SandboxServer> startLoading(NativeWorldHandle world) {
+        return BackendRun.start(new VanillaBackend(world, root()), LOADER, ExecutionBackend.Capability.LOCAL_HANDOFF);
     }
 
     /**
@@ -428,12 +394,12 @@ public final class SandboxServer extends IntegratedServer implements ExecutionBa
         pending.storage = storage;
         // Before the packs are read: a world of another height than the sandbox's own is one the snapshot's
         // chunks do not fit, and every chunk generation fails on it (run 1243, the user's server).
-        ResourceKey<DimensionType> typeKey = builtinTypeOf(stemOf(pending.dimension));
+        ResourceKey<DimensionType> typeKey = builtinTypeOf(stemOf(pending.world.dimension));
         writeTheDimensionsType(pending, directory, typeKey);
         // Custom enchantments, trial spawner configurations, trim materials and the other data-driven
         // registries belong to the real server. A fresh vanilla pack repository has only vanilla's
         // copies, which makes every server-only entry look unknown inside the sandbox.
-        Path registryPacks = RealRegistriesPack.prepare(pending.clientRegistries, root);
+        Path registryPacks = RealRegistriesPack.prepare(pending.world, root);
         PackRepository packs;
         if (registryPacks == null) {
             packs = ServerPacksSource.createPackRepository(storage);
@@ -452,10 +418,10 @@ public final class SandboxServer extends IntegratedServer implements ExecutionBa
 
         // The snapshot's dimension gets the generator that places the snapshot; another is where the
         // player waits; the third stays void.
-        ResourceKey<LevelStem> sourceStem = stemOf(pending.dimension);
+        ResourceKey<LevelStem> sourceStem = stemOf(pending.world.dimension);
         ResourceKey<LevelStem> waitingStem = waitingStemOf(sourceStem);
         return WorldLoader.load(initConfig, context -> {
-            RealRegistriesPack.alignIds(pending.clientRegistries, context.datapackWorldgen());
+            RealRegistriesPack.alignIds(pending.world.registries, context.datapackWorldgen());
             HolderGetter<DimensionType> types = context.datapackWorldgen().lookupOrThrow(Registries.DIMENSION_TYPE);
             Holder<Biome> voidBiome = context.datapackWorldgen().lookupOrThrow(Registries.BIOME)
                     .getOrThrow(Biomes.THE_VOID);
@@ -503,7 +469,7 @@ public final class SandboxServer extends IntegratedServer implements ExecutionBa
             // of its own.
             data.setInitialized(true);
             return new WorldLoader.DataLoadOutput<>(data, dimensions.dimensionsRegistryAccess());
-        }, STEM_FACTORY, Util.backgroundExecutor(), APPLIER).join();
+        }, pending.world, Util.backgroundExecutor(), APPLIER).join();
     }
 
     /**
@@ -514,8 +480,8 @@ public final class SandboxServer extends IntegratedServer implements ExecutionBa
      * A type the sandbox's packs cannot read is left out: the world is then the sandbox's own, as before.
      */
     private static void writeTheDimensionsType(VanillaBackend pending, Path directory, ResourceKey<DimensionType> key) {
-        DimensionType type = pending.dimensionType;
-        if (type == null || pending.clientRegistries == null) {
+        DimensionType type = pending.world.type;
+        if (type == null || pending.world.registries == null) {
             return;
         }
         int[] own = builtinBoundsOf(key);
@@ -524,7 +490,7 @@ public final class SandboxServer extends IntegratedServer implements ExecutionBa
         }
         JsonElement json;
         try {
-            json = DimensionType.DIRECT_CODEC.encodeStart(RegistryOps.create(JsonOps.INSTANCE, pending.clientRegistries), type)
+            json = DimensionType.DIRECT_CODEC.encodeStart(RegistryOps.create(JsonOps.INSTANCE, pending.world.registries), type)
                     .getOrThrow(message -> new IllegalStateException(message));
         } catch (RuntimeException failure) {
             OlelandClient.LOGGER.warn("Sandbox: the dimension type of the real world could not be written; the sandbox's own is used, "

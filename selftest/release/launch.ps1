@@ -25,6 +25,8 @@ param(
     [switch]$NoProxy,
     [string]$JvmArgsFile = '',
     [ValidateSet('release', 'realservux')][string]$Scenario = 'release',
+    [switch]$RequireCleanExit,
+    [string]$AssetsDir = '',
     [string]$ServerProperties = ''
 )
 Set-StrictMode -Version 2.0
@@ -37,6 +39,7 @@ if ($versions.Count -ne 1) { throw "expected one version under $Dest\versions, f
 $version = $versions[0].Name
 $versionJson = Get-Content -LiteralPath (Join-Path $versions[0].FullName "$version.json") -Raw | ConvertFrom-Json
 $assetIndex = $versionJson.assetIndex.id
+if (!$AssetsDir) { $AssetsDir = Join-Path $Dest 'assets' }
 if (-not $Java) {
     # The Java the player's own launcher runs the game with; failing that, whatever is on the PATH.
     $launchers = Join-Path $env:APPDATA '.minecraft\runtime\java-runtime-epsilon\bin\java.exe'
@@ -84,7 +87,7 @@ if (-not $NoProxy) {
 $jvm += @('-cp', ('"' + $cp + '"'), '"-DFabricMcEmu=net.minecraft.client.main.Main"', $versionJson.mainClass)
 $gameArgs = @(
     '--username', 'OlelandRelease', '--version', ('"' + $version + '"'), '--gameDir', ('"' + (Full $game) + '"'),
-    '--assetsDir', ('"' + (Full (Join-Path $Dest 'assets')) + '"'), '--assetIndex', $assetIndex,
+    '--assetsDir', ('"' + (Full $AssetsDir) + '"'), '--assetIndex', $assetIndex,
     '--uuid', '2e4a5c6d0000aaaabbbbccccdddd0001', '--accessToken', '0', '--userType', 'legacy', '--versionType', 'release',
     '--width', '854', '--height', '480'
 )
@@ -137,4 +140,17 @@ if (Test-Path -LiteralPath $latest) {
 foreach ($folder in @('crash-reports', 'debug')) {
     $path = Join-Path $game $folder
     if (Test-Path -LiteralPath $path) { Get-ChildItem -LiteralPath $path | ForEach-Object { "$folder : $($_.Name)" } }
+}
+
+if ($RequireCleanExit) {
+    if (!$client.WaitForExit(45000)) {
+        $client.Kill()
+        $client.WaitForExit()
+        throw 'The isolated test client did not exit by itself'
+    }
+    if (!$loaded -or !(Test-Path -LiteralPath $result) -or $client.ExitCode -ne 0 -or
+        (Get-Content -LiteralPath $result -TotalCount 1) -cne 'PASS') {
+        throw "The actual client did not complete successfully (exit $($client.ExitCode))"
+    }
+    Write-Output 'MATRIX CLEAN CLIENT EXIT 0'
 }

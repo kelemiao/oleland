@@ -21,13 +21,13 @@ public final class ReturnJournal<P> {
         Entry(long id,Key key,P value){this.id=id;this.key=key;this.value=value;}
     }
     private final LinkedHashMap<Long,Entry<P>> order=new LinkedHashMap<>();
-    private final Map<Key,Long> latest=new HashMap<>();
+    private Map<Key,Long> latest=new HashMap<>();
     private final Map<Key,Set<Long>> fields=new HashMap<>();
     private final Map<Object,Set<Long>> scopes=new HashMap<>();
     // Separate unsealed indexes: a busy piston may seal one chunk thousands of
     // times. Never rescan all previously retained event prerequisites each time.
-    private final Map<Key,Set<Long>> openFields=new HashMap<>();
-    private final Map<Object,Set<Long>> openScopes=new HashMap<>();
+    private Map<Key,Set<Long>> openFields=new HashMap<>();
+    private Map<Object,Set<Long>> openScopes=new HashMap<>();
     private long sequence;
     private int peak;
 
@@ -49,6 +49,22 @@ public final class ReturnJournal<P> {
 
     /** A packet with no safe supersession rule. */
     public void append(P value){insert(null,value,false);}
+    /**
+     * An operation with unknown read dependencies observes the entire preceding stream.
+     * Rotate only the supersession indexes: recomputing them from all retained entries
+     * would be quadratic for a run of opaque callbacks. A later genuine live retirement
+     * can still address entries by their stable full scope and field indexes.
+     */
+    public void appendBarrier(P value){
+        Objects.requireNonNull(value);
+        if(!openFields.isEmpty()){
+            latest=new HashMap<>();
+            openFields=new HashMap<>();
+            openScopes=new HashMap<>();
+        }
+        insert(null,value,false);
+    }
+
     /** Scoped increment: can be invalidated but never arbitrarily overwritten. */
     public void append(Key key,P value){insert(Objects.requireNonNull(key),value,false);}
     /** Complete state, not a relative update. The old slot is removed, not mutated in place. */

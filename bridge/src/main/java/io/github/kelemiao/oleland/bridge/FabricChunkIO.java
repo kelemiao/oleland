@@ -5,6 +5,7 @@ import io.github.kelemiao.oleland.kernel.execution.ChunkBatch;
 import io.github.kelemiao.oleland.kernel.execution.FrozenSession;
 import io.github.kelemiao.oleland.kernel.execution.PlayerSnapshot;
 import net.minecraft.server.level.ServerPlayer;
+import io.github.kelemiao.oleland.kernel.nativeplay.NativeScheduledPhase;
 import java.io.*;
 import java.nio.file.*;
 import java.util.*;
@@ -38,12 +39,14 @@ final class FabricChunkIO {
     }
 
     private static final class Import {
+        final NativeScheduledPhase.Plan ticks = new NativeScheduledPhase.Plan();
         final FabricBlockEvents.Import events = new FabricBlockEvents.Import();
         final FabricActiveEntities.Import entities = new FabricActiveEntities.Import();
     }
 
     static CompoundTag capture(MinecraftServer server, int x, int z, Capture capture) {
-        var tag = terrain(server, x, z);
+        final CompoundTag tag;
+        try { tag=terrain(server,x,z); } catch(IOException missing){return null;}
         var pos = new ChunkPos(x, z);
         if (tag == null || !capture.events.attach(server.overworld(), pos, tag)) return null;
         try {
@@ -71,20 +74,23 @@ final class FabricChunkIO {
         if (events == null) return null;
         var entities = capture.entities.index(level, owners, player);
         var check = expected == null ? null : new Readback(expected);
+        var phase=new NativeScheduledPhase.Plan();
         var result = FrozenSession.capture(frame, context,positions, (x, z) -> {
             var tag = terrain(server, x, z);
             if (tag == null) return null;
             var owner = new ChunkPos(x, z);
             events.attach(owner, tag);
             entities.attach(owner, tag);
+            phase.add(tag);
             if (check != null) check.checkChunk(server, x, z, tag);
             return encode(x, z, tag);
         });
+        if(result!=null)phase.validate();
         if (check != null && result != null) check.finish();
         return result;
     }
 
-    private static CompoundTag terrain(MinecraftServer server, int x, int z) {
+    private static CompoundTag terrain(MinecraftServer server, int x, int z) throws IOException {
         if (!server.isSameThread()) throw new IllegalStateException("Snapshot outside server thread");
         var clock = server.tickRateManager();
         if (!clock.isFrozen() || clock.isSteppingForward()) return null;
@@ -93,6 +99,7 @@ final class FabricChunkIO {
         if (chunk == null) return null;
         // Vanilla serializes pending ticks relative to the level clock, including their priority.
         var tag = SerializableChunkData.copyOf(level, chunk).write();
+        NativeScheduledPhase.attach(level,chunk,tag);
         // A normal piston save records progressO (the previous tick). A frozen handoff needs
         // the current endpoint, read on the same simulation thread as the chunk itself.
         for (var value : tag.getListOrEmpty("block_entities")) {
@@ -228,13 +235,15 @@ final class FabricChunkIO {
             throws IOException {
         var tag = decode(initial);
         validate(server, tag, plan);
+        plan.ticks.add(tag);
+        tag.remove(NativeScheduledPhase.KEY);
         tag.remove(FabricActiveEntities.KEY);
         tag.remove(FabricBlockEvents.KEY);
         return tag;
     }
 
     record Imported(List<CompoundTag> chunks, List<net.minecraft.world.level.BlockEventData> events,
-                    List<FabricActiveEntities.Saved> entities) {}
+                    List<FabricActiveEntities.Saved> entities, NativeScheduledPhase.Plan ticks) {}
 
     /** Called during SERVER_STARTING, with no live world or region storage. */
     static Imported install(MinecraftServer server, ChunkBatch batch, UUID playerId) throws IOException {
@@ -246,6 +255,7 @@ final class FabricChunkIO {
         var tags = new ArrayList<CompoundTag>(batch.frames().size());
         var plan = new Import();
         for (var frame : batch.frames()) tags.add(validateInput(server, frame, plan));
+        plan.ticks.validate(); // refuse ambiguous/missing tie order before creating any region file
         if (playerId != null)
             for (var entity : plan.entities.entities())
                 check(!entity.id().equals(playerId), "player UUID also present in active entities");
@@ -273,7 +283,7 @@ final class FabricChunkIO {
             }
         }
         Files.move(staging, region);
-        return new Imported(List.copyOf(tags), plan.events.events(), plan.entities.entities());
+        return new Imported(List.copyOf(tags), plan.events.events(), plan.entities.entities(), plan.ticks);
     }
 
     /** Verify reloaded native data, not only bytes or the successful creation of the file. */
@@ -296,7 +306,9 @@ final class FabricChunkIO {
         for (String key : List.of("block_ticks", "fluid_ticks")) {
             var before = expected.getList(key).orElseThrow();
             var after = actual.getList(key).orElseThrow();
-            check(before.equals(after), "load changed " + key);
+            // Native heap iteration is not dispatch order. Membership (including exact delay/priority)
+            // must survive loading. The activation plan separately restores and proves tie order.
+            check(before.size()==after.size() && new HashSet<Tag>(before).equals(new HashSet<Tag>(after)), "load changed " + key);
         }
     }
 
@@ -314,12 +326,14 @@ final class FabricChunkIO {
                     "landing region changed");
             verifyContents(original, tag);
             var pos = new ChunkPos(x, z);
+            actual.ticks.add(tag);
             actual.events.read(tag, pos, server.overworld());
             actual.entities.read(tag, pos, server.overworld());
         }
 
         void finish() throws IOException {
             check(next == expected.chunks().size(), "incomplete login readback");
+            expected.ticks().equivalent(actual.ticks);
             check(expected.entities().equals(actual.entities.entities()), "entities changed during login");
             check(expected.events().equals(actual.events.events()), "events changed during login");
         }

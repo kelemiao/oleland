@@ -47,7 +47,7 @@ public abstract class ClientPacketListenerMixin {
         // This runs where the packet arrives, which may be a network thread; vanilla's own first line
         // would have moved it to the client's from there.
         PacketUtils.ensureRunningOnSameThread(packet, (ClientPacketListener) (Object) this, Minecraft.getInstance().packetProcessor());
-        session.loginArrived(packet);
+        session.loginArrived((ClientPacketListener)(Object)this, packet);
         ci.cancel();
     }
 

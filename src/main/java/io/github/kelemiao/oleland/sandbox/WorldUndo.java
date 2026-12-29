@@ -107,7 +107,9 @@ final class WorldUndo {
     }
 
     /** Puts the changed chunks back as they were and takes the sandbox's entities out. */
-    void restore() {
+    void restore() { restore(true); }
+    void restoreTerrainOnly() { restore(false); }
+    private void restore(boolean entities) {
         journal.restore((key, original) -> {
             if (original.isPresent()) {
                 listener.handleLevelChunkWithLight(original.orElseThrow());
@@ -115,7 +117,7 @@ final class WorldUndo {
                 listener.handleForgetLevelChunk(new ClientboundForgetLevelChunkPacket(
                         new ChunkPos(ChunkPos.getX(key), ChunkPos.getZ(key))));
             }
-        }, ids -> listener.handleRemoveEntities(new ClientboundRemoveEntitiesPacket(new IntArrayList(ids))));
+        }, ids -> { if (entities) listener.handleRemoveEntities(new ClientboundRemoveEntitiesPacket(new IntArrayList(ids))); });
     }
 
     /** Says what was kept, for the log. */

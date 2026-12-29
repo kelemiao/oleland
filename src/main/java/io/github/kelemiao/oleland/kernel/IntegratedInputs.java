@@ -39,7 +39,12 @@ public final class IntegratedInputs implements AutoCloseable {
     private volatile ChunkPos landing;
     private volatile LandingTicks frame;
     private volatile RuntimeException failure;
-    public record Restored(long tick, int blocks, int fluids, int events, int skipped) {}
+    /** Evidence from landing queues, not a claim about the entire client-sampled world. */
+    public record Restored(long tick,int blocks,int fluids,int events,int loadedSourceChunks,int inactiveSourceChunks,
+                           int sourcePendingWithoutOrder,int sourceAmbiguousOrders,int targetMissing,int targetMismatch,int targetOverlap) {
+        public int skipped(){return targetMissing+targetMismatch+targetOverlap;}
+        public int missingSourceChunks(){return 9-loadedSourceChunks;}
+    }
     private volatile Restored restored;
     private volatile long firstTick = -1, lastTick = -1;
 

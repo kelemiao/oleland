@@ -53,7 +53,9 @@ import java.util.stream.Stream;
  */
 final class RealRegistriesPack {
     private static final String PACK_NAME = "oleland-real-registries";
-    private static final Map<RegistryAccess, Path> CACHED = Collections.synchronizedMap(new WeakHashMap<>());
+    private record Cached(RegistryAccess source, Path root, Path directory) {}
+    private static final Map<net.minecraft.client.multiplayer.ClientPacketListener, Cached> CACHED =
+            new com.google.common.collect.MapMaker().weakKeys().makeMap();
     private static boolean staleCacheCleaned;
     private static final String PACK_META =
             "{\"pack\": {\"description\": \"The real server's data-driven registries, for the sandbox\", "
@@ -112,13 +114,15 @@ final class RealRegistriesPack {
      * the pack for a sandbox pack repository. Reusing the pack outside the disposable world keeps
      * later sandboxes from rewriting hundreds of files while the player is already in the world.
      */
-    static synchronized Path prepare(RegistryAccess source, Path sandboxRoot) {
+    static synchronized Path prepare(NativeWorldHandle owner, Path sandboxRoot) {
+        RegistryAccess source = owner.registries;
         if (source == null) {
             return null;
         }
-        Path known = CACHED.get(source);
-        if (known != null && Files.isRegularFile(known.resolve(PACK_NAME).resolve("pack.mcmeta"))) {
-            return known;
+        Cached known = CACHED.get(owner.listener);
+        if (known != null && known.source()==source && known.root().equals(sandboxRoot)
+                && Files.isRegularFile(known.directory().resolve(PACK_NAME).resolve("pack.mcmeta"))) {
+            return known.directory();
         }
         Path cacheRoot = sandboxRoot.resolve("real-registries-cache");
         try {
@@ -133,7 +137,7 @@ final class RealRegistriesPack {
             }
             Path result = Files.createTempDirectory(cacheRoot, "real-registries-");
             write(source, result);
-            CACHED.put(source, result);
+            CACHED.put(owner.listener, new Cached(source,sandboxRoot,result));
             return result;
         } catch (IOException failure) {
             OlelandClient.LOGGER.warn("Sandbox: the real server's registry pack could not be prepared", failure);
@@ -179,7 +183,7 @@ final class RealRegistriesPack {
         // Static registries cannot be recreated by a data pack, but their tags can. In particular an
         // enchantment may name a server-only item tag (supported_items) or block tag. Without that
         // tag in the sandbox's packs, the enchantment itself fails to parse even though it was copied.
-        tags += writeStaticTags(pack);
+        tags += writeStaticTags(pack, source);
         try {
             Files.createDirectories(pack);
             Files.writeString(pack.resolve("pack.mcmeta"), PACK_META, StandardCharsets.UTF_8);
@@ -242,12 +246,13 @@ final class RealRegistriesPack {
     }
 
     @SuppressWarnings({"rawtypes", "unchecked"})
-    private static int writeStaticTags(Path pack) {
+    private static int writeStaticTags(Path pack, RegistryAccess source) {
         int written = 0;
         for (Object raw : BuiltInRegistries.REGISTRY.entrySet()) {
             Map.Entry<ResourceKey<?>, Registry<?>> entry = (Map.Entry<ResourceKey<?>, Registry<?>>) raw;
             Identifier registryName = entry.getKey().identifier();
-            Registry registry = entry.getValue();
+            Registry registry = (Registry) source.lookup((ResourceKey)entry.getKey()).orElse(null);
+            if (registry==null) continue;
             try {
                 for (Object tagRaw : registry.getTags().toList()) {
                     if (writeTag(pack, registryName, (HolderSet.Named<?>) tagRaw) == TagWritten.WRITTEN) {

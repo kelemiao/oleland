@@ -64,6 +64,22 @@ public final class PlatformWireTest {
             throw new AssertionError("Landing acknowledgement refused");
         rejects(()->terrain.configureLanding(new DataInputStream(InputStream.nullInputStream()),out,freshPoint));
         try{new StaticTerrainPlan.Landing(3,Integer.MAX_VALUE,4);throw new AssertionError("Landing y overflow");}catch(IllegalArgumentException expectedFailure){}
+        for(var kind:PlatformWire.Kind.values()){
+            var bags=PlatformWire.freshBackpack(kind);var parts=bags.ticket(1).split(":");
+            if(!"backpack5".equals(parts[3]))throw new AssertionError("Backpack wire downgraded");
+            long owner=Long.parseLong(parts[1]);var auth=Base64.getUrlDecoder().decode(parts[2]);
+            bags.accept(hello(owner,auth,kind.ordinal(),5),out);
+            rejects(()->bags.accept(hello(owner,auth,kind.ordinal(),3),out));
+            rejects(()->landing.accept(hello(landingId,landingKey,0,5),out));
+            var valid=new PlatformBackpack(java.util.UUID.randomUUID(),3,java.util.List.of(new PlatformBackpack.Slot(40,"minecraft:redstone",6,null)));
+            rejects(()->landing.configureBackpack(new DataInputStream(InputStream.nullInputStream()),out,valid));
+            var encoded=new ByteArrayOutputStream();valid.write(new DataOutputStream(encoded));
+            if(!valid.equals(PlatformBackpack.read(new DataInputStream(new ByteArrayInputStream(encoded.toByteArray())))))throw new AssertionError("Backpack codec");
+            try{new PlatformBackpack(valid.profile(),0,java.util.List.of(valid.slots().get(0),valid.slots().get(0)));throw new AssertionError("Duplicate slot");}catch(IllegalArgumentException ok){}
+            try{new PlatformBackpack.Slot(0,"minecraft:command_block",1,null);throw new AssertionError("Invalid item");}catch(IllegalArgumentException ok){}
+            try{new PlatformBackpack.Slot(41,"minecraft:redstone",1,null);throw new AssertionError("Slot overflow");}catch(IllegalArgumentException ok){}
+            try{new PlatformBackpack.Slot(0,"minecraft:redstone",65,null);throw new AssertionError("Count overflow");}catch(IllegalArgumentException ok){}
+        }
         var active=PlatformWire.freshActivePaper();
         String[] activeTicket=active.ticket(1).split(":");
         if(!activeTicket[3].equals("paperphase4"))throw new AssertionError("Active Paper wire downgrade");

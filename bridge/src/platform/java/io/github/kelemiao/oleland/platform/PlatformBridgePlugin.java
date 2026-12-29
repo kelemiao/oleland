@@ -34,6 +34,8 @@ public final class PlatformBridgePlugin extends JavaPlugin implements Listener, 
     private volatile boolean stopping;
     private String ticket;
     private boolean terrainMode,landingMode,activeMode;
+    private boolean backpackMode;
+    private volatile NativeBackpackAdmission backpack;
     private PaperActiveAccess activeAccess;
     private int activeX,activeZ;
     private volatile boolean activePrepared,activeConfirmed;
@@ -56,7 +58,8 @@ public final class PlatformBridgePlugin extends JavaPlugin implements Listener, 
                 activeAccess=(PaperActiveAccess)Class.forName("io.github.kelemiao.oleland.platform.PaperActiveNativeBridge").getConstructor().newInstance();
             }catch(ReflectiveOperationException unavailable){throw new IllegalStateException("Exact reviewed native Paper adapter not installed",unavailable);}
         }
-        landingMode=ticket.endsWith(":terrain3");
+        backpackMode=ticket.endsWith(":backpack5");
+        landingMode=backpackMode||ticket.endsWith(":terrain3");
         terrainMode=landingMode||ticket.endsWith(":terrain2");
         getServer().getPluginManager().registerEvents(this,this);
     }
@@ -180,6 +183,9 @@ public final class PlatformBridgePlugin extends JavaPlugin implements Listener, 
 
     @EventHandler public void beforeLogin(AsyncPlayerPreLoginEvent event){
         if(activeMode){event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_OTHER,net.kyori.adventure.text.Component.text("Bounded active Paper diagnostic has no player migration"));return;}
+        if(backpackMode&&(backpack==null||!backpack.allowed(event.getUniqueId()))){
+            event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_OTHER,net.kyori.adventure.text.Component.text("No pending transfer for this identity"));return;
+        }
         if(terrainMode&&!terrainConfirmed)
             event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_OTHER,net.kyori.adventure.text.Component.text("Static terrain is not verified"));
     }
@@ -270,15 +276,36 @@ public final class PlatformBridgePlugin extends JavaPlugin implements Listener, 
     @EventHandler public void freshLanding(io.papermc.paper.event.player.AsyncPlayerSpawnLocationEvent event){
         var location=confirmedLanding;
         if(terrainMode&&landingMode&&terrainConfirmed&&!stopping&&location!=null&&event.isNewPlayer()){
+            if(backpackMode){
+                var admission=backpack;var id=event.getConnection().getProfile().getId();
+                if(admission==null||!admission.allowed(id))return;
+                admission.selected(id,event.isNewPlayer());
+            }
             event.setSpawnLocation(location.clone());
             getLogger().info("OLELAND explicit fresh native login landing supplied");
         }
     }
 
+    @Override public boolean configureBackpack(io.github.kelemiao.oleland.kernel.execution.PlatformBackpack pack)throws Exception{
+        if(!backpackMode||stopping||terrainConfirmed||confirmedLanding==null||backpack!=null)return false;
+        backpack=nativeGlobal(()->new NativeBackpackAdmission(pack));return true;
+    }
+    @Override public io.github.kelemiao.oleland.kernel.execution.PlatformBackpack.State backpackState(){
+        var value=backpack;return value==null?io.github.kelemiao.oleland.kernel.execution.PlatformBackpack.State.FAILED:value.state();
+    }
+    @EventHandler public void nativeBackpackLogin(org.bukkit.event.player.PlayerJoinEvent event){
+        if(!backpackMode)return;
+        var player=event.getPlayer();var admission=backpack;
+        if(!terrainConfirmed||stopping||admission==null){player.kick(net.kyori.adventure.text.Component.text("Transfer not prepared"));return;}
+        boolean owner=getServer().isOwnedByCurrentRegion(player);
+        admission.join(player,confirmedLanding,owner);
+        getLogger().info("OLELAND native backpack admission "+admission.state()+" entityOwner="+owner+(admission.reason().isEmpty()?"":" reason="+admission.reason()));
+    }
+
     @Override public boolean confirmTerrain() {
-        if(!terrainMode||stopping||terrainConfirmed)return false;
+        if(!terrainMode||stopping||terrainConfirmed||(backpackMode&&backpack==null))return false;
         terrainConfirmed=true;
-        getLogger().info("OLELAND STATIC TERRAIN native verification accepted; no player or world phase imported");
+        getLogger().info(backpackMode?"OLELAND verified static terrain and preflighted one profile backpack; no global phase":"OLELAND STATIC TERRAIN native verification accepted; no player or world phase imported");
         return true;
     }
 

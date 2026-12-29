@@ -36,6 +36,14 @@ public final class ReturnJournalTest {
         check(dependency.equals(List.of("A","native event","full")),"later full discards prior dependency");
         j.replace(block,"A");j.sealScope("chunk-4");j.replace(block,"B");
         j.forgetScope("chunk-4");check(j.size()==0,"sealed state leaked");
+        j.replace(motion,"old pose"); j.replace(block,"old sign"); j.appendBarrier("unclassified consumer");
+        j.replace(block,"new sign"); j.append(motion,"later delta"); j.supersedeScope("entity7");
+        var guarded=new ArrayList<String>(); j.drain(guarded::add);
+        check(guarded.equals(List.of("old pose","old sign","unclassified consumer","new sign")),
+                "opaque barrier lost order or protected unrelated later supersession: "+guarded);
+        for(int n=0;n<20_000;n++){j.replace(block,"v"+n);j.appendBarrier("opaque");j.appendBarrier("again");}
+        check(j.size()==60_000,"repeated barriers rescanned or lost retained prefixes");
+        j.clear();
         for(int i=0;i<20_000;i++){j.replace(block,"serial-"+i);j.sealScope("chunk-4");}
         j.supersedeScope("chunk-4");check(j.size()==20_000,"sealed flood prerequisites discarded");
         j.forgetScope("chunk-4");check(j.size()==0,"sealed flood retirement failed");

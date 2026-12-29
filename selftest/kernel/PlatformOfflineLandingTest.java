@@ -39,7 +39,14 @@ public final class PlatformOfflineLandingTest {
         Files.createDirectories(pool);
         // Create and retain an intact generated *production* recipe as source of
         // exactly reviewed artifacts. Do not edit it or claim it for offline launch.
-        var reviewed=installation.stageStaticTerrain(pool,installation.summary().digest(),plan);
+        boolean bag=plan.backpack()!=null;
+        String name=bag?"OlelandProbe":NAME;
+        var id=UUID.nameUUIDFromBytes(("OfflinePlayer:"+name).getBytes(StandardCharsets.UTF_8));
+        if(bag)check(id.equals(plan.backpack().profile()),"Synthetic target must use identical source UUID");
+        var reviewed=bag?installation.stageStaticTerrain(pool,installation.summary().digest(),plan,id,name)
+                :installation.stageStaticTerrain(pool,installation.summary().digest(),plan);
+        if(bag)check(new PlatformProcessBackend(reviewed,System.out::println).profile().capabilities().contains(ExecutionBackend.Capability.VERIFIED_BACKPACK)
+                &&Files.readString(reviewed.directory().resolve("whitelist.json")).contains(id.toString()),"Production identity/capability mismatch");
         var root=Files.createTempDirectory(pool,"offline-synthetic-");
         var stage=Files.createDirectory(root.resolve("server"));
         for(var entry:installation.fileDigests().entrySet()){
@@ -64,18 +71,18 @@ public final class PlatformOfflineLandingTest {
         props.setProperty("online-mode","false");props.setProperty("enforce-secure-profile","false");
         props.setProperty("max-players","2");props.setProperty("white-list","true");props.setProperty("enforce-whitelist","true");
         // Fresh synthetic offline profile only, no source profile, OP, playerdata or credentials.
-        var id=UUID.nameUUIDFromBytes(("OfflinePlayer:"+NAME).getBytes(StandardCharsets.UTF_8));
-        Files.writeString(stage.resolve("whitelist.json"),"[{\"uuid\":\""+id+"\",\"name\":\""+NAME+"\"}]",StandardOpenOption.CREATE_NEW);
+
+        Files.writeString(stage.resolve("whitelist.json"),"[{\"uuid\":\""+id+"\",\"name\":\""+name+"\"}]",StandardOpenOption.CREATE_NEW);
         try(var out=Files.newOutputStream(stage.resolve("server.properties"),StandardOpenOption.CREATE_NEW)){props.store(out,null);}
         check(!Files.exists(stage.resolve("world/playerdata"))&&!Files.exists(stage.resolve("world/level.dat")),"Not a fresh offline synthetic control");
 
         var serverLog=root.resolve("server.log");var clientLog=root.resolve("client.log");
         var args=root.resolve("native-client.args");
         Files.writeString(args,"-Djava.awt.headless=true\n-Xmx1G\n-cp\n"+arg(System.getProperty("java.class.path"))
-                +"\nOfflineLandingLogin\n"+port+"\n"+landing.x()+"\n"+landing.y()+"\n"+landing.z()+"\n",StandardOpenOption.CREATE_NEW);
+                +"\nOfflineLandingLogin\n"+port+"\n"+landing.x()+"\n"+landing.y()+"\n"+landing.z()+"\n"+(bag?"backpack\n":""),StandardOpenOption.CREATE_NEW);
         Process server=null,client=null;
         try(var listener=new ServerSocket(0,1,InetAddress.getByName("127.0.0.1"))){
-            listener.setSoTimeout(120000);var wire=PlatformWire.fresh(kind,true,true);
+            listener.setSoTimeout(120000);var wire=bag?PlatformWire.freshBackpack(kind):PlatformWire.fresh(kind,true,true);
             var builder=new ProcessBuilder(javaExe,"-Djava.awt.headless=true","-Xmx2G","-jar","server.jar","--nogui")
                     .directory(stage.toFile()).redirectErrorStream(true).redirectOutput(serverLog.toFile());
             builder.environment().put(PlatformWire.ENV,wire.ticket(listener.getLocalPort()));
@@ -88,7 +95,7 @@ public final class PlatformOfflineLandingTest {
                     var actual=wire.verifyTerrain(in,out,proof);
                     check(actual.owned()&&actual.sha256().equals(proof.sha256()),"Actual offline control terrain mismatch");
                 }
-                check(wire.configureLanding(in,out,landing)&&wire.confirmTerrain(in,out),"Native fresh spawn gate refused");
+                check(wire.configureLanding(in,out,landing)&&(!bag||wire.configureBackpack(in,out,plan.backpack()))&&wire.confirmTerrain(in,out),"Native fresh spawn gate refused");
                 client=new ProcessBuilder(javaExe,"@"+args.toAbsolutePath()).directory(root.toFile())
                         .redirectErrorStream(true).redirectOutput(clientLog.toFile()).start();
                 System.out.println(kind+" exact synthetic native client PID "+client.pid());
@@ -101,8 +108,12 @@ public final class PlatformOfflineLandingTest {
                 check(observed.contains("PASS native fresh landing")&&observed.contains("PASS disconnected"),"Missing native login/client packet proof");
                 var nativeServer=Files.readString(serverLog);
                 check(nativeServer.contains("OLELAND explicit fresh native login landing supplied")
-                        &&nativeServer.contains(NAME+" joined the game"),"Missing native fresh-player event/login");
-                System.out.println(kind+" PASS actual native fresh-player event and packet, independently observed empty inventory");
+                        &&nativeServer.contains(name+" joined the game"),"Missing native fresh-player event/login");
+                if(bag){
+                    check(wire.backpackState(in,out)==PlatformBackpack.State.VERIFIED&&nativeServer.contains("OLELAND native backpack admission VERIFIED entityOwner=true")
+                            &&observed.contains("PASS all 46 native window slots, exact label, armor, offhand and selected hotbar"),"Missing owner and wire proof");
+                    System.out.println(kind+" PASS real native same-identity migration: all 46 slots, held slot, literal label, armor and offhand");
+                }else System.out.println(kind+" PASS actual native fresh-player event and packet, independently observed empty inventory");
                 graceful(server);
                 check(server.waitFor(40,TimeUnit.SECONDS)&&server.exitValue()==0,"Native test process did not retire");
                 System.out.println(kind+" PASS both exact offline synthetic server/client process exits 0");

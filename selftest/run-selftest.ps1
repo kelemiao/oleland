@@ -98,7 +98,8 @@ param(
 
     [string]$ServerJar = '',
 
-    [string]$JavaExe = ''
+    [string]$JavaExe = '',
+    [ValidatePattern('^[0-9a-f]{32}$')][string]$MatrixCaseId
 )
 
 Set-StrictMode -Version 2.0
@@ -637,7 +638,7 @@ function Invoke-Client {
     Set-Content -LiteralPath (Join-Path $unknown 'keep') -Encoding Ascii -Value 'unowned, preserve'
     [IO.File]::WriteAllText((Join-Path $owners ($leftoverName + '.lease')),
         "oleland-disposable-world-v1`n$leftoverName`n", [Text.UTF8Encoding]::new($false))
-    $resultFile = Join-Path $artifactDir 'result.txt'
+    $resultFile = if ($MatrixCaseId) { Join-Path $artifactDir ("result-" + $MatrixCaseId + ".txt") } else { Join-Path $artifactDir 'result.txt' }
     $statusFile = Join-Path $artifactDir 'status.txt'
     $ackFile = Join-Path $artifactDir 'launcher-done.txt'
     $eventsFile = Join-Path $artifactDir 'events.txt'

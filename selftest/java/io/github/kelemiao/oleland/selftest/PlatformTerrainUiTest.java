@@ -37,9 +37,10 @@ import static org.lwjgl.glfw.GLFW.*;
 final class PlatformTerrainUiTest implements SelfTestRun.Stage {
     private enum Part{TITLE,LOAD,CONFIG,STATIC_FILE,ACTIVE_SETUP,ACTIVE_FILE,LIBRARY,PAPER_CONFIRM,PAPER_PROOF,
         PAPER_RETIRE,FOLIA_CONFIRM,FOLIA_PROOF,FOLIA_RETIRE,PAPER_AT_CONFIRM,PAPER_AT_PROOF,PAPER_AT_RETIRE,
-        UNSAFE_CONFIRM,UNSAFE_RESULT,NEGATIVE_CONFIRM,NEGATIVE_RESULT,FINISH}
+        UNSAFE_CONFIRM,UNSAFE_RESULT,NEGATIVE_CONFIRM,NEGATIVE_RESULT,BAG_CONFIRM,BAG_PROOF,BAG_RETIRE,FINISH}
     private Part part=Part.TITLE;
-    private int ticks,reviewTicks;
+    private int ticks,reviewTicks,bagKind;
+    private final boolean bags=Boolean.getBoolean("oleland.test.backpackOnly");
     private final String id=UUID.randomUUID().toString().replace("-","");
     private final String archive="static-"+id,active="active-"+id;
     private IntegratedServer source;
@@ -80,6 +81,11 @@ final class PlatformTerrainUiTest implements SelfTestRun.Stage {
     }
     private boolean nativeUnchanged(){
         var level=source.overworld();
+        if(bags){
+            var player=source.getPlayerList().getPlayer(profile);
+            if(player==null||!player.getInventory().getItem(5).is(Items.QUARTZ)||player.getInventory().getItem(5).getCount()!=12
+                    ||player.getInventory().getSelectedSlot()!=5)return false;
+        }
         return level.getBlockState(gold).is(Blocks.GOLD_BLOCK)&&level.getBlockEntity(chest) instanceof ChestBlockEntity box
                 &&box.getItem(2).is(Items.COPPER_INGOT)&&box.getItem(2).getCount()==5;
     }
@@ -158,6 +164,10 @@ final class PlatformTerrainUiTest implements SelfTestRun.Stage {
                         level.setBlockAndUpdate(gold,Blocks.GOLD_BLOCK.defaultBlockState());
                         level.setBlockAndUpdate(chest,Blocks.CHEST.defaultBlockState());
                         ((ChestBlockEntity)level.getBlockEntity(chest)).setItem(2,new ItemStack(Items.COPPER_INGOT,5));
+                        if(bags){
+                            var inv=Objects.requireNonNull(source.getPlayerList().getPlayer(profile)).getInventory();
+                            inv.setItem(5,new ItemStack(Items.QUARTZ,12));inv.setSelectedSlot(5);
+                        }
                         return nativeUnchanged();
                     });
                     config=CompletableFuture.supplyAsync(()->{
@@ -192,6 +202,10 @@ final class PlatformTerrainUiTest implements SelfTestRun.Stage {
                     FrozenSession frame;
                     try{frame=SessionArchive.read(file,review,profile);}catch(IOException partial){break;}
                     run.check("static-native-archive",frame.positions().size()==9&&frame.context()!=null,"actual 9-chunk V2 original source archive");
+                    if(bags){
+                        mc.player.connection.sendCommand("oleland independent terrain "+archive+" paper at "+landing.x()+" "+landing.y()+" "+landing.z()+" backpack");
+                        next(Part.BAG_CONFIRM);break;
+                    }
                     setup=source.submit(()->{
                         var level=source.overworld();
                         level.setBlockAndUpdate(scheduled,Blocks.GLASS.defaultBlockState());
@@ -295,6 +309,25 @@ final class PlatformTerrainUiTest implements SelfTestRun.Stage {
                         run.check("static-original-remains",sourceUnchanged(mc),"original source was not disconnected by refusal");
                         setup=source.submit(this::nativeUnchanged);next(Part.FINISH);
                     }
+                }
+                case BAG_CONFIRM -> {
+                    if(!(mc.screen instanceof ConfirmScreen))break;
+                    press(mc,true,run,"backpack-prepare-"+bagKind);next(Part.BAG_PROOF);
+                }
+                case BAG_PROOF -> {
+                    if("AWAITING_TERRAIN_LOGIN".equals(IndependentExperiment.status())&&mc.screen instanceof ConfirmScreen){
+                        var backend=(BackendRun<?>)field("run");run.check("actual-negotiated-backpack-"+bagKind,
+                                backend.profile().capabilities().contains(ExecutionBackend.Capability.VERIFIED_BACKPACK),"actual v5 native backpack");
+                        if(++reviewTicks>=14){proof(mc,run,bagKind==0?"paper":"folia","backpack-"+bagKind,landing);next(Part.BAG_RETIRE);}
+                    }else if(!IndependentExperiment.busy()&&ticks>20)run.check("backpack-preflight-"+bagKind,false,IndependentExperiment.lastMessage());
+                }
+                case BAG_RETIRE -> {
+                    if(IndependentExperiment.busy()||!retired.isDone())break;
+                    checkRetired(mc,run,"backpack-"+bagKind);mc.setScreen(null);
+                    if(++bagKind==1){
+                        mc.player.connection.sendCommand("oleland independent terrain "+archive+" folia at "+landing.x()+" "+landing.y()+" "+landing.z()+" backpack");
+                        next(Part.BAG_CONFIRM);
+                    }else{setup=source.submit(this::nativeUnchanged);next(Part.FINISH);}
                 }
                 case FINISH -> {
                     if(!setup.isDone())break;

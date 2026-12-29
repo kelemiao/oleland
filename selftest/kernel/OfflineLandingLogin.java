@@ -63,7 +63,7 @@ public final class OfflineLandingLogin implements AutoCloseable {
     private void receive(Object message) {
         switch (message) {
             case ClientboundHelloPacket challenge -> throw new AssertionError("test server requested online login");
-            case ClientboundLoginDisconnectPacket denied -> throw new AssertionError(denied.reason().getString());
+            case ClientboundLoginDisconnectPacket rejected -> denied=rejected.reason().getString();
             case ClientboundDisconnectPacket disconnect -> denied = disconnect.reason().getString();
             case ClientboundLoginCompressionPacket packet -> connection.setupCompression(packet.getCompressionThreshold(), false);
             case ClientboundCustomQueryPacket query ->
@@ -107,7 +107,7 @@ public final class OfflineLandingLogin implements AutoCloseable {
         connection.send(new ServerboundMovePlayerPacket.PosRot(pose.position(), pose.yRot(), pose.xRot(), false, false));
     }
 
-    private void awaitLogin(int expectedX,int expectedY,int expectedZ) throws InterruptedException {
+    private void awaitLogin(int expectedX,int expectedY,int expectedZ,boolean bag) throws InterruptedException {
         long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(45);
         boolean loaded=false;
         while(System.nanoTime()<deadline){
@@ -118,8 +118,23 @@ public final class OfflineLandingLogin implements AutoCloseable {
                 Vec3 actual=pose.position();
                 if(actual.x()!=expectedX+0.5||actual.y()!=expectedY||actual.z()!=expectedZ+0.5)
                     throw new AssertionError("Unexpected fresh spawn "+actual);
-                if(selected!=0||inventory.stream().anyMatch(stack->!stack.isEmpty()))throw new AssertionError("Unexpected migrated inventory");
-                System.out.println("PASS native fresh landing "+actual+" inventory empty");
+                if(bag){
+                    var slots=inventory;var want=Map.of(36,net.minecraft.world.item.Items.QUARTZ,42,net.minecraft.world.item.Items.REPEATER,
+                            23,net.minecraft.world.item.Items.OBSERVER,5,net.minecraft.world.item.Items.IRON_HELMET,45,net.minecraft.world.item.Items.REDSTONE);
+                    var qty=Map.of(36,9,42,27,23,11,5,1,45,43);
+                    boolean exact=slots.size()==46&&selected==6;
+                    for(int i=0;exact&&i<slots.size();i++){
+                        var s=slots.get(i);exact=want.containsKey(i)?s.is(want.get(i))&&s.getCount()==qty.get(i):s.isEmpty();
+                        if(exact&&!s.isEmpty()){
+                            var expected=new ItemStack(want.get(i),qty.get(i));
+                            if(i==42)expected.set(net.minecraft.core.component.DataComponents.CUSTOM_NAME,Component.literal("GT probe"));
+                            exact=ItemStack.matches(s,expected);
+                        }
+                    }
+                    if(!exact){Thread.sleep(25);continue;}
+                    System.out.println("PASS all 46 native window slots, exact label, armor, offhand and selected hotbar");
+                }else if(selected!=0||inventory.stream().anyMatch(stack->!stack.isEmpty()))throw new AssertionError("Unexpected migrated inventory");
+                System.out.println("PASS native fresh landing "+actual+(bag?" archive backpack":" inventory empty"));
                 System.out.println("PASS native offline loopback login / teleport ack / chunks "+chunks+" / inventory "+inventory.size()+" / selected "+selected+" / UUID "+loginId);
                 long until=System.nanoTime()+TimeUnit.SECONDS.toNanos(2);
                 while(System.nanoTime()<until){connection.tick();Thread.sleep(25);}
@@ -129,13 +144,26 @@ public final class OfflineLandingLogin implements AutoCloseable {
         }
         throw new AssertionError("Login stalled play="+playing+" ack="+acknowledged+" chunks="+chunks+" inventory="+inventory.size()+" selected="+selected);
     }
+    private static void verifyRefusal(InetSocketAddress addr,String profile)throws Exception{
+        try(var c=new OfflineLandingLogin(addr,profile)){
+            long until=System.nanoTime()+TimeUnit.SECONDS.toNanos(15);
+            while(c.denied==null&&c.connection.isConnected()&&System.nanoTime()<until){c.connection.tick();Thread.sleep(20);}
+            if(c.playing||c.acknowledged||c.denied==null||!c.denied.contains("No pending transfer for this identity"))
+                throw new AssertionError("Expected explicit pre-login refusal for "+profile+" not "+c.denied);
+            System.out.println("PASS rejected before PLAY: "+profile);
+        }
+    }
     @Override public void close() { connection.disconnect(Component.literal("test finished")); }
 
     public static void main(String[] args)throws Exception{
-        if(args.length!=4)throw new IllegalArgumentException("loopback port x y z");
+        boolean bag=args.length==5&&args[4].equals("backpack");
+        if(args.length!=4&&!bag)throw new IllegalArgumentException("loopback port x y z");
         net.minecraft.SharedConstants.tryDetectVersion();
         net.minecraft.server.Bootstrap.bootStrap();
-        try(var c=new OfflineLandingLogin(new InetSocketAddress("127.0.0.1",Integer.parseInt(args[0])),NAME)){c.awaitLogin(Integer.parseInt(args[1]),Integer.parseInt(args[2]),Integer.parseInt(args[3]));}
+        var address=new InetSocketAddress("127.0.0.1",Integer.parseInt(args[0]));
+        if(bag)verifyRefusal(address,"WrongProbe");
+        try(var c=new OfflineLandingLogin(address,bag?"OlelandProbe":NAME)){c.awaitLogin(Integer.parseInt(args[1]),Integer.parseInt(args[2]),Integer.parseInt(args[3]),bag);}
+        if(bag)verifyRefusal(address,"OlelandProbe");
         System.out.println("PASS disconnected");
         System.exit(0);
     }

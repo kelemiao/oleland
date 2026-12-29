@@ -116,6 +116,18 @@ public final class InstallationTest {
         Path config = Files.createDirectories(template.resolve("config")).resolve("test.conf");
         Files.writeString(config, "a");
         var fabric = ServerInstallation.inspect(FABRIC, JAVA, template, bridge, 1024);
+        var forkId=java.util.UUID.randomUUID();
+        var fork=fabric.stageFabricFork(pool,fabric.summary().digest(),forkId,"OlelandSelfTest");
+        var forkSettings=Files.readString(fork.directory().resolve("server.properties"));
+        check(forkSettings.contains("online-mode=true")&&forkSettings.contains("server-ip=127.0.0.1")
+                &&forkSettings.contains("white-list=true")&&forkSettings.contains("enforce-whitelist=true"));
+        check(Files.readString(fork.directory().resolve("whitelist.json")).equals("[{\"uuid\":\""+forkId+"\",\"name\":\"OlelandSelfTest\"}]"));
+        check(!Files.exists(fork.directory().resolve("world"))&&!Files.exists(fork.directory().resolve("ops.json")));
+        fork.claimForLaunch();
+        var tampered=fabric.stageFabricFork(pool,fabric.summary().digest(),forkId,"OlelandSelfTest");
+        Files.writeString(tampered.directory().resolve("whitelist.json"),"[]");rejects(tampered::claimForLaunch);
+        rejects(()->fabric.stageFabricFork(pool,fabric.summary().digest(),forkId,"other,profile"));
+        rejects(()->profile.stageFabricFork(pool,approved,forkId,"OlelandSelfTest"));
         var stage = fabric.stage(pool, fabric.summary().digest());
         check(Files.mismatch(bridge, stage.directory().resolve("mods/oleland-fabric-bridge.jar")) == -1);
         Files.writeString(config, "b");

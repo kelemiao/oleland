@@ -40,7 +40,7 @@ $prior=$env:CLASSPATH; $java=Join-Path $JavaHome 'bin/java.exe'
 Push-Location -LiteralPath $work
 try {
  $env:CLASSPATH="$classes;$($mapped.FullName);"+(Get-Content -LiteralPath $deps -Raw).Trim()
- & (Join-Path $JavaHome 'bin/javac.exe') --release 21 -proc:none -encoding UTF-8 -d $classes "$kernel/ServerLane.java" @files "$kernel/nativeplay/NativePlayerData.java" "$kernel/nativeplay/NativePaperArchive.java" "$kernel/nativeplay/NativePaperPhase.java" "$PSScriptRoot/PlayerProcessTest.java" "$PSScriptRoot/SessionTrace.java" "$PSScriptRoot/PaperActiveTest.java"
+ & (Join-Path $JavaHome 'bin/javac.exe') --release 21 -proc:none -encoding UTF-8 -d $classes "$kernel/ServerLane.java" @files "$kernel/nativeplay/NativePlayerData.java" "$kernel/nativeplay/NativeScheduledPhase.java" "$kernel/nativeplay/NativePaperArchive.java" "$kernel/nativeplay/NativePaperPhase.java" "$PSScriptRoot/PlayerProcessTest.java" "$PSScriptRoot/SessionTrace.java" "$PSScriptRoot/PaperActiveTest.java"
  if($LASTEXITCODE -ne 0){throw 'Active native test compile failed'}
  Write-Output "Active Paper work=$work port=$port"
 

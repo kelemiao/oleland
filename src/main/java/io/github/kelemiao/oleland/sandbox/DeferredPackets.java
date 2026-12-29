@@ -28,6 +28,8 @@ final class DeferredPackets {
     private enum Global { STATE }
     private static final int RETURN_BUDGET=65536;
     private final ReturnJournal<Packet<?>> journal=new ReturnJournal<>();
+    private ClientboundSetTimePacket lastClock;
+    boolean lastClockObservation(ClientboundSetTimePacket packet){return lastClock == packet;}
     private int received;
     private boolean budgetReported;
 
@@ -93,9 +95,10 @@ final class DeferredPackets {
             journal.replace(entity(effect.entityId(),List.of("effect",effect.effect().getRegisteredName())),packet);
         }else if(packet instanceof ClientboundAddEntityPacket added){
             // Entity IDs can be reused. Keep spawn order and retire any previous occupant's queued details.
-            journal.forgetScope(new EntityScope(added.getId()));
+            journal.supersedeScope(new EntityScope(added.getId()));
             journal.append(packet);
-        }else if(packet instanceof ClientboundSetTimePacket){
+        }else if(packet instanceof ClientboundSetTimePacket clock){
+            lastClock=clock;
             journal.replace(global("time"),packet);
         }else if(packet instanceof ClientboundMoveVehiclePacket){
             journal.replace(global("vehicle"),packet);
@@ -127,7 +130,14 @@ final class DeferredPackets {
             for (int dx=-1;dx<=1;dx++)for(int dz=-1;dz<=1;dz++)
                 journal.sealScope(new ChunkScope(ChunkPos.asLong(center.x+dx,center.z+dz)));
             journal.append(packet);
-        }else journal.append(packet);
+        }else if(packet instanceof ClientboundRemoveEntitiesPacket || packet instanceof ClientboundForgetLevelChunkPacket){
+            // The corresponding retirement was applied to the identified scope by the network edge.
+            journal.append(packet);
+        }else{
+            // Unknown retained vanilla/mod messages can read the world, entities and clock
+            // established by earlier packets. Never move the later replacement across them.
+            journal.appendBarrier(packet);
+        }
     }
 
     private static ClientboundSetEntityDataPacket mergeData(ClientboundSetEntityDataPacket before,ClientboundSetEntityDataPacket after){
@@ -161,12 +171,12 @@ final class DeferredPackets {
     }
 
     static void forgetEntities(DeferredPackets queue,ClientboundRemoveEntitiesPacket packet){
-        for(int id:packet.getEntityIds())queue.journal.forgetScope(new EntityScope(id));
+        for(int id:packet.getEntityIds())queue.journal.supersedeScope(new EntityScope(id));
     }
     static void forgetChunk(DeferredPackets queue,ClientboundForgetLevelChunkPacket packet){
         queue.journal.supersedeScope(new ChunkScope(packet.pos().toLong()));
     }
 
     void replay(Consumer<Packet<?>> handler){journal.drain(handler);}
-    void clear(){journal.clear();}
+    void clear(){journal.clear();lastClock=null;}
 }

@@ -2,7 +2,7 @@ package io.github.kelemiao.oleland.mixin.session;
 
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
-import io.github.kelemiao.oleland.sandbox.SandboxServer;
+import io.github.kelemiao.oleland.sandbox.NativeWorldHandle;
 import io.github.kelemiao.oleland.sandbox.TagsApart;
 import net.minecraft.core.Registry;
 import net.minecraft.core.RegistryAccess;
@@ -24,7 +24,7 @@ import java.util.concurrent.Executor;
  * <p>So for a sandbox's load what was read is handed on wrapped, with the writing left out, and nothing
  * else about it is changed. Why it cannot be left out altogether is told by {@link TagsApart}.
  *
- * <p>The sandbox's load is told by the factory it hands in, see {@link SandboxServer#stemFactory()}.
+ * <p>The sandbox's load is told by the factory it hands in, see {@link NativeWorldHandle}.
  */
 @Mixin(WorldLoader.class)
 public abstract class WorldLoaderMixin {
@@ -36,9 +36,9 @@ public abstract class WorldLoaderMixin {
                                                                                  WorldLoader.ResultFactory<?, ?> factory,
                                                                                  Executor background, Executor game) {
         List<Registry.PendingTags<?>> tags = original.call(manager, access);
-        if (factory != SandboxServer.stemFactory()) {
+        if (!(factory instanceof NativeWorldHandle owner)) {
             return tags;
         }
-        return TagsApart.ofASandbox(tags);
+        return owner.tags(tags);
     }
 }

@@ -106,6 +106,8 @@ final class SelfTestRun {
             case "ui" -> JoinWorld.forGold(properties, new FieldUiTest());
             case "singleplayer" -> new SingleplayerTest(properties.iterations());
             case "integratedarchive" -> new IntegratedArchiveTest();
+            case "fabricfork" -> new IntegratedArchiveTest(true);
+            case "fabricforkpeer" -> new ForkTargetTest();
             case "platformterrainui" -> new PlatformTerrainUiTest();
             case "paperactiveui" -> new PaperActiveUiTest();
             case "litematica" -> JoinWorld.forGold(properties, new LitematicaTest());

@@ -46,11 +46,21 @@ import java.util.function.BiConsumer;
  * {@link #asTheClientCanRead}.
  */
 public final class TagsApart {
-    /**
-     * Every tag set the loading of a sandbox's world handed out, kept while anything refers to them.
-     * Written on the thread that loads such a world, read wherever a packet is written.
-     */
-    private static final Set<HolderSet.Named<?>> HANDED_OUT = Collections.newSetFromMap(new WeakHashMap<>());
+    // Only private pending sets whose name our exact source cannot decode need an override.
+    // Identity-weak keys do not pin source worlds or change normal vanilla sets by value equality.
+    static final class Names {
+        private final Map<HolderSet.Named<?>,Boolean> direct=new com.google.common.collect.MapMaker().weakKeys().makeMap();
+        void direct(HolderSet.Named<?> set) { direct.put(set,Boolean.TRUE); }
+    }
+    // The real decorated packet buffer supplies the private server registry, not the current GUI
+    // world. Reuse of a HolderSet by a mod across loads cannot grant or remove another world's name.
+    private static final java.util.concurrent.ConcurrentMap<net.minecraft.core.RegistryAccess,Names> TARGETS =
+            new com.google.common.collect.MapMaker().weakKeys().makeMap();
+    static void publish(net.minecraft.core.RegistryAccess target,Names names) {
+        var previous=TARGETS.putIfAbsent(target,names);
+        if(previous!=null && previous!=names) throw new IllegalStateException("Native registry generation already assigned");
+    }
+    public static boolean ownsEncoder(net.minecraft.core.RegistryAccess target) { return TARGETS.containsKey(target); }
 
     private TagsApart() {
     }
@@ -63,7 +73,7 @@ public final class TagsApart {
      *                               which case no sandbox can keep its tags apart from the real server's
      */
     @SuppressWarnings("unchecked")
-    public static List<Registry.PendingTags<?>> ofASandbox(List<Registry.PendingTags<?>> read) {
+    static List<Registry.PendingTags<?>> ofASandbox(List<Registry.PendingTags<?>> read, net.minecraft.core.RegistryAccess source, Names names) {
         List<Registry.PendingTags<?>> apart = new ArrayList<>(read.size());
         for (Registry.PendingTags<?> pending : read) {
             if (!(pending instanceof PendingTagsAccessor vanilla)) {
@@ -74,12 +84,13 @@ public final class TagsApart {
             Map<TagKey<?>, List<Holder<?>>> contents = vanilla.oleland$contents();
             for (Map.Entry<TagKey<?>, HolderSet.Named<?>> entry : sets.entrySet()) {
                 HolderSet.Named<?> set = entry.getValue();
+                Optional<HolderSet.Named<?>> known = named(source,entry.getKey());
                 if (!set.isBound()) {
-                    ((HolderSetNamedAccessor) set).oleland$bind(asBound(entry.getKey()).orElse(contents.getOrDefault(entry.getKey(), List.of())));
+                    List<? extends Holder<?>> values = known.isPresent() ? known.get().stream().toList()
+                            : contents.getOrDefault(entry.getKey(),List.of());
+                    ((HolderSetNamedAccessor)set).oleland$bind((List<Holder<?>>)values);
                 }
-            }
-            synchronized (HANDED_OUT) {
-                HANDED_OUT.addAll(sets.values());
+                if (known.isEmpty()) names.direct(set);
             }
             apart.add(new NotWritten<>(pending));
         }
@@ -97,45 +108,16 @@ public final class TagsApart {
      * @param name its tag's name if it is a tag's, as vanilla would write it
      * @return what it is to be written under: the name, or nothing for what the set holds
      */
-    public static Optional<TagKey<?>> asTheClientCanRead(HolderSet<?> set, Optional<TagKey<?>> name) {
-        if (name.isEmpty() || !wasHandedOut(set)) {
-            return name;
-        }
-        return asBound(name.get()).isPresent() ? name : Optional.empty();
+    public static Optional<TagKey<?>> asTheClientCanRead(net.minecraft.core.RegistryAccess target, HolderSet<?> set, Optional<TagKey<?>> name) {
+        if (name.isEmpty()) return name;
+        var owner = TARGETS.get(target);
+        return owner!=null && owner.direct.containsKey(set) ? Optional.empty() : name;
     }
 
-    private static boolean wasHandedOut(HolderSet<?> set) {
-        synchronized (HANDED_OUT) {
-            return HANDED_OUT.contains(set);
-        }
-    }
-
-    /**
-     * What the game's registry holds in the tag, if it has the tag: for a registry the server tells of,
-     * what that server said; for any other, the client's own. Nothing if the server has not got the tag,
-     * or if the registry is not one of the game's.
-     */
-    private static Optional<List<Holder<?>>> asBound(TagKey<?> tag) {
-        List<Holder<?>> holders = new ArrayList<>();
-        boolean[] has = {false};
-        withTheRegistry(tag, (registry, key) -> {
-            Optional<HolderSet.Named<?>> set = registry.get(key).map(named -> named);
-            if (set.isPresent()) {
-                has[0] = true;
-                set.get().forEach(holder -> holders.add(holder));
-            }
-        });
-        return has[0] ? Optional.of(List.copyOf(holders)) : Optional.empty();
-    }
-
-    /** The game's registry of the tag's kind, with the tag, given to {@code with}; nothing if there is no such registry. */
-    @SuppressWarnings({"unchecked", "rawtypes"})
-    private static <T> void withTheRegistry(TagKey<T> tag, BiConsumer<Registry<T>, TagKey<T>> with) {
-        Optional<? extends Holder<? extends Registry<?>>> found = BuiltInRegistries.REGISTRY.get((ResourceKey) tag.registry());
-        Holder<? extends Registry<?>> registry = found.orElse(null);
-        if (registry != null) {
-            with.accept((Registry) registry.value(), tag);
-        }
+    @SuppressWarnings({"unchecked","rawtypes"})
+    private static Optional<HolderSet.Named<?>> named(net.minecraft.core.RegistryAccess source, TagKey<?> tag) {
+        Registry registry=(Registry)source.lookup((ResourceKey)tag.registry()).orElse(null);
+        return registry==null ? Optional.empty() : (Optional)registry.get(tag);
     }
 
     /** Pending tags whose {@code apply()} does nothing; everything else about them is as read. */

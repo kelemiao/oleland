@@ -126,6 +126,7 @@ public final class NativeStaticTerrain {
         var structures=data.structureData();
         require(structures.keySet().stream().allMatch(k->structures.get(k) instanceof CompoundTag t&&t.isEmpty()),"Structure continuation unsupported");
         var nativeTag=source.copy();nativeTag.remove(EVENTS);nativeTag.remove(ENTITIES);
+        NativeScheduledPhase.prepareSingleNativeSave(nativeTag,true);
         require(nativeTag.keySet().equals(data.write().keySet()),"Unknown or incomplete native chunk fields");
 
         var sections=new HashMap<Integer,LevelChunkSection>();for(var section:data.sectionData())
@@ -191,15 +192,33 @@ public final class NativeStaticTerrain {
     }
     public static StaticTerrainPlan prepareArchive(Path archive,String approvedSourceReview,UUID expectedSourceProfile,
                                                   RegistryAccess access,Path scratch,StaticTerrainPlan.Scope scope,StaticTerrainPlan.Landing landing)throws IOException{
-        require(scope==StaticTerrainPlan.Scope.TERRAIN_ONLY_DISCARD_PLAYER_AND_WORLD_PHASE,"Explicit terrain-only scope required");
+        require(scope!=null&&(scope==StaticTerrainPlan.Scope.TERRAIN_ONLY_DISCARD_PLAYER_AND_WORLD_PHASE||landing!=null),"Explicit scope/landing required");
         var source=SessionArchive.read(archive,approvedSourceReview,expectedSourceProfile);
         return prepare(source,approvedSourceReview,access,scratch,scope,landing);
     }
 
     private static StaticTerrainPlan prepare(FrozenSession source,String sourceReview,RegistryAccess access,Path scratch,StaticTerrainPlan.Scope scope,StaticTerrainPlan.Landing landing)throws IOException{
-        require(source!=null&&scope==StaticTerrainPlan.Scope.TERRAIN_ONLY_DISCARD_PLAYER_AND_WORLD_PHASE
+        require(source!=null&&scope!=null
                 &&source.chunks().frames().size()<=StaticTerrainPlan.MAX_CHUNKS,"Explicit bounded terrain-only scope required");
         if(landing!=null)require(source.chunks().frames().stream().anyMatch(c->c.x()==landing.x()>>4&&c.z()==landing.z()>>4),"Explicit landing outside archived chunks");
+        PlatformBackpack backpack=null;
+        if(scope==StaticTerrainPlan.Scope.TERRAIN_WITH_BACKPACK_DISCARD_OTHER_PLAYER_AND_WORLD_PHASE){
+            require(landing!=null,"Backpack requires explicit safe landing");
+            var frame=source.player();var slots=new ArrayList<PlatformBackpack.Slot>();
+            try{
+                for(var row:NativePlayerData.decode(frame.inventory(),access).inventory()){
+                    var stack=row.stack();var patch=stack.getComponentsPatch();
+                    var label=stack.get(net.minecraft.core.component.DataComponents.CUSTOM_NAME);
+                    require(stack.getCount()<=stack.getMaxStackSize()&&(patch.isEmpty()||patch.size()==1&&label!=null
+                            &&patch.get(net.minecraft.core.component.DataComponents.CUSTOM_NAME)!=null
+                            &&net.minecraft.network.chat.Component.literal(label.getString()).equals(label)),
+                            "Unsupported inventory components; no partial import");
+                    slots.add(new PlatformBackpack.Slot(row.slot(),BuiltInRegistries.ITEM.getKey(stack.getItem()).toString(),
+                            stack.getCount(),label==null?null:label.getString()));
+                }
+                backpack=new PlatformBackpack(frame.id(),frame.selected(),slots);
+            }catch(RuntimeException unsupported){throw new IOException("Backpack contents not representable",unsupported);}
+        }
         var validated=new ArrayList<Validated>();
         try{for(var frame:source.chunks().frames())validated.add(validate(frame,access,landing));}
         catch(RuntimeException invalid){throw new IOException("Native static chunk validation rejected",invalid);}
@@ -228,7 +247,7 @@ public final class NativeStaticTerrain {
             }
         }
         return new StaticTerrainPlan(scope,sourceReview,source.player().gameTime(),source.context()!=null,
-                validated.stream().map(Validated::proof).toList(),regions,landing);
+                validated.stream().map(Validated::proof).toList(),regions,landing,backpack);
         }finally{
             // Region bytes have been defensively copied. Clean only this exact
             // native helper-owned direct child, never the caller scratch parent.

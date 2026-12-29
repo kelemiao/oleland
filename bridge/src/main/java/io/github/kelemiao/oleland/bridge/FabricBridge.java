@@ -95,6 +95,7 @@ public final class FabricBridge implements DedicatedServerModInitializer {
             try {
                 if (imported != null) {
                     for (var expected : imported.chunks()) FabricChunkIO.verify(server, expected);
+                    imported.ticks().restore(world);
                     FabricActiveEntities.restore(world, awaited, imported.entities());
                     FabricBlockEvents.restore(world, awaited, imported.events());
                     if (players != null) players.expectWorld(imported);

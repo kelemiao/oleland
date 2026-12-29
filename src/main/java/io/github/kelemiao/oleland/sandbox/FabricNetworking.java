@@ -141,8 +141,8 @@ public final class FabricNetworking {
                 ClientNetworkingImpl.setClientConfigurationAddon(null);
             }
             if (cleanup == ConnectionScope.Cleanup.RESTORE_PLAY || cleanup == ConnectionScope.Cleanup.CLEAR_AND_RESTORE) {
-                Connection connection = real.getConnection();
-                boolean playing = connection.isConnected() && connection.getPacketListener() == real;
+                Connection connection = real==null ? null : real.getConnection();
+                boolean playing = connection!=null && connection.isConnected() && connection.getPacketListener() == real;
                 ClientNetworkingImpl.setClientPlayAddon(playing ? ClientNetworkingImpl.getAddon(real) : null);
             }
         }

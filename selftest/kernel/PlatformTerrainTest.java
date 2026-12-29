@@ -84,7 +84,8 @@ public final class PlatformTerrainTest {
         try{NativeStaticTerrain.prepareArchive(archive,"0".repeat(64),SYNTHETIC,captured.registries(),scratch,SCOPE);
             throw new AssertionError("Incorrect source review accepted");}
         catch(IOException expected){System.out.println("PASS wrong source archive review rejected");}
-        try{NativeStaticTerrain.prepareArchive(Path.of(args[9]),args[10],SYNTHETIC,captured.registries(),scratch,SCOPE);
+        boolean bag=args.length==12&&args[11].equals("backpack");
+        if(!bag)try{NativeStaticTerrain.prepareArchive(Path.of(args[9]),args[10],SYNTHETIC,captured.registries(),scratch,SCOPE);
             throw new AssertionError("Active actual terrain archive accepted");}
         catch(IOException expected){System.out.println("PASS actual prior active machine archive refused: "+expected.getMessage());}
         var landing=new StaticTerrainPlan.Landing(-520,-60,680);
@@ -95,6 +96,36 @@ public final class PlatformTerrainTest {
         check(landing.equals(plan.landing()),"Lost explicit landing");
         check(plan.chunks().size()==2&&plan.sourceHadContext(),"Missing static plan");
         System.out.println("TERRAIN-ONLY source player/world phase explicitly not imported, chunk proofs="+plan.chunks());
+        if(bag){
+            var full=NativeStaticTerrain.prepareArchive(archive,review,SYNTHETIC,captured.registries(),scratch,
+                    StaticTerrainPlan.Scope.TERRAIN_WITH_BACKPACK_DISCARD_OTHER_PLAYER_AND_WORLD_PHASE,landing);
+            check(full.backpack().slots().size()==5&&full.backpack().held()==6&&full.backpack().profile().equals(SYNTHETIC),"Original native backpack lost");
+            try{NativeStaticTerrain.prepareArchive(archive,review,UUID.randomUUID(),captured.registries(),scratch,
+                    StaticTerrainPlan.Scope.TERRAIN_WITH_BACKPACK_DISCARD_OTHER_PLAYER_AND_WORLD_PHASE,landing);
+                throw new AssertionError("Different source identity accepted");}catch(IOException expected){}
+            var nativeFrame=captured.frame();var p=nativeFrame.player();
+            var raw=new java.io.DataInputStream(new java.io.ByteArrayInputStream(p.inventory()));
+            var tag=net.minecraft.nbt.NbtIo.read(raw,net.minecraft.nbt.NbtAccounter.create(4L<<20));
+            var inv=tag.getListOrEmpty("Inventory");var first=(net.minecraft.nbt.CompoundTag)inv.get(0);
+            first.putString("id","minecraft:command_block");
+            var badPlayer=new PlayerSnapshot(p.id(),p.gameTime(),p.x(),p.y(),p.z(),p.yaw(),p.pitch(),p.selected(),
+                    io.github.kelemiao.oleland.kernel.nativeplay.NativePlayerData.bytes(tag));
+            var invalid=FrozenSession.capture(badPlayer,nativeFrame.context(),nativeFrame.positions(),(x,z)->nativeFrame.chunks().frames().stream()
+                    .filter(c->c.x()==x&&c.z()==z).findFirst().orElseThrow());
+            var badArchive=work.resolve("unrepresentable.oleland");SessionArchive.writeNew(badArchive,review,invalid);
+            try{NativeStaticTerrain.prepareArchive(badArchive,review,SYNTHETIC,captured.registries(),scratch,
+                    StaticTerrainPlan.Scope.TERRAIN_WITH_BACKPACK_DISCARD_OTHER_PLAYER_AND_WORLD_PHASE,landing);
+                throw new AssertionError("Unsupported component/item silently imported");}catch(IOException expected){}
+            byte[] original=MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(archive));plan=full;
+            for(var kind:List.of(ServerInstallation.Kind.PAPER,ServerInstallation.Kind.FOLIA)){
+                var install=ServerInstallation.inspect(kind,java,Path.of(kind==ServerInstallation.Kind.PAPER?args[5]:args[6]),Path.of(args[7]),2048);
+                try{install.stageStaticTerrain(work.resolve("wrong-profile"),install.summary().digest(),plan,UUID.randomUUID(),"OlelandProbe");
+                    throw new AssertionError("Mismatched target identity accepted");}catch(IOException expected){}
+                PlatformOfflineLandingTest.run(install,work.resolve(kind.name()),plan,java.toString());
+            }
+            check(MessageDigest.isEqual(original,MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(archive))),"Source archive changed");
+            System.out.println("PASS source archive unchanged; exact identities, separate layouts, source and two targets retired");return;
+        }
         var bridge=Path.of(args[7]);
         for(var kind:List.of(ServerInstallation.Kind.PAPER,ServerInstallation.Kind.FOLIA)){
             var template=Path.of(kind==ServerInstallation.Kind.PAPER?args[5]:args[6]);

@@ -13,6 +13,7 @@ public final class PlatformProcessBackend implements ExecutionBackend<PlatformPr
     private final PlatformWire.Kind kind;
     private final java.util.List<StaticTerrainPlan.ChunkProof> terrain;
     private final StaticTerrainPlan.Landing landing;
+    private final PlatformBackpack backpack;
     private final PaperActivePlan activePlan;
     private final Consumer<String> log;
     private ServerSocket listener;
@@ -26,7 +27,7 @@ public final class PlatformProcessBackend implements ExecutionBackend<PlatformPr
             default -> throw new IllegalArgumentException("Paper or Folia installation required");
         };
         process=DedicatedBackend.platformChild(stage, log);
-        terrain=stage.terrain();landing=stage.landing();activePlan=stage.active();this.log=Objects.requireNonNull(log);
+        backpack=stage.backpack();terrain=stage.terrain();landing=stage.landing();activePlan=stage.active();this.log=Objects.requireNonNull(log);
     }
 
     public StaticTerrainPlan.Landing freshLanding(){return landing;}
@@ -34,6 +35,9 @@ public final class PlatformProcessBackend implements ExecutionBackend<PlatformPr
     public java.util.List<StaticTerrainPlan.ChunkProof> terrainProofs(){return java.util.List.copyOf(terrain);}
 
     public Profile profile() {
+        if(backpack!=null)return kind==PlatformWire.Kind.PAPER
+                ?new Profile("paper-static-backpack",Deployment.PROCESS,Scheduling.SINGLE,Set.of(Capability.STATIC_TERRAIN_IMPORT,Capability.VERIFIED_BACKPACK,Capability.GLOBAL_CLOCK,Capability.REGION_OBSERVATION))
+                :new Profile("folia-static-backpack",Deployment.PROCESS,Scheduling.REGIONS,Set.of(Capability.STATIC_TERRAIN_IMPORT,Capability.VERIFIED_BACKPACK,Capability.REGION_OBSERVATION));
         if(activePlan!=null)return new Profile("paper-bounded-active-phase",Deployment.PROCESS,Scheduling.SINGLE,
                 Set.of(Capability.GLOBAL_CLOCK,Capability.REGION_OBSERVATION,Capability.ACTIVE_PAPER_PHASE));
         if(!terrain.isEmpty())return kind==PlatformWire.Kind.PAPER
@@ -47,7 +51,7 @@ public final class PlatformProcessBackend implements ExecutionBackend<PlatformPr
     }
 
     public void prepare() throws IOException {
-        process.prepare(); wire=activePlan==null?PlatformWire.fresh(kind,!terrain.isEmpty(),landing!=null):PlatformWire.freshActivePaper();
+        process.prepare(); wire=backpack!=null?PlatformWire.freshBackpack(kind):activePlan==null?PlatformWire.fresh(kind,!terrain.isEmpty(),landing!=null):PlatformWire.freshActivePaper();
         listener=new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"));
         listener.setSoTimeout(120000);
     }
@@ -55,7 +59,7 @@ public final class PlatformProcessBackend implements ExecutionBackend<PlatformPr
     public Link launch() throws IOException {
         var child=process.launch(PlatformWire.ENV, wire.ticket(listener.getLocalPort()));
         try {
-            link=new Link(child, listener, wire, kind,terrain,landing,activePlan,log);
+            link=new Link(child, listener, wire, kind,terrain,landing,backpack,activePlan,log);
             link.start();
             return link;
         } catch (RuntimeException | Error failure) {
@@ -85,15 +89,16 @@ public final class PlatformProcessBackend implements ExecutionBackend<PlatformPr
         private final PlatformWire.Kind kind;
         private final java.util.List<StaticTerrainPlan.ChunkProof> terrain;
         private final StaticTerrainPlan.Landing landing;
-        private final PaperActivePlan activePlan;
+        private final PlatformBackpack backpack;
+    private final PaperActivePlan activePlan;
         private final Consumer<String> log;
         private final ArrayBlockingQueue<Request<?>> requests=new ArrayBlockingQueue<>(32);
         private volatile Socket socket;
         private volatile boolean ready, closing;
         private volatile Throwable failure;
 
-        Link(DedicatedBackend.ConsoleHost child, ServerSocket listener, PlatformWire wire, PlatformWire.Kind kind,java.util.List<StaticTerrainPlan.ChunkProof> terrain,StaticTerrainPlan.Landing landing,PaperActivePlan activePlan,Consumer<String> log) {
-            this.terrain=terrain;this.landing=landing;this.activePlan=activePlan;this.log=log;
+        Link(DedicatedBackend.ConsoleHost child, ServerSocket listener, PlatformWire wire, PlatformWire.Kind kind,java.util.List<StaticTerrainPlan.ChunkProof> terrain,StaticTerrainPlan.Landing landing,PlatformBackpack backpack,PaperActivePlan activePlan,Consumer<String> log) {
+            this.backpack=backpack;this.terrain=terrain;this.landing=landing;this.activePlan=activePlan;this.log=log;
             this.child=child; this.listener=listener; this.wire=wire; this.kind=kind;
             exit=child.termination().whenComplete((value,error)->{
                 if (!closing) stop(error!=null?error:new IOException("Platform server exited before retirement"));
@@ -124,6 +129,7 @@ public final class PlatformProcessBackend implements ExecutionBackend<PlatformPr
                         if(!wire.configureLanding(in,out,landing))throw new IOException("Native fresh landing refused");
                         log.accept("VERIFIED native fresh spawn with radius zero at "+landing+"; no source player state imported");
                     }
+                    if(backpack!=null&&!wire.configureBackpack(in,out,backpack))throw new IOException("Target refused exact backpack before native login");
                     if(!wire.confirmTerrain(in,out))throw new IOException("Platform static terrain admission refused");
                     accepted.setSoTimeout(10000);
                 }
@@ -204,6 +210,10 @@ public final class PlatformProcessBackend implements ExecutionBackend<PlatformPr
         public CompletionStage<PaperActivePlan.Reading> readActivePhase(){
             if(activePlan==null)throw new UnsupportedOperationException("No native active Paper phase");
             return submit((in,out)->wire.readActive(in,out));
+        }
+        public CompletionStage<PlatformBackpack.State> backpackState(){
+            if(backpack==null)throw new UnsupportedOperationException("No explicit backpack scope");
+            return submit(wire::backpackState);
         }
         public CompletionStage<PlatformWire.Reading> observe(SignalTrace.Point point) {
             Objects.requireNonNull(point);

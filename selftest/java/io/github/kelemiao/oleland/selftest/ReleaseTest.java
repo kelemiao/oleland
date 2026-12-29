@@ -452,6 +452,15 @@ final class ReleaseTest implements Stage {
                     // The server's tags arrived before the player did, and no sandbox is made for another three seconds.
                     realListener = mc.getConnection();
                     realPlayer = mc.player;
+                    String requireVia = System.getProperty("oleland.selftest.viaSeat", "");
+                    if (!requireVia.isEmpty()) {
+                        // A new synthetic world must deliver the real item kit and native tracker
+                        // packets first. Do not manufacture fallback items or let an absent kit skip assertions.
+                        viaItem = null;
+                        viaBlocks.clear();
+                        viaSeats.clear();
+                        proxySeat = -1;
+                    }
                     for (int i = 0; i < mc.player.getInventory().getContainerSize(); i++) {
                         var stack = mc.player.getInventory().getItem(i);
                         if (io.github.kelemiao.oleland.sandbox.ViaCushions.color(stack) == net.minecraft.world.item.DyeColor.RED)
@@ -469,6 +478,18 @@ final class ReleaseTest implements Stage {
                                     + " noGravity=" + block.isNoGravity() + " named=" + block.hasCustomName()
                                     + " classified=" + io.github.kelemiao.oleland.sandbox.ViaEntities.capturedColor(mc.level, block));
                         }
+                    }
+                    if (!requireVia.isEmpty()) {
+                        boolean seat = switch (requireVia) {
+                            case "client" -> viaSeats.containsValue(DyeColor.RED);
+                            case "server" -> viaSeats.isEmpty() && proxySeat != -1;
+                            default -> throw new IllegalArgumentException("Unrecognised Via test side: " + requireVia);
+                        };
+                        boolean bothBlocks = viaBlocks.stream().map(ItemStack::getItem).distinct().count() == 2;
+                        boolean complete = viaItem != null && bothBlocks && seat;
+                        if (!complete && partTicks < 600) break;
+                        run.check("via-fixture-native-inputs", complete, "side=" + requireVia + " actual red item="
+                                + (viaItem != null) + ", mapped blocks=" + bothBlocks + ", correct native seat=" + seat);
                     }
                     realLevel = mc.level;
                     checkTweakerooStructureBlocks(mc, run);

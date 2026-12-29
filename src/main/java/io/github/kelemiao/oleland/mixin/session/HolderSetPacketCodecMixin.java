@@ -18,7 +18,8 @@ import java.util.Optional;
 @Mixin(targets = "net.minecraft.network.codec.ByteBufCodecs$31")
 public abstract class HolderSetPacketCodecMixin {
     @WrapOperation(method = "encode(Lnet/minecraft/network/RegistryFriendlyByteBuf;Lnet/minecraft/core/HolderSet;)V", at = @At(value = "INVOKE", target = "Lnet/minecraft/core/HolderSet;unwrapKey()Ljava/util/Optional;"))
-    private Optional<TagKey<?>> oleland$noTagNameTheClientHasNotGot(HolderSet<?> set, Operation<Optional<TagKey<?>>> original) {
-        return TagsApart.asTheClientCanRead(set, original.call(set));
+    private Optional<TagKey<?>> oleland$noTagNameTheClientHasNotGot(HolderSet<?> set, Operation<Optional<TagKey<?>>> original,
+            net.minecraft.network.RegistryFriendlyByteBuf buffer, HolderSet<?> nativeSet) {
+        return TagsApart.asTheClientCanRead(buffer.registryAccess(), set, original.call(set));
     }
 }

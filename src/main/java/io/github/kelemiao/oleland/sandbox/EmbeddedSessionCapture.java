@@ -90,11 +90,14 @@ public final class EmbeddedSessionCapture {
         var entityFrames=entities(level,owners,player);
         var frame=player(player,level.getGameTime());
         UUID eventEpoch=UUID.randomUUID(),entityEpoch=UUID.randomUUID();
+        var phase=new io.github.kelemiao.oleland.kernel.nativeplay.NativeScheduledPhase.Plan();
         var result=FrozenSession.capture(frame,NativeWorldContext.capture(level),positions,(x,z)->{
             var owner=new ChunkPos(x,z);
             var chunk=level.getChunkSource().getChunkNow(x,z);
             if(chunk==null)return null;
             var tag=SerializableChunkData.copyOf(level,chunk).write();
+            io.github.kelemiao.oleland.kernel.nativeplay.NativeScheduledPhase.attach(level,chunk,tag);
+            phase.add(tag);
             if(tag.getLong("LastUpdate").orElseThrow()!=frame.gameTime())return null;
             for(var value:tag.getListOrEmpty("block_entities")){
                 var saved=(CompoundTag)value;
@@ -111,6 +114,7 @@ public final class EmbeddedSessionCapture {
         });
         if(result==null||level.getGameTime()!=frame.gameTime()||level.isHandlingTick())
             throw new IOException("Could not capture a complete native tick frame");
+        phase.validate();
         if(paperPhase){
             var actual=NativePaperArchive.readFrozenPhase(result,level.registryAccess()).proof();
             if(actual.ticks()+actual.events()+actual.movingPistons()==0)
