@@ -29,6 +29,13 @@ REQUIRED={
     "disconnect":"the-client-goes-with-the-real-server nothing-of-the-sandbox-is-left the-game-is-at-the-disconnect-screen",
     "routeprotection":"routing-enter routing-native-advancement-local routing-chat-not-stop routing-stop-leaves routing-original-alive-unmodified"}
 
+STAGES["uiassets"] = STAGES["ui"]
+REQUIRED["uiassets"] = REQUIRED["ui"] + (" field-assets-fixture field-assets-builtin-images field-assets-builtin-metadata"
+    " field-assets-builtin-removed field-assets-builtin-probe field-assets-external-override"
+    " field-assets-override-images field-assets-override-metadata field-assets-override-removed"
+    " field-assets-restored field-assets-restored-images field-assets-restored-metadata field-assets-restored-removed")
+
+
 def missing(s,result,*,archived_103=False):
     errors=[]
     lines=result.splitlines()

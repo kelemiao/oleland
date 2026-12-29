@@ -107,6 +107,7 @@ final class SelfTestRun {
             case "modded" -> new ModdedTest();
             case "export" -> JoinWorld.forGold(properties, new ExportTest());
             case "ui" -> JoinWorld.forGold(properties, new FieldUiTest());
+            case "uiassets" -> JoinWorld.forGold(properties, new FieldAssetUiTest());
             case "singleplayer" -> new SingleplayerTest(properties.iterations());
             case "integratedarchive" -> new IntegratedArchiveTest();
             case "fabricfork" -> new IntegratedArchiveTest(true);

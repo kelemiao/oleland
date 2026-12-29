@@ -1,0 +1,120 @@
+{
+  "frozenCommit": "f0363dff3875acdaa9137bd544b58e03d147a892",
+  "testedBuildCommit": "06acf84a2758243670e3336e901e89556304f883",
+  "frozenRuntimeSHA256": "3087c3bfe503ef7b1199460ae564d0ac2bcbba5983a5193c6b68033c583e8150",
+  "frozenRuntimeBytes": 30030657,
+  "removedBaselineCompressedPayloadBytes": 6118949,
+  "scope": "22 flattened unused design resources, not source deletion; all other runtime entries unchanged",
+  "entries": [
+    {
+      "Name": "aperture.png",
+      "Size": 1992599,
+      "SHA256": "cb973bd2df43382ae667478ac21aa7194b4cf02f871cebcadaa67a6ccda18efa"
+    },
+    {
+      "Name": "aperture.png.mcmeta",
+      "Size": 40,
+      "SHA256": "5ecd14569b77926061dae218b07af27a6d70787d6e92540574294a863796f896"
+    },
+    {
+      "Name": "exit-light.png",
+      "Size": 369298,
+      "SHA256": "e5a97a141d946068548d5e95fe062a8ddd27345e85a6f3b81e689c1bfd8d4207"
+    },
+    {
+      "Name": "exit-light.png.mcmeta",
+      "Size": 40,
+      "SHA256": "5ecd14569b77926061dae218b07af27a6d70787d6e92540574294a863796f896"
+    },
+    {
+      "Name": "plate-guard.png",
+      "Size": 397908,
+      "SHA256": "1a380097d9751444fdc2dd35c794cb9de19886ef7ddb822eb090b07dada03414"
+    },
+    {
+      "Name": "plate-guard.png.mcmeta",
+      "Size": 40,
+      "SHA256": "5ecd14569b77926061dae218b07af27a6d70787d6e92540574294a863796f896"
+    },
+    {
+      "Name": "plate-sandbox.png",
+      "Size": 425083,
+      "SHA256": "4a80802cfa4217f9967eef919702045c15a44998f35bf06a66fb802239b320db"
+    },
+    {
+      "Name": "plate-sandbox.png.mcmeta",
+      "Size": 40,
+      "SHA256": "5ecd14569b77926061dae218b07af27a6d70787d6e92540574294a863796f896"
+    },
+    {
+      "Name": "plate-sync.png",
+      "Size": 441449,
+      "SHA256": "08113db3e84d393e35c9cb9861618f8af3afd28fcc06fe4e2db146981e112094"
+    },
+    {
+      "Name": "plate-sync.png.mcmeta",
+      "Size": 40,
+      "SHA256": "5ecd14569b77926061dae218b07af27a6d70787d6e92540574294a863796f896"
+    },
+    {
+      "Name": "settings-dark.png",
+      "Size": 416331,
+      "SHA256": "6fa539bdef3687e7463a055aea6bf66c7856760217e5babf1253f7a27a16a4dc"
+    },
+    {
+      "Name": "settings-dark.png.mcmeta",
+      "Size": 40,
+      "SHA256": "5ecd14569b77926061dae218b07af27a6d70787d6e92540574294a863796f896"
+    },
+    {
+      "Name": "settings-light.png",
+      "Size": 436208,
+      "SHA256": "b5e516ff123e2e15660d0139465f38c26966eeb50d317bfe4f2f7b21679efc4e"
+    },
+    {
+      "Name": "settings-light.png.mcmeta",
+      "Size": 40,
+      "SHA256": "5ecd14569b77926061dae218b07af27a6d70787d6e92540574294a863796f896"
+    },
+    {
+      "Name": "sync-dark.png",
+      "Size": 440293,
+      "SHA256": "cf644be0db56747d62a1961ec898f0caa321900f7ad09068c95ad2166821cd68"
+    },
+    {
+      "Name": "sync-dark.png.mcmeta",
+      "Size": 40,
+      "SHA256": "5ecd14569b77926061dae218b07af27a6d70787d6e92540574294a863796f896"
+    },
+    {
+      "Name": "sync-light.png",
+      "Size": 428974,
+      "SHA256": "e888cb065dd73f8903cce11fccca561ab1ccc2ecb982305886e414c4f2d95ee5"
+    },
+    {
+      "Name": "sync-light.png.mcmeta",
+      "Size": 40,
+      "SHA256": "5ecd14569b77926061dae218b07af27a6d70787d6e92540574294a863796f896"
+    },
+    {
+      "Name": "trace-dark.png",
+      "Size": 471007,
+      "SHA256": "48e9737f5f7fcc38dc15d2a308eb3b5bb11f6e3c8446eee9d0d0152e7d79c3a6"
+    },
+    {
+      "Name": "trace-dark.png.mcmeta",
+      "Size": 40,
+      "SHA256": "5ecd14569b77926061dae218b07af27a6d70787d6e92540574294a863796f896"
+    },
+    {
+      "Name": "trace-light.png",
+      "Size": 450477,
+      "SHA256": "88688342a7773f0983efa9a348c00b44d7195e3335aa8b7cc165e3de45c056b3"
+    },
+    {
+      "Name": "trace-light.png.mcmeta",
+      "Size": 40,
+      "SHA256": "5ecd14569b77926061dae218b07af27a6d70787d6e92540574294a863796f896"
+    }
+  ]
+}

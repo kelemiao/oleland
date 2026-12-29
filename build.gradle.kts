@@ -129,6 +129,18 @@ tasks {
     }
 
     processResources {
+        // These flattened artwork masters are retained in Git and the sources artifact.
+        // FieldCanvas draws the animated numbered layers; exit-dark, the one still-used
+        // flat texture, is deliberately retained. No wildcard or source-set deletion.
+        val fieldMasters = listOf(
+            "aperture", "exit-light", "plate-guard", "plate-sandbox", "plate-sync",
+            "settings-dark", "settings-light", "sync-dark", "sync-light", "trace-dark", "trace-light"
+        )
+        exclude(fieldMasters.flatMap { master ->
+            listOf("assets/oleland/textures/gui/field/${master}.png",
+                "assets/oleland/textures/gui/field/${master}.png.mcmeta")
+        })
+
         fun MutableMap<String, String>.register(key: String, value: String) {
             inputs.property(key, value)
             set(key, value)

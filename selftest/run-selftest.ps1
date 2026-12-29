@@ -70,7 +70,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File selftest\run-selftest.ps1 -S
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('smoke', 'sandbox', 'soak', 'sync', 'disconnect', 'camera', 'carpet', 'carpetplus', 'heavy', 'singleplayer', 'export', 'litematica', 'dimension', 'tntdupe', 'redstoneclock', 'pistonclock', 'ui', 'nativearchive', 'independententry', 'via26', 'integratedarchive', 'routeprotection', 'platformterrainui', 'paperactiveui', 'phaseprobe', 'phaseprobe-denied', 'phaseprobe-disabled', 'customcoreui')]
+    [ValidateSet('smoke', 'sandbox', 'soak', 'sync', 'disconnect', 'camera', 'carpet', 'carpetplus', 'heavy', 'singleplayer', 'export', 'litematica', 'dimension', 'tntdupe', 'redstoneclock', 'pistonclock', 'ui', 'uiassets', 'nativearchive', 'independententry', 'via26', 'integratedarchive', 'routeprotection', 'platformterrainui', 'paperactiveui', 'phaseprobe', 'phaseprobe-denied', 'phaseprobe-disabled', 'customcoreui')]
     [string]$Scenario = 'smoke',
 
     [ValidateRange(60, 7200)]
@@ -110,7 +110,7 @@ $ErrorActionPreference = 'Stop'
 if ($Scenario -eq 'pistonclock' -and !$PSBoundParameters.ContainsKey('Iterations')) { $Iterations = 1 }
 
 # The scenarios that exist so far. Later milestones extend this table.
-$implementedScenarios = @('smoke', 'sandbox', 'soak', 'sync', 'disconnect', 'camera', 'carpet', 'carpetplus', 'heavy', 'export', 'singleplayer', 'litematica', 'dimension', 'tntdupe', 'redstoneclock', 'pistonclock', 'ui', 'nativearchive', 'independententry', 'via26', 'integratedarchive', 'routeprotection', 'platformterrainui', 'paperactiveui', 'phaseprobe', 'phaseprobe-denied', 'phaseprobe-disabled', 'customcoreui')
+$implementedScenarios = @('smoke', 'sandbox', 'soak', 'sync', 'disconnect', 'camera', 'carpet', 'carpetplus', 'heavy', 'export', 'singleplayer', 'litematica', 'dimension', 'tntdupe', 'redstoneclock', 'pistonclock', 'ui', 'uiassets', 'nativearchive', 'independententry', 'via26', 'integratedarchive', 'routeprotection', 'platformterrainui', 'paperactiveui', 'phaseprobe', 'phaseprobe-denied', 'phaseprobe-disabled', 'customcoreui')
 if ($implementedScenarios -notcontains $Scenario) {
     throw "Scenario '$Scenario' does not exist yet. Available: $($implementedScenarios -join ', ')."
 }
