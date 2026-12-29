@@ -826,17 +826,31 @@ final class ReleaseTest implements Stage {
      * player). Check both sides once the sandbox has taken charge.
      */
     private void putAnEntityThatNeedsTheRenderThread(Minecraft mc, SelfTestRun run) {
-        Identifier id = Identifier.tryParse("mcedia:player_agent");
-        EntityType<?> type = id == null ? null : BuiltInRegistries.ENTITY_TYPE.getValue(id);
-        if (type == null) {
-            run.note("no mcedia:player_agent in this game: nothing that needs the render thread in its constructor was put on the screen");
+        Identifier id = Identifier.fromNamespaceAndPath("mcedia", "player_agent");
+        var types = BuiltInRegistries.ENTITY_TYPE;
+        var pig = Identifier.withDefaultNamespace("pig");
+        var absent = Identifier.fromNamespaceAndPath("oleland_selftest", "intentionally_not_a_registered_media_type");
+        // Live native registry controls: a getValue()-only caller would mistake this pig for an absent media agent.
+        run.check("media-registry-absent-does-not-resolve-to-default",
+                types.getOptional(absent).isEmpty() && types.getValue(absent) == EntityType.PIG,
+                "missing=" + absent + " exact=empty; defaulted getValue=" + EntityType.getKey(types.getValue(absent)));
+        run.check("media-registry-known-native-exact",
+                types.getOptional(pig).orElse(null) == EntityType.PIG && pig.equals(EntityType.getKey(EntityType.PIG)),
+                "known=" + pig + " exact=" + types.getOptional(pig).map(EntityType::getKey).orElse(null));
+        EntityType<?> type = types.getOptional(id).orElse(null);
+        boolean installed = FabricLoader.getInstance().isModLoaded("mcedia");
+        if (!installed) {
+            run.check("media-absent-not-installed", type == null,
+                    "mcedia not installed; exact media type=" + (type == null ? "absent" : EntityType.getKey(type))
+                    + "; no media entity inserted; media compatibility NOT tested");
             return;
         }
+        run.check("media-installed-has-exact-native-registration",
+                type != null && id.equals(EntityType.getKey(type)), "expected=" + id + " actual=" + (type == null ? "absent" : EntityType.getKey(type)));
         Entity agent = type.create(mc.level, EntitySpawnReason.LOAD);
-        if (agent == null) {
-            run.check("an-entity-that-needs-the-render-thread", false, "mcedia:player_agent could not be made");
-            return;
-        }
+        run.check("media-created-instance-has-exact-native-type",
+                agent != null && agent.getType() == type && id.equals(EntityType.getKey(agent.getType())),
+                "expected=" + id + " actual=" + (agent == null ? "absent" : EntityType.getKey(agent.getType())));
         // This fixture is a client-only object. A positive auto-ID can also belong to an
         // unrelated animal that the remote server starts tracking while the test is running.
         int localId = -1000000;
