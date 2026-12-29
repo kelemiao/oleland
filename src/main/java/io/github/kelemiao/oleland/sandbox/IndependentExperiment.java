@@ -58,8 +58,8 @@ public final class IndependentExperiment {
     private static List<SignalTrace.Point> signalPoints=List.of();
 
     private IndependentExperiment(){}
-    public static boolean busy(){return phase!=Phase.IDLE||PreservedFabricFork.busy();}
-    public static String status(){return PreservedFabricFork.busy()?"FORK_"+PreservedFabricFork.status():phase.name();}
+    public static boolean busy(){return phase!=Phase.IDLE||PreservedFabricFork.busy()||VanillaExperiment.busy();}
+    public static String status(){return VanillaExperiment.busy()?"VANILLA_"+VanillaExperiment.status():PreservedFabricFork.busy()?"FORK_"+PreservedFabricFork.status():phase.name();}
     public static Path directory(Minecraft mc){return mc.gameDirectory.toPath().resolve("oleland").resolve("independent");}
     private static String name(String name){
         if(name==null||!name.matches("[a-zA-Z0-9_-]{1,48}"))throw new IllegalArgumentException("Use 1-48 letters, digits, _ or -");
@@ -109,13 +109,14 @@ public final class IndependentExperiment {
         return configureKind(ServerInstallation.Kind.FABRIC,template,bridge,sha,heap);
     }
     public static int configurePlatform(String kind,String template,String bridge,String sha,int heap){
+        if("vanilla".equalsIgnoreCase(kind))return VanillaExperiment.configure(template,bridge,sha,heap);
         try{return configureKind(platform(kind),template,bridge,sha,heap);}
         catch(IllegalArgumentException invalid){message(invalid.getMessage());return 0;}
     }
     private static ServerInstallation.Kind platform(String name){
         var kind=ServerInstallation.Kind.valueOf(name.toUpperCase(Locale.ROOT));
-        if(kind!=ServerInstallation.Kind.PAPER&&kind!=ServerInstallation.Kind.FOLIA)
-            throw new IllegalArgumentException("Fresh platform experiment requires paper or folia");
+        if(!kind.platform())
+            throw new IllegalArgumentException("Fresh platform experiment requires paper, folia or purpur");
         return kind;
     }
     private static String configName(ServerInstallation.Kind kind){
@@ -271,6 +272,7 @@ public final class IndependentExperiment {
     }
 
     public static int fresh(String kindName){
+        if("vanilla".equalsIgnoreCase(kindName))return VanillaExperiment.open(false);
         final ServerInstallation.Kind kind;
         try{kind=platform(kindName);}
         catch(IllegalArgumentException invalid){message(invalid.getMessage());return 0;}
@@ -492,6 +494,7 @@ public final class IndependentExperiment {
     private static boolean expired(){return System.nanoTime()>=deadline;}
     public static void tick(Minecraft mc){
         PreservedFabricFork.tick(mc);
+        VanillaExperiment.tick(mc);
         if(phase==Phase.IDLE)return;
         try{
             switch(phase){
@@ -558,7 +561,7 @@ public final class IndependentExperiment {
                         }
                         if(connected(mc)&&mc.level!=null&&mc.player!=null){
                             phase=Phase.RUNNING;
-                            message(plan.kind()+(staticTerrain()?" 静态地形实验已连接；新玩家，无原世界相位。":" 新建原版实验已连接；不导入原世界。")+" Folia 不提供全局暂停/单步。");
+                            message(plan.kind()+(staticTerrain()?" 静态地形实验已连接；新玩家，无原世界相位。":" 新建原版实验已连接；不导入原世界。")+(plan.kind()==ServerInstallation.Kind.FOLIA?" Folia 不提供全局暂停/单步。":""));
                         }
                         return;
                     }
@@ -684,6 +687,7 @@ public final class IndependentExperiment {
     }
 
     public static int clock(TickCommand command){
+        if(VanillaExperiment.busy())return VanillaExperiment.clock(command);
         if(phase!=Phase.RUNNING||run==null){message("实验尚未就绪");return 0;}
         if(activePaper())return stepPaperPhase(command);
         if(!run.profile().capabilities().contains(ExecutionBackend.Capability.GLOBAL_CLOCK)){
@@ -881,6 +885,7 @@ public final class IndependentExperiment {
     }
 
     public static int exit(){
+        if(VanillaExperiment.busy())return VanillaExperiment.exit();
         if(PreservedFabricFork.busy())return PreservedFabricFork.exit();
         if(!busy()){message("没有运行中的独立实验");return 0;}
         stop(Minecraft.getInstance(),!activePaper()&&connected(Minecraft.getInstance()));return 1;
@@ -901,6 +906,7 @@ public final class IndependentExperiment {
     }
     public static void shutdown(){
         PreservedFabricFork.shutdown();
+        VanillaExperiment.shutdown();
         if(run!=null){
             run.close();
             try{if(!run.awaitRetired(15000))OlelandClient.LOGGER.warn("Independent server retirement is still pending");}

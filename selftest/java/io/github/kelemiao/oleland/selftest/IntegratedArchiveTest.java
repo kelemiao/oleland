@@ -33,10 +33,12 @@ import java.util.concurrent.CompletableFuture;
 final class IntegratedArchiveTest implements SelfTestRun.Stage {
     private enum Part{TITLE,LOAD,SETUP,FILE,VERIFY,CLOSE,RELOAD,VERIFY_RELOAD,DONE}
     private Part part=Part.TITLE;
-    private final boolean fork,savedFork;
+    private final boolean fork,savedFork,here,vanilla;
     IntegratedArchiveTest(){this(false);}
     IntegratedArchiveTest(boolean fork){this(fork,false);}
-    IntegratedArchiveTest(boolean fork,boolean savedFork){this.fork=fork;this.savedFork=savedFork;}
+    IntegratedArchiveTest(boolean fork,boolean savedFork){this(fork,savedFork,false);}
+    IntegratedArchiveTest(boolean fork,boolean savedFork,boolean here){this(fork,savedFork,here,false);}
+    IntegratedArchiveTest(boolean fork,boolean savedFork,boolean here,boolean vanilla){this.fork=fork;this.savedFork=savedFork;this.here=here;this.vanilla=vanilla;}
     private int ticks;
     private final String id=UUID.randomUUID().toString().replace("-","");
     private final String world="oleland-integrated-"+id;
@@ -178,8 +180,9 @@ final class IntegratedArchiveTest implements SelfTestRun.Stage {
                                         &&mc.getSingleplayerServer()==source&&mc.player!=null,
                                 "original native GT "+archiveTime+" -> "+after.gameTime()+", no freeze or writeback");
                         go(Part.CLOSE);
+                        if(vanilla)return new VanillaProductTest(true,this,marker);
                         if(savedFork)return new SavedForkTest(this,marker);
-                        if(fork)return new ForkSourceTest(this,marker);
+                        if(fork)return new ForkSourceTest(this,marker,here);
                         mc.disconnectFromWorld(Component.literal("Isolated direct archive test complete"));
                     }
                 }

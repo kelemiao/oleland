@@ -134,7 +134,7 @@ public final class OfflineLandingLogin implements AutoCloseable {
         connection.send(new ServerboundMovePlayerPacket.PosRot(pose.position(), pose.yRot(), pose.xRot(), false, false));
     }
 
-    private void awaitLogin(int expectedX,int expectedY,int expectedZ,boolean bag,boolean state) throws InterruptedException {
+    private void awaitLogin(int expectedX,int expectedY,int expectedZ,boolean bag,boolean state,boolean fresh) throws InterruptedException {
         long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(45);
         boolean loaded=false;
         while(System.nanoTime()<deadline){
@@ -143,7 +143,7 @@ public final class OfflineLandingLogin implements AutoCloseable {
             if(playing&&acknowledged&&!loaded){connection.send(new ServerboundPlayerLoadedPacket());loaded=true;}
             if(loaded&&chunks>0&&inventory.size()>0&&selected>=0){
                 Vec3 actual=pose.position();
-                if(actual.x()!=expectedX+0.5||actual.y()!=expectedY||actual.z()!=expectedZ+0.5)
+                if(!fresh&&(actual.x()!=expectedX+0.5||actual.y()!=expectedY||actual.z()!=expectedZ+0.5))
                     throw new AssertionError("Unexpected fresh spawn "+actual);
                 if(bag){
                     var slots=inventory;var want=Map.of(36,net.minecraft.world.item.Items.QUARTZ,42,net.minecraft.world.item.Items.REPEATER,
@@ -186,11 +186,11 @@ public final class OfflineLandingLogin implements AutoCloseable {
                 &&absorption!=null&&absorption.getEffectAmplifier()==0&&absorption.getEffectDurationTicks()==900
                 &&absorption.isEffectAmbient()&&!absorption.isEffectVisible()&&absorption.effectShowsIcon();
     }
-    private static void verifyRefusal(InetSocketAddress addr,String profile)throws Exception{
+    private static void verifyRefusal(InetSocketAddress addr,String profile,boolean fresh)throws Exception{
         try(var c=new OfflineLandingLogin(addr,profile)){
             long until=System.nanoTime()+TimeUnit.SECONDS.toNanos(15);
             while(c.denied==null&&c.connection.isConnected()&&System.nanoTime()<until){c.connection.tick();Thread.sleep(20);}
-            if(c.playing||c.acknowledged||c.denied==null||!c.denied.contains("No pending transfer for this identity"))
+            if(c.playing||c.acknowledged||c.denied==null||!(fresh?c.denied.toLowerCase(Locale.ROOT).contains("white"):c.denied.contains("No pending transfer for this identity")))
                 throw new AssertionError("Expected explicit pre-login refusal for "+profile+" not "+c.denied);
             System.out.println("PASS rejected before PLAY: "+profile);
         }
@@ -198,15 +198,16 @@ public final class OfflineLandingLogin implements AutoCloseable {
     @Override public void close() { connection.disconnect(Component.literal("test finished")); }
 
     public static void main(String[] args)throws Exception{
+        boolean fresh=args.length==5&&args[4].equals("fresh");
         boolean state=args.length==5&&args[4].equals("gameplay");
         boolean bag=state||args.length==5&&args[4].equals("backpack");
-        if(args.length!=4&&!bag)throw new IllegalArgumentException("loopback port x y z");
+        if(args.length!=4&&!bag&&!fresh)throw new IllegalArgumentException("loopback port x y z");
         net.minecraft.SharedConstants.tryDetectVersion();
         net.minecraft.server.Bootstrap.bootStrap();resolveAbsorption();
         var address=new InetSocketAddress("127.0.0.1",Integer.parseInt(args[0]));
-        if(bag)verifyRefusal(address,"WrongProbe");
-        try(var c=new OfflineLandingLogin(address,bag?"OlelandProbe":NAME)){c.awaitLogin(Integer.parseInt(args[1]),Integer.parseInt(args[2]),Integer.parseInt(args[3]),bag,state);}
-        if(bag)verifyRefusal(address,"OlelandProbe");
+        if(bag||fresh)verifyRefusal(address,"WrongProbe",fresh);
+        try(var c=new OfflineLandingLogin(address,bag?"OlelandProbe":NAME)){c.awaitLogin(Integer.parseInt(args[1]),Integer.parseInt(args[2]),Integer.parseInt(args[3]),bag,state,fresh);}
+        if(bag)verifyRefusal(address,"OlelandProbe",false);
         System.out.println("PASS disconnected");
         System.exit(0);
     }

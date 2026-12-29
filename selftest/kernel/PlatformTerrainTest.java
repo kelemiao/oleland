@@ -72,7 +72,7 @@ public final class PlatformTerrainTest {
         }
     }
     public static void main(String[]args)throws Exception{
-        if(args.length!=11&&args.length!=12)throw new IllegalArgumentException("JAVA SOURCE PORT SOURCE_TEMPLATE SOURCE_BRIDGE PAPER_TEMPLATE FOLIA_TEMPLATE PLATFORM_BRIDGE WORK ACTIVE_ARCHIVE ACTIVE_REVIEW");
+        if(args.length!=11&&args.length!=12&&args.length!=13)throw new IllegalArgumentException("JAVA SOURCE PORT SOURCE_TEMPLATE SOURCE_BRIDGE PAPER_TEMPLATE FOLIA_TEMPLATE PLATFORM_BRIDGE WORK ACTIVE_ARCHIVE ACTIVE_REVIEW");
         net.minecraft.SharedConstants.tryDetectVersion();net.minecraft.server.Bootstrap.bootStrap();
         var java=Path.of(args[0]);var source=Path.of(args[1]);int port=Integer.parseInt(args[2]);
         var review=ServerInstallation.inspect(ServerInstallation.Kind.FABRIC,java,Path.of(args[3]),Path.of(args[4]),2048).summary().digest();
@@ -84,8 +84,17 @@ public final class PlatformTerrainTest {
         try{NativeStaticTerrain.prepareArchive(archive,"0".repeat(64),SYNTHETIC,captured.registries(),scratch,SCOPE);
             throw new AssertionError("Incorrect source review accepted");}
         catch(IOException expected){System.out.println("PASS wrong source archive review rejected");}
-        boolean gameplay=args.length==12&&(args[11].equals("gameplay")||args[11].equals("all-player"));
-        boolean all=gameplay&&args[11].equals("all-player");
+        boolean purpur=args.length==13;
+        boolean gameplay=args.length>=12&&(args[11].equals("gameplay")||args[11].equals("all-player")||args[11].equals("purpur-state")||args[11].equals("purpur-all"));
+        boolean all=gameplay&&(args[11].equals("all-player")||args[11].equals("purpur-all"));
+        if(purpur&&!gameplay)throw new IllegalArgumentException("Purpur requires reviewed explicit gameplay mode");
+        if(purpur){
+            try{ServerInstallation.inspect(ServerInstallation.Kind.PAPER,java,Path.of(args[12]),Path.of(args[7]),2048);
+                throw new AssertionError("Purpur disguised as Paper");}catch(IOException expected){}
+            try{ServerInstallation.inspect(ServerInstallation.Kind.PURPUR,java,Path.of(args[5]),Path.of(args[7]),2048);
+                throw new AssertionError("Paper disguised as Purpur");}catch(IOException expected){}
+            System.out.println("PASS opposite native platform launcher identity refused before stage");
+        }
         boolean bag=gameplay||args.length==12&&args[11].equals("backpack");
         var mode=gameplay?StaticTerrainPlan.Scope.TERRAIN_WITH_GAMEPLAY_DISCARD_WORLD_PHASE:StaticTerrainPlan.Scope.TERRAIN_WITH_BACKPACK_DISCARD_OTHER_PLAYER_AND_WORLD_PHASE;
         if(!bag)try{NativeStaticTerrain.prepareArchive(Path.of(args[9]),args[10],SYNTHETIC,captured.registries(),scratch,SCOPE);
@@ -166,8 +175,8 @@ public final class PlatformTerrainTest {
                 System.out.println("PASS native gameplay archive tamper, legacy downgrade, unknown authority, nested components, hidden effect depth and unsupported item refused");
             }
             byte[] original=MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(archive));var oldLanding=plan;plan=full;
-            for(var kind:List.of(ServerInstallation.Kind.PAPER,ServerInstallation.Kind.FOLIA)){
-                var install=ServerInstallation.inspect(kind,java,Path.of(kind==ServerInstallation.Kind.PAPER?args[5]:args[6]),Path.of(args[7]),2048);
+            for(var kind:purpur?List.of(ServerInstallation.Kind.PURPUR):List.of(ServerInstallation.Kind.PAPER,ServerInstallation.Kind.FOLIA)){
+                var install=ServerInstallation.inspect(kind,java,Path.of(kind==ServerInstallation.Kind.PURPUR?args[12]:kind==ServerInstallation.Kind.PAPER?args[5]:args[6]),Path.of(args[7]),2048);
                 try{install.stageStaticTerrain(work.resolve("wrong-profile"),install.summary().digest(),plan,UUID.randomUUID(),"OlelandProbe");
                     throw new AssertionError("Mismatched target identity accepted");}catch(IOException expected){}
                 if(gameplay){
@@ -187,10 +196,17 @@ public final class PlatformTerrainTest {
                             StaticTerrainPlan.Scope.TERRAIN_WITH_BACKPACK_DISCARD_OTHER_PLAYER_AND_WORLD_PHASE,landing);
                     PlatformOfflineLandingTest.run(install,work.resolve(kind.name()+"-legacy-backpack"),oldBag,java.toString());
                     PlatformOfflineLandingTest.run(install,work.resolve(kind.name()+"-legacy-landing"),oldLanding,java.toString());
+                    if(purpur)PlatformOfflineLandingTest.run(install,work.resolve("PURPUR-fresh"),null,java.toString());
+                }
+                if(purpur){
+                    var reviewedAgain=ServerInstallation.inspect(ServerInstallation.Kind.PURPUR,java,Path.of(args[12]),Path.of(args[7]),2048);
+                    check(install.summary().equals(reviewedAgain.summary())&&install.fileDigests().equals(reviewedAgain.fileDigests()),
+                            "Purpur original template or files changed");
+                    System.out.println("PASS exact reviewed Purpur original template/files intact with no world created");
                 }
             }
             check(MessageDigest.isEqual(original,MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(archive))),"Source archive changed");
-            System.out.println("PASS source archive unchanged; exact identities, separate layouts, source and two targets retired");return;
+            System.out.println("PASS source archive unchanged; exact identities, separate layouts, source and "+(purpur?"reviewed Purpur":"two targets")+" retired");return;
         }
         var bridge=Path.of(args[7]);
         for(var kind:List.of(ServerInstallation.Kind.PAPER,ServerInstallation.Kind.FOLIA)){

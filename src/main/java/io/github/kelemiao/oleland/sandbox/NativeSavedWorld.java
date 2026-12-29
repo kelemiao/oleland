@@ -73,6 +73,12 @@ final class NativeSavedWorld {
     private static CompoundTag compressed(Path f,long max)throws IOException{
         return NbtIo.readCompressed(f,NbtAccounter.create(max));
     }
+    static void requirePureVanillaData(Capture c)throws IOException{
+        var data=compressed(c.image().copy().resolve("level.dat"),32L<<20).getCompoundOrEmpty("Data");
+        var configuration=net.minecraft.world.level.WorldDataConfiguration.CODEC.parse(NbtOps.INSTANCE,data)
+                .result().orElseThrow(()->new IOException("Invalid saved data pack configuration"));
+        if(!configuration.dataPacks().getEnabled().equals(List.of("vanilla")))throw new IOException("Original Vanilla cannot reload an enabled non-vanilla persisted pack");
+    }
     static Proof verify(Capture c)throws IOException{
         var image=c.image();var p=c.player();var root=image.copy();var r=compressed(root.resolve("level.dat"),32L<<20);
         var data=r.getCompoundOrEmpty("Data");

@@ -3,8 +3,9 @@
 param([Parameter(Mandatory)][string]$Template,[Parameter(Mandatory)][string]$BridgeJar,
       [Parameter(Mandatory)][string]$Java,[Parameter(Mandatory)][string]$DevClasspath,
       [Parameter(Mandatory)][string]$DevLaunchConfig,[string]$CompiledOverlay='',
-      [string]$PreparedLab='',[switch]$PrepareOnly,[switch]$SavedProof,[ValidateSet('approve','reject','timeout')][string]$SavedAdmission='')
+      [string]$PreparedLab='',[switch]$PrepareOnly,[switch]$SavedProof,[switch]$SameWindow,[ValidateSet('approve','reject','timeout')][string]$SavedAdmission='')
 $ErrorActionPreference='Stop'
+if($SameWindow -and ($SavedProof -or $SavedAdmission)){throw 'Select exactly one independent scenario'}
 if($SavedAdmission){$SavedProof=$true}
 $root=(Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 function Save([string]$path,[string]$data){[IO.File]::WriteAllText($path,$data,[Text.UTF8Encoding]::new($false))}
@@ -50,7 +51,7 @@ if(!$PreparedLab){
     $cfg=(Resolve-Path -LiteralPath $DevLaunchConfig).Path
     foreach($role in 'source','peer'){
         $dir=Join-Path $base $role;New-Item -ItemType Directory -Path $dir|Out-Null
-        $scenario=if($SavedProof -and $role -eq 'source'){'fabricfork-saved'}elseif($role -eq 'source'){'fabricfork'}elseif($SavedAdmission){'fabricfork-saved-admission'}else{'fabricforkpeer'}
+        $scenario=if($SameWindow -and $role -eq 'source'){'fabricfork-here'}elseif($SavedProof -and $role -eq 'source'){'fabricfork-saved'}elseif($role -eq 'source'){'fabricfork'}elseif($SavedAdmission){'fabricfork-saved-admission'}else{'fabricforkpeer'}
         Save (Join-Path $dir 'oleland-selftest.properties') "scenario=$scenario`nport=$port`nresult=$base/$role-result.txt`nstatus=$base/$role-status.txt`ntimeoutSeconds=310`n"
         Save (Join-Path $dir 'options.txt') "version:4671`nonboardAccessibility:false`nmaxFps:35`npauseOnLostFocus:false`nrenderDistance:5`nsimulationDistance:5`nfullscreen:false`n"
         $javaArgs=@('-Xms256m','-Xmx1800m','-XX:ActiveProcessorCount=3','-Dfile.encoding=UTF-8',("-Doleland.fork.lab="+$base),
@@ -64,6 +65,13 @@ if(!$PreparedLab){
     $expected=[IO.Path]::GetFullPath((Join-Path $root 'build/kernel-tests/fabric-fork-'))
     if(!$base.StartsWith($expected,[StringComparison]::OrdinalIgnoreCase) -or (Split-Path $base -Leaf) -notmatch '^fabric-fork-[0-9a-f]{32}$'){throw 'Expected a dedicated, newly prepared fork test directory'}
     if(Test-Path -LiteralPath (Join-Path $base 'receiver/world')){throw 'Never replay into an already used server world'}
+    $sourceScenario=if($SameWindow){'fabricfork-here'}elseif($SavedProof){'fabricfork-saved'}else{'fabricfork'}
+    if(!(Select-String -LiteralPath (Join-Path $base 'source/oleland-selftest.properties') -Pattern ('^scenario='+[regex]::Escape($sourceScenario)+'$') -Quiet)){throw 'Prepared source scenario differs'}
+    $savedMode=Join-Path $base 'saved-admission'
+    if($SavedAdmission){
+        if(!(Test-Path -LiteralPath $savedMode) -or (Get-Content -LiteralPath $savedMode -Raw).Trim() -ne $SavedAdmission){throw 'Prepared admission variant differs'}
+    }elseif(Test-Path -LiteralPath $savedMode){throw 'Prepared admission fixture requires its explicit variant'}
+    if(Test-Path -LiteralPath (Join-Path $base 'client-pids.txt')){throw 'Prepared fixture has already attempted actual gameplay; use a fresh lab'}
 }
 Write-Output "LAB=$base"
 if($PrepareOnly){return}
@@ -73,20 +81,20 @@ $receiverPort=Read-GuardedPort (Join-Path $base 'receiver/server.properties')
 if($null-eq $receiverPort){throw 'Missing deliberate offline receiver endpoint'}
 $owned=@()
 try{
-    foreach($role in $(if($SavedProof){'source'}else{'source','peer'})){
+    foreach($role in $(if($SavedProof -or $SameWindow){'source'}else{'source','peer'})){
         $owned+=@(Start-GuardedClient $role)
     }
     # Each Start-GuardedClient immediately records its native handle and PID.
     $deadline=[DateTime]::UtcNow.AddSeconds(350)
     while([DateTime]::UtcNow -lt $deadline -and @($owned|Where-Object {!$_.HasExited}).Count){
-        foreach($role in $(if($SavedProof){'source'}else{'source','peer'})){$r=Join-Path $base "$role-result.txt";if((Test-Path -LiteralPath $r) -and (Get-Content $r -First 1) -eq 'FAIL'){throw "$role native test failed, see $r"}}
+        foreach($role in $(if($SavedProof -or $SameWindow){'source'}else{'source','peer'})){$r=Join-Path $base "$role-result.txt";if((Test-Path -LiteralPath $r) -and (Get-Content $r -First 1) -eq 'FAIL'){throw "$role native test failed, see $r"}}
         if($SavedProof){Observe-GuardedSavedSource}else{Observe-GuardedNative $receiverPort 'source'}
         Start-Sleep -Milliseconds 500
     }
     foreach($p in $owned){Assert-GuardedExit $p 'native client' 1000}
     if($SavedProof){Assert-GuardedNative (Get-GuardedSavedPort) 'production online source target'}
     else{Assert-GuardedNative $receiverPort 'bounded independent target'}
-    foreach($role in $(if($SavedProof){'source'}else{'source','peer'})){$r=Join-Path $base "$role-result.txt";if(!(Test-Path $r) -or (Get-Content $r -First 1) -ne 'PASS'){throw "Missing native $role PASS"};Get-Content $r}
+    foreach($role in $(if($SavedProof -or $SameWindow){'source'}else{'source','peer'})){$r=Join-Path $base "$role-result.txt";if(!(Test-Path $r) -or (Get-Content $r -First 1) -ne 'PASS'){throw "Missing native $role PASS"};Get-Content $r}
     if($SavedAdmission){
         # Separate already-offline fixture owns its own strict bridge process from inside the real peer GUI.
         $world=Join-Path $base 'receiver/world';if(!(Test-Path -LiteralPath (Join-Path $world 'level.dat'))){throw 'Missing saved synthetic game data'}

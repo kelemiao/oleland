@@ -8,7 +8,10 @@ import java.nio.file.Path;
 import java.util.*;
 import java.util.concurrent.*;
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.gui.screens.ConfirmScreen;
+import net.minecraft.client.gui.screens.*;
+import net.minecraft.client.multiplayer.ServerData;
+import net.minecraft.client.multiplayer.resolver.ServerAddress;
+import java.net.InetSocketAddress;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.client.server.IntegratedServer;
@@ -42,6 +45,11 @@ public final class PreservedFabricFork {
     private CompletableFuture<Void> cleaning,releaseWorld;
     private volatile ServerInstallation.Stage savedStage;
     private boolean keepSaved;
+    private NativeSavedReturn.Ticket visit;
+    private CompletableFuture<NativeSavedReturn.Ticket> departure;
+    private ConfirmScreen visitPrompt;
+    private ClientPacketListener targetWire;
+    private boolean anotherWorld;
     private record Reviewed(ServerInstallation install,String sha){}
     private CompletableFuture<Reviewed> review;
     private final Path game,dir;
@@ -67,6 +75,55 @@ public final class PreservedFabricFork {
         guard=new PreservedForkScreen();
     }
     public static boolean busy(){return active!=null;}
+    public static boolean canVisit(){
+        var f=active;var mc=Minecraft.getInstance();
+        return f!=null&&f.phase==Phase.JOIN&&f.visit==null&&f.visitPrompt==null&&f.departure==null&&f.sameSource(mc)
+                &&mc.screen==f.guard&&!address().isEmpty();
+    }
+    /** Explicit alternative to preserving the original window. Vanilla closes/saves the
+     * source and performs its own normal target login. Never exports launcher credentials. */
+    public static int askHere(){
+        var mc=Minecraft.getInstance();var f=active;if(!canVisit())return 0;
+        f.visitPrompt=new ConfirmScreen(yes->{
+            if(active!=f||mc.screen!=f.visitPrompt)return;
+            f.visitPrompt=null;mc.setScreen(f.guard);
+            if(!yes||!canVisit())return;
+            f.departure=f.server.submit(()->{
+                try{return NativeSavedReturn.capture(f.server,f.game,f.profile);}
+                catch(IOException e){throw new CompletionException(e);}
+            });
+        },Component.translatable("oleland.here.title"),Component.translatable("oleland.here.body"));
+        mc.setScreen(f.visitPrompt);return 1;
+    }
+    private void leaveSource(Minecraft mc)throws IOException{
+        if(phase!=Phase.JOIN||!sameSource(mc)||mc.screen!=guard||!host.readyForLogin()||run.isRetired())
+            throw new IOException("独立端或源身份已变化，拒绝切换");
+        visit=departure.join();departure=null;NativeSavedReturn.remember(visit);
+        mc.disconnectFromWorld(Component.translatable("oleland.here.title"));
+        var addr="127.0.0.1:"+prepared.port();
+        ConnectScreen.startConnecting(new TitleScreen(),mc,ServerAddress.parseString(addr),
+                new ServerData("Oleland Independent Fabric",addr,ServerData.Type.OTHER),false,null);
+    }
+    private boolean atTarget(Minecraft mc){
+        var c=mc.getConnection();
+        if(c==null||c==source||mc.getSingleplayerServer()!=null||mc.level==null||mc.player==null
+                ||!profile.equals(mc.player.getUUID())||!profile.equals(mc.getUser().getProfileId())||!c.getConnection().isConnected())return false;
+        var a=c.getConnection().getRemoteAddress();return a instanceof InetSocketAddress ip&&ip.getAddress()!=null
+                &&ip.getAddress().isLoopbackAddress()&&ip.getPort()==prepared.port();
+    }
+    private void watchVisit(Minecraft mc)throws IOException{
+        if(!profile.equals(mc.getUser().getProfileId())){anotherWorld=true;throw new IOException("当前身份已变化");}
+        var current=mc.getConnection();
+        if(atTarget(mc)){
+            if(targetWire==null)targetWire=current;
+            if(targetWire!=current){anotherWorld=true;throw new IOException("目标连接已被替换");}
+        }else if(current!=null&&current==targetWire&&!current.getConnection().isConnected()){
+            throw new IOException("本窗目标连接已关闭");
+        }else if(current!=null||mc.getSingleplayerServer()!=null){
+            anotherWorld=true;throw new IOException("现有连接不属于本次实验");
+        }else if(targetWire!=null||mc.screen instanceof TitleScreen||mc.screen instanceof DisconnectedScreen)
+            throw new IOException("已离开目标或原版登录取消");
+    }
     public static String status(){var f=active;return f==null?"IDLE":f.phase.name();}
     public static String address(){
         var f=active;
@@ -151,13 +208,21 @@ public final class PreservedFabricFork {
         return io.github.kelemiao.oleland.kernel.nativeplay.NativePlayerData.matches(expected,tag);
     }
     public static void tick(Minecraft mc){
+        NativeSavedReturn.tick(mc);
         var f=active;if(f==null)return;
         try{f.advance(mc);}
         catch(Exception failure){Throwable e=failure;while(e instanceof CompletionException&&e.getCause()!=null)e=e.getCause();f.stop(e.toString());}
     }
     private void advance(Minecraft mc)throws IOException{
         if(phase!=Phase.STOP){
-            if(!sameSource(mc)||mc.screen!=guard)throw new IOException("原世界、连接或暂停界面已变化");
+            if(visit==null){
+                if(!sameSource(mc)||(mc.screen!=guard&&(visitPrompt==null||mc.screen!=visitPrompt)))
+                    throw new IOException("原世界、连接或暂停界面已变化");
+                if(departure!=null){
+                    if(System.nanoTime()-deadline>=0||run.isRetired())throw new IOException("等待离开前独立端已过期");
+                    if(departure.isDone())leaveSource(mc);return;
+                }
+            }else watchVisit(mc);
             if(phase!=Phase.ACTIVE&&System.nanoTime()-deadline>=0)throw new IOException("等待超时: "+phase);
             if(run!=null&&run.isRetired())throw new IOException("独立进程已退出");
         }
@@ -236,6 +301,8 @@ public final class PreservedFabricFork {
                 }
                 if(phase==Phase.JOIN&&o.status()==PlayerSnapshot.Status.CAPTURED){
                     if(!profile.equals(o.snapshot().id()))throw new IOException("登录身份不一致");
+                    if(visit!=null&&targetWire==null)return; // exact native play listener for the explicitly chosen window
+                    if(visitPrompt!=null){visitPrompt=null;mc.setScreen(guard);}
                     if(saved){
                         if(!samePlayer(mc,cold.player(),o.snapshot()))throw new IOException("原生加载的玩家或保存时刻与源不符，拒绝放行");
                         resumed=host.approveSavedPlayer(o.snapshot()).toCompletableFuture();phase=Phase.RESUME;deadline=System.nanoTime()+IO;
@@ -258,6 +325,7 @@ public final class PreservedFabricFork {
                 if(!resumed.isDone())return;
                 var clock=resumed.join();if(!clock.accepted()||clock.frozen())throw new IOException("目标未恢复运行");
                 frame=null;verified=null;capture=null;phase=Phase.ACTIVE;
+                if(visit!=null)IndependentExperiment.message("独立 Fabric 玩家已核验。/oleland independent exit 结束实验，可确认原版重开原单人档。");
             }
             case STOP -> {
                 if(barrier!=null&&!barrier.isDone()&&sameSource(mc))return;
@@ -277,7 +345,14 @@ public final class PreservedFabricFork {
                 }
                 if(keepSaved&&savedStage!=null)reason+="；独立世界保留在 "+savedStage.directory().resolve("world");
                 if(run!=null)try{run.awaitRetired(0);}catch(RuntimeException e){reason+="; "+e.getMessage();}
-                if(mc.screen==guard)mc.setScreen(null);
+                if(mc.screen==guard||(visitPrompt!=null&&mc.screen==visitPrompt))mc.setScreen(null);
+                if(visit!=null){
+                    if(mc.getSingleplayerServer()!=null||(mc.getConnection()!=null&&mc.getConnection()!=targetWire))anotherWorld=true;
+                    if(!anotherWorld&&targetWire!=null&&atTarget(mc)&&mc.getConnection()==targetWire)
+                        mc.disconnectFromWorld(Component.translatable("oleland.here.return_title"));
+                    if(!anotherWorld&&mc.level==null&&mc.player==null&&mc.getConnection()==null&&mc.screen==null)mc.setScreen(new TitleScreen());
+                    NativeSavedReturn.offer(visit,!anotherWorld);
+                }
                 executor.shutdown();active=null;
                 IndependentExperiment.message("保源实验已结束："+reason+"。独立端更改不会写回原世界。");
             }

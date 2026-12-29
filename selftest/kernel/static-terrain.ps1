@@ -3,7 +3,7 @@ param(
  [Parameter(Mandatory=$true)][string]$FabricFixture,[Parameter(Mandatory=$true)][string]$PaperTemplate,
  [Parameter(Mandatory=$true)][string]$FoliaTemplate,[Parameter(Mandatory=$true)][string]$PlatformBridge,
  [string]$ActiveArchive,[string]$ActiveReview,
- [switch]$OfflineSyntheticLogin,[switch]$Backpack,[switch]$Gameplay,[switch]$AllPlayerModes,[string]$MappedCache,[string]$JavaHome='C:\Program Files\Java\jdk-21.0.10'
+ [switch]$OfflineSyntheticLogin,[switch]$Backpack,[switch]$Gameplay,[switch]$AllPlayerModes,[string]$MappedCache,[string]$PurpurTemplate,[string]$JavaHome='C:\Program Files\Java\jdk-21.0.10'
 )
 $ErrorActionPreference='Stop'
 $root=(Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')).Path
@@ -47,7 +47,11 @@ try {
  & (Join-Path $JavaHome 'bin/javac.exe') --release 21 -proc:none -encoding UTF-8 -d $classes "$kernel/ServerLane.java" @files "$kernel/nativeplay/NativePlayerData.java" "$kernel/nativeplay/NativeScheduledPhase.java" "$kernel/nativeplay/NativeStaticTerrain.java" "$kernel/nativeplay/NativePlatformGameplay.java" "$PSScriptRoot/PlayerProcessTest.java" "$PSScriptRoot/SessionTrace.java" "$PSScriptRoot/PlatformTerrainTest.java" "$PSScriptRoot/PlatformOfflineLandingTest.java" "$PSScriptRoot/OfflineLandingLogin.java"
  if($LASTEXITCODE -ne 0){throw 'Static native test compile failed'}
  Write-Output "Static terrain work=$work port=$port"
- $optional=@();if($AllPlayerModes){$optional+="all-player"}elseif($Gameplay){$optional+="gameplay"}elseif($Backpack){$optional+="backpack"}elseif($OfflineSyntheticLogin){$optional+= "offline-synthetic"}
+ $optional=@()
+ if($PurpurTemplate){if(!$AllPlayerModes -and !$Gameplay){throw 'Purpur requires -Gameplay or -AllPlayerModes'}
+   $optional+=if($AllPlayerModes){"purpur-all"}else{"purpur-state"}
+   $optional+=(Resolve-Path -LiteralPath $PurpurTemplate).Path
+ }elseif($AllPlayerModes){$optional+="all-player"}elseif($Gameplay){$optional+="gameplay"}elseif($Backpack){$optional+="backpack"}elseif($OfflineSyntheticLogin){$optional+= "offline-synthetic"}
  & $java PlatformTerrainTest $java $source $port $FabricTemplate $FabricBridge $PaperTemplate $FoliaTemplate $PlatformBridge $work $ActiveArchive $ActiveReview @optional |
   Tee-Object -FilePath "$work/probe.log"
  if($LASTEXITCODE -ne 0){throw 'Static native process test failed'}

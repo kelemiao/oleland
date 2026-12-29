@@ -13,6 +13,7 @@ import net.minecraft.network.chat.Component;
  * must not touch the replacement view. The temporary controller is restored in this tick. */
 final class ReturnLeaseTest implements Stage {
     private int ticks;
+    private io.github.kelemiao.oleland.sandbox.NativeWorkProof nativeWork;
     public String name(){return "dimension/return-lease-native";}
     public long timeoutMillis(){return 180_000;}
     public Stage tick(Minecraft mc,SelfTestRun run) {
@@ -23,6 +24,9 @@ final class ReturnLeaseTest implements Stage {
         if(ticks>900)throw new AssertionError("new native return fixture did not open: "+SandboxSession.lastFailure());
         var session=SandboxSession.current();
         if(session==null || !session.entryReady() || SandboxManager.state()!=SandboxManager.State.ACTIVE)return this;
+        if(nativeWork==null){nativeWork=new io.github.kelemiao.oleland.sandbox.NativeWorkProof(session);return this;}
+        if(!nativeWork.result.isDone())return this;
+        run.check("native-work-actual-minecraft-server-thread",nativeWork.result.join(),"production queue executed on the native host thread and its actual snapshot generator");
         var original=mc.gameMode;var source=mc.getConnection();var player=mc.player;
         var replacement=new MultiPlayerGameMode(mc,source);
         final float before=player.getYRot(),marker=16017.25F;int[] callbacks={0};
@@ -35,6 +39,7 @@ final class ReturnLeaseTest implements Stage {
         try {
             mc.setScreen(screen);
             session.returnToRemote();
+            run.check("native-work-retired-queue-refuses-same-host",nativeWork.rejectsAfterRetire(),"no pending work and same physical server cannot be reauthorized");
             run.check("native-return-screen-replaced-controller-mid-restore",callbacks[0]==1&&mc.gameMode==replacement&&mc.getConnection()==source,
                     "real screen callback installed a different native controller on the same source wire");
             run.check("native-return-no-old-pose-after-reentrant-callback",mc.player==player && player.getYRot()==marker && SandboxSession.current()==null,

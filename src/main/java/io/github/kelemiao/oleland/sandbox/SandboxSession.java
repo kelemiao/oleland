@@ -6,6 +6,7 @@ import io.github.kelemiao.oleland.compat.OlelandHurtScreen;
 import io.github.kelemiao.oleland.kernel.ConnectionScope;
 import io.github.kelemiao.oleland.kernel.NativeConnectionDriver;
 import io.github.kelemiao.oleland.kernel.NativeDisplayDriver;
+import io.github.kelemiao.oleland.kernel.NativeWorkLane;
 import io.github.kelemiao.oleland.kernel.NativePacketDriver;
 import io.github.kelemiao.oleland.kernel.NativePacketDriver.Kind;
 import io.github.kelemiao.oleland.kernel.NativePacketDriver.Origin;
@@ -448,6 +449,10 @@ public final class SandboxSession {
     /** What the player carried and how they were when the client logged into the sandbox; what its player is started with. */
     private volatile PlayerLoadout loadout;
     private volatile BackendRun<SandboxServer> execution;
+    private final NativeWorkLane<SandboxServer> nativeWork=new NativeWorkLane<>(SandboxServer::execute,SandboxServer::isSameThread);
+    /** Shared by every game mutation previously submitted directly to server.execute. */
+    boolean enqueueNative(SandboxServer host,Runnable action){return nativeWork.submit(host,action);}
+    NativeWorkLane.Stats nativeWorkState(){return nativeWork.stats();}
     private volatile SandboxServer server;
     private final NativeConnectionDriver<Connection,ClientPacketListener,ClientLevel> link;
     private final NativeWorldHandle world;
@@ -946,6 +951,7 @@ public final class SandboxSession {
             if (loading == null || !loading.isDone()) return;
             long takingStarted = System.nanoTime();
             SandboxServer started = loading.host();
+            nativeWork.bind(started);
             server = started;
             serverUpNanos = System.nanoTime();
             launchNanos = loading.launchNanos();
@@ -1024,7 +1030,7 @@ public final class SandboxSession {
                 }, connection -> connection.send(new ServerboundHelloPacket(mc.getUser().getName(), mc.getUser().getProfileId())),
                 connection -> connection.disconnect(Component.literal("Sandbox login failed")));
         loggingInNanos = System.nanoTime();
-        started.execute(() -> {
+        enqueueNative(started,() -> {
             if (server == started && !link.ready() && !returning) started.beginEntryTicks();
         });
         loginNanos = loggingInNanos - loginStarted;
@@ -1127,7 +1133,7 @@ public final class SandboxSession {
         makingLateMirrors = false;
         waitingForLateMirrorsBeforeTakeIn = false;
         ChunkPos target = player.chunkPosition();
-        started.execute(() -> {
+        enqueueNative(started,() -> {
             if (returning || !handoff.loading() || server != started || !takingInFrozen) return;
             // The parked world is peaceful. Vanilla checks despawning before tickNonPassenger,
             // even while that tick is held. Set the captured difficulty before any mirror batch.
@@ -1173,7 +1179,7 @@ public final class SandboxSession {
         lastMirrorMakingNanos = now;
         mirrorMakingNanos += now - began;
         if (!fresh.isEmpty()) {
-            started.execute(() -> {
+            enqueueNative(started,() -> {
                 long beganPutting = System.nanoTime();
                 entities.putOnTheWayIn(fresh, started.sandboxLevel());
                 puttingMirrorsNanos.addAndGet(System.nanoTime() - beganPutting);
@@ -1194,7 +1200,7 @@ public final class SandboxSession {
         OlelandClient.LOGGER.info("Sandbox: the {} entities are made {} ms after the key, spread over {} ms ({} ms of work); the sandbox's server takes the player in next",
                 entities == null ? 0 : entities.size(), millisSince(tookInNanos),
                 millisSince(makingMirrorsStartedNanos), mirrorMakingNanos / 1_000_000L);
-        started.execute(() -> takeThePlayerIn(started));
+        enqueueNative(started,() -> takeThePlayerIn(started));
     }
 
     /** Makes a little more of the mirrors of the real world's entities; call on the client's thread, once per frame while the player is on the way in. */
@@ -1225,7 +1231,7 @@ public final class SandboxSession {
         lastLateMirrorMakingNanos = now;
         lateMirrorMakingNanos += now - began;
         if (!fresh.isEmpty()) {
-            started.execute(() -> {
+            enqueueNative(started,() -> {
                 if (returning || server != started) {
                     return;
                 }
@@ -1234,7 +1240,7 @@ public final class SandboxSession {
         }
         if (all) {
             makingLateMirrors = false;
-            started.execute(() -> {
+            enqueueNative(started,() -> {
                 if (returning || server != started) {
                     return;
                 }
@@ -1388,7 +1394,7 @@ public final class SandboxSession {
     private void finishTakeIn(SandboxServer started, boolean releaseSimulation) {
         EntityMirrors entities = mirrors;
         takingInFreezeDeadlineNanos = System.nanoTime() + TAKE_IN_FREEZE_WATCHDOG_NANOS;
-        started.execute(() -> {
+        enqueueNative(started,() -> {
             if (returning || server != started || initialRefreshFailure != null) {
                 return;
             }
@@ -1676,7 +1682,7 @@ public final class SandboxSession {
             EntityMirrors.CatchUp caught = entities.catchUp(mc.level, player);
             teleportMobs.rememberInitial(entities);
             List<Integer> gone = caught.gone();
-            started.execute(() -> {
+            enqueueNative(started,() -> {
                 ServerLevel its = started.sandboxLevel();
                 for (int id : gone) {
                     Entity stray = its.getEntity(id);
@@ -2521,7 +2527,7 @@ public final class SandboxSession {
             SandboxServer localServer = server;
             if (localServer != null && !update.getProgress().isEmpty()) {
                 var changes = SandboxAdvancements.copyChanges(update);
-                localServer.execute(() -> {
+                enqueueNative(localServer,() -> {
                     var host = localServer.getPlayerList().getPlayer(sandboxHost);
                     if (inCharge() && host != null) SandboxAdvancements.inherit(localServer, host, changes);
                 });
@@ -3957,7 +3963,7 @@ public final class SandboxSession {
         if (batch.isEmpty()) return;
         long serial=terrainHandoff.serial();
         var registries = levelAtSnapshot.registryAccess();
-        started.execute(() -> {
+        enqueueNative(started,() -> {
             if (!returning && started == server && terrainHandoff.owns(serial)) {
                 teleportMobs.spawn(batch, started.sandboxLevel(), registries);
             }
@@ -4065,7 +4071,7 @@ public final class SandboxSession {
                 decision.terrainWaitNanos()<0?-1L:decision.terrainWaitNanos()/1_000_000L,
                 toldRound ? "were told in full before the sandbox follows" : "were not all told in full");
         long serial = pending.serial();
-        started.execute(() -> {
+        enqueueNative(started,() -> {
             if (returning || server != started || !terrainHandoff.owns(serial)) {
                 return;
             }
@@ -4165,7 +4171,7 @@ public final class SandboxSession {
         if (started == null) {
             return;
         }
-        started.execute(() -> {
+        enqueueNative(started,() -> {
             if (returning || server != started) {
                 return;
             }
@@ -5164,7 +5170,7 @@ public final class SandboxSession {
         if (started == null) {
             return;
         }
-        started.execute(() -> {
+        enqueueNative(started,() -> {
             if (returning || server != started) {
                 return;
             }
@@ -5255,8 +5261,9 @@ public final class SandboxSession {
         long dayTime = mc.level.getDayTime();
         float rain = screenState.rain();
         float thunder = screenState.thunder();
-        ServerLevel level = server.sandboxLevel();
-        server.execute(() -> {
+        SandboxServer started=server;
+        enqueueNative(started,() -> {
+            ServerLevel level=started.sandboxLevel();
             ServerLevelData data = (ServerLevelData) level.getLevelData();
             data.setGameTime(gameTime);
             data.setDayTime(dayTime);
@@ -5333,6 +5340,7 @@ public final class SandboxSession {
      * was kept of what they sent goes on to the real server.
      */
     private void giveUp() {
+        nativeWork.retire();
         returning = true;
         display.close();
         Minecraft current=Minecraft.getInstance();
@@ -5368,6 +5376,7 @@ public final class SandboxSession {
      * but entity IDs and player-relative packets no longer have proven ownership. Never reconnect
      * or overwrite that player. Report the limited restore rather than declaring a full return. */
     private void leaveReplacedDisplay(NativeDisplayDriver.Target target) {
+        nativeWork.retire();
         returning=true;
         outbox.discard();
         if (target==NativeDisplayDriver.Target.ORIGINAL_WORLD_ONLY) {
@@ -5413,6 +5422,7 @@ public final class SandboxSession {
         }
         var lease=display.restoration(()->displayTarget(mc));
         long exitStarted = System.nanoTime();
+        nativeWork.retire();
         returning = true;
         SandboxEdges.refresh(mc, snapshot, false);
         discardTakeInRuntimeState();
@@ -6135,6 +6145,7 @@ public final class SandboxSession {
     private static final long STOPPING_WARN_NANOS = 10_000_000_000L;
 
     private void retire(long leftNanos) {
+        nativeWork.retire();
         var run = execution;
         execution = null;
         if (run != null) {
@@ -6288,6 +6299,7 @@ public final class SandboxSession {
 
     /** Stops one sandbox, open or made ready, as fast as can be; whether nothing is left behind. */
     private static boolean close(SandboxSession session) {
+        session.nativeWork.retire();
         session.returning = true;
         session.display.close();
         session.discardTakeInRuntimeState();

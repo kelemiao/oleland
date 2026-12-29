@@ -25,7 +25,8 @@ public final class PlatformProcessBackend implements ExecutionBackend<PlatformPr
         kind=switch(stage.profile().kind()) {
             case PAPER -> PlatformWire.Kind.PAPER;
             case FOLIA -> PlatformWire.Kind.FOLIA;
-            default -> throw new IllegalArgumentException("Paper or Folia installation required");
+            case PURPUR -> PlatformWire.Kind.PURPUR;
+            default -> throw new IllegalArgumentException("Reviewed native platform installation required");
         };
         process=DedicatedBackend.platformChild(stage, log);
         gameplay=stage.gameplay();backpack=stage.backpack();terrain=stage.terrain();landing=stage.landing();activePlan=stage.active();this.log=Objects.requireNonNull(log);
@@ -36,19 +37,20 @@ public final class PlatformProcessBackend implements ExecutionBackend<PlatformPr
     public java.util.List<StaticTerrainPlan.ChunkProof> terrainProofs(){return java.util.List.copyOf(terrain);}
 
     public Profile profile() {
-        if(gameplay!=null)return kind==PlatformWire.Kind.PAPER
-                ?new Profile("paper-static-gameplay",Deployment.PROCESS,Scheduling.SINGLE,Set.of(Capability.STATIC_TERRAIN_IMPORT,Capability.VERIFIED_GAMEPLAY,Capability.GLOBAL_CLOCK,Capability.REGION_OBSERVATION))
+        String stem=kind.name().toLowerCase(java.util.Locale.ROOT);
+        if(gameplay!=null)return kind.singleClock()
+                ?new Profile(stem+"-static-gameplay",Deployment.PROCESS,Scheduling.SINGLE,Set.of(Capability.STATIC_TERRAIN_IMPORT,Capability.VERIFIED_GAMEPLAY,Capability.GLOBAL_CLOCK,Capability.REGION_OBSERVATION))
                 :new Profile("folia-static-gameplay",Deployment.PROCESS,Scheduling.REGIONS,Set.of(Capability.STATIC_TERRAIN_IMPORT,Capability.VERIFIED_GAMEPLAY,Capability.REGION_OBSERVATION));
-        if(backpack!=null)return kind==PlatformWire.Kind.PAPER
-                ?new Profile("paper-static-backpack",Deployment.PROCESS,Scheduling.SINGLE,Set.of(Capability.STATIC_TERRAIN_IMPORT,Capability.VERIFIED_BACKPACK,Capability.GLOBAL_CLOCK,Capability.REGION_OBSERVATION))
+        if(backpack!=null)return kind.singleClock()
+                ?new Profile(stem+"-static-backpack",Deployment.PROCESS,Scheduling.SINGLE,Set.of(Capability.STATIC_TERRAIN_IMPORT,Capability.VERIFIED_BACKPACK,Capability.GLOBAL_CLOCK,Capability.REGION_OBSERVATION))
                 :new Profile("folia-static-backpack",Deployment.PROCESS,Scheduling.REGIONS,Set.of(Capability.STATIC_TERRAIN_IMPORT,Capability.VERIFIED_BACKPACK,Capability.REGION_OBSERVATION));
         if(activePlan!=null)return new Profile("paper-bounded-active-phase",Deployment.PROCESS,Scheduling.SINGLE,
                 Set.of(Capability.GLOBAL_CLOCK,Capability.REGION_OBSERVATION,Capability.ACTIVE_PAPER_PHASE));
-        if(!terrain.isEmpty())return kind==PlatformWire.Kind.PAPER
-                ?new Profile("paper-static-terrain",Deployment.PROCESS,Scheduling.SINGLE,Set.of(Capability.GLOBAL_CLOCK,Capability.REGION_OBSERVATION,Capability.STATIC_TERRAIN_IMPORT))
+        if(!terrain.isEmpty())return kind.singleClock()
+                ?new Profile(stem+"-static-terrain",Deployment.PROCESS,Scheduling.SINGLE,Set.of(Capability.GLOBAL_CLOCK,Capability.REGION_OBSERVATION,Capability.STATIC_TERRAIN_IMPORT))
                 :new Profile("folia-static-terrain",Deployment.PROCESS,Scheduling.REGIONS,Set.of(Capability.REGION_OBSERVATION,Capability.STATIC_TERRAIN_IMPORT));
-        return kind==PlatformWire.Kind.PAPER
-                ? new Profile("paper-platform-probe", Deployment.PROCESS, Scheduling.SINGLE,
+        return kind.singleClock()
+                ? new Profile(stem+"-platform-probe", Deployment.PROCESS, Scheduling.SINGLE,
                     Set.of(Capability.GLOBAL_CLOCK, Capability.REGION_OBSERVATION))
                 : new Profile("folia-platform-probe", Deployment.PROCESS, Scheduling.REGIONS,
                     Set.of(Capability.REGION_OBSERVATION));
@@ -191,7 +193,7 @@ public final class PlatformProcessBackend implements ExecutionBackend<PlatformPr
             return request.reply().minimalCompletionStage();
         }
         public boolean control(TickCommand command) {
-            if (kind != PlatformWire.Kind.PAPER) return false;
+            if (!kind.singleClock()) return false;
             Objects.requireNonNull(command);
             if(!allowed(command))return false;
             synchronized (this) {
@@ -200,11 +202,11 @@ public final class PlatformProcessBackend implements ExecutionBackend<PlatformPr
             }
         }
         public CompletionStage<PlatformWire.Clock> readClock() {
-            if (kind!=PlatformWire.Kind.PAPER) throw new UnsupportedOperationException("Region scheduler has no global simulation clock");
+            if (!kind.singleClock()) throw new UnsupportedOperationException("Region scheduler has no global simulation clock");
             return submit((in,out)->wire.clock(in,out,null));
         }
         public CompletionStage<PlatformWire.Clock> apply(TickCommand command) {
-            if (kind!=PlatformWire.Kind.PAPER) throw new UnsupportedOperationException("Region scheduler has no global simulation clock");
+            if (!kind.singleClock()) throw new UnsupportedOperationException("Region scheduler has no global simulation clock");
             Objects.requireNonNull(command);
             if(!allowed(command))return CompletableFuture.failedFuture(new UnsupportedOperationException("Active phase permits only bounded frozen stepping"));
             return submit((in,out)->wire.clock(in,out,command));

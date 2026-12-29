@@ -98,6 +98,11 @@ public final class PlatformWireTest {
             rejects(()->PlatformGameplay.read(new DataInputStream(new ByteArrayInputStream(encoded))));
             rejects(()->landing.configureGameplay(new DataInputStream(InputStream.nullInputStream()),out,pack));
         }
+        var purpur=PlatformWire.fresh(PlatformWire.Kind.PURPUR);
+        String[] pt=purpur.ticket(1).split(":");long pid=Long.parseLong(pt[1]);var pk=Base64.getUrlDecoder().decode(pt[2]);
+        purpur.accept(hello(pid,pk,PlatformWire.Kind.PURPUR.ordinal()),out);
+        rejects(()->purpur.accept(hello(pid,pk,PlatformWire.Kind.PAPER.ordinal()),out));
+        rejects(()->purpur.accept(hello(pid,pk,PlatformWire.Kind.FOLIA.ordinal()),out));
         var active=PlatformWire.freshActivePaper();
         String[] activeTicket=active.ticket(1).split(":");
         if(!activeTicket[3].equals("paperphase4"))throw new AssertionError("Active Paper wire downgrade");

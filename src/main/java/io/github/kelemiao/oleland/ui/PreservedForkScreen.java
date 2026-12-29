@@ -9,21 +9,23 @@ import net.minecraft.network.chat.Component;
 /** A real native pause screen in the source window. No keybind exports data or
  * disconnects the source. The source wire remains fenced until the child's retirement. */
 public final class PreservedForkScreen extends Screen {
-    private Button copy,stop,keep;
+    private Button copy,stop,keep,here;
     public PreservedForkScreen(){super(Component.translatable("oleland.fork.title"));}
     @Override public boolean isPauseScreen(){return true;}
     @Override public boolean shouldCloseOnEsc(){return false;}
     @Override protected void init(){
         copy=addRenderableWidget(Button.builder(Component.translatable("oleland.fork.copy"),b->{
             var a=PreservedFabricFork.address();if(!a.isEmpty())minecraft.keyboardHandler.setClipboard(a);
-        }).bounds(width/2-100,height/2+18,200,20).build());
+        }).bounds(width/2-100,height/2+18,98,20).build());
+        here=addRenderableWidget(Button.builder(Component.translatable("oleland.here.button"),b->PreservedFabricFork.askHere())
+                .bounds(width/2+2,height/2+18,98,20).build());
         stop=addRenderableWidget(Button.builder(Component.translatable("oleland.fork.return"),b->PreservedFabricFork.exit())
                 .bounds(width/2-100,height/2+43,200,20).build());
         keep=addRenderableWidget(Button.builder(Component.translatable("oleland.fork.keep"),b->PreservedFabricFork.keepAndExit())
                 .bounds(width/2-100,height/2+67,200,20).build());
         refresh();
     }
-    private void refresh(){keep.active=keep.visible=PreservedFabricFork.canKeep();copy.active=!PreservedFabricFork.address().isEmpty();stop.active=!"STOP".equals(PreservedFabricFork.status());}
+    private void refresh(){here.active=PreservedFabricFork.canVisit();keep.active=keep.visible=PreservedFabricFork.canKeep();copy.active=!PreservedFabricFork.address().isEmpty();stop.active=!"STOP".equals(PreservedFabricFork.status());}
     @Override public void tick(){refresh();}
     @Override public void render(GuiGraphics g,int mx,int my,float dt){
         super.render(g,mx,my,dt);

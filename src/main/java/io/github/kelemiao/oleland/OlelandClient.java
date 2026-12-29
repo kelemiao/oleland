@@ -231,6 +231,8 @@ public final class OlelandClient implements ClientModInitializer {
                                                                 com.mojang.brigadier.arguments.StringArgumentType.getString(c,"archive")))))
                                         .then(ClientCommandManager.literal("read")
                                                 .executes(c->io.github.kelemiao.oleland.sandbox.IndependentExperiment.readPaperPhase())))
+                                .then(ClientCommandManager.literal("vanilla-saved")
+                                        .executes(c->io.github.kelemiao.oleland.sandbox.VanillaExperiment.open(true)))
                                 .then(ClientCommandManager.literal("fresh")
                                         .then(ClientCommandManager.argument("kind", com.mojang.brigadier.arguments.StringArgumentType.word())
                                                 .executes(c -> io.github.kelemiao.oleland.sandbox.IndependentExperiment.fresh(

@@ -1,6 +1,6 @@
 # Isolated GUI/native fixture process ownership. Keep Windows PowerShell 5.1's
 # native process HANDLE immediately, otherwise ExitCode may be null after exit.
-# Never adopt/kill any process solely by a port or name. Dot-sourced by runners.
+# Never adopt/kill any process solely by a port or name. Imported by test runners.
 function Initialize-NativeGuards([string]$lab,[string]$javaPath){
     $script:guardLab=(Resolve-Path -LiteralPath $lab).Path
     $script:guardJava=(Resolve-Path -LiteralPath $javaPath).Path

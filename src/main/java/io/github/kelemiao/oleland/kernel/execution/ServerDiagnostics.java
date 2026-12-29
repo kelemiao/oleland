@@ -31,7 +31,7 @@ public final class ServerDiagnostics {
         boolean probe = args.length == 7 && "probe".equals(args[0]);
         boolean trace = args.length >= 9 && args.length <= 8 + SignalTrace.CHANNELS && "trace".equals(args[0]);
         if (!inspect && !probe && !trace) throw new IllegalArgumentException(
-                "(inspect|probe) (vanilla|fabric|paper|folia) TEMPLATE HEAP_MIB (BRIDGE_JAR|-) [APPROVED_SHA256 RUN_PARENT]\n"
+                "(inspect|probe) (vanilla|fabric|paper|folia|purpur) TEMPLATE HEAP_MIB (BRIDGE_JAR|-) [APPROVED_SHA256 RUN_PARENT]\n"
                         + "trace fabric TEMPLATE HEAP_MIB BRIDGE_JAR APPROVED_SHA256 RUN_PARENT (1|10|100) X,Y,Z [X,Y,Z ...]");
         var kind = ServerInstallation.Kind.valueOf(args[1].toUpperCase(Locale.ROOT));
         int ticks = 0;
@@ -70,7 +70,7 @@ public final class ServerDiagnostics {
         try (var loader = Executors.newVirtualThreadPerTaskExecutor()) {
             if (trace) runTrace(FabricProcessBackend.instrumented(stage, log), loader, ticks, points);
             else if (kind == ServerInstallation.Kind.FABRIC) run(new FabricProcessBackend(stage, log, null), loader);
-            else if (kind == ServerInstallation.Kind.PAPER || kind == ServerInstallation.Kind.FOLIA)
+            else if (kind.platform())
                 runPlatform(new PlatformProcessBackend(stage, log), loader);
             else run(new DedicatedBackend(stage, log), loader);
         } catch (Exception failure) {

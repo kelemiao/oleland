@@ -18,7 +18,7 @@ public final class IndependentLibraryScreen extends FieldScreen {
     private volatile List<Archive> archives=List.of();
     private volatile boolean loading=true;
     private int index,offset;
-    private boolean paper,folia,fabric;
+    private boolean paper,folia,fabric,vanilla;
     public IndependentLibraryScreen(Screen parent){
         super(parent,tr("独立实验库","INDEPENDENT LAB"));
         var mc=Minecraft.getInstance();var root=IndependentExperiment.directory(mc);
@@ -39,9 +39,10 @@ public final class IndependentLibraryScreen extends FieldScreen {
             found.sort(Comparator.comparing(Archive::name));
             boolean f=IndependentExperiment.profileExists(mc,ServerInstallation.Kind.FABRIC),
                     p=IndependentExperiment.profileExists(mc,ServerInstallation.Kind.PAPER),
-                    l=IndependentExperiment.profileExists(mc,ServerInstallation.Kind.FOLIA);
+                    l=IndependentExperiment.profileExists(mc,ServerInstallation.Kind.FOLIA),
+                    v=IndependentExperiment.profileExists(mc,ServerInstallation.Kind.VANILLA);
             mc.execute(()->{
-                archives=List.copyOf(found);loading=false;fabric=f;paper=p;folia=l;
+                archives=List.copyOf(found);loading=false;fabric=f;paper=p;folia=l;vanilla=v;
             });
         });
     }
@@ -67,6 +68,7 @@ public final class IndependentLibraryScreen extends FieldScreen {
     @Override protected boolean key(int code){
         if(code==GLFW_KEY_DOWN){select(index+1);return true;}
         if(code==GLFW_KEY_UP){select(index-1);return true;}
+        if(code==GLFW_KEY_V&&vanilla){io.github.kelemiao.oleland.sandbox.VanillaExperiment.open(mcLocalSource());return true;}
         if(code==GLFW_KEY_ENTER){launch();return true;}
         if(code==GLFW_KEY_P){if(paper)terrain("paper");return true;}
         if(code==GLFW_KEY_F){if(folia)terrain("folia");return true;}
@@ -87,11 +89,20 @@ public final class IndependentLibraryScreen extends FieldScreen {
         String ready=(fabric?tr("Fabric 已审核","Fabric reviewed"):tr("Fabric 缺审核配置","Fabric review missing"))
                 +"  /  "+phase;
         boolean sourceFork=mcLocalSource()&&fabric&&!IndependentExperiment.busy();
+        boolean returnable=io.github.kelemiao.oleland.sandbox.NativeSavedReturn.available(Minecraft.getInstance());
         int forkWidth=Math.min(128,w/3);
-        c.label(ready,x+10,y+6,12,fabric?MINT:WARN,w-20-(sourceFork?forkWidth:0));
+        c.label(ready,x+10,y+6,12,fabric?MINT:WARN,w-20-(sourceFork||returnable?forkWidth:0));
         if(sourceFork)button(c,tr("双窗口 · 保留原服","Keep source · fork"),x+w-forkWidth,y,forkWidth,25,
                 PANEL,MINT,()->io.github.kelemiao.oleland.sandbox.PreservedFabricFork.open(1));
+        if(returnable)button(c,tr("重开原单人存档","Reopen original save"),x+w-forkWidth,y,forkWidth,25,
+                PANEL,MINT,io.github.kelemiao.oleland.sandbox.NativeSavedReturn::ask);
         y+=33;
+        if(vanilla&&!IndependentExperiment.busy()&&(Minecraft.getInstance().level==null||mcLocalSource())){
+            boolean local=mcLocalSource();
+            button(c,local?tr("V  原版单人档副本（三维持久化）","V  Vanilla saved world (3 dimensions)"):tr("V  新建官方原版","V  Fresh official Vanilla"),
+                    x,y,w,23,PANEL,MINT,()->io.github.kelemiao.oleland.sandbox.VanillaExperiment.open(local));
+            y+=27;
+        }
         boolean live=Minecraft.getInstance().level!=null;
         int rows=Math.max(1,Math.min(6,(c.h-y-(live?111:81))/28));
         if(index>=offset+rows)offset=Math.max(0,index-rows+1);

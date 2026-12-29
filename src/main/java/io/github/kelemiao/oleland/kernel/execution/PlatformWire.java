@@ -14,7 +14,9 @@ import java.util.Base64;
 public final class PlatformWire {
     public static final String ENV = "OLELAND_PLATFORM_BRIDGE_V1";
     private static final int MAGIC = 0x4f4c5042, VERSION = 1, TERRAIN_VERSION=2, LANDING_VERSION=3, ACTIVE_VERSION=4, BACKPACK_VERSION=5, GAMEPLAY_VERSION=6, SECRET = 32;
-    public enum Kind { PAPER, FOLIA }
+    public enum Kind { PAPER, FOLIA, PURPUR;
+        public boolean singleClock(){return this!=FOLIA;}
+    }
     public record Clock(boolean accepted, long gameTime, boolean frozen, boolean stepping, float rate) {
         public Clock {
             if (gameTime < 0 || !Float.isFinite(rate) || rate < 1 || rate > 10000)
@@ -127,7 +129,7 @@ public final class PlatformWire {
     }
 
     Clock clock(DataInputStream in, DataOutputStream out, TickCommand command) throws IOException {
-        require(kind==Kind.PAPER);
+        require(kind.singleClock());
         header(out, 1);
         out.writeByte(command==null ? 0 : command.kind().ordinal()+1);
         out.writeInt(command==null ? 0 : command.value());
@@ -238,7 +240,7 @@ public final class PlatformWire {
                 switch(opcode) {
                     case 0 -> out.writeBoolean(handler.ready());
                     case 1 -> {
-                        require(wire.kind==Kind.PAPER&&(!wire.active||activeConfirmed)); // Never present a region peer with a global tick command.
+                        require(wire.kind.singleClock()&&(!wire.active||activeConfirmed)); // Never present a region peer with a global tick command.
                         var clock=handler.clock(decode(in.readUnsignedByte(), in.readInt()));
                         out.writeBoolean(clock.accepted()); out.writeLong(clock.gameTime());
                         out.writeBoolean(clock.frozen()); out.writeBoolean(clock.stepping()); out.writeFloat(clock.rate());

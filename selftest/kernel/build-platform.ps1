@@ -78,7 +78,7 @@ foreach($kind in 'platform','platformFixture'){
     New-Item -ItemType Directory -Path $classes | Out-Null
     $sources=@((Get-ChildItem -LiteralPath (Join-Path $root "bridge/src/$kind/java") -Recurse -Filter '*.java').FullName)
     if($kind -eq 'platform'){
-        $sources+=@("$kernel/PlatformWire.java","$kernel/PlatformBackpack.java","$kernel/PlatformGameplay.java","$kernel/PlayerSnapshot.java","$kernel/SignalTrace.java","$kernel/TickCommand.java","$kernel/ChunkSnapshot.java","$kernel/StaticTerrainPlan.java","$kernel/StaticTerrainDigest.java","$kernel/PaperActivePlan.java","$kernel/WorldContext.java")
+        $sources+=@("$kernel/PlatformWire.java","$kernel/PurpurRelease.java","$kernel/PlatformBackpack.java","$kernel/PlatformGameplay.java","$kernel/PlayerSnapshot.java","$kernel/SignalTrace.java","$kernel/TickCommand.java","$kernel/ChunkSnapshot.java","$kernel/StaticTerrainPlan.java","$kernel/StaticTerrainDigest.java","$kernel/PaperActivePlan.java","$kernel/WorldContext.java")
         if($PaperRuntimeJar){$sources+=@((Join-Path $kernel '../nativeplay/NativePaperPhase.java'),(Join-Path $kernel '../nativeplay/NativePlayerData.java'),(Join-Path $kernel '../nativeplay/NativePlatformGameplay.java'))}
         else{$sources=@($sources|Where-Object {$_ -notlike '*PaperActiveNativeBridge.java' -and $_ -notlike '*NativeGameplayAdmission.java'})}
     }

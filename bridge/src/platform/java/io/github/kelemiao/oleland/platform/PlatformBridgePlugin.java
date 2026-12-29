@@ -50,7 +50,36 @@ public final class PlatformBridgePlugin extends JavaPlugin implements Listener, 
         if(ticket==null) return;
         if(!"1.21.11".equals(getServer().getMinecraftVersion()) || !"127.0.0.1".equals(getServer().getIp()))
             throw new IllegalStateException("Expected Oleland 1.21.11 loopback server");
-        kind=isFolia()?PlatformWire.Kind.FOLIA:PlatformWire.Kind.PAPER;
+        String brand=getServer().getName();
+        boolean regions=isFolia();
+        kind=switch(brand){
+            case "Paper" -> {if(regions)throw new IllegalStateException("Paper brand with Folia region scheduler");yield PlatformWire.Kind.PAPER;}
+            case "Folia" -> {if(!regions)throw new IllegalStateException("Folia brand without region scheduler");yield PlatformWire.Kind.FOLIA;}
+            case "Purpur" -> {if(regions)throw new IllegalStateException("Purpur brand with unknown region scheduler");yield PlatformWire.Kind.PURPUR;}
+            default -> throw new IllegalStateException("Unsupported native platform brand: "+brand);
+        };
+        if(kind==PlatformWire.Kind.PURPUR)try{
+            var code=getServer().getClass().getProtectionDomain().getCodeSource();
+            if(code==null)throw new IOException("Missing native Purpur class origin");
+            var runtime=java.nio.file.Path.of(code.getLocation().toURI());
+            io.github.kelemiao.oleland.kernel.execution.PurpurRelease.verify(runtime,
+                    io.github.kelemiao.oleland.kernel.execution.PurpurRelease.RUNTIME_SHA);
+            try(var jar=new java.util.jar.JarFile(runtime.toFile())){
+                var nativeManifest=jar.getManifest().getMainAttributes();
+                if(!"Purpur".equals(nativeManifest.getValue("Brand-Name"))
+                        ||nativeManifest.getValue("Build-Number")!=null&&!"2568".equals(nativeManifest.getValue("Build-Number")))
+                    throw new IOException("Native Purpur brand/build manifest mismatch");
+                getLogger().info("OLELAND native Purpur brand="+nativeManifest.getValue("Brand-Name")+" build="+nativeManifest.getValue("Build-Number")
+                        +" implementation="+nativeManifest.getValue("Implementation-Version")+" classOriginSHA256="+io.github.kelemiao.oleland.kernel.execution.PurpurRelease.RUNTIME_SHA);
+            }
+            var telemetry=getDataFolder().toPath().getParent().resolve("bStats/config.yml");
+            if(!java.nio.file.Files.isRegularFile(telemetry,java.nio.file.LinkOption.NOFOLLOW_LINKS)||java.nio.file.Files.size(telemetry)>4096)
+                throw new IOException("Missing actual disabled telemetry configuration");
+            var settings=org.bukkit.configuration.file.YamlConfiguration.loadConfiguration(telemetry.toFile());
+            if(!settings.isBoolean("enabled")||settings.getBoolean("enabled"))
+                throw new IOException("Actual Purpur telemetry was not disabled");
+            getLogger().info("OLELAND actual Purpur bStats disabled");
+        }catch(Exception invalid){throw new IllegalStateException("Unreviewed native Purpur runtime",invalid);}
         activeMode=ticket.endsWith(":paperphase4");
         if(activeMode){
             if(kind!=PlatformWire.Kind.PAPER)throw new IllegalStateException("Native active phase is Paper-only");
@@ -122,7 +151,7 @@ public final class PlatformBridgePlugin extends JavaPlugin implements Listener, 
     }
 
     @Override public PlatformWire.Clock clock(TickCommand command) throws Exception {
-        if(kind!=PlatformWire.Kind.PAPER) throw new UnsupportedOperationException("Folia has no global simulation clock");
+        if(!kind.singleClock()) throw new UnsupportedOperationException("Folia has no global simulation clock");
         if(activeMode&&(!activeConfirmed||(command!=null&&command.kind()!=TickCommand.Kind.PAUSE
                 &&(command.kind()!=TickCommand.Kind.STEP||command.value()>100))))
             throw new UnsupportedOperationException("Active phase only supports bounded frozen stepping");
@@ -137,7 +166,7 @@ public final class PlatformBridgePlugin extends JavaPlugin implements Listener, 
      * Confirm a tick-rate change after the native tick boundary instead of predicting it.
      */
     @EventHandler public void clockBoundary(ServerTickEndEvent event) {
-        if(kind!=PlatformWire.Kind.PAPER || stopping) return;
+        if(!kind.singleClock() || stopping) return;
         for(ClockTask task; (task=clockTasks.poll())!=null;) {
             if(task.result().isDone())continue;
             try{task.result().complete(onClockBoundary(task.command()));}
@@ -163,7 +192,7 @@ public final class PlatformBridgePlugin extends JavaPlugin implements Listener, 
     @Override public PlatformWire.Reading observe(SignalTrace.Point point) throws Exception {
         World world=global(()->getServer().getWorld("world"));
         if(world==null) return PlatformWire.Reading.unavailable(point,false);
-        if(kind==PlatformWire.Kind.PAPER) return global(()->readOwned(world,point));
+        if(kind.singleClock()) return global(()->readOwned(world,point));
         int cx=point.x()>>4,cz=point.z()>>4;
         // CraftWorld.isChunkLoaded is a no-load check. Recheck ownership and residency
         // on the receiving region before touching any block; never await from a region thread.
@@ -256,7 +285,7 @@ public final class PlatformBridgePlugin extends JavaPlugin implements Listener, 
                 verified.complete(true);
             }catch(Throwable failure){verified.completeExceptionally(failure);}
         };
-        if(kind==PlatformWire.Kind.PAPER)getServer().getGlobalRegionScheduler().execute(this,check);
+        if(kind.singleClock())getServer().getGlobalRegionScheduler().execute(this,check);
         else getServer().getRegionScheduler().run(this,world,cx,cz,scheduled->check.run());
         if(!verified.get(10,TimeUnit.SECONDS))return false;
         return global(()->{
@@ -344,7 +373,7 @@ public final class PlatformBridgePlugin extends JavaPlugin implements Listener, 
                 // Native chunk futures can complete on their owning tick thread. Pin and
                 // read within that callback rather than losing the temporary load ticket.
                 if(getServer().isOwnedByCurrentRegion(world,x,z))proof.run();
-                else if(kind==PlatformWire.Kind.PAPER)getServer().getGlobalRegionScheduler().execute(this,proof);
+                else if(kind.singleClock())getServer().getGlobalRegionScheduler().execute(this,proof);
                 else getServer().getRegionScheduler().run(this,world,x,z,scheduled->proof.run());
             });
             return true;

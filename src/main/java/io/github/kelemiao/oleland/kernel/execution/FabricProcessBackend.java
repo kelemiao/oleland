@@ -80,7 +80,7 @@ public final class FabricProcessBackend implements ExecutionBackend<FabricProces
     /** Already-persisted player/world from vanilla storage, not a region import.
      * The bridge holds the real joining player and supplies the genuine owner-thread snapshot. */
     public static FabricProcessBackend savedWorldProfile(ServerInstallation.Stage stage,Consumer<String> log,UUID player){
-        if(!stage.savedWorld())throw new IllegalArgumentException("Require reviewed native saved-world stage");
+        if(stage.profile().kind()!=ServerInstallation.Kind.FABRIC||!stage.savedWorld())throw new IllegalArgumentException("Require reviewed native saved Fabric stage");
         return strictSavedPlayer(new DedicatedBackend(stage,log),player);
     }
 

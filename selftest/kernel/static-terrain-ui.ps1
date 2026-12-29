@@ -4,12 +4,12 @@ param(
  [Parameter(Mandatory=$true)][string]$FabricTemplate,[Parameter(Mandatory=$true)][string]$FabricBridge,
  [Parameter(Mandatory=$true)][string]$PaperTemplate,[Parameter(Mandatory=$true)][string]$FoliaTemplate,
  [Parameter(Mandatory=$true)][string]$PlatformBridge,
- [Parameter(Mandatory=$true)][string]$Java,[switch]$BackpackOnly,[switch]$GameplayOnly
+ [Parameter(Mandatory=$true)][string]$Java,[switch]$BackpackOnly,[switch]$GameplayOnly,[string]$PurpurTemplate,[switch]$PurpurOnly
 )
 $ErrorActionPreference='Stop'
 $root=(Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')).Path
 $client=Join-Path $root 'run-selftest/client/oleland/independent'
-$names=@('profile.properties','paper.properties','folia.properties')
+$names=@('profile.properties','paper.properties','folia.properties','purpur.properties')
 foreach($name in $names){if(Test-Path -LiteralPath (Join-Path $client $name)){throw 'Use a clean isolated development client; reviewed profile exists'}}
 $work=Join-Path $root ('build/kernel-tests/static-ui-'+[guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $work|Out-Null
@@ -23,7 +23,8 @@ $values=@{
 foreach($template in @($values.fabricTemplate,$values.paperTemplate,$values.foliaTemplate)){
  if(!(Select-String -LiteralPath (Join-Path $template 'eula.txt') -Pattern '^eula=true$' -Quiet)){throw 'Already accepted loopback test EULA required'}
 }
-if($BackpackOnly -and $GameplayOnly){throw 'Choose exactly one player transfer scope'}
+if((@($BackpackOnly,$GameplayOnly,$PurpurOnly)|Where-Object {$_}).Count -gt 1){throw 'Choose exactly one player transfer scope'}
+if($PurpurOnly){if(!$PurpurTemplate){throw 'Reviewed Purpur template required'};$values.purpurOnly='true';$values.purpurTemplate=(Resolve-Path -LiteralPath $PurpurTemplate).Path;if(!(Select-String -LiteralPath (Join-Path $values.purpurTemplate 'eula.txt') -Pattern '^eula=true$' -Quiet)){throw 'Already accepted loopback EULA required for Purpur'}}
 if($BackpackOnly){$values.backpackOnly='true'}
 if($GameplayOnly){$values.gameplayOnly='true'}
 $prior=$env:JAVA_TOOL_OPTIONS

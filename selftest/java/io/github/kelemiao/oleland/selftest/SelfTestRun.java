@@ -110,6 +110,8 @@ final class SelfTestRun {
             case "singleplayer" -> new SingleplayerTest(properties.iterations());
             case "integratedarchive" -> new IntegratedArchiveTest();
             case "fabricfork" -> new IntegratedArchiveTest(true);
+            case "fabricfork-here" -> new IntegratedArchiveTest(true,false,true);
+            case "vanilla-product" -> new VanillaProductTest(false,new IntegratedArchiveTest(false,false,false,true),null);
             case "fabricforkpeer" -> new ForkTargetTest();
             case "fabricfork-saved-admission" -> new SavedAdmissionPeerTest();
             case "fabricfork-saved" -> new IntegratedArchiveTest(true,true);

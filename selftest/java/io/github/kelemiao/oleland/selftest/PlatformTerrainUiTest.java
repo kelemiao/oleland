@@ -40,7 +40,8 @@ final class PlatformTerrainUiTest implements SelfTestRun.Stage {
         UNSAFE_CONFIRM,UNSAFE_RESULT,NEGATIVE_CONFIRM,NEGATIVE_RESULT,BAG_CONFIRM,BAG_PROOF,BAG_RETIRE,FINISH}
     private Part part=Part.TITLE;
     private int ticks,reviewTicks,bagKind;
-    private final boolean gameplay=Boolean.getBoolean("oleland.test.gameplayOnly");
+    private final boolean purpur=Boolean.getBoolean("oleland.test.purpurOnly");
+    private final boolean gameplay=purpur||Boolean.getBoolean("oleland.test.gameplayOnly");
     private final boolean bags=gameplay||Boolean.getBoolean("oleland.test.backpackOnly");
     private final String id=UUID.randomUUID().toString().replace("-","");
     private final String archive="static-"+id,active="active-"+id;
@@ -56,7 +57,8 @@ final class PlatformTerrainUiTest implements SelfTestRun.Stage {
     private String review;
     private boolean staticRequested;
     private Path directory;
-    private static final ServerInstallation.Kind[] KINDS={ServerInstallation.Kind.FABRIC,ServerInstallation.Kind.PAPER,ServerInstallation.Kind.FOLIA};
+    private final ServerInstallation.Kind[] KINDS=purpur?new ServerInstallation.Kind[]{ServerInstallation.Kind.FABRIC,ServerInstallation.Kind.PURPUR}
+            :new ServerInstallation.Kind[]{ServerInstallation.Kind.FABRIC,ServerInstallation.Kind.PAPER,ServerInstallation.Kind.FOLIA};
 
     @Override public String name(){return "platformterrainui/"+part;}
     @Override public long timeoutMillis(){return 200000L;}
@@ -132,7 +134,7 @@ final class PlatformTerrainUiTest implements SelfTestRun.Stage {
                 case TITLE -> {
                     if(mc.level!=null||mc.player!=null||mc.getOverlay()!=null||mc.screen==null)break;
                     directory=IndependentExperiment.directory(mc);
-                    for(String file:List.of("profile.properties","paper.properties","folia.properties"))
+                    for(String file:List.of("profile.properties","paper.properties","folia.properties","purpur.properties"))
                         if(Files.exists(directory.resolve(file)))throw new IOException("Use a clean isolated UI fixture, profile already exists: "+file);
                     mc.options.renderDistance().set(6);mc.options.simulationDistance().set(5);
                     String world="oleland-static-ui-"+id;
@@ -204,7 +206,7 @@ final class PlatformTerrainUiTest implements SelfTestRun.Stage {
                     try{frame=SessionArchive.read(file,review,profile);}catch(IOException partial){break;}
                     run.check("static-native-archive",frame.positions().size()==9&&frame.context()!=null,"actual 9-chunk V2 original source archive");
                     if(bags){
-                        mc.player.connection.sendCommand("oleland independent terrain "+archive+" paper at "+landing.x()+" "+landing.y()+" "+landing.z()+(gameplay?" gameplay":" backpack"));
+                        mc.player.connection.sendCommand("oleland independent terrain "+archive+(purpur?" purpur at ":" paper at ")+landing.x()+" "+landing.y()+" "+landing.z()+(gameplay?" gameplay":" backpack"));
                         next(Part.BAG_CONFIRM);break;
                     }
                     setup=source.submit(()->{
@@ -319,13 +321,13 @@ final class PlatformTerrainUiTest implements SelfTestRun.Stage {
                     if("AWAITING_TERRAIN_LOGIN".equals(IndependentExperiment.status())&&mc.screen instanceof ConfirmScreen){
                         var backend=(BackendRun<?>)field("run");run.check("actual-negotiated-backpack-"+bagKind,
                                 backend.profile().capabilities().contains(gameplay?ExecutionBackend.Capability.VERIFIED_GAMEPLAY:ExecutionBackend.Capability.VERIFIED_BACKPACK),"actual native verified player transfer");
-                        if(++reviewTicks>=14){proof(mc,run,bagKind==0?"paper":"folia","backpack-"+bagKind,landing);next(Part.BAG_RETIRE);}
+                        if(++reviewTicks>=14){proof(mc,run,purpur?"purpur":bagKind==0?"paper":"folia","backpack-"+bagKind,landing);next(Part.BAG_RETIRE);}
                     }else if(!IndependentExperiment.busy()&&ticks>20)run.check("backpack-preflight-"+bagKind,false,IndependentExperiment.lastMessage());
                 }
                 case BAG_RETIRE -> {
                     if(IndependentExperiment.busy()||!retired.isDone())break;
                     checkRetired(mc,run,"backpack-"+bagKind);mc.setScreen(null);
-                    if(++bagKind==1){
+                    if(++bagKind==1&&!purpur){
                         mc.player.connection.sendCommand("oleland independent terrain "+archive+" folia at "+landing.x()+" "+landing.y()+" "+landing.z()+(gameplay?" gameplay":" backpack"));
                         next(Part.BAG_CONFIRM);
                     }else{setup=source.submit(this::nativeUnchanged);next(Part.FINISH);}

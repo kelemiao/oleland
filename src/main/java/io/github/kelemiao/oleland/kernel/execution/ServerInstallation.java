@@ -26,7 +26,9 @@ public final class ServerInstallation {
     private static final List<String> BASE = List.of("server.jar", "eula.txt");
     private static final List<String> FABRIC = List.of("libraries", "versions", ".fabric", "mods", "config");
 
-    public enum Kind { VANILLA, FABRIC, PAPER, FOLIA }
+    public enum Kind { VANILLA, FABRIC, PAPER, FOLIA, PURPUR;
+        public boolean platform(){return this==PAPER||this==FOLIA||this==PURPUR;}
+    }
 
     public record Summary(Kind kind, String game, String loader, Path executable, int heapMiB,
                           int fileCount, long bytes, String digest) {}
@@ -85,10 +87,10 @@ public final class ServerInstallation {
                     throw new IOException("Expected vanilla " + GAME + " bundler");
                 return "vanilla";
             }
-            if (kind == Kind.PAPER || kind == Kind.FOLIA) {
+            if (kind.platform()) {
                 String stem = kind.name().toLowerCase(Locale.ROOT);
                 String[] fields = metadata(jar, "META-INF/versions.list").strip().split("\\t");
-                String api = kind == Kind.PAPER ? "io/papermc/paper/paper-api" : "dev/folia/folia-api";
+                String api = switch(kind){case PAPER -> "io/papermc/paper/paper-api";case FOLIA -> "dev/folia/folia-api";case PURPUR -> "org/purpurmc/purpur/purpur-api";default -> throw new IOException("Unexpected platform");};
                 String artifact = stem + "-api";
                 if (fields.length != 3 || !GAME.equals(fields[1])
                         || !fields[2].equals(GAME + "/" + stem + "-" + GAME + ".jar")
@@ -96,6 +98,14 @@ public final class ServerInstallation {
                                 + artifact + "-" + GAME + "-R0.1-SNAPSHOT.jar") == null
                         || !metadata(jar,"META-INF/MANIFEST.MF").contains("io.papermc.paperclip.Main"))
                     throw new IOException("Expected " + stem + " " + GAME + " launcher metadata");
+                if(kind==Kind.PURPUR){
+                    PurpurRelease.verify(launcher,PurpurRelease.LAUNCHER_SHA);
+                    if(!PurpurRelease.RUNTIME_SHA.equals(fields[0]))throw new IOException("Purpur runtime manifest differs from reviewed official build");
+                    String[] base=metadata(jar,"META-INF/download-context").strip().split("\\t");
+                    if(base.length!=3||!PurpurRelease.MOJANG_SHA.equals(base[0])||!base[2].equals("mojang_1.21.11.jar"))
+                        throw new IOException("Purpur base Minecraft manifest differs");
+                    return stem+"-"+PurpurRelease.BUILD;
+                }
                 return stem;
             }
             Properties properties = new Properties();
@@ -173,7 +183,7 @@ public final class ServerInstallation {
                 }
             }
             input.put(BRIDGE, bridge);
-        } else if (kind == Kind.PAPER || kind == Kind.FOLIA) {
+        } else if (kind.platform()) {
             if (bridge == null) throw new IOException("Explicit Paper/Folia bridge required");
             bridge = bridge.toAbsolutePath().normalize();
             regular(bridge);
@@ -193,6 +203,18 @@ public final class ServerInstallation {
                 try(var jar=new ZipFile(entry.getValue().toFile())) {
                     if (jar.getEntry(PLATFORM_CLASS)!=null) throw new IOException("Existing platform bridge in template");
                 }
+            }
+            if(kind==Kind.PURPUR){
+                // Only a new, default official installation, with bStats disabled.
+                // No arbitrary plugin, runtime, config or supplied save is admitted.
+                try(var entries=Files.list(root)){
+                    if(!Set.copyOf(entries.map(p->p.getFileName().toString()).toList()).equals(Set.of("server.jar","eula.txt","cache","plugins")))
+                        throw new IOException("Purpur template must not be a previous or live server directory");
+                }
+                if(!input.keySet().equals(Set.of("server.jar","eula.txt","cache/mojang_1.21.11.jar",PurpurRelease.BSTATS_PATH)))
+                    throw new IOException("Purpur requires clean fixed launcher, reviewed Mojang cache and disabled bStats");
+                PurpurRelease.verify(input.get("cache/mojang_1.21.11.jar"),PurpurRelease.MOJANG_SHA);
+                PurpurRelease.verifyTelemetry(input.get(PurpurRelease.BSTATS_PATH));
             }
             input.put(PLATFORM_BRIDGE, bridge);
         } else if (bridge != null) throw new IOException("Unexpected bridge for vanilla");
@@ -251,12 +273,38 @@ public final class ServerInstallation {
                 fresh.landing,fresh.backpack,fresh.gameplay,fresh.active,generated);
     }
 
+    /** Exact official original server runtime for the product modes. */
+    public static final String OFFICIAL_VANILLA_1_21_11_SHA256="f83b8e093865806f931c7e34aae41b177d4c076335263dd124c75d6d65dd1726";
+    public void requireOfficialVanilla()throws IOException{
+        if(summary.kind()!=Kind.VANILLA||!OFFICIAL_VANILLA_1_21_11_SHA256.equals(files.get("server.jar").digest())||bridge!=null)
+            throw new IOException("Vanilla user mode requires the exact reviewed official unmodified 1.21.11 bundler");
+    }
+    public Stage stageVanillaProfile(Path pool,String review,UUID profile,String name)throws IOException{
+        requireOfficialVanilla();
+        if(profile==null||name==null||!name.matches("[A-Za-z0-9_]{1,16}"))throw new IOException("Expected named online profile");
+        return stage(pool,review,profile,name,null,null);
+    }
+    public Stage stageSavedVanilla(Path pool,String review,SavedWorldImage image,String name)throws IOException{
+        var fresh=stageVanillaProfile(pool,review,image.profile(),name);
+        try{
+            var generated=new TreeMap<String,Entry>(fresh.generated);
+            for(var row:image.install(fresh.root.resolve("world")).entrySet()){
+                var value=row.getValue();
+                if(generated.putIfAbsent(row.getKey(),new Entry(fresh.root.resolve(row.getKey()),value.size(),value.sha256()))!=null)
+                    throw new IOException("Saved file would replace a reviewed staged entry");
+            }
+            return new Stage(fresh.root,fresh.port,fresh.settings,fresh.whitelist,fresh.terrain,
+                    fresh.landing,fresh.backpack,fresh.gameplay,fresh.active,generated);
+        }catch(IOException|RuntimeException failure){
+            throw failure; // image.install deletes its own partial world; no arbitrary sibling deletion
+        }
+    }
     /** Native online-only admission for the explicit fresh platform UI. Folia
      * 1.21.11 counts one connection in login and configuration separately, so
      * max-players=1 rejects the first connection. Permit two reservations only
      * with a pinned vanilla whitelist containing exactly the selected profile. */
     public Stage stageForProfile(Path pool,String approvedDigest,UUID profile,String name)throws IOException{
-        if(summary.kind()!=Kind.PAPER&&summary.kind()!=Kind.FOLIA)
+        if(!summary.kind().platform())
             throw new IOException("Expected a fresh platform installation");
         if(profile==null||name==null||!name.matches("[A-Za-z0-9_]{1,16}"))
             throw new IOException("A named native online profile is required");
@@ -270,19 +318,24 @@ public final class ServerInstallation {
     }
 
     public Stage stageStaticTerrain(Path pool,String approvedDigest,StaticTerrainPlan terrain,UUID profile,String name)throws IOException{
-        if(summary.kind()!=Kind.PAPER&&summary.kind()!=Kind.FOLIA)
-            throw new IOException("Static platform terrain requires Paper or Folia");
+        if(!summary.kind().platform())
+            throw new IOException("Static platform terrain requires a reviewed native platform");
         if(terrain==null||terrain.sourceReview().equals(approvedDigest))
             throw new IOException("Explicit terrain-only scope and distinct source/target review required");
         if((profile==null)!=(name==null)||(name!=null&&!name.matches("[A-Za-z0-9_]{1,16}")))
             throw new IOException("Expected a separately chosen native profile or no login");
         if(terrain.backpack()!=null||terrain.gameplay()!=null){
-            String launcher=summary.kind()==Kind.PAPER?PaperActivePlan.VERIFIED_PAPER_SHA256:"f52c408490a0225611e67907a3ca19f7e6da2c6bc899e715d5f46844e7103c39";
+            String launcher=switch(summary.kind()){
+                case PAPER -> PaperActivePlan.VERIFIED_PAPER_SHA256;
+                case FOLIA -> "f52c408490a0225611e67907a3ca19f7e6da2c6bc899e715d5f46844e7103c39";
+                case PURPUR -> PurpurRelease.LAUNCHER_SHA;
+                default -> throw new IOException("Unexpected gameplay platform");
+            };
             if(!(terrain.backpack()!=null?terrain.backpack().profile():terrain.gameplay().profile()).equals(profile)||!launcher.equals(files.get("server.jar").digest()))
                 throw new IOException("Native player handoff requires archived profile and exact reviewed platform build");
             if(terrain.gameplay()!=null&&terrain.gameplay().proof().equals("0".repeat(64)))
                 throw new IOException("Missing canonical native gameplay proof");
-            if(terrain.gameplay()!=null&&files.keySet().stream().anyMatch(path->path.startsWith("plugins/")&&!path.equals(PLATFORM_BRIDGE)))
+            if(terrain.gameplay()!=null&&files.keySet().stream().anyMatch(path->path.startsWith("plugins/")&&!path.equals(PLATFORM_BRIDGE)&&!(summary.kind()==Kind.PURPUR&&path.equals(PurpurRelease.BSTATS_PATH))))
                 throw new IOException("Native gameplay migration requires a clean platform template (only reviewed Oleland plugin)");
             if(terrain.gameplay()!=null)try(var plugin=new ZipFile(bridge.toFile())){
                 if(plugin.getEntry("io/github/kelemiao/oleland/platform/NativeGameplayAdmission.class")==null)
@@ -341,7 +394,7 @@ public final class ServerInstallation {
                 white-list=%s
                 enforce-whitelist=%s
                 """.formatted(port,profile!=null&&summary.kind()==Kind.FOLIA?2:1,
-                        profile!=null||terrain!=null||active!=null,profile!=null||terrain!=null||active!=null)+(active==null?"":"pause-when-empty-seconds=-1\n"), StandardOpenOption.CREATE_NEW);
+                        profile!=null||terrain!=null||active!=null,profile!=null||terrain!=null||active!=null)+((active!=null||summary.kind()==Kind.VANILLA&&profile!=null)?"pause-when-empty-seconds=-1\n":""), StandardOpenOption.CREATE_NEW);
         String admission=null;
         if(profile!=null||terrain!=null||active!=null){
             var whitelist=root.resolve("whitelist.json");
@@ -392,7 +445,7 @@ public final class ServerInstallation {
         public List<StaticTerrainPlan.ChunkProof> terrain(){return terrain;}
         public StaticTerrainPlan.Landing landing(){return landing;}
         public PaperActivePlan active(){return active;}
-        public boolean savedWorld(){return profile().kind()==Kind.FABRIC&&generated.containsKey("world/level.dat");}
+        public boolean savedWorld(){return (profile().kind()==Kind.FABRIC||profile().kind()==Kind.VANILLA)&&generated.containsKey("world/level.dat");}
 
         /** Only after the owner proves this child has never launched or is retired. */
         public void discardSavedForkData()throws IOException{

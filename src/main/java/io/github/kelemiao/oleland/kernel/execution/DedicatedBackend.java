@@ -34,12 +34,12 @@ public final class DedicatedBackend implements ExecutionBackend<DedicatedBackend
 
     public DedicatedBackend(ServerInstallation.Stage stage, Consumer<String> log) {
         this(stage.profile().executable(), stage.directory(), log, stage);
-        if(stage.profile().kind()==ServerInstallation.Kind.PAPER || stage.profile().kind()==ServerInstallation.Kind.FOLIA)
+        if(stage.profile().kind().platform())
             throw new IllegalArgumentException("Use the negotiated platform backend");
     }
 
     static DedicatedBackend platformChild(ServerInstallation.Stage stage, Consumer<String> log) {
-        if(stage.profile().kind()!=ServerInstallation.Kind.PAPER && stage.profile().kind()!=ServerInstallation.Kind.FOLIA)
+        if(!stage.profile().kind().platform())
             throw new IllegalArgumentException("Expected a platform installation");
         return new DedicatedBackend(stage.profile().executable(),stage.directory(),log,stage);
     }

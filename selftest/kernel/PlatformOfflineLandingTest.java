@@ -31,20 +31,27 @@ public final class PlatformOfflineLandingTest {
     }
 
     public static void run(ServerInstallation installation,Path pool,StaticTerrainPlan plan,String javaExe)throws Exception{
-        var landing=Objects.requireNonNull(plan.landing(),"Explicit landing test required");
+        boolean fresh=plan==null;
+        var landing=fresh?null:Objects.requireNonNull(plan.landing(),"Explicit landing test required");
         var kind=switch(installation.summary().kind()){
-            case PAPER->PlatformWire.Kind.PAPER;case FOLIA->PlatformWire.Kind.FOLIA;
+            case PAPER->PlatformWire.Kind.PAPER;case FOLIA->PlatformWire.Kind.FOLIA;case PURPUR->PlatformWire.Kind.PURPUR;
             default->throw new IOException("Not a reviewed native platform");
         };
         Files.createDirectories(pool);
         // Create and retain an intact generated *production* recipe as source of
         // exactly reviewed artifacts. Do not edit it or claim it for offline launch.
-        boolean state=plan.gameplay()!=null,bag=plan.backpack()!=null||state;
+        boolean state=!fresh&&plan.gameplay()!=null,bag=state||!fresh&&plan.backpack()!=null;
         String name=bag?"OlelandProbe":NAME;
         var id=UUID.nameUUIDFromBytes(("OfflinePlayer:"+name).getBytes(StandardCharsets.UTF_8));
         if(bag)check(id.equals(state?plan.gameplay().profile():plan.backpack().profile()),"Synthetic target must use identical source UUID");
-        var reviewed=bag?installation.stageStaticTerrain(pool,installation.summary().digest(),plan,id,name)
+        var reviewed=fresh?installation.stageForProfile(pool,installation.summary().digest(),id,name):bag?installation.stageStaticTerrain(pool,installation.summary().digest(),plan,id,name)
                 :installation.stageStaticTerrain(pool,installation.summary().digest(),plan);
+        if(kind==PlatformWire.Kind.PURPUR){
+            var profile=new PlatformProcessBackend(reviewed,System.out::println).profile();
+            check(profile.id().startsWith("purpur-")&&profile.capabilities().contains(ExecutionBackend.Capability.GLOBAL_CLOCK)
+                    &&!profile.capabilities().contains(ExecutionBackend.Capability.ACTIVE_PAPER_PHASE),"Misrepresented Purpur profile");
+        }
+        if(fresh)check(Files.readString(reviewed.directory().resolve("whitelist.json")).contains(id.toString()),"Production fresh whitelist identity mismatch");
         if(bag)check(new PlatformProcessBackend(reviewed,System.out::println).profile().capabilities().contains(state?ExecutionBackend.Capability.VERIFIED_GAMEPLAY:ExecutionBackend.Capability.VERIFIED_BACKPACK)
                 &&Files.readString(reviewed.directory().resolve("whitelist.json")).contains(id.toString()),"Production identity/capability mismatch");
         var root=Files.createTempDirectory(pool,"offline-synthetic-");
@@ -59,8 +66,8 @@ public final class PlatformOfflineLandingTest {
             check(entry.getValue().equals(digest(to)),"Copied native artifact mismatch");
         }
         check(Files.readString(stage.resolve("eula.txt")).lines().anyMatch(line->line.equals("eula=true")),"Prior accepted EULA required");
-        var regions=Files.createDirectories(stage.resolve("world/region"));
-        for(var region:plan.regions())Files.write(regions.resolve(region.name()),region.bytes(),StandardOpenOption.CREATE_NEW);
+        if(!fresh){var regions=Files.createDirectories(stage.resolve("world/region"));
+            for(var region:plan.regions())Files.write(regions.resolve(region.name()),region.bytes(),StandardOpenOption.CREATE_NEW);}
         var props=new Properties();
         try(var in=Files.newInputStream(reviewed.directory().resolve("server.properties"))){props.load(in);}
         check("true".equals(props.getProperty("online-mode"))&&"true".equals(props.getProperty("white-list"))
@@ -69,7 +76,7 @@ public final class PlatformOfflineLandingTest {
         try(var game=new ServerSocket(0,1,InetAddress.getByName("127.0.0.1"))){port=game.getLocalPort();}
         props.setProperty("server-ip","127.0.0.1");props.setProperty("server-port",Integer.toString(port));
         props.setProperty("online-mode","false");props.setProperty("enforce-secure-profile","false");
-        props.setProperty("max-players","2");props.setProperty("white-list","true");props.setProperty("enforce-whitelist","true");
+        props.setProperty("max-players",kind==PlatformWire.Kind.PURPUR?"1":"2");props.setProperty("white-list","true");props.setProperty("enforce-whitelist","true");
         // Fresh synthetic offline profile only, no source profile, OP, playerdata or credentials.
 
         Files.writeString(stage.resolve("whitelist.json"),"[{\"uuid\":\""+id+"\",\"name\":\""+name+"\"}]",StandardOpenOption.CREATE_NEW);
@@ -79,10 +86,10 @@ public final class PlatformOfflineLandingTest {
         var serverLog=root.resolve("server.log");var clientLog=root.resolve("client.log");
         var args=root.resolve("native-client.args");
         Files.writeString(args,"-Djava.awt.headless=true\n-Xmx1G\n-cp\n"+arg(System.getProperty("java.class.path"))
-                +"\nOfflineLandingLogin\n"+port+"\n"+landing.x()+"\n"+landing.y()+"\n"+landing.z()+"\n"+(state?"gameplay\n":bag?"backpack\n":""),StandardOpenOption.CREATE_NEW);
+                +"\nOfflineLandingLogin\n"+port+"\n"+(fresh?0:landing.x())+"\n"+(fresh?0:landing.y())+"\n"+(fresh?0:landing.z())+"\n"+(fresh?"fresh\n":state?"gameplay\n":bag?"backpack\n":""),StandardOpenOption.CREATE_NEW);
         Process server=null,client=null;
         try(var listener=new ServerSocket(0,1,InetAddress.getByName("127.0.0.1"))){
-            listener.setSoTimeout(120000);var wire=state?PlatformWire.freshGameplay(kind):bag?PlatformWire.freshBackpack(kind):PlatformWire.fresh(kind,true,true);
+            listener.setSoTimeout(120000);var wire=fresh?PlatformWire.fresh(kind):state?PlatformWire.freshGameplay(kind):bag?PlatformWire.freshBackpack(kind):PlatformWire.fresh(kind,true,true);
             var builder=new ProcessBuilder(javaExe,"-Djava.awt.headless=true","-Xmx2G","-jar","server.jar","--nogui")
                     .directory(stage.toFile()).redirectErrorStream(true).redirectOutput(serverLog.toFile());
             builder.environment().put(PlatformWire.ENV,wire.ticket(listener.getLocalPort()));
@@ -91,11 +98,30 @@ public final class PlatformOfflineLandingTest {
                 socket.setSoTimeout(45000);socket.setTcpNoDelay(true);
                 var in=new DataInputStream(socket.getInputStream());var out=new DataOutputStream(new BufferedOutputStream(socket.getOutputStream()));
                 wire.accept(in,out);check(wire.heartbeat(in,out),"Native owner scheduler unavailable");
-                for(var proof:plan.chunks()){
+                if(!fresh){for(var proof:plan.chunks()){
                     var actual=wire.verifyTerrain(in,out,proof);
                     check(actual.owned()&&actual.sha256().equals(proof.sha256()),"Actual offline control terrain mismatch");
                 }
-                check(wire.configureLanding(in,out,landing)&&(!bag||(state?wire.configureGameplay(in,out,plan.gameplay()):wire.configureBackpack(in,out,plan.backpack())))&&wire.confirmTerrain(in,out),"Native fresh spawn gate refused");
+                check(wire.configureLanding(in,out,landing)&&(!bag||(state?wire.configureGameplay(in,out,plan.gameplay()):wire.configureBackpack(in,out,plan.backpack())))&&wire.confirmTerrain(in,out),"Native fresh spawn gate refused");}
+                if(kind==PlatformWire.Kind.PURPUR){
+                    if(!fresh){var a=wire.observe(in,out,new SignalTrace.Point(-524,64,676));
+                    var b=wire.observe(in,out,new SignalTrace.Point(500,64,676));
+                    check(a.owned()&&a.sample().block().equals("minecraft:gold_block")&&b.owned()&&b.sample().power()==15,"Actual Purpur owned terrain markers");}
+                    var missing=wire.observe(in,out,new SignalTrace.Point(10000000,64,-10000000));
+                    check(!missing.sample().loaded()&&missing.observedGameTime()==-1,"Purpur unexpectedly loaded a missing probe");
+                    var clock=wire.clock(in,out,TickCommand.PAUSE);check(clock.accepted()&&clock.frozen(),"Purpur native pause failed");
+                    Thread.sleep(300);long gt=clock.gameTime();
+                    check(wire.clock(in,out,null).gameTime()==gt,"Purpur frozen clock drift");
+                    for(int n:new int[]{1,10,100}){
+                        check(wire.clock(in,out,TickCommand.step(n)).accepted(),"Purpur native step rejected");
+                        long until=System.nanoTime()+TimeUnit.SECONDS.toNanos(18);PlatformWire.Clock read;
+                        do{Thread.sleep(40);read=wire.clock(in,out,null);}while((read.stepping()||read.gameTime()!=gt+n)&&System.nanoTime()<until);
+                        check(read.frozen()&&!read.stepping()&&read.gameTime()==gt+n,"Purpur exact native step failed");gt+=n;
+                    }
+                    check(wire.clock(in,out,TickCommand.RESUME).accepted(),"Purpur resume refused");
+                    Thread.sleep(250);check(wire.clock(in,out,null).gameTime()>gt,"Purpur did not resume");
+                    System.out.println("PURPUR PASS actual native scheduler "+(fresh?"unknown point":"owner/unknown point")+" and exact frozen 1/10/100 native steps and resume");
+                }
                 client=new ProcessBuilder(javaExe,"@"+args.toAbsolutePath()).directory(root.toFile())
                         .redirectErrorStream(true).redirectOutput(clientLog.toFile()).start();
                 System.out.println(kind+" exact synthetic native client PID "+client.pid());
@@ -107,7 +133,11 @@ public final class PlatformOfflineLandingTest {
                 var observed=Files.readString(clientLog);
                 check(observed.contains("PASS native fresh landing")&&observed.contains("PASS disconnected"),"Missing native login/client packet proof");
                 var nativeServer=Files.readString(serverLog);
-                check(nativeServer.contains("OLELAND explicit fresh native login landing supplied")
+                if(kind==PlatformWire.Kind.PURPUR)check(nativeServer.contains("OLELAND PLATFORM BRIDGE PURPUR authenticated")
+                        &&nativeServer.contains("OLELAND native Purpur brand=Purpur")
+                        &&nativeServer.contains("classOriginSHA256="+PurpurRelease.RUNTIME_SHA)
+                        &&nativeServer.contains("OLELAND actual Purpur bStats disabled"),"Missing actual Purpur native runtime identity");
+                check((fresh||nativeServer.contains("OLELAND explicit fresh native login landing supplied"))
                         &&nativeServer.contains(name+" joined the game"),"Missing native fresh-player event/login");
                 if(state){
                     var receipt=wire.gameplayReceipt(in,out);
@@ -119,7 +149,7 @@ public final class PlatformOfflineLandingTest {
                     check(wire.backpackState(in,out)==PlatformBackpack.State.VERIFIED&&nativeServer.contains("OLELAND native backpack admission VERIFIED entityOwner=true")
                             &&observed.contains("PASS all 46 native window slots, exact label, armor, offhand and selected hotbar"),"Missing owner and wire proof");
                     System.out.println(kind+" PASS real native same-identity migration: all 46 slots, held slot, literal label, armor and offhand");
-                }else System.out.println(kind+" PASS actual native fresh-player event and packet, independently observed empty inventory");
+                }else System.out.println(kind+(fresh?" PASS bare fresh native player login, whitelist and empty inventory":" PASS actual native fresh-player event and packet, independently observed empty inventory"));
                 if(state){
                     try{wire.configureGameplay(in,out,plan.gameplay());throw new AssertionError("Repeated native gameplay control accepted after admission");}
                     catch(IOException expected){System.out.println(kind+" PASS actual retired native gameplay control rejected");}
