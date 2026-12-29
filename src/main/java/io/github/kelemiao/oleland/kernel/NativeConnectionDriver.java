@@ -67,6 +67,24 @@ public final class NativeConnectionDriver<C,L,W> {
             throw failure;
         }
     }
+    /**
+     * Preserve the exact server-created endpoint across the dial and the authorized native
+     * handshake. A vanilla Connection need not have populated its remote-address field yet.
+     * Endpoint creation remains inside prepare(), so a retired link never allocates a listener.
+     */
+    public <A> void openAt(Supplier<A> listen, java.util.function.Function<A,C> connect,
+                           Consumer<C> mark, java.util.function.BiConsumer<C,A> handshake,
+                           Consumer<C> hello, Consumer<C> abort) {
+        final class Dial implements Supplier<C> {
+            A address;
+            public C get() {
+                address=Objects.requireNonNull(listen.get(), "native listen endpoint");
+                return connect.apply(address);
+            }
+        }
+        var dial=new Dial();
+        open(dial,mark,wire -> handshake.accept(wire,dial.address),hello,abort);
+    }
     /** Acquire the right to enqueue precisely one write. Even a synchronous reentrant retirement
      * cannot deadlock or close this channel under that write. */
     public boolean write(C wire, Consumer<C> enqueue) {

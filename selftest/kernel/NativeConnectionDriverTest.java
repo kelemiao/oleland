@@ -63,6 +63,28 @@ public final class NativeConnectionDriverTest {
         var reentrant=new NativeConnectionDriver<>(src,real,world);
         reentrant.open(()->local,noop,c->{ok(!reentrant.install(c,play,play,w->reentrant.retire(noop)));},forbidden,forbidden);
         ok(!reentrant.owns(local) && reentrant.play()==null && !reentrant.ready());
+        // Two cold dials using different opaque server-created addresses. Both native wires
+        // deliberately have an unpopulated channelActive/remote address throughout the login.
+        record ColdWire(Object remoteAddress) {}
+        for(int cold=0;cold<2;cold++) {
+            var endpoint=val();
+            var serverDials=new AtomicInteger();
+            var step=new AtomicInteger();
+            var coldWire=new ColdWire(null);
+            var lane=new NativeConnectionDriver<Object,Object,Object>(src,real,world);
+            lane.openAt(()->{ok(serverDials.getAndIncrement()==0);return endpoint;},
+                    address->{ok(address==endpoint);return coldWire;},
+                    wire->{ok(wire==coldWire && step.getAndIncrement()==0);},
+                    (wire,address)->{ok(address==endpoint && wire==coldWire && lane.owns(wire)
+                            && ((ColdWire)wire).remoteAddress()==null && step.getAndIncrement()==1);},
+                    wire->{ok(wire==coldWire && step.getAndIncrement()==2);},forbidden);
+            ok(step.get()==3 && lane.retire(noop)==coldWire);
+            try {
+                lane.openAt(()->{throw new AssertionError("retired lane must not listen");},
+                        address->coldWire,forbidden,(wire,address)->{throw new AssertionError();},forbidden,forbidden);
+                throw new AssertionError();
+            } catch(IllegalStateException expected){ok(serverDials.get()==1);}
+        }
         System.out.println("Native connection owner: "+checks.get()+" checks PASS");
     }
 }

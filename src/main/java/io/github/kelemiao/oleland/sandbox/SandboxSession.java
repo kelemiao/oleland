@@ -984,9 +984,9 @@ public final class SandboxSession {
     private void login(Minecraft mc) {
         long loginStarted = System.nanoTime();
         SandboxServer started = server;
-        link.open(() -> Connection.connectToLocalServer(started.getConnection().startMemoryChannel()),
-                CONNECTIONS::markLocal, connection -> {
-                    connection.initiateServerboundPlayConnection(connection.getRemoteAddress().toString(), 0,
+        link.openAt(started.getConnection()::startMemoryChannel, Connection::connectToLocalServer,
+                CONNECTIONS::markLocal, (connection, endpoint) -> {
+                    connection.initiateServerboundPlayConnection(endpoint.toString(), 0,
                             new ClientHandshakePacketListenerImpl(connection, mc, null, null, true, null,
                                     message -> {}, new LevelLoadTracker(), null));
                 }, connection -> connection.send(new ServerboundHelloPacket(mc.getUser().getName(), mc.getUser().getProfileId())),
