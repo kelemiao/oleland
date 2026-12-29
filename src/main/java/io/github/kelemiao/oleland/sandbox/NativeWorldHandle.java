@@ -40,7 +40,7 @@ public final class NativeWorldHandle implements WorldLoader.ResultFactory<WorldD
     }
     static NativeWorldHandle capture(Minecraft mc, ClientPacketListener source, ClientLevel level) {
         if (!mc.isSameThread() || source==null || level==null || mc.level!=level || mc.getConnection()!=source
-                || source.getConnection().getPacketListener()!=source)
+                || SandboxSession.physicalListener(source.getConnection())!=source)
             throw new IllegalStateException("Source generation changed before native world capture");
         int view=((OptionsAccessor)mc.options).oleland$serverRenderDistance();
         int simulation=((ClientPacketListenerAccessor)source).oleland$serverSimulationDistance();

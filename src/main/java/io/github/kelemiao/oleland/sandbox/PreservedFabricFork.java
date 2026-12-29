@@ -109,7 +109,7 @@ public final class PreservedFabricFork {
      * Keep native protocol liveness flowing; no moves, inventory, commands, mod actions etc. */
     public static boolean blocks(Connection connection,Packet<?> packet){
         var f=active;
-        if(f==null||f.wire!=connection||connection.getPacketListener()!=f.source)return false;
+        if(f==null||f.wire!=connection||SandboxSession.physicalListener(connection)!=f.source)return false;
         return !(packet instanceof ServerboundKeepAlivePacket||packet instanceof ServerboundPongPacket
                 ||packet instanceof ServerboundClientTickEndPacket||packet instanceof ServerboundChatAckPacket
                 ||packet instanceof ServerboundChunkBatchReceivedPacket||packet instanceof ServerboundAcceptTeleportationPacket

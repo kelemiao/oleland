@@ -263,14 +263,12 @@ public final class SandboxSession {
     }
 
     /**
-     * Implemented onto {@link Connection}, to reach its packet listener so a packet aggregator
-     * (NotEnoughBandwidth) can take a wrapper apart and hand its members back through
-     * {@link #dispatch}.
+     * Read-only view of the actual native field, deliberately independent of synchronous
+     * decoder getter views. Only Minecraft may install a physical protocol listener.
      */
     public interface Wire {
         PacketListener oleland$packetListener();
 
-        void oleland$packetListener(PacketListener listener);
     }
 
     /**
@@ -1933,7 +1931,7 @@ public final class SandboxSession {
      */
     public void loginArrived(ClientPacketListener listener, ClientboundLoginPacket packet) {
         Connection wire = listener.getConnection();
-        if (!link.acceptLogin(wire, listener, wire.getPacketListener())) return;
+        if (!link.acceptLogin(wire, listener, physicalListener(wire))) return;
         sandboxMode = packet.commonPlayerSpawnInfo().gameType();
         readyNanos = System.nanoTime();
         OlelandClient.LOGGER.info("Sandbox: logged in {} ms after the sandbox was begun{}", millisSince(madeNanos),
@@ -1975,7 +1973,7 @@ public final class SandboxSession {
      */
     public boolean isConfiguring() {
         Connection wire = link.wire();
-        return wire != null && wire.getPacketListener() instanceof ClientConfigurationPacketListenerImpl;
+        return wire != null && physicalListener(wire) instanceof ClientConfigurationPacketListenerImpl;
     }
 
     /** Whether the sandbox that was left last was left as Fabric API held a configuration addon, the next sandbox's in the first moment of its login; see {@link FabricNetworking#restore}. */
@@ -4407,13 +4405,14 @@ public final class SandboxSession {
     }
 
     /**
-     * A real NEB aggregation temporarily installs a proxy on its original wire to dispatch inner
-     * packets. Admit only the exact proxy of the already-proven outer source on that same wire,
-     * for the synchronous decoder call. Never turn another native play or local addon into the source.
+     * NEB's native decoder gets its listener through Connection.getPacketListener. Give
+     * only this synchronous decoder thread an exact proxy; never change the global native
+     * field. A concurrent Netty arrival must queue against the real listener, not enter
+     * the render-thread proxy and drop/reorder a stateful aggregate.
      */
     static boolean decodeSourceAggregation(SandboxSession owner, PacketListener listener, Connection wire,
                                            PacketListener proxy, Runnable decode) {
-        if (!(listener instanceof ClientPacketListener source) || owner == null || owner.real != source
+        if (!Minecraft.getInstance().isSameThread() || !(listener instanceof ClientPacketListener source) || owner == null || owner.real != source
                 || owner.realConnection != wire || source.getConnection() != wire || !installedPlay(source)
                 || proxy == null || proxy == source) return false;
         var proof = new InboundAuthority.Unwrap<PacketListener,Connection>(source,wire,proxy);
@@ -4421,10 +4420,18 @@ public final class SandboxSession {
         return true;
     }
 
+    /** Called only by the native getter injection. A different thread has no unwrap grant. */
+    public static PacketListener aggregationListenerView(Connection wire,PacketListener physical) {
+        return InboundAuthority.decoderView(physical,wire,SOURCE_UNWRAP.current());
+    }
+
+    public static PacketListener physicalListener(Connection wire) {
+        return wire==null?null:wire instanceof Wire raw?raw.oleland$packetListener():wire.getPacketListener();
+    }
+
     static ClientPacketListener installedNativePlay(Connection wire) {
-        if (wire == null) return null;
-        PacketListener current = InboundAuthority.installed(wire.getPacketListener(),wire,SOURCE_UNWRAP.current());
-        return current instanceof ClientPacketListener play ? play : null;
+        PacketListener current=physicalListener(wire);
+        return current instanceof ClientPacketListener play?play:null;
     }
 
     private static boolean installedPlay(PacketListener listener) {
@@ -4589,7 +4596,7 @@ public final class SandboxSession {
         if (session != null && listener instanceof ClientPacketListener play) {
             // The sandbox's play listener is bound to the world that is on the screen. Left alone, vanilla
             // would have it make a world of its own from the packets of the sandbox's server.
-            session.link.install(connection,play,connection.getPacketListener(),
+            session.link.install(connection,play,physicalListener(connection),
                     level -> ((ClientPacketListenerAccessor)play).oleland$level(level));
         }
     }

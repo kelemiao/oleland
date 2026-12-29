@@ -93,7 +93,7 @@ public final class FabricNetworking {
 
     private static boolean live(ClientPacketListener listener){
         return listener!=null&&listener.getConnection().isConnected()
-                &&listener.getConnection().getPacketListener()==listener;
+                &&SandboxSession.physicalListener(listener.getConnection())==listener;
     }
     private static PlayAddonOwnership.Endpoint<ClientPacketListener> endpoint(SandboxSession owner){
         if(owner==null)return null;
@@ -142,7 +142,7 @@ public final class FabricNetworking {
             }
             if (cleanup == ConnectionScope.Cleanup.RESTORE_PLAY || cleanup == ConnectionScope.Cleanup.CLEAR_AND_RESTORE) {
                 Connection connection = real==null ? null : real.getConnection();
-                boolean playing = connection!=null && connection.isConnected() && connection.getPacketListener() == real;
+                boolean playing = connection!=null && connection.isConnected() && SandboxSession.physicalListener(connection) == real;
                 ClientNetworkingImpl.setClientPlayAddon(playing ? ClientNetworkingImpl.getAddon(real) : null);
             }
         }

@@ -65,8 +65,10 @@ public abstract class ConnectionMixin implements SandboxSession.Wire {
         return this.packetListener;
     }
 
-    @Override
-    public void oleland$packetListener(PacketListener listener) {
-        this.packetListener = listener;
+    @Inject(method="getPacketListener",at=@At("HEAD"),cancellable=true)
+    private void oleland$aggregationListener(org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable<PacketListener> cir) {
+        var physical=this.packetListener;
+        var view=SandboxSession.aggregationListenerView((Connection)(Object)this,physical);
+        if(view!=physical)cir.setReturnValue(view);
     }
 }

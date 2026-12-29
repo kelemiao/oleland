@@ -40,12 +40,19 @@ public final class InboundAuthority {
         return new Decision<>(Route.NATIVE, null);
     }
 
-    /** A verified outer native source may install one exact temporary decoding proxy. */
+    /** A verified outer native source may expose one exact thread-local decoding proxy. */
     public record Unwrap<L,C>(L source,C wire,L proxy) {
         public Unwrap {
             if (source==null || wire==null || proxy==null || source==proxy)
                 throw new IllegalArgumentException("Exact outer source, wire and distinct decoder proxy required");
         }
+    }
+
+    /** Native decoders obtain this view only on the owning synchronous scope/thread.
+     * Actual installation stays intact so a concurrent network read is still delivered
+     * to the true listener. A native protocol replacement must never be hidden. */
+    public static <L,C> L decoderView(L physical,C wire,Unwrap<L,C> unwrap) {
+        return unwrap!=null&&unwrap.wire()==wire&&unwrap.source()==physical?unwrap.proxy():physical;
     }
 
     /** Never infer a source from the screen. Only the exact scoped decoder proxy on its own wire is equivalent. */

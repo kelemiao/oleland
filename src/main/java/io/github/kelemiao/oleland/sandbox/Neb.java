@@ -146,7 +146,7 @@ final class Neb {
      */
     static boolean hear(SandboxSession session, PacketListener listener, CustomPacketPayload payload) {
         Connection connection = SandboxSession.ownerOf(listener);
-        if (!(connection instanceof SandboxSession.Wire wire)) {
+        if (!(connection instanceof SandboxSession.Wire)) {
             return false;
         }
         Method handle;
@@ -160,23 +160,17 @@ final class Neb {
             logged = true;
             OlelandClient.LOGGER.info("Sandbox: NEB's aggregation payloads are taken apart here, so the real server still hears its keep-alives and the sandbox reads none of its compressed stream");
         }
-        PacketListener wireListener = wire.oleland$packetListener();
-        PacketListener takingApart = takingApart(listener);
-        return SandboxSession.decodeSourceAggregation(session, listener, connection, takingApart, () -> {
-            wire.oleland$packetListener(takingApart);
+        PacketListener takingApart=takingApart(listener);
+        return SandboxSession.decodeSourceAggregation(session,listener,connection,takingApart,()->{
             try {
                 handle.invoke(payload, connection);
             } catch (InvocationTargetException failure) {
                 OlelandClient.LOGGER.error("Sandbox: a NEB aggregation payload of the real server could not be taken apart", failure.getCause());
             } catch (ReflectiveOperationException | RuntimeException failure) {
                 OlelandClient.LOGGER.warn("Sandbox: a NEB aggregation payload of the real server was left alone", failure);
-            } finally {
-                // A packet in it may have started a configuration, which sets a listener of its own.
-                // Only put the previous listener back if the EXACT scoped proxy is still installed.
-                if (wire.oleland$packetListener() == takingApart) {
-                    wire.oleland$packetListener(wireListener);
-                }
             }
+            // The actual wire was never changed. Minecraft may install a successor protocol
+            // during a decoded member; its physical listener is still authoritative.
         });
     }
 

@@ -75,7 +75,50 @@ public final class InboundAuthorityTest {
             check(seen.get()==null,"no cross-thread leakage");
         });
         check(scope.current()==null,"released after callback");
+        // Reproduce the real lost aggregation boundary deterministically: a render decode
+        // stays paused in its proxy scope while another actual Java thread receives the
+        // next outer wrapper. No global field write: IO must queue that wrapper on source.
+        var decodeScope=new InboundAuthority.Scope<InboundAuthority.Unwrap<Identity,Identity>>();
+        var physical=new AtomicReference<>(source);
+        var received=new java.util.concurrent.LinkedBlockingQueue<Integer>();
+        var seenOnIo=new AtomicReference<Identity>();var queuedRoute=new AtomicReference<Route>();
+        var enter=new java.util.concurrent.CountDownLatch(1);var arrived=new java.util.concurrent.CountDownLatch(1);
+        Thread io=new Thread(()->{
+            await(enter);
+            var actual=InboundAuthority.decoderView(physical.get(),sourceWire,decodeScope.current());
+            seenOnIo.set(actual);
+            queuedRoute.set(InboundAuthority.choose(frame,actual,sourceWire,false,true,Owner::wire,Owner::play,
+                    Owner::sourceWire,Owner::source,Owner::eligible).route());
+            if(actual==source)received.add(82);
+            arrived.countDown();
+        },"native fixture IO");
+        io.start();
+        var sequence=new java.util.ArrayList<Integer>();sequence.add(81);
+        decodeScope.run(unwrap,()->{
+            check(InboundAuthority.decoderView(physical.get(),sourceWire,decodeScope.current())==proxy,"render native getter sees its local decoder");
+            check(physical.get()==source,"real field never owns the proxy");
+            check(InboundAuthority.decoderView(physical.get(),new Identity("source-wire"),decodeScope.current())==source,"equal but wrong wire not scoped");
+            enter.countDown();await(arrived);
+            check(seenOnIo.get()==source&&queuedRoute.get()==Route.REAL_SOURCE,"concurrent IO queued the real outer wrapper");
+            check(InboundAuthority.decoderView(physical.get(),sourceWire,decodeScope.current())==proxy,"render kept its own scope");
+        });
+        try {io.join(5000);}catch(InterruptedException e){throw new AssertionError(e);}
+        check(!io.isAlive()&&physical.get()==source&&decodeScope.current()==null,"no leaked physical replacement");
+        sequence.add(received.remove());sequence.add(83);
+        check(sequence.equals(java.util.List.of(81,82,83))&&received.isEmpty(),"outer stream in receipt order once; no gap and no replay");
+        decodeScope.run(unwrap,()->{
+            var nested=new InboundAuthority.Unwrap<>(source,sourceWire,another);
+            decodeScope.run(nested,()->check(InboundAuthority.decoderView(physical.get(),sourceWire,decodeScope.current())==another,"nested exact decoder"));
+            check(InboundAuthority.decoderView(physical.get(),sourceWire,decodeScope.current())==proxy,"nested scope returned original");
+            physical.set(activePlay);
+            check(InboundAuthority.decoderView(physical.get(),sourceWire,decodeScope.current())==activePlay,"native protocol successor not overridden");
+        });
+        check(physical.get()==activePlay&&decodeScope.current()==null,"leaving decoder cannot restore the predecessor over new native listener");
         System.out.println("PASS immutable ingress authority, exact native identity, stale/drop, nested/throw/thread scope: "+checks);
+    }
+    static void await(java.util.concurrent.CountDownLatch latch){
+        try{if(!latch.await(5,java.util.concurrent.TimeUnit.SECONDS))throw new AssertionError("fixture blocked");}
+        catch(InterruptedException e){throw new AssertionError(e);}
     }
     static void expect(SessionPool.Snapshot<Owner> f,Identity listener,Identity wire,
                        boolean marked,boolean play,Route route,Owner owner){
