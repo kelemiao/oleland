@@ -27,21 +27,68 @@ public final class NativeSnapshotSection {
         this.blocks=ownedBlocks;this.palette=palette;this.cells=cells;this.empty=empty;
     }
     static NativeSnapshotSection capture(LevelChunkSection source) {
-        // Single-palette native sections are common, including every empty region. No 64-cell
-        // traversal or temporary index map is needed in that case.
+        var first=source.getNoiseBiome(0,0,0);
+        var firstKey=biomeKey(first);
+        // Single-palette native sections are common, including every empty region.
         if(source.getBiomes().bitsPerEntry()==0)
-            return new NativeSnapshotSection(source.getStates().copy(),List.of(biomeKey(source,0,0,0)),null,source.hasOnlyAir());
-        Map<ResourceKey<Biome>,Integer> ids=new LinkedHashMap<>();
+            return new NativeSnapshotSection(source.getStates().copy(),List.of(firstKey),null,source.hasOnlyAir());
+
+        // Mixed sections usually contain only a few native biome holders. Probe the
+        // actual identities first: unwrap once per encountered holder, never once per
+        // cell, and defer the local lookup allocation until a THIRD distinct holder.
+        // Aliases with the same key still share one index, regardless of Holder identity.
+        Holder<Biome> second=null;
+        ResourceKey<Biome> secondKey=null;
+        int secondIndex=0;
+        MoreBiomes more=null;
         byte[] choices=new byte[64];
-        for(int y=0;y<4;y++)for(int z=0;z<4;z++)for(int x=0;x<4;x++) {
-            var key=biomeKey(source,x,y,z);
-            int index=ids.computeIfAbsent(key,unused->ids.size());
-            choices[(y<<4)|(z<<2)|x]=(byte)index;
+        for(int cell=1;cell<64;cell++){
+            var holder=source.getNoiseBiome(cell&3,cell>>>4,(cell>>>2)&3);
+            int index;
+            if(holder==first)index=0;
+            else if(second!=null&&holder==second)index=secondIndex;
+            else if(second==null){
+                second=holder;
+                secondKey=biomeKey(holder);
+                secondIndex=firstKey.equals(secondKey)?0:1;
+                index=secondIndex;
+            }else{
+                if(more==null)more=new MoreBiomes(first,firstKey,second,secondKey,secondIndex);
+                index=more.index(holder);
+            }
+            choices[cell]=(byte)index;
         }
-        return new NativeSnapshotSection(source.getStates().copy(),List.copyOf(ids.keySet()),ids.size()==1?null:choices,source.hasOnlyAir());
+        List<ResourceKey<Biome>> keys=more!=null?List.copyOf(more.keys)
+                :secondIndex==0?List.of(firstKey):List.of(firstKey,secondKey);
+        return new NativeSnapshotSection(source.getStates().copy(),keys,keys.size()==1?null:choices,source.hasOnlyAir());
     }
-    private static ResourceKey<Biome> biomeKey(LevelChunkSection source,int x,int y,int z) {
-        return source.getNoiseBiome(x,y,z).unwrapKey().orElseThrow(()->new IllegalStateException("Native snapshot cannot infer an unregistered source biome"));
+
+    private static ResourceKey<Biome> biomeKey(Holder<Biome> holder) {
+        if(holder==null)throw new IllegalStateException("Native snapshot cannot infer an absent source biome");
+        return holder.unwrapKey().orElseThrow(()->new IllegalStateException("Native snapshot cannot infer an unregistered source biome"));
+    }
+
+    /** Transaction-local fallback for a native section with >2 distinct holders.
+     * At most 64 cells can populate these tables. The value stores only the original
+     * registry keys and byte cell indexes, never the temporary Holder cache. */
+    private static final class MoreBiomes {
+        final ArrayList<ResourceKey<Biome>> keys=new ArrayList<>(4);
+        final IdentityHashMap<Holder<Biome>,Byte> indexes=new IdentityHashMap<>(4);
+        MoreBiomes(Holder<Biome> first,ResourceKey<Biome> firstKey,Holder<Biome> second,
+                   ResourceKey<Biome> secondKey,int secondIndex){
+            keys.add(firstKey);
+            if(secondIndex!=0)keys.add(secondKey);
+            indexes.put(first,(byte)0);indexes.put(second,(byte)secondIndex);
+        }
+        int index(Holder<Biome> holder){
+            Byte prior=indexes.get(holder);
+            if(prior!=null)return prior&255;
+            var key=biomeKey(holder);
+            int index=keys.indexOf(key);
+            if(index<0){index=keys.size();keys.add(key);}
+            indexes.put(holder,(byte)index);
+            return index;
+        }
     }
     public BlockState getBlockState(int x,int y,int z){return blocks.get(x,y,z);}
     public boolean hasOnlyAir(){return empty;}

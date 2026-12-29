@@ -61,9 +61,109 @@ public final class NativeSnapshotProof {
         var saved=new WorldSnapshot.BlockEntityData(pos,tag);pos.set(4,5,6);tag.putInt("count",91);saved.tag().putInt("count",33);
         expect(saved.pos().equals(new BlockPos(1,2,3))&&saved.tag().getIntOr("count",-1)==12,"immutable NBT coordinate and object");
     }
+    /** Exercise the local cache's uncommon cases with real native registries and palettes.
+     * Names/ids are portable, Holder instances and numeric ids are not. */
+    private static void paletteProof(HolderLookup<Biome> lookup){
+        var entries=new ArrayList<Holder.Reference<Biome>>();
+        entries.add(lookup.getOrThrow(Biomes.PLAINS));
+        lookup.listElements().filter(h->!h.key().equals(Biomes.PLAINS))
+                .sorted(Comparator.comparing(h->h.key().identifier().toString()))
+                .limit(63).forEach(entries::add);
+        expect(entries.size()==64,"64 distinct actual vanilla biome values");
+        var a=fullRegistry(entries,false,false);var b=fullRegistry(entries,true,false);
+        var absent=fullRegistry(entries,true,true);
+        var sourceFactory=factory(a);var targetFactory=factory(b);
+        List<ResourceKey<Biome>> keys=entries.stream().map(Holder.Reference::key).toList();
+        expect(a.getId(a.getOrThrow(keys.getFirst()).value())!=b.getId(b.getOrThrow(keys.getFirst()).value()),
+                "real numeric ID permutation");
+        for(int count:new int[]{1,2,3,4,8,9,16,32,64})for(int layout=0;layout<3;layout++){
+            var section=layoutSection(sourceFactory,a,keys,count,layout);
+            var before=new ArrayList<ResourceKey<Biome>>(64);
+            for(int i=0;i<64;i++)before.add(keyAt(section,i));
+            var image=NativeSnapshotSection.capture(section);
+            expect(image.biomeKeys().equals(new ArrayList<>(new LinkedHashSet<>(before))),
+                    "exact first-encounter palette order "+count+"/"+layout);
+            var result=image.materialize(b,targetFactory);
+            for(int i=0;i<64;i++){
+                var expected=before.get(i);
+                expect(image.biomeKey(i&3,i>>>4,(i>>>2)&3).equals(expected)
+                                &&result.getNoiseBiome(i&3,i>>>4,(i>>>2)&3)==b.getOrThrow(expected),
+                        "exact native cell "+count+"/"+layout+"/"+i);
+            }
+            // Mutating either native palette after capture cannot modify the retained key/cell data.
+            var replacement=before.get(0).equals(keys.getLast())?keys.getFirst():keys.getLast();
+            ((PalettedContainer<Holder<Biome>>)section.getBiomes()).set(0,0,0,a.getOrThrow(replacement));
+            ((PalettedContainer<Holder<Biome>>)result.getBiomes()).set(0,0,0,b.getOrThrow(replacement));
+            expect(image.biomeKey(0,0,0).equals(before.get(0)),"isolated source and host biome mutation");
+            if(count==64)refuses(()->image.materialize(absent,factory(absent)),"64-key palette missing rare final key");
+        }
+
+        var small=registry(lookup,false,false);var other=registry(lookup,true,false);
+        var alienKey=ResourceKey.create(Registries.BIOME,Identifier.fromNamespaceAndPath("oleland","snapshot_same_value_other_key"));
+        var third=new MappedRegistry<Biome>(Registries.BIOME,Lifecycle.stable());
+        Registry.register(third,Biomes.PLAINS,lookup.getOrThrow(Biomes.PLAINS).value());
+        Registry.register(third,alienKey,lookup.getOrThrow(Biomes.DESERT).value());third.freeze();
+        var smallFactory=factory(small);
+        var plain=small.getOrThrow(Biomes.PLAINS);var otherPlain=other.getOrThrow(Biomes.PLAINS);
+        var probe=small.getOrThrow(PROBE);var otherProbe=other.getOrThrow(PROBE);
+        var alias=third.getOrThrow(alienKey);
+        expect(plain!=otherPlain&&probe!=otherProbe&&alias.value()==probe.value(),
+                "distinct Holder objects for same key and same value for distinct key");
+        var aliases=smallFactory.createForBiomes();
+        aliases.set(1,0,0,otherPlain);
+        var one=NativeSnapshotSection.capture(new LevelChunkSection(smallFactory.createForBlockStates(),aliases));
+        expect(one.biomeKeys().equals(List.of(Biomes.PLAINS))&&one.biomeKey(1,0,0).equals(Biomes.PLAINS),
+                "second actual Holder aliases first exact key");
+        aliases.set(2,0,0,probe);aliases.set(3,0,0,otherProbe);
+        aliases.set(0,0,1,alias);
+        var values=NativeSnapshotSection.capture(new LevelChunkSection(smallFactory.createForBlockStates(),aliases));
+        expect(values.biomeKeys().equals(List.of(Biomes.PLAINS,PROBE,alienKey))
+                        &&values.biomeKey(1,0,0).equals(Biomes.PLAINS)
+                        &&values.biomeKey(3,0,0).equals(PROBE)
+                        &&values.biomeKey(0,0,1).equals(alienKey),
+                "third/fourth Holder alias, same biome value under distinct source key not collapsed");
+        refuses(()->values.materialize(small,smallFactory),"same value cannot substitute a missing distinct key");
+        // A real direct/native holder has a biome value but no portable source key.
+        var direct=Holder.direct(probe.value());
+        refuses(()->NativeSnapshotSection.capture(new LevelChunkSection(smallFactory.createForBlockStates(),
+                new PalettedContainer<>(direct,smallFactory.biomeStrategy()))),"single-value unregistered native holder");
+        for(int placement:new int[]{0,1,3}){
+            var unknown=smallFactory.createForBiomes();
+            if(placement==3){unknown.set(1,0,0,probe);unknown.set(2,0,0,otherPlain);}
+            unknown.set(placement,0,0,direct);
+            refuses(()->NativeSnapshotSection.capture(new LevelChunkSection(smallFactory.createForBlockStates(),unknown)),
+                    "unregistered direct holder at encounter "+placement);
+        }
+    }
+    private static Registry<Biome> fullRegistry(List<Holder.Reference<Biome>> entries,boolean reverse,boolean missing) {
+        var out=new MappedRegistry<Biome>(Registries.BIOME,Lifecycle.stable());
+        for(int i=0;i<entries.size();i++){
+            int index=reverse?entries.size()-1-i:i;
+            if(missing&&index==entries.size()-1)continue;
+            var original=entries.get(index);
+            Registry.register(out,original.key(),original.value());
+        }
+        return out.freeze();
+    }
+    private static LevelChunkSection layoutSection(PalettedContainerFactory factory,Registry<Biome> registry,
+                                                    List<ResourceKey<Biome>> keys,int count,int layout){
+        var blocks=factory.createForBlockStates();
+        blocks.set(1,2,3,Blocks.COPPER_BLOCK.defaultBlockState());
+        blocks.set(15,15,15,Blocks.BARREL.defaultBlockState());
+        var biomes=factory.createForBiomes();
+        for(int i=0;i<64;i++){
+            int index=switch(layout){case 0->i%count;case 1->i*count/64;default->((i*29+5)&63)%count;};
+            biomes.set(i&3,i>>>4,(i>>>2)&3,registry.getOrThrow(keys.get(index)));
+        }
+        return new LevelChunkSection(blocks,biomes);
+    }
+    private static ResourceKey<Biome> keyAt(LevelChunkSection section,int i){
+        return section.getNoiseBiome(i&3,i>>>4,(i>>>2)&3).unwrapKey().orElseThrow();
+    }
     public static int live(ClientLevel source,ChunkPos at) {
         int before=checks;
-        sectionProof(source.registryAccess().lookupOrThrow(Registries.BIOME));
+        var biomeLookup=source.registryAccess().lookupOrThrow(Registries.BIOME);
+        sectionProof(biomeLookup);paletteProof(biomeLookup);
         var raw=source.getChunkSource().getChunk(at.x,at.z,ChunkStatus.FULL,false);
         expect(raw!=null&&!raw.isEmpty(),"actual source column loaded");
         var packet=new ClientboundLevelChunkWithLightPacket(raw,source.getChunkSource().getLightEngine(),null,null);
@@ -112,16 +212,29 @@ public final class NativeSnapshotProof {
     public static void main(String[] args) {
         net.minecraft.SharedConstants.tryDetectVersion();net.minecraft.server.Bootstrap.bootStrap();
         var lookup=net.minecraft.data.registries.VanillaRegistries.createLookup().lookupOrThrow(Registries.BIOME);
-        sectionProof(lookup);
+        sectionProof(lookup);paletteProof(lookup);
+        if(args.length>0&&args[0].equals("verify-only")){
+            System.out.println("Native palette correctness: "+checks+" checks PASS");return;
+        }
         var a=registry(lookup,false,false);var f=factory(a);
         var mx=(ThreadMXBean)ManagementFactory.getThreadMXBean();mx.setThreadAllocatedMemoryEnabled(true);
         for(int mixedCount:new int[]{2,24}){
             var workload=new LevelChunkSection[24];
             for(int i=0;i<24;i++)workload[i]=(i<mixedCount)?mixed(f,a):new LevelChunkSection(f);
-            compare(workload,mx,mixedCount);
+            compare(workload,mx,mixedCount+" mixed sections/column");
         }
+        var entries=new ArrayList<Holder.Reference<Biome>>();
+        entries.add(lookup.getOrThrow(Biomes.PLAINS));
+        lookup.listElements().filter(h->!h.key().equals(Biomes.PLAINS))
+                .sorted(Comparator.comparing(h->h.key().identifier().toString())).limit(63).forEach(entries::add);
+        var many=fullRegistry(entries,false,false);
+        var manyFactory=factory(many);var keys=entries.stream().map(Holder.Reference::key).toList();
+        var heterogeneous=new LevelChunkSection[24];
+        int[] counts={2,3,4,8,9,16,32,64};
+        for(int i=0;i<24;i++)heterogeneous[i]=layoutSection(manyFactory,many,keys,counts[i%counts.length],i/8);
+        compare(heterogeneous,mx,"heterogeneous 2/3/4/8/9/16/32/64-key native sections");
     }
-    private static void compare(LevelChunkSection[] workload,ThreadMXBean mx,int mixedCount) {
+    private static void compare(LevelChunkSection[] workload,ThreadMXBean mx,String layout) {
         for(int warm=0;warm<3;warm++){bench(false,workload,mx);bench(true,workload,mx);}
         long[] baseline=new long[9],candidate=new long[9],baseBytes=new long[9],currentBytes=new long[9];
         for(int trial=0;trial<9;trial++){
@@ -131,6 +244,6 @@ public final class NativeSnapshotProof {
             baseline[trial]=oldValue.nanos;candidate[trial]=newValue.nanos;baseBytes[trial]=oldValue.bytes;currentBytes[trial]=newValue.bytes;
         }
         for(var values:List.of(baseline,candidate,baseBytes,currentBytes))Arrays.sort(values);
-        System.out.printf(Locale.ROOT,"Native snapshot: %d checks PASS; 441x24 real native sections with %d mixed sections/column; warmed median old %.3fms %dB; new %.3fms %dB; allocation ratio %.3f%n",checks,mixedCount,baseline[4]/1e6,baseBytes[4],candidate[4]/1e6,currentBytes[4],(double)currentBytes[4]/baseBytes[4]);
+        System.out.printf(Locale.ROOT,"Native snapshot: %d checks PASS; 441x24 real native sections with %s; warmed median old %.3fms %dB; new %.3fms %dB; allocation ratio %.3f%n",checks,layout,baseline[4]/1e6,baseBytes[4],candidate[4]/1e6,currentBytes[4],(double)currentBytes[4]/baseBytes[4]);
     }
 }
