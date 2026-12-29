@@ -83,7 +83,18 @@ def compare(kind, formal, tested, expected, version, test_types):
             normalized.append(name)
         else:
             raise ValueError(f"{kind}: untested product bytes: {name}")
-    descriptor = "plugin.yml" if kind == "platform" else "fabric.mod.json"
+    descriptor = {"platform": "plugin.yml", "neoforge": "META-INF/neoforge.mods.toml"}.get(kind, "fabric.mod.json")
+    if kind == "neoforge":
+        # Server-only NeoForge release is a distinct loader, not a Fabric/Bukkit binary.
+        template = Path(__file__).resolve().parents[2] / "bridge/src/neoforge/resources/META-INF/neoforge.mods.toml"
+        def normalized_text(data):
+            return data.decode("utf-8").replace("\r\n", "\n")
+        model = normalized_text(template.read_bytes()).replace("%VERSION%", version)
+        require(descriptor in base and normalized_text(base[descriptor]) == model,
+                "neoforge: wrong registered loader, bridge metadata or version")
+        require("io/github/kelemiao/oleland/neoforge/NeoForgeNativeBridge.class" in base
+                and "fabric.mod.json" not in base and "plugin.yml" not in base,
+                "neoforge: missing native entry point or unexpected other-loader entry point")
     require(descriptor in base, f"{kind}: no descriptor")
     return dict(kind=kind, formalSha256=sha(formal.read_bytes()), testedSha256=expected,
                 classFiles=sum(n.endswith(".class") for n in base), resources=sum(not n.endswith(".class") for n in base),
@@ -99,6 +110,8 @@ def main():
     for k in kinds:
         p.add_argument("--"+k,required=True,type=Path)
         p.add_argument("--"+k+"-sha",required=True)
+    p.add_argument("--neoforge", type=Path, help="exact native NeoForge JAR used in the reviewed game run")
+    p.add_argument("--neoforge-sha", help="its SHA-256 independently recorded by the game run")
     a=p.parse_args()
     require(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+",a.version),"version must be explicit")
     test=Path(__file__).resolve().parents[1]/"java"
@@ -107,6 +120,12 @@ def main():
     paths=(a.release_root/("oleland-"+v),a.release_root/"bridge"/("oleland-fabric-bridge-"+v),
            a.release_root/"platform"/("oleland-platform-bridge-"+v))
     rows=[compare(k,r,getattr(a,k),getattr(a,k+"_sha").lower(),a.version,types) for k,r in zip(kinds,paths)]
+    neo = a.release_root/"neoforge"/("oleland-neoforge-bridge-"+v)
+    neo_template = Path(__file__).resolve().parents[2]/"bridge/src/neoforge/resources/META-INF/neoforge.mods.toml"
+    if neo_template.is_file() or neo.exists() or a.neoforge is not None or a.neoforge_sha is not None:
+        require(neo.is_file() and a.neoforge is not None and a.neoforge_sha is not None,
+                "neoforge: a supported native loader requires its actual tested artifact and SHA")
+        rows.append(compare("neoforge", neo, a.neoforge, a.neoforge_sha.lower(), a.version, types))
     with a.output.open("x",encoding="utf-8") as f:
         json.dump(dict(schema=1,version=a.version,artifacts=rows),f,indent=2);f.write("\n")
     for row in rows:

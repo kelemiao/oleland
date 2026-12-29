@@ -100,6 +100,21 @@ final class ReleaseTest implements Stage {
     private byte displayOpacity, displayFlags;
     private int displayWidth, displayBackground;
     private volatile boolean displayEdited;
+    private boolean activeDisplayMatched;
+    private String activeDisplayDetail="no close-range native client sample";
+    private int nearbyDisplaySampleCount;
+    private int matchedDisplayTick=-1;
+    private String displayFields(Entity e) {
+        if(e==null)return "no visible entity; wanted id="+displayId+" uuid="+displayUuid;
+        if(!(e instanceof net.minecraft.world.entity.Display.TextDisplay d))
+            return "visible entity id="+e.getId()+" uuid="+e.getUUID()+" nativeType="+BuiltInRegistries.ENTITY_TYPE.getKey(e.getType());
+        // Do not log arbitrary user text: this fixture checks a single known generated marker.
+        return "id="+d.getId()+" uuidMatches="+d.getUUID().equals(displayUuid)+" pos="+d.position()
+                +" sourcePos="+displayPos+" textLength="+d.getText().getString().length()
+                +" textOriginal="+displayText.equals(d.getText())+" textIsLocalMarker="+DISPLAY_MARK.equals(d.getText().getString())
+                +" opacity="+d.getTextOpacity()+"/"+displayOpacity+" width="+d.getLineWidth()+"/"+displayWidth
+                +" bg="+d.getBackgroundColor()+"/"+displayBackground+" flags="+d.getFlags()+"/"+displayFlags;
+    }
     private boolean rememberSourceDisplay(Minecraft mc) {
         var wanted = java.util.UUID.fromString(System.getProperty("oleland.selftest.traceProxyUuid"));
         for (var e : mc.level.entitiesForRendering()) {
@@ -708,6 +723,18 @@ final class ReleaseTest implements Stage {
                         tryCushion(local);
                     });
                 }
+                // The independent Sodium mesh case moves the actual player to the far snapshot
+                // edge at tick 45. A server is allowed to untrack the ordinary text display then.
+                // Sample *real displayed metadata* only while physically next to the test anchor.
+                if (LIMITED && entry==1 && partTicks>=6 && partTicks<45 && matchedDisplayTick<0
+                        && displayPos!=null && mc.player.position().distanceToSqr(displayPos)<=64.0
+                        && mc.level.hasChunk(((int)Math.floor(displayPos.x))>>4,((int)Math.floor(displayPos.z))>>4)) {
+                    var visible=mc.level.getEntity(displayId);
+                    nearbyDisplaySampleCount++;
+                    activeDisplayMatched=displayEdited && matchingDisplay(visible,true);
+                    activeDisplayDetail="tick="+partTicks+" closeSamples="+nearbyDisplaySampleCount+" viewer="+mc.player.position()+" "+displayFields(visible);
+                    if(activeDisplayMatched)matchedDisplayTick=partTicks;
+                }
                 if (entry == 1 && (partTicks == 45 || partTicks == 85 || partTicks == 125 || partTicks == 145 || partTicks == 175))
                     probeEdge(mc, run, partTicks);
                 if (entry == 1 && LOOK_AT_CHUNKS.contains(partTicks)) {
@@ -738,8 +765,8 @@ final class ReleaseTest implements Stage {
                             viaBlocksPassed + "/" + viaBlocks.size());
                     if (LIMITED) {
                         run.check("via-limited-sandbox-display-isolated-edit", displayEdited, "copied exact native fields; changed only the sandbox server text");
-                        run.check("via-limited-native-client-shows-edited-display", matchingDisplay(mc.level.getEntity(displayId),true),
-                                "actual sandbox client presentation received edited text; type, UUID, position, opacity, line width, background and flags conserved");
+                        run.note("native display checkpoint near source before unrelated edge excursion: "+activeDisplayDetail
+                                +"; observer now="+mc.player.position()+" currentEntity="+displayFields(mc.level.getEntity(displayId)));
                     }
                     if (LIMITED) run.check("via-limited-source-seat-unavailable", limitedCapture != null && limitedCapture.startsWith("loaded=true fabricatedSeat=false ") && "no tracked red seat".equals(viaResult), String.valueOf(limitedCapture));
                     else if (viaItem != null && proxySeat != -1 && viaSeats.isEmpty())
@@ -832,8 +859,15 @@ final class ReleaseTest implements Stage {
                 }
                 checkBoundary(mc, run, false);
                 if (nativeEdge != null) nativeEdge.returned(mc,run);
-                if (LIMITED) run.check("via-limited-native-source-display-restored",matchingDisplay(mc.level.getEntity(displayId),false),
-                        "actual source client after two returns: original text and native presentation restored; not a seat");
+                if (LIMITED) {
+                    var returnedDisplay=mc.level.getEntity(displayId);
+                    String finalDetail=displayFields(returnedDisplay);
+                    boolean restored=matchingDisplay(returnedDisplay,false);
+                    run.note("native display checkpoint after return: "+finalDetail);
+                    // Keep both checkpoints and the independent real kit checks, even if the first view differed.
+                    run.check("via-limited-native-source-display-restored",restored,finalDetail);
+                    run.check("via-limited-native-client-shows-edited-display",activeDisplayMatched && nearbyDisplaySampleCount>0 && matchedDisplayTick>=6 && matchedDisplayTick<45,activeDisplayDetail);
+                }
                 run.check("back-in-the-real-world", mc.level == realLevel && mc.player == realPlayer && mc.getConnection() == realListener
                         && mc.getSingleplayerServer() == null && mc.screen == null && !SandboxManager.isActive(), "level is the real one="
                         + (mc.level == realLevel) + ", player=" + (mc.player == realPlayer) + ", listener=" + (mc.getConnection() == realListener)

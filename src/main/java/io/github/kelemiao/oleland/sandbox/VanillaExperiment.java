@@ -22,13 +22,14 @@ import net.minecraft.network.protocol.game.*;
 /** No mod/plugin bridge in original Vanilla. One reviewed child per session. All
  * mundane native console commands/links are restricted to this exact lease. */
 public final class VanillaExperiment {
-    private enum Phase { REVIEW, CAPTURE, COPY, STAGE, START, READY, LOGIN, ACTIVE, STOP }
+    private enum Phase { REVIEW, CAPTURE, COPY, CLOSED_COPY, STAGE, START, READY, LOGIN, ACTIVE, STOP }
     private static volatile VanillaExperiment active;
     private final Minecraft mc;
     private final Path game,dir;
     private final UUID id;
     private final String name;
-    private final boolean saved;
+    private final boolean saved,liveSource;
+    private final String closedFolder;
     private final IntegratedServer sourceServer;
     private final ClientPacketListener source;
     private final ClientLevel sourceLevel;
@@ -39,6 +40,7 @@ public final class VanillaExperiment {
     private CompletableFuture<Review> review;
     private CompletableFuture<NativeSavedWorld.Barrier> barrier;
     private CompletableFuture<NativeSavedWorld.Capture> copied;
+    private CompletableFuture<SavedWorldImage> closedCopy;
     private CompletableFuture<Boolean> held;
     private CompletableFuture<ServerInstallation.Stage> stage;
     private CompletableFuture<Void> cleanup;
@@ -51,13 +53,13 @@ public final class VanillaExperiment {
     private boolean keep,wrongWorld,clockPending;
     private String reason="";
     private record Review(ServerInstallation installation,String digest){}
-    private VanillaExperiment(Minecraft mc,boolean saved,Screen back){
-        this.mc=mc;this.saved=saved;this.back=back;
+    private VanillaExperiment(Minecraft mc,boolean saved,boolean liveSource,String closedFolder,Screen back){
+        this.mc=mc;this.saved=saved;this.liveSource=liveSource;this.closedFolder=closedFolder;this.back=back;
         game=mc.gameDirectory.toPath();dir=IndependentExperiment.directory(mc);
         id=mc.getUser().getProfileId();name=mc.getUser().getName();
-        sourceServer=saved?mc.getSingleplayerServer():null;source=saved?mc.getConnection():null;
-        sourceLevel=saved?mc.level:null;sourceWire=source==null?null:source.getConnection();
-        guard=new VanillaWaitScreen(saved);
+        sourceServer=liveSource?mc.getSingleplayerServer():null;source=liveSource?mc.getConnection():null;
+        sourceLevel=liveSource?mc.level:null;sourceWire=source==null?null:source.getConnection();
+        guard=new VanillaWaitScreen(saved,liveSource);
     }
     private static Path javaExe(){
         return Path.of(System.getProperty("java.home"),"bin",System.getProperty("os.name","").toLowerCase(Locale.ROOT).startsWith("windows")?"java.exe":"java");
@@ -112,31 +114,56 @@ public final class VanillaExperiment {
             if(mc.getConnection()!=original||mc.level!=level)return;
             mc.setScreen(back);
             if(!yes||IndependentExperiment.busy()||(saved?!sourceEligible(mc):!title(mc)))return;
-            var f=new VanillaExperiment(mc,saved,back);active=f;mc.setScreen(f.guard);
+            var f=new VanillaExperiment(mc,saved,saved,null,back);active=f;mc.setScreen(f.guard);
             f.review=CompletableFuture.supplyAsync(()->{try{return f.review();}catch(Exception e){throw new CompletionException(e);}},f.tasks);
         },Component.literal(saved?"原版保存档独立副本":"全新官方原版独立世界"),
                 Component.literal(saved?"原版保存当前原存档；核验支持的三维度持久内容和玩家存档，再复制到一台本机纯原版服务。原窗口暂停保护，需另一独立登录客户端。原版正常加载，不复制全部运行态或精确相位，不写回。":"只用审核的官方原版1.21.11创建本机独立新世界，通过正常在线身份认证登录。没有原生玩家输入接纳桥，不支持活态移植。")));
         return 1;
     }
+    public static int chooseClosed(){
+        var mc=Minecraft.getInstance();
+        if(!title(mc)||IndependentExperiment.busy()||!IndependentExperiment.profileExists(mc,ServerInstallation.Kind.VANILLA)){
+            IndependentExperiment.message("请从标题菜单选择已审核原版的关闭存档。");return 0;
+        }
+        mc.setScreen(new io.github.kelemiao.oleland.ui.VanillaClosedSaveScreen(mc.screen));return 1;
+    }
+    public static int openClosed(String folder){
+        var mc=Minecraft.getInstance();
+        if(!ClosedVanillaWorld.validFolder(folder)||!title(mc)||IndependentExperiment.busy()
+                ||SandboxManager.isActive()||SandboxSession.current()!=null){
+            IndependentExperiment.message("仅标题菜单、当前 saves 的一个明确目录名，禁止绝对路径、链接和打开中的存档。");return 0;
+        }
+        var back=mc.screen;
+        mc.setScreen(new ConfirmScreen(yes->{
+            if(!title(mc))return;
+            mc.setScreen(back);
+            if(!yes||IndependentExperiment.busy())return;
+            var f=new VanillaExperiment(mc,true,false,folder,back);active=f;mc.setScreen(f.guard);
+            f.review=CompletableFuture.supplyAsync(()->{try{return f.review();}catch(Exception e){throw new CompletionException(e);}},f.tasks);
+        },Component.literal("复制已关闭的纯原版存档："+folder),
+                Component.literal("只读锁定此游戏 saves 下指定的纯原版1.21.11存档，不启动、保存或改写源。验证当前持久玩家身份、三维资料、默认原版数据包和文件边界；有Fabric或其他附加包、他人玩家文件、超限或链接一律拒绝。独立目标只以正常在线认证登录，不写回源，也不会自动连接其他服务器。世界内容未匿名。")));
+        return 1;
+    }
+
     private boolean sourceSame(){
         return sourceEligible(mc)&&mc.getSingleplayerServer()==sourceServer&&mc.getConnection()==source&&mc.level==sourceLevel
                 &&id.equals(mc.getUser().getProfileId())&&mc.screen==guard;
     }
     private boolean identity(){return id.equals(mc.getUser().getProfileId())&&name.equals(mc.getUser().getName());}
     public static boolean blocks(Connection connection,Packet<?> packet){
-        var f=active;if(f==null||!f.saved||f.sourceWire!=connection||connection.getPacketListener()!=f.source)return false;
+        var f=active;if(f==null||!f.liveSource||f.sourceWire!=connection||connection.getPacketListener()!=f.source)return false;
         return !(packet instanceof ServerboundKeepAlivePacket||packet instanceof ServerboundPongPacket||packet instanceof ServerboundClientTickEndPacket
                 ||packet instanceof ServerboundChatAckPacket||packet instanceof ServerboundChunkBatchReceivedPacket
                 ||packet instanceof ServerboundAcceptTeleportationPacket||packet instanceof ServerboundResourcePackPacket);
     }
     public static String address(){
-        var f=active;return f!=null&&(f.phase==Phase.READY||f.saved&&f.phase==Phase.ACTIVE)?"127.0.0.1:"+f.stage.join().port():"";
+        var f=active;return f!=null&&(f.phase==Phase.READY||f.liveSource&&f.phase==Phase.ACTIVE)?"127.0.0.1:"+f.stage.join().port():"";
     }
     public static boolean canKeep(){var f=active;return f!=null&&f.saved&&(f.phase==Phase.READY||f.phase==Phase.ACTIVE);}
     public static int keep(){var f=active;if(!canKeep())return 0;f.keep=true;f.stop("已保留独立原版副本");return 1;}
     public static int exit(){var f=active;if(f==null)return 0;f.stop("已结束");return 1;}
     public static int join(){
-        var f=active;if(f==null||f.saved||f.phase!=Phase.READY||f.clockPending||!title(f.mc)||f.mc.screen!=f.guard||!f.identity())return 0;
+        var f=active;if(f==null||f.liveSource||f.phase!=Phase.READY||f.clockPending||!title(f.mc)||f.mc.screen!=f.guard||!f.identity())return 0;
         var addr=address();f.phase=Phase.LOGIN;f.deadline=System.nanoTime()+TimeUnit.MINUTES.toNanos(2);
         ConnectScreen.startConnecting(new TitleScreen(),f.mc,ServerAddress.parseString(addr),new ServerData("Oleland Original Vanilla",addr,ServerData.Type.OTHER),false,null);
         return 1;
@@ -149,7 +176,7 @@ public final class VanillaExperiment {
     }
     public static int clock(TickCommand command){
         var f=active;if(f==null||f.phase!=Phase.READY&&f.phase!=Phase.ACTIVE
-                ||f.host==null||!f.host.readyForLogin()||f.clockPending||!f.identity()||f.saved&&!f.sourceSame()||(!f.saved&&(f.phase==Phase.READY?(!title(f.mc)||f.mc.screen!=f.guard):(!f.onTarget()||f.target!=f.mc.getConnection())))){
+                ||f.host==null||!f.host.readyForLogin()||f.clockPending||!f.identity()||f.liveSource&&!f.sourceSame()||(!f.liveSource&&(f.phase==Phase.READY?(!title(f.mc)||f.mc.screen!=f.guard):(!f.onTarget()||f.target!=f.mc.getConnection())))){
             IndependentExperiment.message("独立原版时钟尚未就绪或正处理另一请求。");return 0;
         }
         f.clockPending=true;
@@ -178,19 +205,42 @@ public final class VanillaExperiment {
             finally{if(c!=null)discard(c);}
         },tasks);phase=Phase.STAGE;
     }
+    private void prepareClosedStage(SavedWorldImage image){
+        stage=CompletableFuture.supplyAsync(()->{
+            try{
+                var approved=review.join();var pool=SavedWorldImage.checkedDirectory(dir.resolve("runs"));
+                return approved.installation().stageSavedVanilla(pool,approved.digest(),image,name);
+            }catch(Exception e){throw new CompletionException(e);}
+            finally{discardImage(image);}
+        },tasks);phase=Phase.STAGE;
+    }
+    private static void discardImage(SavedWorldImage image){
+        try{image.discard();}catch(IOException e){OlelandClient.LOGGER.warn("Cannot remove temporary pure vanilla copy",e);}
+    }
     private static void discard(NativeSavedWorld.Capture c){
         try{c.image().discard();}catch(IOException e){OlelandClient.LOGGER.warn("Cannot remove temporary vanilla copy",e);}
     }
     private void advance()throws IOException{
         if(phase!=Phase.STOP){
             if(!identity())throw new IOException("登录身份变化");
-            if(saved&&!sourceSame())throw new IOException("原存档和暂停窗口已变化");
-            if(!saved&&phase.ordinal()<Phase.LOGIN.ordinal()&&(!title(mc)||mc.screen!=guard))throw new IOException("启动窗口已变化");
-            if(phase!=Phase.ACTIVE&&(!saved||phase!=Phase.READY)&&System.nanoTime()-deadline>=0)throw new IOException("等待超时");
+            if(liveSource&&!sourceSame())throw new IOException("原存档和暂停窗口已变化");
+            if(!liveSource&&phase.ordinal()<Phase.LOGIN.ordinal()&&(!title(mc)||mc.screen!=guard))throw new IOException("启动窗口已变化");
+            if(phase!=Phase.ACTIVE&&(!liveSource||phase!=Phase.READY)&&System.nanoTime()-deadline>=0)throw new IOException("等待超时");
             if(run!=null&&run.isRetired())throw new IOException("独立原版进程退出");
         }
         switch(phase){
-            case REVIEW->{if(!review.isDone())return;review.join();if(saved)phase=Phase.CAPTURE;else prepareStage(null);}
+            case REVIEW->{
+                if(!review.isDone())return;review.join();
+                if(liveSource)phase=Phase.CAPTURE;
+                else if(closedFolder!=null){
+                    closedCopy=CompletableFuture.supplyAsync(()->{
+                        try{return ClosedVanillaWorld.capture(game,closedFolder,dir,id,()->cancelled);}
+                        catch(IOException e){throw new CompletionException(e);}
+                    },tasks);
+                    phase=Phase.CLOSED_COPY;
+                }else prepareStage(null);
+            }
+            case CLOSED_COPY->{if(!closedCopy.isDone())return;prepareClosedStage(closedCopy.join());}
             case CAPTURE->{
                 if(barrier==null){
                     if(!mc.isPaused())return;
@@ -228,21 +278,22 @@ public final class VanillaExperiment {
                 else if(mc.getConnection()!=null||mc.getSingleplayerServer()!=null){wrongWorld=true;throw new IOException("非本次独立目标");}
                 else if(mc.screen instanceof TitleScreen||mc.screen instanceof DisconnectedScreen)throw new IOException("独立原版登录取消或失败");
             }
-            case ACTIVE->{if(!saved&&(!onTarget()||target!=mc.getConnection())){
+            case ACTIVE->{if(!liveSource&&(!onTarget()||target!=mc.getConnection())){
                 wrongWorld=mc.getConnection()!=null&&mc.getConnection()!=target||mc.getSingleplayerServer()!=null;throw new IOException("目标原连接已退出或改变");
             }}
             case STOP->{
                 if(review!=null&&!review.isDone()||barrier!=null&&!barrier.isDone()||copied!=null&&!copied.isDone()
-                        ||stage!=null&&!stage.isDone()||run!=null&&!run.isRetired())return;
+                        ||closedCopy!=null&&!closedCopy.isDone()||stage!=null&&!stage.isDone()||run!=null&&!run.isRetired())return;
                 if(cleanup==null)cleanup=CompletableFuture.runAsync(()->{
                     if(stage==null&&copied!=null&&!copied.isCompletedExceptionally())discard(copied.join());
+                    if(stage==null&&closedCopy!=null&&!closedCopy.isCompletedExceptionally())discardImage(closedCopy.join());
                     if(saved&&!keep&&stage!=null&&!stage.isCompletedExceptionally())try{stage.join().discardSavedForkData();}
                     catch(IOException e){throw new CompletionException(e);}
                 },tasks);
                 if(!cleanup.isDone())return;
                 try{cleanup.join();}catch(CompletionException e){reason+="; 独立副本清理失败: "+e.getCause();}
                 if(keep&&stage!=null&&!stage.isCompletedExceptionally())reason+="; "+stage.join().directory().resolve("world");
-                if(saved){if(mc.screen==guard)mc.setScreen(back);}
+                if(liveSource){if(mc.screen==guard)mc.setScreen(back);}
                 else if(mc.screen==guard)mc.setScreen(back);
                 else if(!wrongWorld&&target!=null&&onTarget()&&mc.getConnection()==target)mc.disconnectFromWorld(Component.literal("Original Vanilla experiment ended"));
                 active=null;tasks.shutdown();
@@ -261,6 +312,7 @@ public final class VanillaExperiment {
             if(f.run!=null&&!f.run.awaitRetired(15000))OlelandClient.LOGGER.warn("Vanilla process retirement pending");
             if(f.saved&&f.cleanup==null){
                 if(f.stage==null&&f.copied!=null)f.copied.thenAccept(VanillaExperiment::discard);
+                else if(f.stage==null&&f.closedCopy!=null)f.closedCopy.thenAccept(VanillaExperiment::discardImage);
                 else if(!f.keep&&f.stage!=null&&(f.run==null||f.run.isRetired()))
                     f.stage.thenAccept(staged->{try{staged.discardSavedForkData();}catch(IOException e){OlelandClient.LOGGER.warn("Cannot remove Vanilla experiment world",e);}});
             }

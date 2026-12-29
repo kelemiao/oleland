@@ -12,7 +12,7 @@ function Guard-Note([string]$line){
     Add-Content -LiteralPath $script:guardEvidence -Encoding UTF8 -Value $line
 }
 function Start-GuardedClient([string]$role){
-    if($role -notin 'source','peer' -or $script:guardClients.Contains($role)){throw 'Unexpected/duplicate isolated client role'}
+    if($role -notin 'seed','source','peer' -or $script:guardClients.Contains($role)){throw 'Unexpected/duplicate isolated client role'}
     $dir=(Resolve-Path -LiteralPath (Join-Path $script:guardLab $role)).Path
     if((Split-Path $dir -Parent) -ne $script:guardLab){throw 'Client directory escaped the fixture'}
     $p=Start-Process -FilePath $script:guardJava -ArgumentList '@client.args' -WorkingDirectory $dir -WindowStyle Hidden -RedirectStandardOutput (Join-Path $dir 'stdout.log') -RedirectStandardError (Join-Path $dir 'stderr.log') -PassThru

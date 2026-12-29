@@ -9,10 +9,10 @@ import net.minecraft.network.chat.Component;
 
 /** Native protected original or title landing. No game entry without explicit click. */
 public final class VanillaWaitScreen extends Screen{
-    private final boolean saved;
+    private final boolean saved,liveSource;
     private Button copy,join,end,keep,pause,step,resume;
-    public VanillaWaitScreen(boolean saved){super(Component.literal(saved?"原版持久档副本 / VANILLA SAVE":"官方原版 / VANILLA 1.21.11"));this.saved=saved;}
-    @Override public boolean isPauseScreen(){return saved;}
+    public VanillaWaitScreen(boolean saved,boolean liveSource){super(Component.literal(saved?(liveSource?"原版持久档副本 / VANILLA SAVE":"已关闭纯原版档副本 / CLOSED VANILLA"):"官方原版 / VANILLA 1.21.11"));this.saved=saved;this.liveSource=liveSource;}
+    @Override public boolean isPauseScreen(){return liveSource;}
     @Override public boolean shouldCloseOnEsc(){return false;}
     @Override protected void init(){
         copy=addRenderableWidget(Button.builder(Component.literal("复制地址 / Copy"),b->{var addr=VanillaExperiment.address();if(!addr.isEmpty())minecraft.keyboardHandler.setClipboard(addr);})
@@ -27,7 +27,7 @@ public final class VanillaWaitScreen extends Screen{
         refresh();
     }
     private void refresh(){
-        boolean ready=!VanillaExperiment.address().isEmpty();copy.active=ready;join.active=ready&&!saved;join.visible=!saved;
+        boolean ready=!VanillaExperiment.address().isEmpty();copy.active=ready;join.active=ready&&!liveSource;join.visible=!liveSource;
         pause.active=step.active=resume.active=ready;
         keep.active=keep.visible=saved&&VanillaExperiment.canKeep();end.active=!"STOP".equals(VanillaExperiment.status());
     }
@@ -36,7 +36,8 @@ public final class VanillaWaitScreen extends Screen{
         super.render(g,mx,my,dt);g.drawCenteredString(font,title,width/2,height/2-76,0xffa7ffc8);
         String state=VanillaExperiment.status(),address=VanillaExperiment.address();
         g.drawCenteredString(font,state,width/2,height/2-59,0xffffffff);
-        String words=saved?"保留原单人连接。目标按原版保存重载语义独立运行。在另一已独立登录窗口连接。无活态/玩家包冻结桥。":"仅本机官方原版独立服，正常登录。无 / 不支持活态移植或玩家输入接纳桥。";
+        String words=liveSource?"保留原单人连接。目标按原版保存重载语义独立运行。在另一已独立登录窗口连接。无活态/玩家包冻结桥。":
+                saved?"源已关闭且只读核验。目标独立正常原版登录，不写回源。无活态/玩家包冻结桥。":"仅本机官方原版独立服，正常登录。不支持活态移植或玩家输入接纳桥。";
         int y=height/2-45;for(var line:font.split(Component.literal(words),Math.min(width-18,360))){g.drawCenteredString(font,line,width/2,y,0xffffffff);y+=10;}
         if(!address.isEmpty())g.drawCenteredString(font,address,width/2,height/2-2,0xffa7ffc8);
     }

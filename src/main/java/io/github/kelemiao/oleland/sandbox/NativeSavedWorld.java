@@ -79,11 +79,26 @@ final class NativeSavedWorld {
                 .result().orElseThrow(()->new IOException("Invalid saved data pack configuration"));
         if(!configuration.dataPacks().getEnabled().equals(List.of("vanilla")))throw new IOException("Original Vanilla cannot reload an enabled non-vanilla persisted pack");
     }
+    static Proof verifyClosed(SavedWorldImage image)throws IOException{
+        var data=compressed(image.copy().resolve("level.dat"),32L<<20).getCompoundOrEmpty("Data");
+        var configuration=net.minecraft.world.level.WorldDataConfiguration.CODEC.parse(NbtOps.INSTANCE,data)
+                .result().orElseThrow(()->new IOException("Invalid native saved data pack configuration"));
+        if(!configuration.dataPacks().getEnabled().equals(List.of("vanilla"))
+                ||!configuration.enabledFeatures().equals(net.minecraft.world.level.WorldDataConfiguration.DEFAULT.enabledFeatures())
+                ||!Set.of("trade_rebalance","minecart_improvements","redstone_experiments").containsAll(configuration.dataPacks().getDisabled()))
+            throw new IOException("Closed native Vanilla requires its default actual feature flags and no external/Fabric data packs");
+        long time=data.getLongOr("Time",-1L);
+        if(time<0||time>Integer.MAX_VALUE-3600L)throw new IOException("Native source clock outside verified vanilla query range");
+        return verifyImage(image,image.profile(),time,false);
+    }
     static Proof verify(Capture c)throws IOException{
-        var image=c.image();var p=c.player();var root=image.copy();var r=compressed(root.resolve("level.dat"),32L<<20);
+        return verifyImage(c.image(),c.player().id(),c.player().gameTime(),true);
+    }
+    private static Proof verifyImage(SavedWorldImage image,UUID owner,long time,boolean requireEmbeddedPlayer)throws IOException{
+        var root=image.copy();var r=compressed(root.resolve("level.dat"),32L<<20);
         var data=r.getCompoundOrEmpty("Data");
         int version=SharedConstants.getCurrentVersion().dataVersion().version();
-        if(data.getIntOr("DataVersion",-1)!=version||data.getLongOr("Time",-1L)!=p.gameTime()
+        if(data.getIntOr("DataVersion",-1)!=version||data.getLongOr("Time",-1L)!=time
                 ||!data.getCompoundOrEmpty("WorldGenSettings").getCompoundOrEmpty("dimensions").keySet().equals(DIMS))
             throw new IOException("Native saved dimensions, data version or game time differ");
         // Vanilla omits DataPacks when it encodes its default. Use its public codec,
@@ -93,8 +108,11 @@ final class NativeSavedWorld {
         var packs=configuration.dataPacks().getEnabled();boolean vanilla=false;
         for(String pack:packs){if(!DEFAULT_PACKS.contains(pack))throw new IOException("External/unreviewed datapack: "+pack);vanilla|=pack.equals("vanilla");}
         if(!vanilla||!data.getListOrEmpty("ScheduledEvents").isEmpty())throw new IOException("Non-default scheduled functions or missing base pack");
-        var main=data.getCompoundOrEmpty("Player");identity(main,p.id());names(data,0);
-        var user=compressed(root.resolve("playerdata/"+p.id()+".dat"),16L<<20);identity(user,p.id());names(user,0);
+        if(requireEmbeddedPlayer||data.get("Player")!=null)identity(data.getCompoundOrEmpty("Player"),owner);
+        names(data,0);
+        var user=compressed(root.resolve("playerdata/"+owner+".dat"),16L<<20);identity(user,owner);names(user,0);
+        if(!requireEmbeddedPlayer&&(user.getIntOr("DataVersion",-1)!=version||!DIMS.contains(user.getStringOr("Dimension",""))))
+            throw new IOException("Closed native player data version/dimension unsupported");
         int terrain=0,entities=0,poi=0,regions=0;long allocated=0;
         for(var row:image.entries()){
             var relative=row.relative();var file=root.resolve(relative);

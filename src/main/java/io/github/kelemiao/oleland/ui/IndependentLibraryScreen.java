@@ -68,6 +68,7 @@ public final class IndependentLibraryScreen extends FieldScreen {
     @Override protected boolean key(int code){
         if(code==GLFW_KEY_DOWN){select(index+1);return true;}
         if(code==GLFW_KEY_UP){select(index-1);return true;}
+        if(code==GLFW_KEY_L&&vanilla&&Minecraft.getInstance().level==null){io.github.kelemiao.oleland.sandbox.VanillaExperiment.chooseClosed();return true;}
         if(code==GLFW_KEY_V&&vanilla){io.github.kelemiao.oleland.sandbox.VanillaExperiment.open(mcLocalSource());return true;}
         if(code==GLFW_KEY_ENTER){launch();return true;}
         if(code==GLFW_KEY_P){if(paper)terrain("paper");return true;}
@@ -101,6 +102,11 @@ public final class IndependentLibraryScreen extends FieldScreen {
             boolean local=mcLocalSource();
             button(c,local?tr("V  原版单人档副本（三维持久化）","V  Vanilla saved world (3 dimensions)"):tr("V  新建官方原版","V  Fresh official Vanilla"),
                     x,y,w,23,PANEL,MINT,()->io.github.kelemiao.oleland.sandbox.VanillaExperiment.open(local));
+            y+=27;
+        }
+        if(vanilla&&!IndependentExperiment.busy()&&Minecraft.getInstance().level==null){
+            button(c,tr("L  已关闭纯原版档副本","L  Copy a closed pure Vanilla save"),x,y,w,23,PANEL,MINT,
+                    io.github.kelemiao.oleland.sandbox.VanillaExperiment::chooseClosed);
             y+=27;
         }
         boolean live=Minecraft.getInstance().level!=null;
