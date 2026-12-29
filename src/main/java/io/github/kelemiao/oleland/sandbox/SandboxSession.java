@@ -8,6 +8,8 @@ import io.github.kelemiao.oleland.kernel.NativeConnectionDriver;
 import io.github.kelemiao.oleland.kernel.NativeDisplayDriver;
 import io.github.kelemiao.oleland.kernel.NativeWorkLane;
 import io.github.kelemiao.oleland.kernel.NativePacketDriver;
+import io.github.kelemiao.oleland.kernel.NativeOutboundDriver;
+import io.github.kelemiao.oleland.kernel.NativeOutboundDriver.Permit;
 import io.github.kelemiao.oleland.kernel.NativePacketDriver.Kind;
 import io.github.kelemiao.oleland.kernel.NativePacketDriver.Origin;
 import io.github.kelemiao.oleland.kernel.SessionPool;
@@ -126,6 +128,7 @@ import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
 import net.minecraft.network.protocol.game.ClientboundLoginPacket;
 import net.minecraft.network.protocol.game.ClientboundPlayerCombatKillPacket;
 import net.minecraft.network.protocol.game.ClientboundMoveEntityPacket;
+import net.minecraft.network.protocol.game.ClientboundMoveMinecartPacket;
 import net.minecraft.network.protocol.game.ClientboundPlayerInfoRemovePacket;
 import net.minecraft.network.protocol.game.ClientboundPlayerInfoUpdatePacket;
 import net.minecraft.network.protocol.game.ClientboundPlayerPositionPacket;
@@ -366,8 +369,7 @@ public final class SandboxSession {
     private static final SessionPool<SandboxSession, ClientPacketListener> POOL = new SessionPool<>();
     private static volatile WeakReference<Connection> returnedConnection = new WeakReference<>(null);
     private static volatile long returnGuardUntil;
-    private int blockedReturnMoves;
-    private boolean acknowledgingReturnTeleport;
+    private final java.util.concurrent.atomic.AtomicInteger blockedReturnMoves=new java.util.concurrent.atomic.AtomicInteger();
     private static volatile int movesToTrace;
     /** Why the last sandbox made ready in the background was given up; see {@link #lastParkingFailure}. */
     private static volatile Throwable lastParkingFailure;
@@ -588,13 +590,8 @@ public final class SandboxSession {
     /** The real server's command tree, to be put back when the sandbox is left. Used on the client thread only. */
     private CommandDispatcher<ClientSuggestionProvider> realCommands;
     private CommandDispatcher<ClientSuggestionProvider> installedSandboxCommands;
-    /**
-     * Greater than zero while a packet or an outgoing packet is being handled for the real server on
-     * purpose (a real packet shown to the screen for a sync setting, or a command or chat sent as the
-     * real player). Everything such a handler sends goes to the real connection and is not caught by
-     * the sandbox's routing. Used on the client thread only.
-     */
-    private int realTraffic;
+    /** Source callback authority is exact and scoped to one thread; no shared traffic count. */
+    private final NativeOutboundDriver<Connection,ClientPacketListener> outbound;
     /** The end of the short window after a mapped real command during which its feedback is shown. */
     private volatile long commandFeedbackUntilNanos;
     /** A teleport of the real server that moved the body out of the snapshot, waiting for its terrain before the sandbox player follows. Used on the client thread only. */
@@ -825,6 +822,7 @@ public final class SandboxSession {
     private SandboxSession(ClientPacketListener real, int playerId, ClientLevel level) {
         this.real = real;
         this.realConnection = real.getConnection();
+        this.outbound=new NativeOutboundDriver<>(realConnection,real);
         this.localSave = realConnection.isMemoryConnection() || Minecraft.getInstance().hasSingleplayerServer();
         this.outbox = new EntryOutbox<>(localSave);
         this.playerId = playerId;
@@ -1681,14 +1679,11 @@ public final class SandboxSession {
             // the one moment that state is read: from here the screen shows what the sandbox says.
             EntityMirrors.CatchUp caught = entities.catchUp(mc.level, player);
             teleportMobs.rememberInitial(entities);
-            List<Integer> gone = caught.gone();
-            enqueueNative(started,() -> {
-                ServerLevel its = started.sandboxLevel();
-                for (int id : gone) {
-                    Entity stray = its.getEntity(id);
-                    if (stray != null) {
-                        stray.discard();
-                    }
+            enqueueNative(started,()->{
+                try{entities.discardGone(started.sandboxLevel(),caught);}
+                catch(RuntimeException|Error failure){
+                    initialRefreshFailure=failure;
+                    OlelandClient.LOGGER.error("Sandbox: refused ambiguous native mirror retirement",failure);
                 }
             });
             if (entities.hasLateOnes()) {
@@ -2239,6 +2234,17 @@ public final class SandboxSession {
         // Ordered initial playback can run later than ingress. Recheck the display authority at application.
         var client=Minecraft.getInstance();
         if(returning || (client.isSameThread() && displayTarget(client)!=NativeDisplayDriver.Target.ORIGINAL)) return;
+        if(mirrors!=null) {
+            if(packet instanceof ClientboundRemoveEntitiesPacket removal){
+                int[] forward=removal.getEntityIds().intStream().filter(id->!mirrors.awaitingNativeIncarnation(id)).toArray();
+                if(forward.length!=removal.getEntityIds().size()){
+                    if(forward.length>0){var filtered=new ClientboundRemoveEntitiesPacket(forward);show(filtered,()->link.play().handleRemoveEntities(filtered));}
+                    return;
+                }
+            }else if(!(packet instanceof ClientboundAddEntityPacket)&&unprovenNativeEntityPacket(packet,client.level)){
+                return;
+            }
+        }
         if (packet instanceof ClientboundPlayerCombatKillPacket killed && killed.playerId() == playerId) {
             // 沙盒里的玩家死了（掉出世界、/kill 之类）。真实世界里的身体还活着，沙盒就此关掉：
             // 死亡界面不放出去，之后沙盒发来的血量归零与实体数据也都不再转给客户端——本地玩家
@@ -2379,6 +2385,7 @@ public final class SandboxSession {
                 Entity original = mirrors.originalScreen(id);
                 if (original == null) return; // real source retired during preparation
                 if (!original.getUUID().equals(added.getUUID()) || original.getType()!=added.getType()) {
+                    if(mirrors.wasRetired(id,added.getUUID(),added.getType()))return;
                     OlelandClient.LOGGER.error("Sandbox: native mirror spawn identity conflict for {}",id);
                     SandboxManager.requestReturn();
                     return;
@@ -2386,7 +2393,7 @@ public final class SandboxSession {
                 Entity present = levelAtSnapshot.getEntity(id);
                 if (present != null && !present.isRemoved()) {
                     if (mirrors.isKnownScreenObject(id,present) && present.getUUID().equals(added.getUUID())
-                            && present.getType()==added.getType()) return;
+                            && present.getType()==added.getType()) {mirrors.recognizedNativeIncarnation(id);return;}
                     OlelandClient.LOGGER.error("Sandbox: unrelated visible object occupies native mirror id {}",id);
                     SandboxManager.requestReturn();
                     return;
@@ -2398,6 +2405,7 @@ public final class SandboxSession {
                 if (replacement != null && !replacement.isRemoved()
                         && replacement.getUUID().equals(added.getUUID()) && replacement.getType()==added.getType()) {
                     mirrors.rememberRetracked(id,replacement);
+                    mirrors.recognizedNativeIncarnation(id);
                 } else {
                     OlelandClient.LOGGER.error("Sandbox: native mirror re-track did not create the expected visible entity {}",id);
                     SandboxManager.requestReturn();
@@ -2409,6 +2417,25 @@ public final class SandboxSession {
             foreignTouches++;
         }
         show.run();
+    }
+
+    /** Numeric-only updates cannot cross a reused source incarnation before its matching
+     * native AddEntity packet has arrived in the secondary wire's actual order. In particular
+     * a stale remove, passenger or leash packet cannot change the replacement screen object. */
+    private boolean unprovenNativeEntityPacket(Packet<?> packet,ClientLevel screen) {
+        if(mirrors.awaitingNativeIncarnation(entityIdOf(packet)))return true;
+        if(packet instanceof ClientboundMoveEntityPacket move)return mirrors.awaitingNativeIncarnation(((MoveEntityPacketAccessor)move).oleland$entityId());
+        if(packet instanceof ClientboundSetEntityMotionPacket move)return mirrors.awaitingNativeIncarnation(move.getId());
+        if(packet instanceof ClientboundAnimatePacket animate)return mirrors.awaitingNativeIncarnation(animate.getId());
+        if(packet instanceof ClientboundHurtAnimationPacket hurt)return mirrors.awaitingNativeIncarnation(hurt.id());
+        if(packet instanceof ClientboundMoveMinecartPacket cart)return mirrors.awaitingNativeIncarnation(cart.entityId());
+        if(packet instanceof ClientboundEntityEventPacket event){Entity entity=screen==null?null:event.getEntity(screen);return entity!=null&&mirrors.awaitingNativeIncarnation(entity.getId());}
+        if(packet instanceof ClientboundDamageEventPacket damage)return mirrors.awaitingNativeIncarnation(damage.entityId())
+                ||mirrors.awaitingNativeIncarnation(damage.sourceCauseId())||mirrors.awaitingNativeIncarnation(damage.sourceDirectId());
+        if(packet instanceof ClientboundSetPassengersPacket passengers)return java.util.Arrays.stream(passengers.getPassengers()).anyMatch(mirrors::awaitingNativeIncarnation);
+        if(packet instanceof ClientboundSetEntityLinkPacket leash)return mirrors.awaitingNativeIncarnation(leash.getDestId());
+        if(packet instanceof ClientboundTakeItemEntityPacket pickup)return mirrors.awaitingNativeIncarnation(pickup.getItemId())||mirrors.awaitingNativeIncarnation(pickup.getPlayerId());
+        return false;
     }
 
     /** Whether the packet speaks of an entity that was there before the sandbox and is not one the sandbox was given; if so it is counted. */
@@ -2678,23 +2705,23 @@ public final class SandboxSession {
     // ---------------------------------------------------------------- syncing real-server state into the sandbox
 
     /** Runs {@code show} as a packet of the real server, with everything its handlers send going to the real connection. */
+    private Permit sourcePermit(Connection wire){
+        PacketListener actual=physicalListener(wire);
+        return actual instanceof ClientPacketListener play ? outbound.permit(wire,play):Permit.NONE;
+    }
+    private boolean withSource(Permit permit,Runnable callback){
+        PacketListener actual=physicalListener(realConnection);
+        return actual instanceof ClientPacketListener play&&realConnection.isConnected()
+                &&outbound.run(realConnection,play,permit,callback);
+    }
     private void showReal(Runnable show) {
-        realTraffic++;
-        try {
-            show.run();
-        } finally {
-            realTraffic--;
-        }
+        if(!withSource(Permit.SOURCE_CALLBACK,show))
+            OlelandClient.LOGGER.warn("Sandbox: ignored a callback of a retired source protocol");
     }
 
     @SuppressWarnings("unchecked")
     private void showRealPacket(Packet<?> packet) {
-        realTraffic++;
-        try {
-            ((Packet<ClientGamePacketListener>) packet).handle(real);
-        } finally {
-            realTraffic--;
-        }
+        showReal(()->((Packet<ClientGamePacketListener>)packet).handle(real));
     }
 
     /** Whether a short window after a mapped command is still open for its feedback and effects. */
@@ -4003,17 +4030,11 @@ public final class SandboxSession {
         restingVelocityY = 0;
         ticksSinceTheBodySpoke = 0;
         body = new Stance(old.entityId(), pos.x, pos.y, pos.z, yRot, xRot, yRot, yRot, false, false);
-        realTraffic++;
-        try {
-            Connection connection = realConnection;
-            if (connection != null && connection.isConnected()) {
-                connection.send(new ServerboundAcceptTeleportationPacket(packet.id()));
-                standingWord = new ServerboundMovePlayerPacket.PosRot(pos.x, pos.y, pos.z, yRot, xRot, false, false);
-                connection.send(standingWord);
-            }
-        } finally {
-            realTraffic--;
-        }
+        if(!withSource(Permit.SOURCE_CALLBACK,()->{
+            realConnection.send(new ServerboundAcceptTeleportationPacket(packet.id()));
+            standingWord=new ServerboundMovePlayerPacket.PosRot(pos.x,pos.y,pos.z,yRot,xRot,false,false);
+            realConnection.send(standingWord);
+        }))throw new IllegalStateException("Mapped teleport lost its actual source protocol");
         mappedRealTeleports++;
         var window=terrainHandoff.open(((int)Math.floor(pos.x))>>4,((int)Math.floor(pos.z))>>4,System.nanoTime());
         teleportMobs.reset();
@@ -4615,134 +4636,74 @@ public final class SandboxSession {
      * then, see {@link #completeInitialRefresh}; except what only answers the protocol, which the real server
      * would kick the player without and asks for on its own.
      */
-    public static boolean toTheSandbox(Connection connection, Packet<?> packet) {
-        if (packet instanceof ServerboundMovePlayerPacket move) {
-            SandboxSession open = POOL.active();
-            boolean real = open != null && open.realConnection == connection;
-            boolean justReturned = returnedConnection.get() == connection && System.nanoTime() < returnGuardUntil;
-            if ((real || justReturned) && !validBodyPose(move.getX(0), move.getY(0), move.getZ(0),
-                    move.getYRot(0), move.getXRot(0))) {
-                OlelandClient.LOGGER.warn("Sandbox: discarded non-finite movement (position={}, rotation={}, returning={}, after={})",
-                        move.hasPosition(), move.hasRotation(), real && open.returning, justReturned);
-                return true;
-            }
-            // Dismounting and closing menus can send a move from the sandbox camera
-            // while the local connection is being detached. Never forward that pose.
-            if (real && open.returning && !open.acknowledgingReturnTeleport && packet != open.standingWord) {
-                open.blockedReturnMoves++;
-                return true;
-            }
-        }
-        if (Neb.isAggregationPacket(packet)) {
-            // A wrapper NEB has already made on this connection: its zstd stream state has moved with it,
-            // and the real server's side must move with ours, so it goes to the real server as it is.
-            // NEB's own inject lets its wrapper through untouched; ours does the same.
-            return false;
-        }
-        if (packet instanceof ServerboundCustomPayloadPacket custom && Neb.isNebPayload(custom.payload())) {
-            // NEB's own client-to-server payloads (its chunk cache manifest, stats queries) belong to
-            // the real server's NEB connection; the client never answers the sandbox's NEB handshake,
-            // whose payloads are dropped before NEB's receivers, so there is nothing of NEB for the sandbox.
-            return false;
-        }
-        SandboxSession talking = speakingForMods();
-        if (talking != null && talking.realConnection == connection) {
-            // The sandbox's own connection is having its say to the mods before it is in charge: what
-            // they send in answer is for the sandbox, not the real server.
-            Connection local = talking.link.wire();
-            if (local != null) {
-                local.send(packet);
-            }
-            return true;
-        }
-        SandboxSession session = POOL.active();
-        if (session == null || session.realConnection != connection) {
-            return false;
-        }
+    public static boolean toTheSandbox(Connection connection,Packet<?> packet){
+        SandboxSession session=POOL.active();
+        boolean source=session!=null&&session.realConnection==connection;
+        boolean returned=returnedConnection.get()==connection&&System.nanoTime()<returnGuardUntil;
+        SandboxSession scoped=speakingForMods();
+        boolean scopedLocal=scoped!=null&&scoped.realConnection==connection;
+        // Never allocate a routing frame for the server side of its local channel,
+        // ordinary game traffic or another user's native wire. Only an owned source,
+        // exact reply scope or the existing post-return movement guard needs a decision.
+        if(!source&&!scopedLocal&&!(returned&&packet instanceof ServerboundMovePlayerPacket))return false;
         var client=Minecraft.getInstance();
-        if(session.localProtocolFinished && !answersTheProtocol(packet))return true;
-        if(client.isSameThread() && session.displayTarget(client)!=NativeDisplayDriver.Target.ORIGINAL)
-            return !answersTheProtocol(packet); // no sandbox input may escape to a persistent successor
-        // Also fence raw command packets from mods that bypass ClientPacketListener.sendCommand.
-        if (session.localSave && (packet instanceof ServerboundChatCommandPacket
-                || packet instanceof ServerboundChatCommandSignedPacket)) {
-            if (!session.returning) {
-                String text = packet instanceof ServerboundChatCommandPacket plain ? plain.command()
-                        : ((ServerboundChatCommandSignedPacket) packet).command();
-                session.say(true, text);
+        boolean onClient=client.isSameThread();
+        Connection scopedWire=scopedLocal?scoped.link.wire():null;
+        boolean scopeAvailable=scopedLocal&&!scoped.returning&&!scoped.localProtocolFinished
+                &&scoped.outbound.source(connection,physicalListener(connection) instanceof ClientPacketListener play?play:null)
+                &&scopedWire!=null&&scoped.link.owns(scopedWire)&&scopedWire.isConnected()
+                &&(!onClient||scoped.displayTarget(client)==NativeDisplayDriver.Target.ORIGINAL);
+        var localLink=source?session.link.snapshot():null;
+        Connection local=localLink==null?null:localLink.wire();
+        boolean localAvailable=source&&local!=null&&session.link.owns(local)&&local.isConnected()
+                &&localLink.play()!=null&&physicalListener(local)==localLink.play();
+        boolean physical=source&&connection.isConnected()&&physicalListener(connection)==session.real;
+        Permit permit=source?session.sourcePermit(connection):Permit.NONE;
+        boolean active=source&&session.inCharge(),holding=source&&session.handoff.holding(),refresh=source&&session.awaitingInitialRefresh;
+        boolean bodyWord=source&&packet==session.standingWord;
+        NativeOutboundDriver.Kind kind=outboundKind(packet,onClient,active||holding||refresh);
+        boolean finite=!(packet instanceof ServerboundMovePlayerPacket move)
+                ||validBodyPose(move.getX(0),move.getY(0),move.getZ(0),move.getYRot(0),move.getXRot(0));
+        var route=NativeOutboundDriver.decide(new NativeOutboundDriver.State(source,physical,
+                !source||!onClient||session.displayTarget(client)==NativeDisplayDriver.Target.ORIGINAL,
+                source&&session.localProtocolFinished,source&&session.returning,active,holding,refresh,
+                source&&session.localSave,scopedLocal,scopeAvailable,localAvailable,returned,bodyWord),kind,permit,finite);
+        switch(route){
+            case WIRE -> {return false;}
+            case DROP_INVALID_MOVE -> {
+                OlelandClient.LOGGER.warn("Sandbox: discarded non-finite movement (returning={}, after={})",source&&session.returning,returned);
             }
-            return true;
-        }
-        // A real packet can trigger callbacks using the sandbox camera.
-        if (packet instanceof ServerboundMovePlayerPacket && session.inCharge()
-                && packet != session.standingWord && session.realTraffic > 0) {
-            return true;
-        }
-        if (session.realTraffic > 0) {
-            // A real packet shown on purpose, or a command, chat or teleport answer sent on purpose as
-            // the real player: everything its handler sends belongs to the real connection.
-            return false;
-        }
-        if (!session.localSave && packet instanceof ServerboundCommandSuggestionPacket && (session.inCharge() || session.handoff.holding())) {
-            // Suggestions for the real server's command tree are answered by the real server, as its player.
-            return false;
-        }
-        if (packet == session.standingWord) {
-            // The word sent on the body's behalf that it still stands where the real server last had it,
-            // as a client that is still there would send every second: it goes to the real server by the
-            // ordinary way, so a packet aggregator may pack it with the rest.
-            return false;
-        }
-        if (answersTheProtocol(packet)) {
-            // The real server's keep-alive, ping, tick end and chat acknowledgement go to it by the
-            // ordinary way too: a packet aggregator (NotEnoughBandwidth) buffers and flushes them
-            // within its short period, with its zstd stream kept in step, and a plain server simply
-            // takes them.
-            return false;
-        }
-        if (Servux.isAQuestion(packet)) {
-            // Asked of the real server while the sandbox is being entered or is on: the sandbox has nothing to say in full.
-            return false;
-        }
-        if (!session.inCharge() || session.awaitingInitialRefresh) {
-            if (!session.handoff.holding() && !session.awaitingInitialRefresh) {
-                return false;
+            case DROP_RETURN_MOVE -> {if(session!=null)session.blockedReturnMoves.incrementAndGet();}
+            case LOCAL_SCOPED -> {if(scoped.link.owns(scopedWire)&&scopedWire.isConnected())scopedWire.send(packet);}
+            case LOCAL -> {if(session.link.owns(local)&&local.isConnected())local.send(packet);}
+            case COMMAND -> {
+                String text=packet instanceof ServerboundChatCommandPacket plain?plain.command():((ServerboundChatCommandSignedPacket)packet).command();
+                session.say(true,text);
             }
-            if (packet instanceof ServerboundAcceptTeleportationPacket) {
-                if(session.awaitingInitialRefresh)return true; // sandbox pose may never acknowledge a remote teleport
-                // The answer to a teleport of the real server, which has gone into the world on the
-                // screen; the sandbox is given up over it, see fromReal. It goes the ordinary way.
-                return false;
+            case BUFFER -> session.outbox.packet(packet);
+            case OTHER_PLAYER -> {
+                if(onClient&&OlelandConfig.attackPlayers()&&packet instanceof ServerboundInteractPacket interact)
+                    showTheHitOnOtherPlayer(interact,((ServerboundInteractPacketAccessor)interact).oleland$entityId());
             }
-            if (packet instanceof ServerboundMovePlayerPacket) {
-                // Where the player stood on the way in is stale the moment the hold ends. Handing
-                // a couple of seconds of it to the real server at once reads to it as a jump it
-                // answers with a teleport, and the answering goes wrong (invalid_player_movement).
-                // The client says where it is again on the very next tick, so this is dropped.
-                return true;
-            }
-            session.outbox.packet(packet);
-            return true;
+            case DROP -> { }
         }
-        if (packet instanceof ServerboundInteractPacket interact) {
-            int target = ((ServerboundInteractPacketAccessor) interact).oleland$entityId();
-            if (isOtherPlayerEntity(target)) {
-                // 别的玩家在沙盒服务端里没有身体，这一下谁也接不住：按开关在屏幕上的影像上演出受击，
-                // 无论如何都不发给沙盒（它找不到实体）也不发给真实服务器（它在沙盒里不算数）。
-                if (OlelandConfig.attackPlayers()) {
-                    showTheHitOnOtherPlayer(interact, target);
-                }
-                return true;
-            }
-        }
-        Connection local = session.link.wire();
-        if (local == null) {
-            // In charge without a way to the sandbox: the packet is dropped here, for the one thing it
-            // must not do is reach the real server in the player's name.
-            return true;
-        }
-        local.send(packet);
         return true;
+    }
+
+    /** Native packet classification is an ABI adapter; the independent driver owns the route. */
+    private static NativeOutboundDriver.Kind outboundKind(Packet<?> packet,boolean onClient,boolean borrowed){
+        if(Neb.isAggregationPacket(packet)||packet instanceof ServerboundCustomPayloadPacket custom&&Neb.isNebPayload(custom.payload()))return NativeOutboundDriver.Kind.OPAQUE_WIRE;
+        if(answersTheProtocol(packet))return NativeOutboundDriver.Kind.PROTOCOL;
+        if(packet instanceof ServerboundMovePlayerPacket)return NativeOutboundDriver.Kind.MOVE;
+        if(packet instanceof ServerboundChatCommandPacket||packet instanceof ServerboundChatCommandSignedPacket)return NativeOutboundDriver.Kind.RAW_COMMAND;
+        if(packet instanceof ServerboundCommandSuggestionPacket)return NativeOutboundDriver.Kind.SUGGESTION;
+        if(packet instanceof ServerboundAcceptTeleportationPacket)return NativeOutboundDriver.Kind.TELEPORT_ACK;
+        if(Servux.isAQuestion(packet))return NativeOutboundDriver.Kind.SERVUX_QUERY;
+        if(packet instanceof ServerboundInteractPacket interact&&borrowed){
+            if(!onClient)return NativeOutboundDriver.Kind.UNCERTAIN_INTERACT;
+            if(isOtherPlayerEntity(((ServerboundInteractPacketAccessor)interact).oleland$entityId()))return NativeOutboundDriver.Kind.OTHER_PLAYER;
+        }
+        return NativeOutboundDriver.Kind.INPUT;
     }
 
     /** 沙盒里打了别的玩家：服务端没有他们，就在屏幕上让他们的影像闪红、叫一声。 */
@@ -4948,7 +4909,7 @@ public final class SandboxSession {
         boolean real = session != null && session.realConnection == connection;
         boolean returned = returnedConnection.get() == connection && System.nanoTime() < returnGuardUntil;
         if (!real && !returned) return false;
-        boolean replay = real && session.returning && !session.acknowledgingReturnTeleport;
+        boolean replay=real&&session.returning&&session.sourcePermit(connection)!=Permit.RETURN_TELEPORT;
         if (replay || previous != null && previous == id) {
             OlelandClient.LOGGER.warn("Sandbox: suppressed teleport confirmation id={} previous={} restoring={}", id, previous, replay);
             return true;
@@ -5014,7 +4975,10 @@ public final class SandboxSession {
      * server's chain of signatures is not spent on the sandbox's chat.
      */
     public static boolean chatToTheSandbox(ClientPacketListener listener, String message) {
-        SandboxSession session = forTheSandbox(listener);
+        SandboxSession active=POOL.active();
+        if(active!=null&&active.real==listener&&active.sourcePermit(listener.getConnection())==Permit.NONE
+                &&(active.returning||physicalListener(listener.getConnection())!=listener))return true;
+        SandboxSession session=forTheSandbox(listener);
         if (session == null) {
             return false;
         }
@@ -5025,6 +4989,8 @@ public final class SandboxSession {
     /** The same for a command: sent as vanilla sends one without arguments to sign. */
     public static boolean commandToTheSandbox(ClientPacketListener listener, String command) {
         SandboxSession session = POOL.active();
+        if(session!=null&&session.real==listener&&session.sourcePermit(listener.getConnection())==Permit.NONE
+                &&(session.returning||physicalListener(listener.getConnection())!=listener))return true;
         // A user can type immediately after asking to enter, before login and snapshot capture.
         if (session != null && session.localSave && session.real == listener && !session.inCharge()) {
             if (!session.returning) session.say(true, command);
@@ -5043,6 +5009,12 @@ public final class SandboxSession {
      * would have sent them.
      */
     private void say(boolean command, String words) {
+        var client=Minecraft.getInstance();
+        if(!client.isSameThread()){
+            client.execute(()->{if(POOL.active()==this&&!returning&&physicalListener(realConnection)==real
+                    &&displayTarget(client)==NativeDisplayDriver.Target.ORIGINAL)say(command,words);});
+            return;
+        }
         if(command&&CommandRoute.clientOnly(words)){OlelandClient.executeLocalCommand(real,words);return;}
         if (command && CommandRoute.leaves(words,nativeCommandRoots(words))) {
             // design.md: /stop typed in the sandbox is taken as leaving the sandbox. Neither the real
@@ -5089,15 +5061,13 @@ public final class SandboxSession {
                 return false;
             }
             case REMOTE_CHAT -> {
-                realTraffic++;
-                try {real.sendChat(words);}finally{realTraffic--;}
+                if(!withSource(Permit.SOURCE_CALLBACK,()->real.sendChat(words)))return true;
                 return true;
             }
             case REMOTE_ONLY,REMOTE_AND_MIRROR -> {
                 commandFeedbackUntilNanos=System.nanoTime()+COMMAND_FEEDBACK_NANOS;
                 mappedRealCommands++;
-                realTraffic++;
-                try{real.sendCommand(words);}finally{realTraffic--;}
+                if(!withSource(Permit.SOURCE_CALLBACK,()->real.sendCommand(words)))return true;
                 if(route==CommandRoute.Action.REMOTE_AND_MIRROR)mirrorTheCommandInTheSandbox(words);
                 return true;
             }
@@ -5194,8 +5164,9 @@ public final class SandboxSession {
     /** The session that speaks for the sandbox when the client says something through {@code listener}. */
     private static SandboxSession forTheSandbox(ClientPacketListener listener) {
         SandboxSession session = POOL.active();
-        return session != null && session.realTraffic == 0 && listener == session.real
-                && (session.inCharge() || session.handoff.holding()) && session.link.wire() != null ? session : null;
+        return session!=null&&listener==session.real&&session.sourcePermit(listener.getConnection())==Permit.NONE
+                &&physicalListener(listener.getConnection())==listener&&!session.returning
+                &&(session.inCharge()||session.handoff.holding())&&session.link.wire()!=null ? session : null;
     }
 
     private void cancelHold() {
@@ -5206,7 +5177,9 @@ public final class SandboxSession {
     private int resolveInput(boolean commit) {
         Connection target = commit ? link.wire() : realConnection;
         return outbox.resolve(commit, packet -> {
-            if (target != null && target.isConnected()) target.send(packet);
+            if(target==null||!target.isConnected())return;
+            if(commit)target.send(packet);
+            else if(!localSave)withSource(Permit.CANCELLED_REMOTE_INPUT,()->target.send(packet));
         }, text -> {
             if (target == null || !target.isConnected()) return;
             if (!commit) {
@@ -5214,13 +5187,9 @@ public final class SandboxSession {
                 // protected stop command back to the original server.
                 if(text.command()&&(CommandRoute.clientOnly(text.words())
                         ||CommandRoute.leaves(text.words(),nativeCommandRoots(text.words()))))return;
-                realTraffic++;
-                try {
-                    if (text.command()) real.sendCommand(text.words());
-                    else real.sendChat(text.words());
-                } finally {
-                    realTraffic--;
-                }
+                if(!localSave)withSource(Permit.CANCELLED_REMOTE_INPUT,()->{
+                    if(text.command())real.sendCommand(text.words());else real.sendChat(text.words());
+                });
             } else if (!sayToTheReal(text.command(), text.words())) {
                 target.send(text.command() ? new ServerboundChatCommandPacket(text.words()) : chatPacket(text.words()));
             }
@@ -5506,7 +5475,6 @@ public final class SandboxSession {
             pendingRealTeleport = null;
             terrainHandoff.close();
             commandFeedbackUntilNanos = 0L;
-            realTraffic = 0;
             terrainPatches.clear();
             caughtUpBlocksOnTheWayIn.clear();
             caughtUpBlockEntitiesOnTheWayIn.clear();
@@ -5534,12 +5502,10 @@ public final class SandboxSession {
                 packet = new ClientboundSetTimePacket(time.gameTime() + waited, time.dayTime() + (time.tickDayTime() ? waited : 0L),
                         time.tickDayTime());
             }
-            acknowledgingReturnTeleport = packet instanceof ClientboundPlayerPositionPacket;
-            try {
-                ((Packet<ClientGamePacketListener>) packet).handle(real);
-            } finally {
-                acknowledgingReturnTeleport = false;
-            }
+            var nativePacket=packet;
+            Permit returningPermit=packet instanceof ClientboundPlayerPositionPacket?Permit.RETURN_TELEPORT:Permit.SOURCE_CALLBACK;
+            if(!withSource(returningPermit,()->((Packet<ClientGamePacketListener>)nativePacket).handle(real)))
+                throw new IllegalStateException("Deferred callback lost its exact original source protocol");
         }), "hand over what the real server sent in the meantime");
         if (noWordOfTheTime && screenState != null) {
             // The sandbox was shorter than the real server's interval between its words of the time. The
@@ -5580,9 +5546,8 @@ public final class SandboxSession {
         movesToTrace = 4;
         returnedConnection = new WeakReference<>(realConnection);
         returnGuardUntil = System.nanoTime() + 5_000_000_000L;
-        if (blockedReturnMoves != 0) {
-            OlelandClient.LOGGER.info("Sandbox: discarded {} camera moves while restoring the body", blockedReturnMoves);
-        }
+        if(blockedReturnMoves.get()!=0)
+            OlelandClient.LOGGER.info("Sandbox: discarded {} camera moves while restoring the body",blockedReturnMoves.get());
         if (!POOL.releaseActive(this)) throw new IllegalStateException("Lost active sandbox during return");
         lastExitNanos = System.nanoTime() - exitStarted;
         OlelandClient.LOGGER.info("Sandbox left in {} ms in all: the player and the world back after {} ({}), {} packets of the real server handed over"

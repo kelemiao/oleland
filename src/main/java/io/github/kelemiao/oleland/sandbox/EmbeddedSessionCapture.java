@@ -92,12 +92,14 @@ public final class EmbeddedSessionCapture {
         var frame=player(player,level.getGameTime());
         UUID eventEpoch=UUID.randomUUID(),entityEpoch=UUID.randomUUID();
         var phase=new io.github.kelemiao.oleland.kernel.nativeplay.NativeScheduledPhase.Plan();
+        var rng=paperPhase?null:io.github.kelemiao.oleland.kernel.nativeplay.NativeNamedRandomPhase.capture(level);
         var result=FrozenSession.capture(frame,NativeWorldContext.capture(level),positions,(x,z)->{
             var owner=new ChunkPos(x,z);
             var chunk=level.getChunkSource().getChunkNow(x,z);
             if(chunk==null)return null;
             var tag=SerializableChunkData.copyOf(level,chunk).write();
             io.github.kelemiao.oleland.kernel.nativeplay.NativeScheduledPhase.attach(level,chunk,tag);
+            io.github.kelemiao.oleland.kernel.nativeplay.NativeNamedRandomPhase.attach(tag,rng);
             phase.add(tag);
             if(tag.getLong("LastUpdate").orElseThrow()!=frame.gameTime())return null;
             for(var value:tag.getListOrEmpty("block_entities")){

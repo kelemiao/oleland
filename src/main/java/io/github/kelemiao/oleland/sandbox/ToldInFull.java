@@ -199,6 +199,8 @@ final class ToldInFull {
     private final Deque<Unsent> entitiesUnsent = new ArrayDeque<>();
     private int blocksSinceAnEntity;
     /** The chunks of the screen that are not looked through yet, the nearest first. */
+    private final java.util.concurrent.ConcurrentHashMap<Integer,io.github.kelemiao.oleland.kernel.NativeEntityBook.Source<
+            Entity,net.minecraft.world.level.Level,EntityType<?>>> askedSource=new java.util.concurrent.ConcurrentHashMap<>();
     private final Deque<ChunkPos> toLookThrough = new ArrayDeque<>();
     /** Reuse the request indexes for evidence. Chunk tick gates remain independent. */
     private final InputEvidence.Replies<Long> blockAnswers;
@@ -327,11 +329,10 @@ final class ToldInFull {
             entityList.sort(Comparator.comparingDouble(player::distanceToSqr));
         }
         for (Entity entity : entityList) {
-            int id = entity.getId();
-            if (!entityAnswers.request(id)) {
-                continue;
-            }
-            entitiesUnsent.add(new Unsent(id, integrated == null ? Servux.ofAnEntity(id, version) : null, 1, entity.getUUID()));
+            int id=entity.getId();var captured=mirrors.capturedSource(entity);
+            if(captured==null||!entityAnswers.request(id))continue;
+            askedSource.put(id,captured);
+            entitiesUnsent.add(new Unsent(id, integrated == null ? Servux.ofAnEntity(id, version) : null, 1,captured.uuid()));
             askedOfEntities.incrementAndGet();
         }
     }
@@ -405,7 +406,7 @@ final class ToldInFull {
             return;
         }
         readiness.beginScan(key);
-        readiness.scanned(key, lookThrough(chunkX, chunkZ, chunk.sections()));
+        readiness.scanned(key, lookThrough(chunkX, chunkZ, chunk));
     }
 
     /**
@@ -464,8 +465,12 @@ final class ToldInFull {
         long until = System.nanoTime() + budgetNanos;
         while (!toLookThrough.isEmpty() && System.nanoTime() < until) {
             ChunkPos where = toLookThrough.poll();
-            LevelChunk chunk = screen.getChunkSource().getChunk(where.x, where.z, ChunkStatus.FULL, false);
-            readiness.scanned(where.toLong(), chunk == null || chunk.isEmpty() ? 0 : lookThrough(where.x, where.z, chunk.getSections()));
+            WorldSnapshot source=session.snapshot();
+            WorldSnapshot.Chunk captured=source==null?null:source.chunk(where.x,where.z);
+            // The display is already borrowable by the experiment. Never rediscover source
+            // block entities in that mutable view. Missing capture terrain stays explicitly
+            // missing; a later authorized full source column has its own coverNewTerrain path.
+            readiness.scanned(where.toLong(),captured==null?0:lookThrough(where.x,where.z,captured));
         }
     }
 
@@ -473,7 +478,7 @@ final class ToldInFull {
      * Asks of every block entity in these sections: how many were found that were not asked of before,
      * or {@code -1} when the chunk was looked through already.
      */
-    private int lookThrough(int chunkX, int chunkZ, LevelChunkSection[] sections) {
+    private int lookThrough(int chunkX,int chunkZ,WorldSnapshot.Chunk captured) {
         long key = ChunkPos.asLong(chunkX, chunkZ);
         if (!lookedThrough.add(key)) {
             return -1;
@@ -481,9 +486,8 @@ final class ToldInFull {
         ChunkQuestions questions = new ChunkQuestions(chunkX, chunkZ, chunksSoFar++);
         chunks.put(key, questions);
         int found = 0;
-        for (int i = 0; i < sections.length; i++) {
-            LevelChunkSection section = sections[i];
-            // Asked of the palette first: of most sections no block has a block entity.
+        for (int i = 0; i < captured.sectionCount(); i++) {
+            var section=captured.section(i);
             if (section.hasOnlyAir() || !section.maybeHas(BlockState::hasBlockEntity)) {
                 continue;
             }
@@ -491,7 +495,7 @@ final class ToldInFull {
             for (int y = 0; y < 16; y++) {
                 for (int z = 0; z < 16; z++) {
                     for (int x = 0; x < 16; x++) {
-                        BlockState state = section.getBlockState(x, y, z);
+                        BlockState state = section.getBlockState(x,y,z);
                         // The screen's moving block already holds the captured stroke. A
                         // three-tick piston usually no longer exists when Servux looks it up.
                         if (!state.hasBlockEntity() || state.is(Blocks.MOVING_PISTON)) {
@@ -935,7 +939,22 @@ final class ToldInFull {
             entityAnswers.noData(id);
             return;
         }
-        Entity entity = theMirror(level, id);
+        var wanted=askedSource.get(id);
+        if(!mirrors.sourceStillOwned(wanted)){
+            // Servux's numeric reply has no stream generation token. Never apply an
+            // outstanding response to a replacement source incarnation of the same ID.
+            entityAnswers.removed(id);return;
+        }
+        if(told.contains("UUID")){
+            var answeredUuid=net.minecraft.core.UUIDUtil.CODEC.parse(net.minecraft.nbt.NbtOps.INSTANCE,told.get("UUID")).result();
+            if(answeredUuid.isEmpty()||!wanted.uuid().equals(answeredUuid.get())){
+                entityAnswers.reject(id);notRead.incrementAndGet();return;
+            }
+        }else if(mirrors.sourceIdWasRetired(id)){
+            // Numeric-only partial responses cannot establish a reused source generation.
+            entityAnswers.reject(id);notRead.incrementAndGet();return;
+        }
+        Entity entity=theMirror(level,id);
         if (entity == null) {
             // Not made yet, see giveWhatWaits; or the sandbox's server could not make it.
             if (keepWaiting(id, new Servux.Answer(id, null, told))) entityAnswers.buffer(id);
@@ -975,8 +994,7 @@ final class ToldInFull {
      * server makes its entities before it has the chunks they are in.
      */
     private Entity theMirror(ServerLevel level, int id) {
-        Entity entity = level.getEntity(id);
-        return entity != null ? entity : mirrors.made(id);
+        return mirrors.madeFor(askedSource.get(id),level);
     }
 
     private Outcome tellOfBlock(ServerLevel level, BlockPos pos, CompoundTag told) {

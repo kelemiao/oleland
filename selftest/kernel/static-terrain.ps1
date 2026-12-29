@@ -44,7 +44,7 @@ $prior=$env:CLASSPATH; $java=Join-Path $JavaHome 'bin/java.exe'
 Push-Location -LiteralPath $work
 try {
  $env:CLASSPATH="$classes;$($mapped.FullName);"+(Get-Content -LiteralPath $deps -Raw).Trim()
- & (Join-Path $JavaHome 'bin/javac.exe') --release 21 -proc:none -encoding UTF-8 -d $classes "$kernel/ServerLane.java" @files "$kernel/nativeplay/NativePlayerData.java" "$kernel/nativeplay/NativeScheduledPhase.java" "$kernel/nativeplay/NativeStaticTerrain.java" "$kernel/nativeplay/NativePlatformGameplay.java" "$PSScriptRoot/PlayerProcessTest.java" "$PSScriptRoot/SessionTrace.java" "$PSScriptRoot/PlatformTerrainTest.java" "$PSScriptRoot/PlatformOfflineLandingTest.java" "$PSScriptRoot/OfflineLandingLogin.java"
+ & (Join-Path $JavaHome 'bin/javac.exe') --release 21 -proc:none -encoding UTF-8 -d $classes "$kernel/ServerLane.java" @files "$kernel/nativeplay/NativePlayerData.java" "$kernel/nativeplay/NativeScheduledPhase.java" "$kernel/nativeplay/NativeNamedRandomPhase.java" "$kernel/nativeplay/NativeStaticTerrain.java" "$kernel/nativeplay/NativePlatformGameplay.java" "$PSScriptRoot/PlayerProcessTest.java" "$PSScriptRoot/SessionTrace.java" "$PSScriptRoot/PlatformTerrainTest.java" "$PSScriptRoot/PlatformOfflineLandingTest.java" "$PSScriptRoot/OfflineLandingLogin.java"
  if($LASTEXITCODE -ne 0){throw 'Static native test compile failed'}
  Write-Output "Static terrain work=$work port=$port"
  $optional=@()

@@ -15,6 +15,9 @@ public interface EntityAccessor {
         throw new AssertionError("replaced by the mixin");
     }
 
+    @Accessor("levelCallback")
+    net.minecraft.world.level.entity.EntityInLevelCallback oleland$registrationCallback();
+
     /** An entity the sandbox did away with is one of the level's again, see {@code EntityMirrors}. */
     @Invoker("unsetRemoved")
     void oleland$unsetRemoved();

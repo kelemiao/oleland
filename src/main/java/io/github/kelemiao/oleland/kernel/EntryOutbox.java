@@ -1,6 +1,7 @@
 package io.github.kelemiao.oleland.kernel;
 
 import java.util.ArrayDeque;
+import java.util.List;
 import java.util.function.Consumer;
 
 /** Client-thread journal between deciding to enter and publishing the new connection.
@@ -18,15 +19,15 @@ public final class EntryOutbox<P> {
     public EntryOutbox(boolean integrated) { this.integrated = integrated; }
     public boolean allowMapping(boolean enabled) { return enabled && !integrated; }
 
-    public void packet(P packet) {
+    public synchronized void packet(P packet) {
         if (!resolved) packets.addLast(packet);
     }
 
-    public void text(boolean command, String words) {
+    public synchronized void text(boolean command, String words) {
         if (!resolved) texts.addLast(new Text(command, words));
     }
 
-    public Destination destination(boolean commit) {
+    public synchronized Destination destination(boolean commit) {
         if (resolved) return Destination.DISCARD;
         if (commit) return Destination.SANDBOX;
         // A failed local entry is never authorization to change a persistent world.
@@ -35,24 +36,24 @@ public final class EntryOutbox<P> {
 
     /** Routing already changed but the initial local view was cancelled. Do not
      * forward these sandbox-directed edits or commands to the persistent world. */
-    public int pending(){return packets.size()+texts.size();}
+    public synchronized int pending(){return packets.size()+texts.size();}
 
-    public void discard() { resolved=true;packets.clear();texts.clear(); }
+    public synchronized void discard() { resolved=true;packets.clear();texts.clear(); }
 
     public int resolve(boolean commit, Consumer<P> send, Consumer<Text> say) {
-        Destination target = destination(commit);
-        resolved = true;
-        int size = packets.size() + texts.size();
-        try {
-            if (target != Destination.DISCARD) {
-                // Preserve transport order: the interaction batch, then unsigned input.
-                while (!packets.isEmpty()) send.accept(packets.removeFirst());
-                while (!texts.isEmpty()) say.accept(texts.removeFirst());
-            }
-        } finally {
-            packets.clear();
-            texts.clear();
+        final Destination target;
+        final int size;
+        final List<P> moves;final List<Text> words;
+        synchronized(this){
+            target=destination(commit);
+            resolved=true;size=packets.size()+texts.size();
+            moves=target==Destination.DISCARD?List.of():List.copyOf(packets);
+            words=target==Destination.DISCARD?List.of():List.copyOf(texts);
+            packets.clear();texts.clear();
         }
+        // Consume ownership before invoking any native send or mod callback. An unrelated
+        // producer cannot enqueue behind a finished handoff; a reentrant resolve does not replay.
+        if(target!=Destination.DISCARD){moves.forEach(send);words.forEach(say);}
         return size;
     }
 }

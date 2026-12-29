@@ -14,7 +14,11 @@ import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.entity.BlockEntity;
-import net.minecraft.world.level.block.entity.BlockEntityType;
+import net.minecraft.core.Registry;
+import net.minecraft.world.level.biome.Biome;
+import java.lang.ref.WeakReference;
+import java.util.Objects;
+import java.util.Set;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
@@ -40,15 +44,46 @@ import java.util.concurrent.ConcurrentHashMap;
  * works them out from the blocks, as it does for any chunk, see {@code SnapshotChunkGenerator}.
  */
 public final class WorldSnapshot {
-    /** One chunk. The sections are copies that share nothing with the client's chunk. */
-    public record Chunk(LevelChunkSection[] sections, List<BlockEntityData> blockEntities) {
+    /** One immutable column. Its token and coordinates authorize later publication only in
+     * the exact snapshot which performed the source capture. */
+    public static final class Chunk {
+        private final NativeSnapshotSection[] sections;
+        private final List<BlockEntityData> blockEntities;
+        private final Object source;
+        private final long column;
+        public Chunk(LevelChunkSection[] nativeSections,List<BlockEntityData> values) {
+            this(freeze(nativeSections),List.copyOf(values),null,0);
+        }
+        private Chunk(NativeSnapshotSection[] sections,List<BlockEntityData> values,Object source,long column) {
+            this.sections=sections;this.blockEntities=values;this.source=source;this.column=column;
+        }
+        private static NativeSnapshotSection[] freeze(LevelChunkSection[] input){
+            NativeSnapshotSection[] result=new NativeSnapshotSection[input.length];
+            for(int i=0;i<input.length;i++)result[i]=NativeSnapshotSection.capture(input[i]);
+            return result;
+        }
+        private Chunk own(Object token,long position){return new Chunk(sections,blockEntities,token,position);}
+        private Chunk changed(NativeSnapshotSection[] next,List<BlockEntityData> tags){return new Chunk(next,tags,source,column);}
+        public int sectionCount(){return sections.length;}
+        public NativeSnapshotSection section(int index){return sections[index];}
+        public List<BlockEntityData> blockEntities(){return blockEntities;}
     }
 
-    /** A block entity as the client knows it. The client only has the data the server chose to send. */
+    /** Data actually exposed by the source, never an alias to a native mutable NBT compound. */
     public record BlockEntityData(BlockPos pos, CompoundTag tag) {
+        public BlockEntityData {pos=Objects.requireNonNull(pos).immutable();tag=Objects.requireNonNull(tag).copy();}
+        @Override public CompoundTag tag(){return tag.copy();}
     }
 
+    /** Projection biome values are explicit chosen defaults, not sampled remote terrain. */
+    public enum Content {SOURCE_CACHE, SCHEMATIC_PROJECTION}
+    private final Content content;
     private final ResourceKey<Level> dimension;
+    private final WeakReference<ClientLevel> origin;
+    private final Object owner=new Object();
+    private final int expectedSections;
+    private volatile Registry<Biome> targetBiomeRegistry;
+    private final Set<ResourceKey<Biome>> verifiedBiomes=ConcurrentHashMap.newKeySet();
     private final int radiusChunks;
     private final int minChunkX;
     private final int minChunkZ;
@@ -64,16 +99,21 @@ public final class WorldSnapshot {
     private final int missingChunks;
     private int addedChunks;
 
-    private WorldSnapshot(ResourceKey<Level> dimension, int radiusChunks, int minChunkX, int minChunkZ,
+    private WorldSnapshot(ClientLevel source, Content content, int radiusChunks, int minChunkX, int minChunkZ,
                           int maxChunkX, int maxChunkZ, int minSectionY, Map<Long, Chunk> chunks, int missingChunks) {
-        this.dimension = dimension;
+        this.dimension = source.dimension();this.origin=new WeakReference<>(source);this.content=content;
+        this.expectedSections=source.getSectionsCount();
+        if(minSectionY!=source.getMinSectionY())throw new IllegalArgumentException("Snapshot vertical origin differs from its source");
         this.radiusChunks = radiusChunks;
         this.minChunkX = minChunkX;
         this.minChunkZ = minChunkZ;
         this.maxChunkX = maxChunkX;
         this.maxChunkZ = maxChunkZ;
         this.minSectionY = minSectionY;
-        this.chunks = new ConcurrentHashMap<>(chunks);
+        this.chunks = new ConcurrentHashMap<>();
+        chunks.forEach((key,value)->{
+            var owned=value.own(owner,key);validateColumn(key,owned);this.chunks.put(key,owned);
+        });
         this.missingChunks = missingChunks;
     }
 
@@ -109,19 +149,19 @@ public final class WorldSnapshot {
             }
         }
 
-        return new WorldSnapshot(level.dimension(), radiusChunks, minChunkX, minChunkZ, maxChunkX, maxChunkZ,
+        return new WorldSnapshot(level, Content.SOURCE_CACHE, radiusChunks, minChunkX, minChunkZ, maxChunkX, maxChunkZ,
                 level.getMinSectionY(), chunks, missing);
     }
 
     /**
      * A snapshot made of chunks someone else built, such as the projection of a Litematica schematic.
      *
-     * @param dimension   the dimension the chunks belong to
+     * @param source      the client world the schematic was built for
      * @param minSectionY the section index {@code sections[0]} of every column sits at
      * @param chunks      the chunks, keyed by {@link ChunkPos#asLong(int, int)}
      * @return the snapshot, spanning the chunks it was given
      */
-    public static WorldSnapshot of(ResourceKey<Level> dimension, int minSectionY, Map<Long, Chunk> chunks) {
+    public static WorldSnapshot of(ClientLevel source, int minSectionY, Map<Long, Chunk> chunks) {
         int minChunkX = 0;
         int minChunkZ = 0;
         int maxChunkX = 0;
@@ -141,15 +181,11 @@ public final class WorldSnapshot {
             minChunkZ = Math.min(minChunkZ, chunkZ);
             maxChunkZ = Math.max(maxChunkZ, chunkZ);
         }
-        return new WorldSnapshot(dimension, 0, minChunkX, minChunkZ, maxChunkX, maxChunkZ, minSectionY, chunks, 0);
+        return new WorldSnapshot(source, Content.SCHEMATIC_PROJECTION, 0, minChunkX, minChunkZ, maxChunkX, maxChunkZ, minSectionY, chunks, 0);
     }
 
     private static Chunk copyChunk(LevelChunk chunk, HolderLookup.Provider registries) {
-        LevelChunkSection[] source = chunk.getSections();
-        LevelChunkSection[] sections = new LevelChunkSection[source.length];
-        for (int i = 0; i < source.length; i++) {
-            sections[i] = source[i].copy();
-        }
+        NativeSnapshotSection[] sections = Chunk.freeze(chunk.getSections());
 
         List<BlockEntityData> blockEntities = new ArrayList<>();
         for (BlockEntity blockEntity : chunk.getBlockEntities().values()) {
@@ -162,9 +198,38 @@ public final class WorldSnapshot {
             }
             blockEntities.add(new BlockEntityData(pos.immutable(), blockEntity.saveWithFullMetadata(registries)));
         }
-        return new Chunk(sections, List.copyOf(blockEntities));
+        return new Chunk(sections, List.copyOf(blockEntities),null,0);
     }
 
+    public Content content(){return content;}
+    private boolean ownsSource(ClientLevel level) {
+        return level!=null && origin.get()==level && dimension.equals(level.dimension())
+                && level.getMinSectionY()==minSectionY && level.getSectionsCount()==expectedSections;
+    }
+    private void validateColumn(long key,Chunk data) {
+        if(data.source!=owner || data.column!=key || data.sectionCount()!=expectedSections)
+            throw new IllegalArgumentException("Snapshot column belongs to a different source, coordinate, or vertical range");
+        for(var row:data.blockEntities) {
+            var pos=row.pos();int section=(pos.getY()>>4)-minSectionY;
+            if(ChunkPos.asLong(pos.getX()>>4,pos.getZ()>>4)!=key || section<0 || section>=expectedSections)
+                throw new IllegalArgumentException("Snapshot block entity lies outside its captured column");
+        }
+    }
+    public synchronized void bindTarget(Registry<Biome> target) {
+        Objects.requireNonNull(target);
+        if(targetBiomeRegistry!=null && targetBiomeRegistry!=target)throw new IllegalStateException("Native snapshot already owns a different biome registry");
+        if(targetBiomeRegistry==target)return;
+        var keys=new java.util.HashSet<ResourceKey<Biome>>();
+        for(var column:chunks.values())for(var section:column.sections)keys.addAll(section.biomeKeys());
+        for(var key:keys)NativeSnapshotSection.exactBiome(target,key);
+        verifiedBiomes.addAll(keys);targetBiomeRegistry=target;
+    }
+    private void validateNewBiomes(Chunk data) {
+        var target=targetBiomeRegistry;
+        if(target==null)return;
+        for(var section:data.sections)for(var key:section.biomeKeys())
+            if(!verifiedBiomes.contains(key)){NativeSnapshotSection.exactBiome(target,key);verifiedBiomes.add(key);}
+    }
     public ResourceKey<Level> dimension() {
         return dimension;
     }
@@ -218,7 +283,7 @@ public final class WorldSnapshot {
         List<BlockPos> found = new ArrayList<>();
         for (Chunk chunk : chunks.values()) {
             for (BlockEntityData saved : chunk.blockEntities()) {
-                if (id.equals(saved.tag().getStringOr("id", ""))) {
+                if (id.equals(saved.tag.getStringOr("id", ""))) {
                     found.add(saved.pos());
                 }
             }
@@ -234,11 +299,11 @@ public final class WorldSnapshot {
         }
         if (chunk.blockEntities() instanceof BlockEntityPages pages) {
             int index = pages.index(pos);
-            return index < 0 ? null : pages.get(index).tag().copy();
+            return index < 0 ? null : pages.get(index).tag();
         }
         for (BlockEntityData saved : chunk.blockEntities()) {
             if (saved.pos().equals(pos)) {
-                return saved.tag().copy();
+                return saved.tag();
             }
         }
         return null;
@@ -254,20 +319,29 @@ public final class WorldSnapshot {
      */
     public boolean putBlockEntity(int chunkX, int chunkZ, BlockPos pos, CompoundTag tag) {
         long key = ChunkPos.asLong(chunkX, chunkZ);
-        return chunks.computeIfPresent(key, (ignored, chunk) -> {
-            return withBlockEntity(chunk, pos, tag);
-        }) != null;
+        if(ChunkPos.asLong(pos.getX()>>4,pos.getZ()>>4)!=key || (pos.getY()>>4)<minSectionY
+                || (pos.getY()>>4)>=minSectionY+expectedSections)throw new IllegalArgumentException("Block entity response outside its native source column");
+        boolean[] accepted={false};
+        chunks.computeIfPresent(key,(ignored,chunk)->{
+            int section=(pos.getY()>>4)-minSectionY;
+            BlockState nativeBlock=chunk.section(section).getBlockState(pos.getX()&15,pos.getY()&15,pos.getZ()&15);
+            // A delayed answer must not reintroduce an inventory for a block no longer there.
+            if(!nativeBlock.hasBlockEntity() || !nativeTypeMatches(tag,nativeBlock))return chunk;
+            accepted[0]=true;
+            return withBlockEntity(chunk,pos,tag);
+        });
+        return accepted[0];
     }
 
     /** An immutable copy of {@code chunk} with the complete server data of one block entity. */
     public static Chunk withBlockEntity(Chunk chunk, BlockPos pos, CompoundTag tag) {
-        BlockEntityData replacement = new BlockEntityData(pos.immutable(), tag.copy());
+        BlockEntityData replacement = new BlockEntityData(pos, tag);
         List<BlockEntityData> current = chunk.blockEntities();
         if (current.size() >= 64) {
             var pages = current instanceof BlockEntityPages indexed ? indexed : new BlockEntityPages(current);
             int at = pages.index(pos);
             // Keep the original replace-all behaviour for noncanonical input with duplicate positions.
-            if (at >= 0 && pages.unique()) return new Chunk(chunk.sections(), pages.replace(at, replacement));
+            if (at >= 0 && pages.unique()) return chunk.changed(chunk.sections, pages.replace(at, replacement));
         }
         List<BlockEntityData> blockEntities = new ArrayList<>(current.size() + 1);
         boolean replaced = false;
@@ -282,30 +356,7 @@ public final class WorldSnapshot {
         if (!replaced) {
             blockEntities.add(replacement);
         }
-        return new Chunk(chunk.sections(), List.copyOf(blockEntities));
-    }
-
-    /**
-     * An immutable copy of {@code chunk} with several complete server block-entity records merged in,
-     * in one pass. Used when every answer of a newly arrived chunk has been collected before that
-     * chunk may be published.
-     */
-    public static Chunk withBlockEntities(Chunk chunk, Iterable<BlockEntityData> replacements) {
-        Map<Long, BlockEntityData> byPosition = new HashMap<>();
-        for (BlockEntityData replacement : replacements) {
-            byPosition.put(replacement.pos().asLong(),
-                    new BlockEntityData(replacement.pos().immutable(), replacement.tag().copy()));
-        }
-        if (byPosition.isEmpty()) {
-            return chunk;
-        }
-        List<BlockEntityData> blockEntities = new ArrayList<>(chunk.blockEntities().size() + byPosition.size());
-        for (BlockEntityData saved : chunk.blockEntities()) {
-            BlockEntityData replacement = byPosition.remove(saved.pos().asLong());
-            blockEntities.add(replacement != null ? replacement : saved);
-        }
-        blockEntities.addAll(byPosition.values());
-        return new Chunk(chunk.sections(), List.copyOf(blockEntities));
+        return chunk.changed(chunk.sections, List.copyOf(blockEntities));
     }
 
     /**
@@ -318,7 +369,7 @@ public final class WorldSnapshot {
      * @return the copied chunk, or {@code null} if the packet is for another dimension
      */
     public Chunk addFromPacket(ClientboundLevelChunkWithLightPacket packet, ClientLevel level) {
-        if (level.dimension() != dimension) {
+        if (!ownsSource(level)) {
             return null;
         }
         int chunkX = packet.getX();
@@ -332,14 +383,8 @@ public final class WorldSnapshot {
         if (copy == null) {
             return null;
         }
-        Chunk raced = chunks.putIfAbsent(key, copy);
-        if (raced != null) {
-            return raced;
-        }
-        synchronized (this) {
-            addedChunks++;
-        }
-        return copy;
+        putNewChunk(chunkX,chunkZ,copy);
+        return chunks.get(key);
     }
 
     /**
@@ -348,7 +393,7 @@ public final class WorldSnapshot {
      * publish the complete record through {@link #putNewChunk}. Call on the client thread.
      */
     public Chunk readFromPacket(ClientboundLevelChunkWithLightPacket packet, ClientLevel level) {
-        if (level.dimension() != dimension) {
+        if (!ownsSource(level)) {
             return null;
         }
         int chunkX = packet.getX();
@@ -364,6 +409,7 @@ public final class WorldSnapshot {
                 section.read(buffer);
                 sections[i] = section;
             }
+            if(buffer.isReadable())throw new IllegalArgumentException("Native snapshot chunk has trailing section data");
         } finally {
             // Showing the same packet to the client reads the same buffer; leave it where it was.
             buffer.readerIndex(readerIndex);
@@ -375,31 +421,30 @@ public final class WorldSnapshot {
                 // kind, which comes as a field of its own, and is empty for some block entities. Put
                 // the kind back so the sandbox's own loader accepts it.
                 CompoundTag copy = tag == null ? new CompoundTag() : tag.copy();
-                if (!copy.contains("id")) {
-                    var typeKey = BuiltInRegistries.BLOCK_ENTITY_TYPE.getKey(type);
-                    if (typeKey != null) {
-                        copy.putString("id", typeKey.toString());
-                    }
-                }
+                var typeKey=BuiltInRegistries.BLOCK_ENTITY_TYPE.getKey(type);
+                if(typeKey==null)throw new IllegalArgumentException("Unknown native block entity type in source packet");
+                // The native wire type and position are authoritative, never a contradictory NBT field.
+                copy.putString("id",typeKey.toString());
+                copy.putInt("x",pos.getX());copy.putInt("y",pos.getY());copy.putInt("z",pos.getZ());
                 BlockEntityDataCompat.normalize(copy);
                 blockEntities.add(new BlockEntityData(pos.immutable(), copy));
             }
         });
-        return new Chunk(sections, List.copyOf(blockEntities));
+        var result=new Chunk(sections,List.copyOf(blockEntities)).own(owner,ChunkPos.asLong(chunkX,chunkZ));
+        validateColumn(result.column,result);return result;
     }
 
     /**
      * Publishes a completely prepared chunk. Existing snapshot chunks are never replaced. Call on
      * the client thread.
      */
-    public boolean putNewChunk(int chunkX, int chunkZ, Chunk chunk) {
+    public synchronized boolean putNewChunk(int chunkX, int chunkZ, Chunk chunk) {
         long key = ChunkPos.asLong(chunkX, chunkZ);
+        validateColumn(key,chunk);validateNewBiomes(chunk);
         if (chunks.putIfAbsent(key, chunk) != null) {
             return false;
         }
-        synchronized (this) {
-            addedChunks++;
-        }
+        addedChunks++;
         return true;
     }
 
@@ -411,7 +456,7 @@ public final class WorldSnapshot {
      * @return the copied chunk, or {@code null} if the client has no filled chunk there yet
      */
     public Chunk addFromClient(ClientLevel level, int chunkX, int chunkZ) {
-        if (level.dimension() != dimension) {
+        if (!ownsSource(level)) {
             return null;
         }
         long key = ChunkPos.asLong(chunkX, chunkZ);
@@ -420,18 +465,12 @@ public final class WorldSnapshot {
             return existing;
         }
         LevelChunk chunk = level.getChunkSource().getChunk(chunkX, chunkZ, ChunkStatus.FULL, false);
-        if (chunk == null) {
+        if (chunk == null || chunk.isEmpty()) {
             return null;
         }
-        Chunk copy = copyChunk(chunk, level.registryAccess());
-        Chunk raced = chunks.putIfAbsent(key, copy);
-        if (raced != null) {
-            return raced;
-        }
-        synchronized (this) {
-            addedChunks++;
-        }
-        return copy;
+        Chunk copy = copyChunk(chunk, level.registryAccess()).own(owner,key);
+        putNewChunk(chunkX,chunkZ,copy);
+        return chunks.get(key);
     }
 
     /** How many chunks were copied in from real-server terrain after the snapshot was taken. */
@@ -445,6 +484,8 @@ public final class WorldSnapshot {
      * observe either the complete old record or the complete new one.
      */
     public void setBlockStates(List<BlockPos> positions, List<BlockState> states) {
+        if(positions.size()!=states.size())throw new IllegalArgumentException("Mismatched native state update counts");
+        for(int i=0;i<positions.size();i++){Objects.requireNonNull(positions.get(i));Objects.requireNonNull(states.get(i));}
         Map<Long, List<Integer>> byChunk = new HashMap<>();
         for (int i = 0; i < positions.size(); i++) {
             BlockPos pos = positions.get(i);
@@ -458,54 +499,36 @@ public final class WorldSnapshot {
     }
 
     private Chunk mutatingChunk(Chunk chunk, List<BlockPos> positions, List<BlockState> states, List<Integer> changedIndexes) {
-        LevelChunkSection[] original = chunk.sections();
-        Map<Integer, PalettedContainer<BlockState>> copied = new HashMap<>();
-        Map<Long, BlockState> changedStates = new HashMap<>();
-        for (int index : changedIndexes) {
-            BlockPos pos = positions.get(index);
-            BlockState state = states.get(index);
-            int sectionIndex = (pos.getY() >> 4) - minSectionY;
-            if (sectionIndex < 0 || sectionIndex >= original.length) {
-                continue;
-            }
-            int localX = pos.getX() & 15;
-            int localY = pos.getY() & 15;
-            int localZ = pos.getZ() & 15;
-            PalettedContainer<BlockState> section = copied.get(sectionIndex);
-            if (section == null) {
-                if (original[sectionIndex].getBlockState(localX, localY, localZ).equals(state)) {
-                    continue;
-                }
-                // LevelChunkSection.copy() is used by mods (notably Lithium) as an immutable copy.
-                // Mutating such a copy through LevelChunkSection.setBlockState() runs live-world
-                // hooks whose extra data the copy constructor did not initialize (Lithium's random
-                // ticking counters threw a NullPointerException here). Change the copied palette
-                // directly and build a completely new section below, which initializes every mod's
-                // section state through the ordinary public constructor.
-                section = original[sectionIndex].getStates().copy();
-                copied.put(sectionIndex, section);
-            } else if (section.get(localX, localY, localZ).equals(state)) {
-                continue;
-            }
-            section.set(localX, localY, localZ, state);
-            changedStates.put(pos.asLong(), state);
+        NativeSnapshotSection[] original = chunk.sections;
+        Map<Integer,Map<Integer,BlockState>> edits=new HashMap<>();
+        Map<Long,BlockEntityData> priorEntities=new HashMap<>();
+        for(var saved:chunk.blockEntities)priorEntities.put(saved.pos().asLong(),saved);
+        var invalidated=new java.util.HashSet<Long>();
+        for(int index:changedIndexes) {
+            BlockPos pos=positions.get(index);BlockState state=Objects.requireNonNull(states.get(index));
+            int section=(pos.getY()>>4)-minSectionY;
+            if(section<0||section>=original.length)continue;
+            int cell=((pos.getY()&15)<<8)|((pos.getZ()&15)<<4)|(pos.getX()&15);
+            edits.computeIfAbsent(section,ignored->new HashMap<>()).put(cell,state);
+            long position=pos.asLong();
+            var previous=priorEntities.get(position);
+            if(previous!=null && (!state.hasBlockEntity() || !nativeTypeMatches(previous.tag,state)))invalidated.add(position);
         }
-        if (changedStates.isEmpty()) {
-            return chunk;
-        }
-        LevelChunkSection[] sections = original.clone();
-        for (Map.Entry<Integer, PalettedContainer<BlockState>> entry : copied.entrySet()) {
-            LevelChunkSection before = original[entry.getKey()];
-            sections[entry.getKey()] = new LevelChunkSection(entry.getValue(),
-                    before.getBiomes().copy());
-        }
+        if(edits.isEmpty())return chunk;
+        NativeSnapshotSection[] sections=original.clone();
+        edits.forEach((section,updates)->{
+            updates.entrySet().removeIf(edit->{
+                int cell=edit.getKey();
+                return original[section].getBlockState(cell&15,(cell>>>8)&15,(cell>>>4)&15)==edit.getValue();
+            });
+            if(!updates.isEmpty())sections[section]=original[section].changed(updates);
+        });
         List<BlockEntityData> blockEntities = chunk.blockEntities();
         if (!blockEntities.isEmpty()) {
             List<BlockEntityData> kept = null;
             for (int i = 0; i < blockEntities.size(); i++) {
                 BlockEntityData saved = blockEntities.get(i);
-                BlockState now = changedStates.get(saved.pos().asLong());
-                if (now != null && !now.hasBlockEntity()) {
+                if(invalidated.contains(saved.pos().asLong())) {
                     if (kept == null) kept = new ArrayList<>(blockEntities.subList(0, i));
                 } else if (kept != null) {
                     kept.add(saved);
@@ -513,7 +536,13 @@ public final class WorldSnapshot {
             }
             if (kept != null) blockEntities = List.copyOf(kept);
         }
-        return new Chunk(sections, blockEntities);
+        return chunk.changed(sections, blockEntities);
+    }
+
+    private static boolean nativeTypeMatches(CompoundTag saved,BlockState state) {
+        var id=net.minecraft.resources.Identifier.tryParse(saved.getStringOr("id",""));
+        return id!=null && BuiltInRegistries.BLOCK_ENTITY_TYPE.getOptional(id)
+                .map(type->type.isValid(state)).orElse(false);
     }
 
     /** The block at {@code pos} as the client had it, or void air where the client had no chunk. */
@@ -523,10 +552,10 @@ public final class WorldSnapshot {
             return Blocks.VOID_AIR.defaultBlockState();
         }
         int section = (pos.getY() >> 4) - minSectionY;
-        if (section < 0 || section >= chunk.sections().length) {
+        if (section < 0 || section >= chunk.sectionCount()) {
             return Blocks.VOID_AIR.defaultBlockState();
         }
-        return chunk.sections()[section].getBlockState(pos.getX() & 15, pos.getY() & 15, pos.getZ() & 15);
+        return chunk.section(section).getBlockState(pos.getX() & 15, pos.getY() & 15, pos.getZ() & 15);
     }
 
     /**
@@ -536,7 +565,7 @@ public final class WorldSnapshot {
      * @return the entity, or {@code null} if its type or its data is unknown
      */
     public BlockEntity loadBlockEntity(BlockEntityData data, BlockState state, HolderLookup.Provider registries) {
-        CompoundTag tag = data.tag().copy();
+        CompoundTag tag = data.tag();
         BlockEntityDataCompat.normalize(tag, registries);
         return BlockEntity.loadStatic(data.pos(), state, tag, registries);
     }

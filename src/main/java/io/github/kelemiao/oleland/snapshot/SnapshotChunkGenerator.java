@@ -9,7 +9,6 @@ import io.github.kelemiao.oleland.mixin.session.LevelChunkAccessor;
 import io.github.kelemiao.oleland.mixin.session.RedstoneTorchBlockInvoker;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
-import net.minecraft.core.Holder;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.core.Registry;
 import net.minecraft.core.RegistryAccess;
@@ -47,13 +46,11 @@ import net.minecraft.world.level.lighting.LevelLightEngine;
 import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
-import net.minecraft.world.level.chunk.PalettedContainer;
 import net.minecraft.world.level.chunk.PalettedContainerFactory;
 import net.minecraft.world.level.levelgen.RandomState;
 import net.minecraft.world.level.levelgen.blending.Blender;
 import net.minecraft.world.level.levelgen.flat.FlatLevelGeneratorSettings;
 
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
@@ -78,7 +75,6 @@ import java.util.function.Predicate;
  */
 public final class SnapshotChunkGenerator extends SandboxFlatGenerator {
     private static final Predicate<BlockState> HAS_POINT_OF_INTEREST = PoiTypes::hasPoi;
-    private static final int BIOME_CELLS = 4;
 
     private volatile WorldSnapshot snapshot;
     // All three are set once the world's registries exist and before any chunk is generated.
@@ -116,6 +112,7 @@ public final class SnapshotChunkGenerator extends SandboxFlatGenerator {
      * to say before a player is placed; a generation worker may read it from then on.
      */
     public void retarget(WorldSnapshot snapshot) {
+        snapshot.bindTarget(java.util.Objects.requireNonNull(biomes));
         inferredBlockTicks = 0;
         this.snapshot = snapshot;
     }
@@ -147,20 +144,12 @@ public final class SnapshotChunkGenerator extends SandboxFlatGenerator {
 
     /** Copies the snapshot's blocks and biomes into a chunk. Nothing is written to the snapshot. */
     private void copySections(ChunkAccess chunk, WorldSnapshot.Chunk data) {
-        LevelChunkSection[] target = chunk.getSections();
-        LevelChunkSection[] source = data.sections();
-        if (target.length != source.length) {
-            throw new IllegalStateException("The sandbox has " + target.length + " sections per column, the snapshot "
-                    + source.length);
-        }
-        for (int i = 0; i < target.length; i++) {
-            // Copy only the block states. A whole section's biomes are numbered by the registry of the
-            // world they came from, which may have more or other entries than the sandbox's local
-            // data-pack registry (the real server can have custom biomes); copying them by value fails
-            // with "No value with id". The biomes are replaced by key below. Block states use the
-            // game's global registry, which is the same in both worlds, so they can be copied directly.
-            target[i] = new LevelChunkSection(source[i].getStates().copy(), withLocalBiomes(source[i]));
-        }
+        LevelChunkSection[] target=chunk.getSections();
+        if(target.length!=data.sectionCount())throw new IllegalStateException("Native snapshot section count differs from actual host");
+        // Validate/materialize all sections before publishing the first section into a live chunk.
+        LevelChunkSection[] nativeSections=new LevelChunkSection[target.length];
+        for(int i=0;i<target.length;i++)nativeSections[i]=data.section(i).materialize(biomes,containers);
+        System.arraycopy(nativeSections,0,target,0,target.length);
     }
 
     private void putBlockEntities(ChunkAccess chunk, WorldSnapshot.Chunk data, WorldSnapshot taken,
@@ -267,11 +256,10 @@ public final class SnapshotChunkGenerator extends SandboxFlatGenerator {
      * palette may hold such a block are walked.
      */
     private void collectWakeups(ChunkAccess chunk, WorldSnapshot.Chunk data) {
-        LevelChunkSection[] sections = data.sections();
         int minY = chunk.getMinY();
         ChunkPos pos = chunk.getPos();
-        for (int i = 0; i < sections.length; i++) {
-            LevelChunkSection section = sections[i];
+        for (int i = 0; i < data.sectionCount(); i++) {
+            NativeSnapshotSection section = data.section(i);
             if (section.hasOnlyAir() || !section.maybeHas(state -> needsWake(state) || hasFlowingFluid(state))) {
                 continue;
             }
@@ -652,31 +640,6 @@ public final class SnapshotChunkGenerator extends SandboxFlatGenerator {
             return state.hasProperty(DispenserBlock.TRIGGERED) && state.getValue(DispenserBlock.TRIGGERED);
         }
         return block instanceof TripWireHookBlock;
-    }
-
-    /**
-     * The section's biomes, each swapped for the biome of the same id in the sandbox world. The numbers
-     * a biome is sent by are only meaningful within one registry, so they cannot be copied by value.
-     */
-    private PalettedContainer<Holder<Biome>> withLocalBiomes(LevelChunkSection section) {
-        PalettedContainer<Holder<Biome>> local = containers.createForBiomes();
-        Map<Holder<Biome>, Holder<Biome>> swapped = new HashMap<>();
-        for (int x = 0; x < BIOME_CELLS; x++) {
-            for (int y = 0; y < BIOME_CELLS; y++) {
-                for (int z = 0; z < BIOME_CELLS; z++) {
-                    Holder<Biome> biome = section.getNoiseBiome(x, y, z);
-                    Holder<Biome> replacement = swapped.computeIfAbsent(biome, this::localBiome);
-                    local.set(x, y, z, replacement);
-                }
-            }
-        }
-        return local;
-    }
-
-    /** The biome as the sandbox world knows it; local plains when the sandbox does not have it. */
-    private Holder<Biome> localBiome(Holder<Biome> biome) {
-        return biome.unwrapKey().flatMap(biomes::get).<Holder<Biome>>map(local -> local)
-                .orElseGet(containers::defaultBiome);
     }
 
     /** The snapshot did not include any mobs, so nothing is placed when a chunk is generated. */

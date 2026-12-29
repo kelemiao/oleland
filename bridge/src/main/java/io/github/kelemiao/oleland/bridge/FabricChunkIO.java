@@ -6,6 +6,7 @@ import io.github.kelemiao.oleland.kernel.execution.FrozenSession;
 import io.github.kelemiao.oleland.kernel.execution.PlayerSnapshot;
 import net.minecraft.server.level.ServerPlayer;
 import io.github.kelemiao.oleland.kernel.nativeplay.NativeScheduledPhase;
+import io.github.kelemiao.oleland.kernel.nativeplay.NativeNamedRandomPhase;
 import java.io.*;
 import java.nio.file.*;
 import java.util.*;
@@ -40,6 +41,7 @@ final class FabricChunkIO {
 
     private static final class Import {
         final NativeScheduledPhase.Plan ticks = new NativeScheduledPhase.Plan();
+        final NativeNamedRandomPhase.Plan rng=new NativeNamedRandomPhase.Plan();
         final FabricBlockEvents.Import events = new FabricBlockEvents.Import();
         final FabricActiveEntities.Import entities = new FabricActiveEntities.Import();
     }
@@ -50,10 +52,11 @@ final class FabricChunkIO {
         var pos = new ChunkPos(x, z);
         if (tag == null || !capture.events.attach(server.overworld(), pos, tag)) return null;
         try {
+            NativeNamedRandomPhase.attach(tag,NativeNamedRandomPhase.capture(server.overworld()));
             capture.entities.attach(server.overworld(), pos, tag);
             return tag;
         } catch (IOException unavailable) {
-            com.mojang.logging.LogUtils.getLogger().warn("Unavailable entity snapshot at {}: {}", pos, unavailable.getMessage());
+            com.mojang.logging.LogUtils.getLogger().warn("Unavailable authoritative snapshot at {}: {}", pos, unavailable.getMessage());
             return null;
         }
     }
@@ -75,12 +78,14 @@ final class FabricChunkIO {
         var entities = capture.entities.index(level, owners, player);
         var check = expected == null ? null : new Readback(expected);
         var phase=new NativeScheduledPhase.Plan();
+        var rng=NativeNamedRandomPhase.capture(level);
         var result = FrozenSession.capture(frame, context,positions, (x, z) -> {
             var tag = terrain(server, x, z);
             if (tag == null) return null;
             var owner = new ChunkPos(x, z);
             events.attach(owner, tag);
             entities.attach(owner, tag);
+            NativeNamedRandomPhase.attach(tag,rng);
             for(var raw:tag.getCompoundOrEmpty(FabricActiveEntities.KEY).getListOrEmpty("entries")){
                 var row=(CompoundTag)raw;
                 if(row.contains(io.github.kelemiao.oleland.kernel.nativeplay.NativeRailPhase.KEY))
@@ -241,6 +246,8 @@ final class FabricChunkIO {
         var tag = decode(initial);
         validate(server, tag, plan);
         plan.ticks.add(tag);
+        plan.rng.add(tag);
+        tag.remove(NativeNamedRandomPhase.KEY);
         tag.remove(NativeScheduledPhase.KEY);
         tag.remove(FabricActiveEntities.KEY);
         tag.remove(FabricBlockEvents.KEY);
@@ -248,7 +255,7 @@ final class FabricChunkIO {
     }
 
     record Imported(List<CompoundTag> chunks, List<net.minecraft.world.level.BlockEventData> events,
-                    List<FabricActiveEntities.Saved> entities, NativeScheduledPhase.Plan ticks) {}
+                    List<FabricActiveEntities.Saved> entities, NativeScheduledPhase.Plan ticks, NativeNamedRandomPhase.Plan rng) {}
 
     /** Called during SERVER_STARTING, with no live world or region storage. */
     static Imported install(MinecraftServer server, ChunkBatch batch, UUID playerId) throws IOException {
@@ -260,6 +267,7 @@ final class FabricChunkIO {
         var tags = new ArrayList<CompoundTag>(batch.frames().size());
         var plan = new Import();
         for (var frame : batch.frames()) tags.add(validateInput(server, frame, plan));
+        plan.rng.verifyTable(server); // reject incompatible native table before staging
         plan.ticks.validate(); // refuse ambiguous/missing tie order before creating any region file
         var scope=new HashSet<ChunkPos>();
         for(var frame:batch.frames())scope.add(new ChunkPos(frame.x(),frame.z()));
@@ -292,7 +300,7 @@ final class FabricChunkIO {
             }
         }
         Files.move(staging, region);
-        return new Imported(List.copyOf(tags), plan.events.events(), plan.entities.entities(), plan.ticks);
+        return new Imported(List.copyOf(tags), plan.events.events(), plan.entities.entities(), plan.ticks, plan.rng);
     }
 
     /** Verify reloaded native data, not only bytes or the successful creation of the file. */
@@ -336,6 +344,7 @@ final class FabricChunkIO {
             verifyContents(original, tag);
             var pos = new ChunkPos(x, z);
             actual.ticks.add(tag);
+            actual.rng.add(tag);
             actual.events.read(tag, pos, server.overworld());
             actual.entities.read(tag, pos, server.overworld());
         }
@@ -343,6 +352,7 @@ final class FabricChunkIO {
         void finish() throws IOException {
             check(next == expected.chunks().size(), "incomplete login readback");
             expected.ticks().equivalent(actual.ticks);
+            expected.rng().verifyLogin(actual.rng);
             check(expected.entities().equals(actual.entities.entities()), "entities changed during login");
             check(expected.events().equals(actual.events.events()), "events changed during login");
         }

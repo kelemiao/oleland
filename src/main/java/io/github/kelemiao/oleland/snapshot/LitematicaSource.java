@@ -251,7 +251,7 @@ public final class LitematicaSource {
         }
         OlelandClient.LOGGER.info("Litematica projection: {} chunks of the placement at {} are the snapshot of the sandbox",
                 chunks.size(), origin);
-        return WorldSnapshot.of(level.dimension(), minSectionY, chunks);
+        return WorldSnapshot.of(level, minSectionY, chunks);
     }
 
     private static void putBlockEntity(CompoundTag data, int localX, int localY, int localZ, RegionPose pose,

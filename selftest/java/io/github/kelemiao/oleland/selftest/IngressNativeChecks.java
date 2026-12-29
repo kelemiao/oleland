@@ -112,6 +112,58 @@ final class IngressNativeChecks {
         run.check("ingress-"+phase+"-outside",nativeCalls.get()==2
                         && FabricNetworking.currentAddon().addon()==before && SandboxSession.speakingForMods()==null,
                 "exact two native callbacks and no lingering ingress/reply scope");
+
+        if("active".equals(phase))outgoing(run,owner,real,origin,local);
+    }
+
+    private static void outgoing(SelfTestRun run,SandboxSession owner,ClientPacketListener real,
+                                 ClientPlayNetworkAddon origin,ClientPlayNetworkAddon local) {
+        var sourceWire=real.getConnection();var localWire=owner.sandboxListener().getConnection();
+        // Same selected slot as the already-admitted native player: ordinary native packets,
+        // not malformed network traffic and not a change to the source inventory.
+        var mc=net.minecraft.client.Minecraft.getInstance();int slot=mc.player.getInventory().getSelectedSlot();
+        try(var tap=new NativeWireTap(sourceWire,localWire)){
+            var source=tap.watch(new net.minecraft.network.protocol.game.ServerboundSetCarriedItemPacket(slot));
+            var scoped=tap.watch(new net.minecraft.network.protocol.game.ServerboundSetCarriedItemPacket(slot));
+            var concurrent=tap.watch(new net.minecraft.network.protocol.game.ServerboundSetCarriedItemPacket(slot));
+            var outside=tap.watch(new net.minecraft.network.protocol.game.ServerboundSetCarriedItemPacket(slot));
+            var blocked=tap.watch(new net.minecraft.network.protocol.game.ServerboundSetCarriedItemPacket(slot));
+            receive(local,PROBE,(payload,context)->{
+                sourceWire.send(scoped);
+                receive(origin,PROBE,(inner,ctx)->{
+                    sourceWire.send(source);
+                    var error=new java.util.concurrent.atomic.AtomicReference<Throwable>();
+                    Thread producer=new Thread(()->{
+                        try{sourceWire.send(concurrent);}catch(Throwable failure){error.set(failure);}
+                    },"oleland actual concurrent native sender");
+                    producer.start();try{producer.join(3000);}catch(InterruptedException e){throw new AssertionError(e);}
+                    run.check("native-outbound-concurrent-source-callback",!producer.isAlive()&&error.get()==null,
+                            "actual off-thread source-wire send happened during the real callback");
+                });
+            });
+            // Both callback scopes lived on this client thread. Throwing from a new real
+            // callback must not leave a real-origin bypass active for subsequent input.
+            try{receive(origin,PROBE,(payload,context)->{throw new IllegalStateException("native outbound test unwind");});}
+            catch(IllegalStateException expected){if(!"native outbound test unwind".equals(expected.getMessage()))throw expected;}
+            sourceWire.send(outside);
+            var controller=mc.gameMode;
+            try{
+                mc.gameMode=new net.minecraft.client.multiplayer.MultiPlayerGameMode(mc,real);
+                sourceWire.send(blocked);
+            }finally{mc.gameMode=controller;}
+            tap.flush();
+            run.check("native-outbound-source-and-secondary-actual-wires",
+                    tap.writes(sourceWire,source)==1&&tap.writes(localWire,source)==0
+                    &&tap.writes(sourceWire,scoped)==0&&tap.writes(localWire,scoped)==1,
+                    "actual real callback emitted to original wire, actual local callback to disposable wire");
+            run.check("native-outbound-cross-thread-and-unwind-actual-wire",
+                    tap.writes(sourceWire,concurrent)==0&&tap.writes(localWire,concurrent)==1
+                    &&tap.writes(sourceWire,outside)==0&&tap.writes(localWire,outside)==1,
+                    "concurrent ordinary input and post-exception input written once only to disposable wire");
+            run.check("native-outbound-replaced-controller-neither-wire",
+                    tap.writes(sourceWire,blocked)==0&&tap.writes(localWire,blocked)==0,
+                    "replaced native source view cannot leak prior input to either connection");
+        }
     }
 
     static void warmMetadata(SelfTestRun run, SandboxSession owner) {

@@ -97,6 +97,13 @@ public final class FabricBridge implements DedicatedServerModInitializer {
                 if (imported != null) {
                     for (var expected : imported.chunks()) FabricChunkIO.verify(server, expected);
                     imported.ticks().restore(world);
+                    imported.rng().restore(world, sequence->{
+                        var sequences=world.getRandomSequences();
+                        var entries=((io.github.kelemiao.oleland.bridge.mixin.RandomSequencesAccessor)sequences).olelandBridge$namedSequences();
+                        if(entries.putIfAbsent(io.github.kelemiao.oleland.kernel.nativeplay.NativeNamedRandomPhase.ID,sequence)!=null)
+                            throw new java.io.IOException("Target named RNG already exists");
+                        sequences.setDirty();
+                    });
                     FabricActiveEntities.restore(world, awaited, imported.entities());
                     FabricBlockEvents.restore(world, awaited, imported.events());
                     if (players != null) players.expectWorld(imported);

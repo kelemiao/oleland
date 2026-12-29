@@ -90,6 +90,20 @@ if (selftest.isPresent) {
     sourceSets.main { java.srcDir(rootProject.file("selftest/java")) }
 }
 
+// Independent native snapshot component test. No client window or server connection.
+if (selftest.isPresent && sc.current.version == "1.21.11") {
+    tasks.register<JavaExec>("nativeSnapshotProof") {
+        group = "verification"
+        description = "Check native immutable snapshot isolation and compare section capture allocation."
+        classpath = sourceSets.main.get().runtimeClasspath
+        mainClass.set("io.github.kelemiao.oleland.snapshot.NativeSnapshotProof")
+        val proofDir = layout.buildDirectory.dir("native-snapshot-component")
+        workingDir(proofDir)
+        doFirst { proofDir.get().asFile.mkdirs() }
+        jvmArgs("-Xms128m", "-Xmx512m", "-XX:ActiveProcessorCount=2")
+    }
+}
+
 java {
     withSourcesJar()
     sourceCompatibility = requiredJava
@@ -193,7 +207,7 @@ if (sc.current.version == "1.21.11") {
         javaCompiler.set(compiler)
         options.encoding = "UTF-8"
         options.release.set(21)
-        source(rootProject.file("bridge/src/main/java"), protocolSources, rootProject.file("src/main/java/io/github/kelemiao/oleland/kernel/nativeplay/NativePhaseWire.java"), rootProject.file("src/main/java/io/github/kelemiao/oleland/kernel/nativeplay/NativeRailPhase.java"), rootProject.file("src/main/java/io/github/kelemiao/oleland/kernel/nativeplay/NativeScheduledPhase.java"), rootProject.file("src/main/java/io/github/kelemiao/oleland/kernel/nativeplay/NativePlayerData.java"), rootProject.file("src/main/java/io/github/kelemiao/oleland/kernel/nativeplay/NativeWorldContext.java"), rootProject.file("src/main/java/io/github/kelemiao/oleland/kernel/nativeplay/NativeWeatherAccess.java"))
+        source(rootProject.file("bridge/src/main/java"), protocolSources, rootProject.file("src/main/java/io/github/kelemiao/oleland/kernel/nativeplay/NativeNamedRandomPhase.java"), rootProject.file("src/main/java/io/github/kelemiao/oleland/kernel/nativeplay/NativePhaseWire.java"), rootProject.file("src/main/java/io/github/kelemiao/oleland/kernel/nativeplay/NativeRailPhase.java"), rootProject.file("src/main/java/io/github/kelemiao/oleland/kernel/nativeplay/NativeScheduledPhase.java"), rootProject.file("src/main/java/io/github/kelemiao/oleland/kernel/nativeplay/NativePlayerData.java"), rootProject.file("src/main/java/io/github/kelemiao/oleland/kernel/nativeplay/NativeWorldContext.java"), rootProject.file("src/main/java/io/github/kelemiao/oleland/kernel/nativeplay/NativeWeatherAccess.java"))
         classpath = gameClasspath
         destinationDirectory.set(layout.buildDirectory.dir("classes/bridge"))
     }

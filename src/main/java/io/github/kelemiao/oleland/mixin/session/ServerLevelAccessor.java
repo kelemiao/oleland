@@ -16,6 +16,9 @@ import java.util.List;
  */
 @Mixin(ServerLevel.class)
 public interface ServerLevelAccessor {
+    @Accessor("entityManager")
+    net.minecraft.world.level.entity.PersistentEntitySectionManager<net.minecraft.world.entity.Entity> oleland$entityManager();
+
     @Accessor("entityTickList")
     net.minecraft.world.level.entity.EntityTickList oleland$entityTickList();
 

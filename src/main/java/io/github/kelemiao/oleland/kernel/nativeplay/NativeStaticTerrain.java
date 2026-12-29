@@ -127,6 +127,7 @@ public final class NativeStaticTerrain {
         require(structures.keySet().stream().allMatch(k->structures.get(k) instanceof CompoundTag t&&t.isEmpty()),"Structure continuation unsupported");
         var nativeTag=source.copy();nativeTag.remove(EVENTS);nativeTag.remove(ENTITIES);
         NativeScheduledPhase.prepareSingleNativeSave(nativeTag,true);
+        NativeNamedRandomPhase.discardForNonRandomScope(nativeTag);
         require(nativeTag.keySet().equals(data.write().keySet()),"Unknown or incomplete native chunk fields");
 
         var sections=new HashMap<Integer,LevelChunkSection>();for(var section:data.sectionData())

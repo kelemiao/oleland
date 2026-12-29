@@ -1,6 +1,8 @@
 package io.github.kelemiao.oleland.sandbox;
 
 import io.github.kelemiao.oleland.OlelandClient;
+import io.github.kelemiao.oleland.kernel.NativeEntityBook;
+import net.minecraft.world.level.Level;
 import io.github.kelemiao.oleland.mixin.session.CreeperAccessor;
 import io.github.kelemiao.oleland.mixin.session.EntityAccessor;
 import io.github.kelemiao.oleland.mixin.session.SynchedEntityDataAccessor;
@@ -49,6 +51,8 @@ import java.util.ArrayList;
 import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Set;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.function.Consumer;
 
@@ -102,9 +106,47 @@ final class EntityMirrors {
     private final it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap<Entity> retracked =
             new it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap<>();
     /** What the player rode at the key, if that is one of them, else {@link #NO_ENTITY}. */
-    private int playersVehicle = NO_ENTITY;
-    /** What was made on the sandbox server's thread, by id: only that thread touches it. */
-    private final Map<Integer, Entity> made = new HashMap<>();
+    private NativeEntityBook.Source<Entity,Level,EntityType<?>> playersVehicle;
+    private final NativeEntityBook.Source<Entity,Level,EntityType<?>> originalPlayer;
+    private final NativeEntityBook<Entity,Entity,Level,EntityType<?>> book;
+    private volatile ServerLevel hostLevel;
+    private record WireIdentity(int id,java.util.UUID uuid,EntityType<?> type){}
+    private final Set<WireIdentity> retiredWire=new HashSet<>();
+    private final IntSet waitingForIncarnationSpawn=new IntOpenHashSet();
+    private final java.util.Set<Integer> retiredSourceIds=java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private static NativeEntityBook.Source<Entity,Level,EntityType<?>> sourceKey(Entity entity){
+        return entity==null?null:new NativeEntityBook.Source<>(entity,entity.level(),entity.getId(),entity.getUUID(),entity.getType());
+    }
+    private static NativeEntityBook.HostIdentity<Level,EntityType<?>> hostIdentity(Entity entity){
+        return new NativeEntityBook.HostIdentity<>(entity.level(),entity.getId(),entity.getUUID(),entity.getType());
+    }
+    static boolean physicalOwner(ServerLevel target,Entity entity){
+        if(target==null||!target.getServer().isSameThread()||entity.level()!=target||entity.isRemoved())return false;
+        Entity indexed=target.getEntity(entity.getId()),uuid=target.getEntity(entity.getUUID());
+        if(indexed!=null&&indexed!=entity || uuid!=null&&uuid!=entity)return false;
+        if(indexed==entity&&uuid==entity)return true;
+        // Entities in held/native not-tracked chunks still belong to the actual registered
+        // PersistentEntitySectionManager. Prove object membership in its exact section;
+        // absence from visible indices alone is not authority, and never look up by ID only.
+        var manager=((io.github.kelemiao.oleland.mixin.session.ServerLevelAccessor)(Object)target).oleland$entityManager();
+        if(!manager.isLoaded(entity.getUUID()))return false;
+        // NativeEntityBook additionally compares the exact registration callback that
+        // was installed during our successful add. Checking UUID membership plus that
+        // callback does not walk a crowded native section per entity.
+        return nativeRegistration(entity)!=null;
+    }
+    static Object nativeRegistration(Entity entity){
+        var callback=((EntityAccessor)(Object)entity).oleland$registrationCallback();
+        return callback==net.minecraft.world.level.entity.EntityInLevelCallback.NULL?null:callback;
+    }
+    private Entity related(NativeEntityBook.Source<Entity,Level,EntityType<?>> key,Entity player,boolean allowPlayer){
+        if(key==null)return null;
+        var target=hostLevel;
+        if(allowPlayer&&key.entity()==originalPlayer.entity()&&key.id()==originalPlayer.id()
+                &&key.uuid().equals(originalPlayer.uuid())&&key.world()==originalPlayer.world())
+            return player!=null&&player.level()==target&&!player.isRemoved()&&target.getServer().isSameThread()?player:null;
+        return book.bySource(key,target,entity->physicalOwner(target,entity));
+    }
     /** Those made on the client's thread for the sandbox, by id, before its server puts them in: see {@link #makeSome}. */
     private final IntSet prepared = new IntOpenHashSet();
     /** How many of the mirrors have been made, and in what terms; used on the client's thread only, see {@link #makeSome}. */
@@ -118,12 +160,15 @@ final class EntityMirrors {
     /** The registries as the client has them, which are the real server's: what was taken down is said in their terms. */
     private final HolderLookup.Provider clientRegistries;
 
-    private EntityMirrors(List<Mirror> mirrors, ClientLevel originalLevel) {
+    private EntityMirrors(List<Mirror> mirrors, ClientLevel originalLevel,Entity player) {
         this.mirrors = mirrors;
         this.originalLevel = originalLevel;
         this.clientRegistries = originalLevel.registryAccess();
+        this.originalPlayer=sourceKey(player);
+        this.book=new NativeEntityBook<>(originalLevel,EntityMirrors::hostIdentity,EntityMirrors::nativeRegistration);
         this.sourceById = new it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap<>(mirrors.size());
         for (Mirror mirror : mirrors) {
+            if(!book.capture(mirror.identity()))throw new IllegalStateException("Duplicate or foreign source entity "+mirror.id());
             sourceById.put(mirror.id(), mirror.onScreen());
         }
     }
@@ -145,10 +190,10 @@ final class EntityMirrors {
                         entity.getType(), entity.getId(), failure);
             }
         }
-        EntityMirrors mirrors = new EntityMirrors(found, level);
+        EntityMirrors mirrors = new EntityMirrors(found, level,player);
         Entity vehicle = player.getVehicle();
         if (vehicle != null && mirrors.has(vehicle.getId())) {
-            mirrors.playersVehicle = vehicle.getId();
+            mirrors.playersVehicle=sourceKey(vehicle);
         }
         return mirrors;
     }
@@ -159,7 +204,7 @@ final class EntityMirrors {
      * screen is in it still; the sandbox's player is too then, and the server says so.
      */
     void mount(Entity sandboxPlayer) {
-        Entity vehicle = made.get(playersVehicle);
+        Entity vehicle=related(playersVehicle,sandboxPlayer,false);
         if (vehicle != null) {
             sandboxPlayer.startRiding(vehicle, true, false);
         }
@@ -192,8 +237,22 @@ final class EntityMirrors {
      * whose chunk the level is not tracking yet.
      */
     Entity made(int id) {
-        return made.get(id);
+        var target=hostLevel;return book.byId(id,target,entity->physicalOwner(target,entity));
     }
+    NativeEntityBook.Source<Entity,Level,EntityType<?>> capturedSource(Entity source) {
+        var key=sourceKey(source);return book.owns(key)?key:null;
+    }
+    boolean sourceStillOwned(NativeEntityBook.Source<Entity,Level,EntityType<?>> key){return book.owns(key);}
+    Entity madeFor(NativeEntityBook.Source<Entity,Level,EntityType<?>> key,ServerLevel target){
+        return key==null?null:book.bySource(key,target,entity->physicalOwner(target,entity));
+    }
+    boolean wasRetired(int id,java.util.UUID uuid,EntityType<?> type){
+        return retiredWire.contains(new WireIdentity(id,uuid,type));
+    }
+    boolean awaitingNativeIncarnation(int id){return waitingForIncarnationSpawn.contains(id);}
+    boolean sourceIdWasRetired(int id){return retiredSourceIds.contains(id);}
+    void recognizedNativeIncarnation(int id){waitingForIncarnationSpawn.remove(id);}
+
 
     /**
      * On the client's thread, as the sandbox takes over. The real server went on until this moment, and
@@ -208,7 +267,8 @@ final class EntityMirrors {
      * fused TNT fuse, position, motion or synced data would start the sandbox several ticks behind.
      */
     CatchUp catchUp(ClientLevel level, Entity player) {
-        List<Integer> gone = new ArrayList<>();
+        if(level!=originalLevel)throw new IllegalStateException("Native mirror source world changed");
+        List<NativeEntityBook<Entity,Entity,Level,EntityType<?>>.Retired> gone = new ArrayList<>();
         var nowOnScreen = new it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap<Entity>(mirrors.size());
         for (Entity entity : level.entitiesForRendering()) {
             if (canMirror(entity)) {
@@ -219,10 +279,15 @@ final class EntityMirrors {
         for (int at = 0; at < mirrors.size(); at++) {
             Mirror mirror = mirrors.get(at);
             Entity now = nowOnScreen.get(mirror.id());
-            if (now == null) {
-                // The id stays among them: whatever the sandbox's server still says of it is of that entity, and counts for nothing.
-                gone.add(mirror.id());
-                sourceById.put(mirror.id(),null);
+            if(now!=mirror.onScreen() || !book.owns(sourceKey(now))) {
+                if(now!=null && now!=mirror.onScreen() && now.getUUID().equals(mirror.identity().uuid()) && now.getType()==mirror.type())
+                    throw new IllegalStateException("Native source retracked the same wire identity during capture; retry entry");
+                // Same numeric ID is not the same incarnation. Retire the previous exact
+                // source/host pair, then capture a replacement in the late native lane.
+                var retired=book.revoke(mirror.identity());if(retired!=null)gone.add(retired);
+                retiredWire.add(new WireIdentity(mirror.id(),mirror.identity().uuid(),mirror.type()));
+                waitingForIncarnationSpawn.add(mirror.id());retiredSourceIds.add(mirror.id());
+                sourceById.put(mirror.id(),null);retracked.remove(mirror.id());
                 continue;
             }
             try {
@@ -236,11 +301,12 @@ final class EntityMirrors {
         }
         mirrors.subList(kept, mirrors.size()).clear();
         for (Entity entity : level.entitiesForRendering()) {
-            if (sourceById.containsKey(entity.getId()) || !canMirror(entity)) {
+            if (sourceById.get(entity.getId())!=null || !canMirror(entity)) {
                 continue;
             }
             try {
                 Mirror mirror = Mirror.of(entity);
+                if(!book.capture(mirror.identity()))throw new IllegalStateException("Conflicting late native source");
                 late.add(mirror);
                 sourceById.put(mirror.id(),mirror.onScreen());
             } catch (RuntimeException failure) {
@@ -248,6 +314,7 @@ final class EntityMirrors {
                         entity.getType(), entity.getId(), failure);
             }
         }
+        playersVehicle=capturedSource(player.getVehicle());
         return new CatchUp(List.copyOf(gone));
     }
 
@@ -260,7 +327,13 @@ final class EntityMirrors {
     }
 
     /** One takeover catch-up: the mirrors the real server removed. */
-    record CatchUp(List<Integer> gone) {
+    record CatchUp(List<NativeEntityBook<Entity,Entity,Level,EntityType<?>>.Retired> gone) {}
+    void discardGone(ServerLevel level,CatchUp caught) {
+        for(var old:caught.gone()){
+            boolean removed=book.discard(old,level,entity->physicalOwner(level,entity),Entity::discard);
+            if(!removed&&book.retirementStillRegistered(old,level))
+                throw new IllegalStateException("Old native mirror still registered but lacks exact index removal authority");
+        }
     }
 
     /**
@@ -277,7 +350,7 @@ final class EntityMirrors {
     private void refreshOnServer(List<Mirror> records, SandboxTerms terms) {
         int visibleLate=0,activeLate=0;
         for (Mirror mirror : records) {
-            Entity entity = made.get(mirror.id());
+            Entity entity=related(mirror.identity(),null,false);
             if (entity == null || entity.isRemoved()) {
                 if(records==late)OlelandClient.LOGGER.warn("Sandbox: late mirror {} absent or removed in native refresh (saved={})",
                         mirror.id(),entity!=null);
@@ -397,6 +470,11 @@ final class EntityMirrors {
                     Mirror current = mirror.refreshedFromScreen();
                     mirrors.set(at, current);
                     Entity entity = current.makeFromSnapshot(level, makingTerms);
+                    if(hostLevel!=null&&hostLevel!=level)throw new IllegalStateException("Native mirror host world changed");
+                    hostLevel=level;
+                    if(!book.prepare(current.identity(),entity,level,entity.getId(),entity.getUUID(),entity.getType()))
+                        throw new IllegalStateException("Unowned native mirror construction");
+
                     prepared.add(mirror.id());
                     made.accept(entity);
                 } catch (RuntimeException failure) {
@@ -442,6 +520,11 @@ final class EntityMirrors {
                     // catchUp captured the exact ownership boundary. The screen may
                     // already be sandbox-owned when a later frame reaches this batch.
                     Entity entity = mirror.makeFromSnapshot(level, makingTerms);
+                    if(hostLevel!=null&&hostLevel!=level)throw new IllegalStateException("Native mirror host world changed");
+                    hostLevel=level;
+                    if(!book.prepare(mirror.identity(),entity,level,entity.getId(),entity.getUUID(),entity.getType()))
+                        throw new IllegalStateException("Unowned native mirror construction");
+
                     preparedLate.add(mirror.id());
                     made.accept(entity);
                 } catch (RuntimeException failure) {
@@ -459,9 +542,9 @@ final class EntityMirrors {
     /** On the sandbox server's thread, once all late mirrors are in its level: their owners, leashes and vehicles. */
     void linkTheLateOnes(Entity sandboxPlayer) {
         for (Mirror mirror : late) {
-            Entity entity = made.get(mirror.id());
+            Entity entity=related(mirror.identity(),null,false);
             if (entity != null) {
-                mirror.link(entity, made, sandboxPlayer);
+                mirror.link(entity, this, sandboxPlayer);
             }
         }
     }
@@ -481,14 +564,19 @@ final class EntityMirrors {
     void putOnTheWayIn(List<Entity> fresh, ServerLevel level,boolean lateArrival) {
         int acceptedLate=0,visibleLate=0,activeLate=0;
         for (Entity entity : fresh) {
+            var claim=book.claim(entity,level);
+            if(claim==null)continue;
+            boolean installed=false;
             try {
+                if(entity.level()!=level||entity.isRemoved()||level.getEntity(entity.getId())!=null||level.getEntity(entity.getUUID())!=null)
+                    throw new IllegalStateException("Native destination entity slot is not free");
+                if(nativeRegistration(entity)!=null)throw new IllegalStateException("Prepared native entity was already registered");
                 boolean added = level.addFreshEntity(entity);
-                if (!added) {
+                if (!added || !(installed=physicalOwner(level,entity)&&nativeRegistration(entity)!=null)) {
                     OlelandClient.LOGGER.warn("Sandbox: native add rejected {} id {} at {} (UUID present={})",
                             entity.getType(), entity.getId(), entity.blockPosition(), level.getEntity(entity.getUUID()) != null);
                     continue;
                 }
-                made.put(entity.getId(), entity);
                 if (lateArrival) {
                     var owner=entity.chunkPosition();
                     acceptedLate++;
@@ -498,7 +586,7 @@ final class EntityMirrors {
             } catch (RuntimeException | Error failure) {
                 OlelandClient.LOGGER.error("Sandbox: its server could not be given the {} with id {} of the real world",
                         entity.getType(), entity.getId(), failure);
-            }
+            } finally { book.finish(claim,installed); }
         }
         if(lateArrival&&!fresh.isEmpty())
             OlelandClient.LOGGER.info("Sandbox: late native add {} accepted, {} registered, {} active of {}",
@@ -508,9 +596,9 @@ final class EntityMirrors {
     /** On the sandbox server's thread, once all are made and in the level: who threw what, what is leashed to what, and what rides what. */
     void linkThemAll(Entity sandboxPlayer) {
         for (Mirror mirror : mirrors) {
-            Entity entity = made.get(mirror.id());
+            Entity entity=related(mirror.identity(),null,false);
             if (entity != null) {
-                mirror.link(entity, made, sandboxPlayer);
+                mirror.link(entity, this, sandboxPlayer);
             }
         }
     }
@@ -871,6 +959,10 @@ final class EntityMirrors {
      * @param untold what the screen shows of what is not told, see {@link Untold}
      */
     private record Mirror(int id, EntityType<?> type, Entity onScreen, ClientboundAddEntityPacket spawn,
+                          NativeEntityBook.Source<Entity,Level,EntityType<?>> identity,
+                          NativeEntityBook.Source<Entity,Level,EntityType<?>> vehicleIdentity,
+                          NativeEntityBook.Source<Entity,Level,EntityType<?>> leashIdentity,
+                          NativeEntityBook.Source<Entity,Level,EntityType<?>> ownerIdentity,
                           List<SynchedEntityData.DataValue<?>> data,
                           Living living, int vehicleId, Entity originalVehicle, int leashHolderId, int ownerId, AsItStood stood, Untold untold,
                           net.minecraft.world.item.DyeColor cushion) {
@@ -884,7 +976,7 @@ final class EntityMirrors {
             var cushion = entity instanceof FallingBlockEntity falling && falling.isNoGravity()
                     && entity.level() instanceof ClientLevel client
                     ? ViaEntities.capturedColor(client, falling) : null;
-            return new Mirror(entity.getId(), entity.getType(), entity, spawn, data, living,
+            return new Mirror(entity.getId(), entity.getType(), entity, spawn,sourceKey(entity),sourceKey(vehicle),sourceKey(holder),sourceKey(owner),data, living,
                     vehicle == null ? NO_ENTITY : vehicle.getId(), vehicle, holder == null ? NO_ENTITY : holder.getId(),
                     owner == null ? NO_ENTITY : owner.getId(), AsItStood.of(entity), Untold.of(entity), cushion);
         }
@@ -1017,29 +1109,23 @@ final class EntityMirrors {
         }
 
         /** Between the entities made: who threw what, what is leashed to what, and what rides what. */
-        void link(Entity entity, Map<Integer, Entity> made, Entity sandboxPlayer) {
-            Entity owner = among(made, sandboxPlayer, ownerId);
+        void link(Entity entity,EntityMirrors mirrors,Entity sandboxPlayer) {
+            Entity owner=mirrors.related(ownerIdentity,sandboxPlayer,true);
             if (owner != null && entity instanceof Projectile projectile) {
                 projectile.setOwner(owner);
             }
-            Entity holder = among(made, sandboxPlayer, leashHolderId);
+            Entity holder=mirrors.related(leashIdentity,sandboxPlayer,true);
             if (holder != null && entity instanceof Leashable leashed) {
                 // Without a packet: the client has the leash already.
                 leashed.setLeashedTo(holder, false);
             }
-            Entity vehicle = made.get(vehicleId);
+            Entity vehicle=mirrors.related(vehicleIdentity,sandboxPlayer,false);
             if (vehicle != null && vehicle != entity) {
                 entity.startRiding(vehicle, true, false);
             }
         }
 
-        private static Entity among(Map<Integer, Entity> made, Entity sandboxPlayer, int id) {
-            if (id == NO_ENTITY) {
-                return null;
-            }
-            Entity entity = made.get(id);
-            return entity != null ? entity : sandboxPlayer.getId() == id ? sandboxPlayer : null;
-        }
+
     }
 
     @Override

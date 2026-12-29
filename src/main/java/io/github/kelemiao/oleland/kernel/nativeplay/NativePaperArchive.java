@@ -25,6 +25,7 @@ public final class NativePaperArchive {
         var input=new DataInputStream(new ByteArrayInputStream(chunk.nbt()));
         var source=NbtIo.read(input,NbtAccounter.create(16L<<20));require(input.read()==-1,"Trailing native chunk data");
         NativeScheduledPhase.prepareSingleNativeSave(source,false);
+        NativeNamedRandomPhase.discardForNonRandomScope(source);
         var events=NativePaperPhase.sourceEvents(source,chunk.x(),chunk.z());
         var proof=NativePaperPhase.analyze(source,access,chunk.x(),chunk.z(),chunk.gameTime(),events,true);
         source.remove(NativePaperPhase.EVENTS);source.remove(NativePaperPhase.ENTITIES);
