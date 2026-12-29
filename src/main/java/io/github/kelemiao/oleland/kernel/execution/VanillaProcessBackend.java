@@ -37,8 +37,16 @@ public final class VanillaProcessBackend implements ExecutionBackend<VanillaProc
     }
     @Override public Profile profile(){return PROFILE;}
     @Override public void prepare()throws IOException{process.prepare();}
-    @Override public Link launch()throws IOException{
-        var child=process.launch();link=new Link(child);link.bootstrap();return link;
+    @Override public Link launch()throws IOException{return launchOwned(new ProcessLaunchGate());}
+    @Override public Link launchOwned(ProcessLaunchGate gate)throws IOException{
+        var child=process.launchOwned(gate);
+        try { link=new Link(child);link.bootstrap();return link; }
+        catch(RuntimeException|Error failure){
+            child.requestStop();
+            try{child.termination().toCompletableFuture().join();}
+            catch(CompletionException retirement){failure.addSuppressed(retirement);}
+            throw failure;
+        }
     }
     @Override public void dispose()throws IOException{if(link!=null)link.requestStop();process.dispose();}
     public final class Link implements Host{

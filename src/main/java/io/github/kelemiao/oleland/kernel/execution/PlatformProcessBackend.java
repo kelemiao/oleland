@@ -65,14 +65,18 @@ public final class PlatformProcessBackend implements ExecutionBackend<PlatformPr
         listener.setSoTimeout(120000);
     }
 
-    public Link launch() throws IOException {
-        var child=process.launch(PlatformWire.ENV, wire.ticket(listener.getLocalPort()));
+    public Link launch() throws IOException { return launchOwned(new ProcessLaunchGate()); }
+    @Override public Link launchOwned(ProcessLaunchGate gate) throws IOException {
+        var child=process.launchOwned(PlatformWire.ENV,wire.ticket(listener.getLocalPort()),gate);
         try {
             link=new Link(child, listener, wire, kind,terrain,landing,backpack,gameplay,activePlan,log);
             link.start();
             return link;
         } catch (RuntimeException | Error failure) {
-            child.requestStop(); child.termination().toCompletableFuture().join(); throw failure;
+            child.requestStop();
+            try{child.termination().toCompletableFuture().join();}
+            catch(CompletionException retirement){failure.addSuppressed(retirement);}
+            throw failure;
         }
     }
 

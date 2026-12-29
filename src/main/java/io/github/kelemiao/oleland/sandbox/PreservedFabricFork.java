@@ -42,9 +42,9 @@ public final class PreservedFabricFork {
     private CompletableFuture<Boolean> held;
     private CompletableFuture<NativeSavedWorld.Capture> coldCapture;
     private NativeSavedWorld.Capture cold;
-    private CompletableFuture<Void> cleaning,releaseWorld;
+    private CompletableFuture<Void> cleaning,releaseWorld,releaseStage;
     private volatile ServerInstallation.Stage savedStage;
-    private boolean keepSaved;
+    private boolean keepSaved,discardRequested;
     private NativeSavedReturn.Ticket visit;
     private CompletableFuture<NativeSavedReturn.Ticket> departure;
     private ConfirmScreen visitPrompt;
@@ -67,7 +67,7 @@ public final class PreservedFabricFork {
     private Phase phase=Phase.CAPTURE;
     private long deadline=System.nanoTime()+START,poll,readDeadline;
     private String reason="";
-    private record Prepared(FabricProcessBackend backend,int port){}
+    private record Prepared(FabricProcessBackend backend,int port,ServerInstallation.Stage stage){}
     private PreservedFabricFork(Minecraft mc,int radius,boolean saved){
         this.radius=radius;this.saved=saved;
         server=mc.getSingleplayerServer();source=mc.getConnection();wire=source.getConnection();level=mc.level;
@@ -180,7 +180,7 @@ public final class PreservedFabricFork {
             var stage=install.stageFabricFork(dir.resolve("runs"),cfg.getProperty("sha256"),profile,profileName);
             var backend=FabricProcessBackend.sessionInstrumented(stage,
                     line->OlelandClient.LOGGER.debug("Preserved independent: {}",line),profile,snapshot);
-            return new Prepared(backend,stage.port());
+            return new Prepared(backend,stage.port(),stage);
         }catch(Exception e){throw new CompletionException(e);}
     }
     private Prepared prepareSaved(NativeSavedWorld.Capture c){
@@ -192,7 +192,7 @@ public final class PreservedFabricFork {
             var backend=FabricProcessBackend.savedWorldProfile(stage,line->OlelandClient.LOGGER.debug("Saved fork: {}",line),profile);
             OlelandClient.LOGGER.info("Verified saved Fabric fork: files={}, terrain={}, entity records={}, poi={}, native regions={}",
                     c.image().entries().size(),proof.terrain(),proof.entities(),proof.poi(),proof.regions());
-            return new Prepared(backend,stage.port());
+            return new Prepared(backend,stage.port(),stage);
         }catch(Exception e){throw new CompletionException(e);}
         finally{discard(c);}
     }
@@ -280,8 +280,9 @@ public final class PreservedFabricFork {
             }
             case PREPARE -> {
                 if(!preparation.isDone())return;prepared=preparation.join();
-                run=saved?BackendRun.start(prepared.backend(),executor,ExecutionBackend.Capability.PLAYER_ADMISSION):
-                        BackendRun.start(prepared.backend(),executor,ExecutionBackend.Capability.FROZEN_SESSION,ExecutionBackend.Capability.WORLD_CONTEXT);
+                run=saved?BackendRun.allocate(prepared.backend(),executor,ExecutionBackend.Capability.PLAYER_ADMISSION):
+                        BackendRun.allocate(prepared.backend(),executor,ExecutionBackend.Capability.FROZEN_SESSION,ExecutionBackend.Capability.WORLD_CONTEXT);
+                run.begin();
                 phase=Phase.START;deadline=System.nanoTime()+START;
             }
             case START -> {
@@ -338,7 +339,17 @@ public final class PreservedFabricFork {
                 }
                 if((cleaning!=null&&!cleaning.isDone())||(review!=null&&!review.isDone()))return;
                 if((capture!=null&&!capture.isDone())||(preparation!=null&&!preparation.isDone())||(run!=null&&!run.isRetired()))return;
-                if(savedStage!=null&&!keepSaved){
+                if(run==null&&preparation!=null&&!preparation.isCompletedExceptionally()){
+                    if(releaseStage==null)releaseStage=preparation.thenAcceptAsync(PreservedFabricFork::retainUnlaunched,executor);
+                    if(!releaseStage.isDone())return;
+                    try{releaseStage.join();}catch(CompletionException failed){reason+="; 未启动实验目录已保留："+failed.getCause();}
+                }
+                if(releaseStage==null&&savedStage!=null&&!keepSaved&&!canDiscardSaved()){
+                    reason+="；独立目录保留供审核: "+savedStage.directory();
+                    OlelandClient.LOGGER.info("Saved fork retained ({}): {}",reason,savedStage.directory());
+                    releaseStage=CompletableFuture.completedFuture(null);
+                }
+                if(releaseStage==null&&savedStage!=null&&canDiscardSaved()){
                     if(releaseWorld==null)releaseWorld=CompletableFuture.runAsync(()->{try{savedStage.discardSavedForkData();}catch(IOException e){throw new CompletionException(e);}},executor);
                     if(!releaseWorld.isDone())return;
                     try{releaseWorld.join();}catch(CompletionException failed){reason+="; 临时实验目录未能完全清理："+failed.getCause();}
@@ -369,16 +380,41 @@ public final class PreservedFabricFork {
         var f=active;return f!=null&&f.savedStage!=null&&f.saved&&f.phase!=Phase.STOP&&f.host!=null&&f.host.readyForLogin();
     }
     public static int keepAndExit(){var f=active;if(!canKeep())return 0;f.keepSaved=true;f.stop("主动保留已创建的独立副本");return 1;}
-    public static int exit(){var f=active;if(f==null)return 0;f.stop("从原窗口结束");return 1;}
+    public static int exit(){
+        var f=active;if(f==null)return 0;
+        var mc=Minecraft.getInstance();
+        if(f.saved&&f.phase==Phase.ACTIVE&&f.host!=null&&f.host.readyForLogin()&&f.host.failure()==null
+                &&(f.visit==null?f.sameSource(mc):f.targetWire!=null&&f.atTarget(mc)&&mc.getConnection()==f.targetWire))
+            f.discardRequested=true;
+        f.stop("从原窗口结束");return 1;
+    }
+    private boolean canDiscardSaved(){
+        return discardRequested&&!keepSaved&&host!=null&&host.failure()==null&&run!=null&&run.canDiscardRetiredNativeData();
+    }
+    private static void retainUnlaunched(Prepared value){
+        OlelandClient.LOGGER.info("Unlaunched preserved fork stage retained for review: {}",value.stage().directory());
+    }
     public static void shutdown(){
         var f=active;if(f==null)return;
         f.stop("原客户端关闭");
         if(f.coldCapture!=null&&f.preparation==null)f.coldCapture.thenAccept(PreservedFabricFork::discard);
-        try{if(f.run!=null&&!f.run.awaitRetired(15000))OlelandClient.LOGGER.warn("Preserved independent process retirement pending");}
+        try{
+            if(f.run!=null){
+                if(!f.run.awaitRetired(DedicatedBackend.SHUTDOWN_WAIT_MILLIS))OlelandClient.LOGGER.warn("Preserved independent process retirement pending");
+            }else if(f.preparation!=null){
+                if(f.releaseStage==null)f.releaseStage=f.preparation.thenAcceptAsync(PreservedFabricFork::retainUnlaunched,f.executor);
+                f.releaseStage.get(DedicatedBackend.SHUTDOWN_WAIT_MILLIS,TimeUnit.MILLISECONDS);
+            }
+        }catch(InterruptedException interrupted){Thread.currentThread().interrupt();}
+        catch(Exception failure){OlelandClient.LOGGER.warn("Preserved experiment retirement pending or retained",failure);}
         finally{
-            if(!f.keepSaved&&f.preparation!=null&&(f.run==null||f.run.isRetired())&&f.releaseWorld==null)
+            if(f.releaseStage==null&&f.preparation!=null&&f.canDiscardSaved()&&f.releaseWorld==null)
                 f.preparation.whenComplete((unused,error)->{if(f.savedStage!=null)try{f.savedStage.discardSavedForkData();}catch(IOException e){OlelandClient.LOGGER.warn("Cannot retire saved fork data",e);}});
-            f.executor.shutdown();active=null;
+            else if(f.savedStage!=null&&!f.keepSaved&&!f.canDiscardSaved())
+                OlelandClient.LOGGER.info("Saved fork retained ({}): {}",f.reason,f.savedStage.directory());
+            if(f.releaseStage!=null)f.releaseStage.whenComplete((unused,error)->f.executor.shutdown());
+            else f.executor.shutdown();
+            active=null;
         }
     }
 }

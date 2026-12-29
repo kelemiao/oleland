@@ -33,9 +33,10 @@ public final class IndependentExperiment {
     private static final long LOGIN_TIMEOUT=TimeUnit.SECONDS.toNanos(45);
     private static final long TERRAIN_REVIEW_TIMEOUT=TimeUnit.MINUTES.toNanos(3);
     private record Plan(ExecutionBackend<? extends ExecutionBackend.Host> backend,FrozenSession frame,int port,
-                        ServerInstallation.Kind kind,String review){}
+                        ServerInstallation.Kind kind,String review,ServerInstallation.Stage stage){}
     private static ExecutorService worker;
-    private static CompletableFuture<Plan> preparation;
+    private static PhysicalPreparation<Plan> preparation;
+    private static CompletableFuture<Void> preparationCleanup;
     private static BackendRun<? extends ExecutionBackend.Host> run;
     private static ExecutionBackend.Host host;
     private static Plan plan;
@@ -335,17 +336,21 @@ public final class IndependentExperiment {
         departingConnection=mc.getConnection();departingLevel=mc.level;
         phase=Phase.PREPARING;deadline=System.nanoTime()+START_TIMEOUT;
         worker=Executors.newVirtualThreadPerTaskExecutor();SandboxSession.giveUpTheReadyOne();
-        preparation=CompletableFuture.supplyAsync(()->{
+        preparation=new PhysicalPreparation<>(worker,stop->{
+            ServerInstallation.Stage stage=null;
             try{
+                stop.check();
                 var selected=CustomCoreReview.inspect(Path.of(descriptor),javaExe());selected.requireIndependentOf(game);
                 var installed=selected.installation().summary();
                 if(installed.kind()!=kind||!selected.digest().equals(approved))throw new IOException("已确认自定义核心在准备阶段变化");
-                var stage=selected.stageForProfile(dir.resolve("runs"),approved,player,playerName);
+                stop.check();
+                stage=selected.stageForProfile(dir.resolve("runs"),approved,player,playerName);
+                stop.check();
                 var backend=selected.backend(stage,line->OlelandClient.LOGGER.debug("Independent custom local: {}",line));
                 backend.profile().require(ExecutionBackend.Capability.REGION_OBSERVATION);
-                return new Plan(backend,null,stage.port(),kind,installed.digest());
-            }catch(Exception failed){throw new CompletionException(failed);}
-        },worker);
+                return new Plan(backend,null,stage.port(),kind,installed.digest(),stage);
+            }catch(Exception|Error failure){retireCancelledStage(stop,stage,failure);throw failure;}
+        },value->retainUnusedStage(value.stage()));
         message("审核并启动已选独立自定义适配器；原连接尚未断开。");
     }
 
@@ -511,12 +516,14 @@ public final class IndependentExperiment {
         deadline=System.nanoTime()+START_TIMEOUT;
         worker=Executors.newVirtualThreadPerTaskExecutor();
         SandboxSession.giveUpTheReadyOne();
-        preparation=CompletableFuture.supplyAsync(()->{
+        preparation=new PhysicalPreparation<>(worker,stop->{
+            ServerInstallation.Stage stage=null;
             try{
+                stop.check();
                 var cfg=reviewedConfig(dir,kind);String sha=cfg.getProperty("sha256");
                 FrozenSession frame=archive==null||platformArchive?null:SessionArchive.read(dir.resolve(archive+".oleland"),sha,player);
                 var profile=reviewedInstallation(kind,game,cfg);
-                ServerInstallation.Stage stage;
+                stop.check();
                 if(platformArchive){
                     var source=reviewedConfig(dir,ServerInstallation.Kind.FABRIC);
                     String sourceSha=source.getProperty("sha256");
@@ -527,13 +534,16 @@ public final class IndependentExperiment {
                     if(paperPhase){
                         var activePlan=NativePaperArchive.prepareArchive(dir.resolve(archive+".oleland"),sourceSha,player,access,scratch,
                                 PaperActivePlan.Scope.FROZEN_SINGLE_CHUNK_BLOCK_PHASE_DISCARD_PLAYER);
+                        stop.check();
                         stage=profile.stageActivePaper(dir.resolve("runs"),sha,activePlan);
                     }else{
                         var staticPlan=NativeStaticTerrain.prepareArchive(dir.resolve(archive+".oleland"),sourceSha,player,access,scratch,
                                 gameplay?StaticTerrainPlan.Scope.TERRAIN_WITH_GAMEPLAY_DISCARD_WORLD_PHASE:backpack?StaticTerrainPlan.Scope.TERRAIN_WITH_BACKPACK_DISCARD_OTHER_PLAYER_AND_WORLD_PHASE:StaticTerrainPlan.Scope.TERRAIN_ONLY_DISCARD_PLAYER_AND_WORLD_PHASE,landing);
+                        stop.check();
                         stage=profile.stageStaticTerrain(dir.resolve("runs"),sha,staticPlan,player,playerName);
                     }
                 }else stage=frame==null?profile.stageForProfile(dir.resolve("runs"),sha,player,playerName):profile.stage(dir.resolve("runs"),sha);
+                stop.check();
                 java.util.function.Consumer<String> log=line->OlelandClient.LOGGER.debug("Independent local: {}",line);
                 ExecutionBackend<? extends ExecutionBackend.Host> backend=frame!=null
                         ?FabricProcessBackend.sessionInstrumented(stage,log,frame.player().id(),frame)
@@ -545,10 +555,27 @@ public final class IndependentExperiment {
                 }
                 else backend.profile().require(gameplay?ExecutionBackend.Capability.VERIFIED_GAMEPLAY:backpack?ExecutionBackend.Capability.VERIFIED_BACKPACK:paperPhase?ExecutionBackend.Capability.ACTIVE_PAPER_PHASE:
                         terrain?ExecutionBackend.Capability.STATIC_TERRAIN_IMPORT:ExecutionBackend.Capability.REGION_OBSERVATION);
-                return new Plan(backend,frame,stage.port(),kind,sha);
-            }catch(Exception failure){throw new CompletionException(failure);}
-        },worker);
+                return new Plan(backend,frame,stage.port(),kind,sha,stage);
+            }catch(Exception|Error failure){retireCancelledStage(stop,stage,failure);throw failure;}
+        },value->retainUnusedStage(value.stage()));
         message("正在审核独立实验；原连接尚未断开");
+    }
+    private static void retainUnusedStage(ServerInstallation.Stage stage){
+        OlelandClient.LOGGER.info("Unlaunched independent stage retained for review: {}",stage.directory());
+    }
+    private static void retireCancelledStage(PhysicalPreparation.Stop stop,ServerInstallation.Stage stage,Throwable failure){
+        if(stage!=null)OlelandClient.LOGGER.warn("Independent preparation failed/cancelled; stage retained: {}",stage.directory(),failure);
+    }
+    private static CompletableFuture<Void> retirePreparation(){
+        if(preparationCleanup!=null)return preparationCleanup;
+        if(preparation.transferred()){
+            // A receiver may have had side effects before failing. Never dispose
+            // its transferred value as if it were unused. The actual producer
+            // is already done; allocated BackendRun ownership is published first.
+            if(plan!=null)retainUnusedStage(plan.stage());
+            return preparationCleanup=CompletableFuture.completedFuture(null);
+        }
+        return preparationCleanup=preparation.retireUnused().toCompletableFuture();
     }
     private static boolean connected(Minecraft mc){
         var listener=mc.getConnection();
@@ -568,12 +595,16 @@ public final class IndependentExperiment {
                         if(expired())throw new IOException("审核超时");
                         return;
                     }
-                    plan=preparation.join();
-                    if(activePaper())requireUnchangedSource(mc);
-                    var needed=plan.frame()!=null?ExecutionBackend.Capability.FROZEN_SESSION:
-                            activePaper()?ExecutionBackend.Capability.ACTIVE_PAPER_PHASE:
-                            staticTerrain()?ExecutionBackend.Capability.STATIC_TERRAIN_IMPORT:ExecutionBackend.Capability.REGION_OBSERVATION;
-                    run=BackendRun.start(plan.backend(),worker,needed);
+                    run=preparation.transfer(candidate->{
+                        plan=candidate;
+                        if(activePaper())requireUnchangedSource(mc);
+                        var needed=plan.frame()!=null?ExecutionBackend.Capability.FROZEN_SESSION:
+                                activePaper()?ExecutionBackend.Capability.ACTIVE_PAPER_PHASE:
+                                staticTerrain()?ExecutionBackend.Capability.STATIC_TERRAIN_IMPORT:ExecutionBackend.Capability.REGION_OBSERVATION;
+                        run=BackendRun.allocate(plan.backend(),worker,needed);
+                        run.begin(); // owner field is installed before any native launch work
+                        return run;
+                    });
                     phase=Phase.STARTING;deadline=System.nanoTime()+START_TIMEOUT;
                 }
                 case STARTING -> {
@@ -673,9 +704,11 @@ public final class IndependentExperiment {
                     }else if(!connected(mc)||run.isRetired())stop(mc,false);
                 }
                 case STOPPING -> {
-                    if((preparation==null||preparation.isDone())&&(run==null||run.isRetired())){
+                    if(run!=null?run.isRetired():preparation==null||preparationCleanup!=null&&preparationCleanup.isDone()){
+                        if(preparationCleanup!=null)try{preparationCleanup.join();}
+                        catch(CompletionException failure){message("未启动实验目录已保留: "+failure.getCause());}
                         if(worker!=null)worker.shutdown();
-                        worker=null;preparation=null;run=null;host=null;plan=null;request=null;port=0;departingConnection=null;departingLevel=null;terrainPrompt=null;terrainBack=null;
+                        worker=null;preparation=null;preparationCleanup=null;run=null;host=null;plan=null;request=null;port=0;departingConnection=null;departingLevel=null;terrainPrompt=null;terrainBack=null;
                         lastTrace=null;lastClock=null;signalPoints=List.of();readingSignals=readingSignalExplicit=readingClock=false;pendingSignal=null;savingArchive=false;
                         lastPaperPhase=null;paperPhaseRequest=false;
                         phase=Phase.IDLE;
@@ -963,7 +996,7 @@ public final class IndependentExperiment {
         }
         phase=Phase.STOPPING;
         if(run!=null)run.close();
-        else if(preparation!=null&&!preparation.isDone())preparation.cancel(true);
+        else if(preparation!=null)retirePreparation();
         if(disconnect&&connected(mc)){
             if(mc.level!=null)mc.level.disconnect(Component.literal("Leaving the independent Oleland experiment"));
             mc.disconnect(new TitleScreen(),false,false);
@@ -974,9 +1007,18 @@ public final class IndependentExperiment {
         VanillaExperiment.shutdown();
         if(run!=null){
             run.close();
-            try{if(!run.awaitRetired(15000))OlelandClient.LOGGER.warn("Independent server retirement is still pending");}
+            try{if(!run.awaitRetired(DedicatedBackend.SHUTDOWN_WAIT_MILLIS))OlelandClient.LOGGER.warn("Independent server retirement is still pending");}
             catch(Exception failure){OlelandClient.LOGGER.warn("Independent server cleanup failed",failure);}
-        }else if(preparation!=null)preparation.cancel(true);
+        }else if(preparation!=null){
+            var owner=worker;
+            var cleanup=retirePreparation();
+            // Do not shut the executor before its physical producer can schedule cleanup.
+            cleanup.whenComplete((unused,failure)->{if(owner!=null)owner.shutdown();});
+            try{cleanup.get(DedicatedBackend.SHUTDOWN_WAIT_MILLIS,TimeUnit.MILLISECONDS);}
+            catch(InterruptedException interrupted){Thread.currentThread().interrupt();}
+            catch(Exception failure){OlelandClient.LOGGER.warn("Independent unlaunched preparation retirement pending or retained",failure);}
+            return;
+        }
         if(worker!=null)worker.shutdown();
     }
 }

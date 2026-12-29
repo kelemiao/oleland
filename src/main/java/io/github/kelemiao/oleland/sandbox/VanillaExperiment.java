@@ -50,7 +50,7 @@ public final class VanillaExperiment {
     private ClientPacketListener target;
     private Phase phase=Phase.REVIEW;
     private long deadline=System.nanoTime()+TimeUnit.MINUTES.toNanos(4);
-    private boolean keep,wrongWorld,clockPending;
+    private boolean keep,wrongWorld,clockPending,discardRequested;
     private String reason="";
     private record Review(ServerInstallation installation,String digest){}
     private VanillaExperiment(Minecraft mc,boolean saved,boolean liveSource,String closedFolder,Screen back){
@@ -161,7 +161,17 @@ public final class VanillaExperiment {
     }
     public static boolean canKeep(){var f=active;return f!=null&&f.saved&&(f.phase==Phase.READY||f.phase==Phase.ACTIVE);}
     public static int keep(){var f=active;if(!canKeep())return 0;f.keep=true;f.stop("已保留独立原版副本");return 1;}
-    public static int exit(){var f=active;if(f==null)return 0;f.stop("已结束");return 1;}
+    public static int exit(){
+        var f=active;if(f==null)return 0;
+        if(f.saved&&(f.phase==Phase.READY||f.phase==Phase.ACTIVE)&&!f.clockPending&&f.identity()
+                &&f.host!=null&&f.host.readyForLogin()&&f.host.failure()==null
+                &&(f.liveSource?f.sourceSame():f.phase==Phase.READY?title(f.mc)&&f.mc.screen==f.guard:
+                    f.onTarget()&&f.target==f.mc.getConnection()))f.discardRequested=true;
+        f.stop("已结束");return 1;
+    }
+    private boolean canDiscardSaved(){
+        return discardRequested&&!keep&&host!=null&&host.failure()==null&&run!=null&&run.canDiscardRetiredNativeData();
+    }
     public static int join(){
         var f=active;if(f==null||f.liveSource||f.phase!=Phase.READY||f.clockPending||!title(f.mc)||f.mc.screen!=f.guard||!f.identity())return 0;
         var addr=address();f.phase=Phase.LOGIN;f.deadline=System.nanoTime()+TimeUnit.MINUTES.toNanos(2);
@@ -263,7 +273,8 @@ public final class VanillaExperiment {
             case STAGE->{
                 if(!stage.isDone())return;var value=stage.join();
                 if(cancelled)return;
-                run=BackendRun.start(new VanillaProcessBackend(value,line->OlelandClient.LOGGER.debug("Independent Vanilla: {}",line)),tasks,ExecutionBackend.Capability.GLOBAL_CLOCK);
+                run=BackendRun.allocate(new VanillaProcessBackend(value,line->OlelandClient.LOGGER.debug("Independent Vanilla: {}",line)),tasks,ExecutionBackend.Capability.GLOBAL_CLOCK);
+                run.begin();
                 phase=Phase.START;deadline=System.nanoTime()+TimeUnit.MINUTES.toNanos(3);
             }
             case START->{
@@ -284,12 +295,18 @@ public final class VanillaExperiment {
             case STOP->{
                 if(review!=null&&!review.isDone()||barrier!=null&&!barrier.isDone()||copied!=null&&!copied.isDone()
                         ||closedCopy!=null&&!closedCopy.isDone()||stage!=null&&!stage.isDone()||run!=null&&!run.isRetired())return;
-                if(cleanup==null)cleanup=CompletableFuture.runAsync(()->{
+                if(cleanup==null){
+                    if(saved&&!keep&&stage!=null&&!stage.isCompletedExceptionally()&&!canDiscardSaved())
+                        reason+="; 独立目录保留供审核: "+stage.join().directory();
+                    cleanup=CompletableFuture.runAsync(()->{
                     if(stage==null&&copied!=null&&!copied.isCompletedExceptionally())discard(copied.join());
                     if(stage==null&&closedCopy!=null&&!closedCopy.isCompletedExceptionally())discardImage(closedCopy.join());
-                    if(saved&&!keep&&stage!=null&&!stage.isCompletedExceptionally())try{stage.join().discardSavedForkData();}
-                    catch(IOException e){throw new CompletionException(e);}
-                },tasks);
+                    if(stage!=null&&!stage.isCompletedExceptionally())try{
+                        if(canDiscardSaved())stage.join().discardSavedForkData();
+                        else if(run==null||saved&&!keep)retainUnlaunchedStage(stage.join());
+                    }catch(IOException e){throw new CompletionException(e);}
+                    },tasks);
+                }
                 if(!cleanup.isDone())return;
                 try{cleanup.join();}catch(CompletionException e){reason+="; 独立副本清理失败: "+e.getCause();}
                 if(keep&&stage!=null&&!stage.isCompletedExceptionally())reason+="; "+stage.join().directory().resolve("world");
@@ -305,18 +322,33 @@ public final class VanillaExperiment {
         if(phase==Phase.STOP)return;
         reason=why;cancelled=true;phase=Phase.STOP;if(run!=null)run.close();
     }
+    private static void retainUnlaunchedStage(ServerInstallation.Stage value){
+        OlelandClient.LOGGER.info("Unstarted or failed Vanilla stage retained for review: {}",value.directory());
+    }
     public static void shutdown(){
         var f=active;if(f==null)return;
         f.stop("客户端退出");
         try{
-            if(f.run!=null&&!f.run.awaitRetired(15000))OlelandClient.LOGGER.warn("Vanilla process retirement pending");
+            if(f.run!=null){
+                if(!f.run.awaitRetired(DedicatedBackend.SHUTDOWN_WAIT_MILLIS))OlelandClient.LOGGER.warn("Vanilla process retirement pending");
+            }else if(f.stage!=null){
+                if(f.cleanup==null)f.cleanup=f.stage.thenAcceptAsync(VanillaExperiment::retainUnlaunchedStage,f.tasks);
+                f.cleanup.get(DedicatedBackend.SHUTDOWN_WAIT_MILLIS,TimeUnit.MILLISECONDS);
+            }
             if(f.saved&&f.cleanup==null){
                 if(f.stage==null&&f.copied!=null)f.copied.thenAccept(VanillaExperiment::discard);
                 else if(f.stage==null&&f.closedCopy!=null)f.closedCopy.thenAccept(VanillaExperiment::discardImage);
-                else if(!f.keep&&f.stage!=null&&(f.run==null||f.run.isRetired()))
+                else if(f.stage!=null&&f.canDiscardSaved())
                     f.stage.thenAccept(staged->{try{staged.discardSavedForkData();}catch(IOException e){OlelandClient.LOGGER.warn("Cannot remove Vanilla experiment world",e);}});
+                else if(f.stage!=null&&!f.keep)
+                    f.stage.thenAccept(VanillaExperiment::retainUnlaunchedStage);
             }
-        }catch(Exception e){OlelandClient.LOGGER.warn("Vanilla process cleanup",e);}
-        finally{f.tasks.shutdown();active=null;}
+        }catch(InterruptedException interrupted){Thread.currentThread().interrupt();}
+        catch(Exception e){OlelandClient.LOGGER.warn("Vanilla process cleanup pending or retained",e);}
+        finally{
+            if(f.cleanup!=null)f.cleanup.whenComplete((unused,error)->f.tasks.shutdown());
+            else f.tasks.shutdown();
+            active=null;
+        }
     }
 }

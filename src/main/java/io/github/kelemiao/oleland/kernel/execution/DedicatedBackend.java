@@ -12,7 +12,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -24,6 +24,8 @@ import java.util.function.Consumer;
  * session, never accepts a EULA and has no bridge for importing a player or world.
  */
 public final class DedicatedBackend implements ExecutionBackend<DedicatedBackend.ConsoleHost> {
+    /** One shared native owner budget includes grace, TERM, force reap and lease cleanup. */
+    public static final long SHUTDOWN_WAIT_MILLIS = ProcessLaunchGate.SHUTDOWN_WAIT_MILLIS;
     private static final Profile PROFILE = new Profile("dedicated-probe", Deployment.PROCESS, Scheduling.SINGLE,
             Set.of(Capability.GLOBAL_CLOCK));
     private final Path java, directory;
@@ -88,18 +90,29 @@ public final class DedicatedBackend implements ExecutionBackend<DedicatedBackend
     }
 
     @Override public ConsoleHost launch() throws IOException {
-        return launch(null);
+        return launchOwned(new ProcessLaunchGate());
+    }
+    @Override public ConsoleHost launchOwned(ProcessLaunchGate gate) throws IOException {
+        return launchOwned(ClockBridge.ENV,null,gate);
     }
 
     ConsoleHost launch(String ticket) throws IOException {
-        return launch(ClockBridge.ENV, ticket);
+        return launchOwned(ClockBridge.ENV,ticket,new ProcessLaunchGate());
+    }
+    ConsoleHost launchOwned(String ticket,ProcessLaunchGate gate) throws IOException {
+        return launchOwned(ClockBridge.ENV,ticket,gate);
     }
 
     ConsoleHost launch(String bridgeEnvironment, String ticket) throws IOException {
+        return launchOwned(bridgeEnvironment,ticket,new ProcessLaunchGate());
+    }
+    ConsoleHost launchOwned(String bridgeEnvironment, String ticket,ProcessLaunchGate gate) throws IOException {
+        gate.check();
         if (!Set.of(ClockBridge.ENV, PlatformWire.ENV).contains(bridgeEnvironment))
             throw new IllegalArgumentException("Unknown bridge environment");
         // Preparation may run early and wait behind another host. Recheck the installation at launch.
         prepare();
+        gate.check();
         if (stage != null) stage.claimForLaunch();
         int heap = stage == null ? 2048 : stage.profile().heapMiB();
         boolean neo=stage!=null&&stage.profile().kind()==ServerInstallation.Kind.NEOFORGE;
@@ -127,43 +140,78 @@ public final class DedicatedBackend implements ExecutionBackend<DedicatedBackend
         builder.environment().remove(ClockBridge.ENV);
         builder.environment().remove(PlatformWire.ENV);
         if (ticket != null) builder.environment().put(bridgeEnvironment, ticket);
-        Process process = builder.start();
+        // All potentially long review/copy/hash work is done. A cancelled gate
+        // cannot claim. If claim wins, its non-daemon owner waits for this exact
+        // registration and eventual native exit, even during client shutdown.
+        gate.claim();
+        Process process;
+        try { process = builder.start(); }
+        catch(IOException|RuntimeException|Error failure){gate.noProcess();throw failure;}
+        boolean registered=false;
         try {
-            return new ConsoleHost(process, log, ticket == null);
+            gate.register(process);
+            registered=true;
+            return new ConsoleHost(process,log,ticket==null,gate);
         } catch (RuntimeException | Error failure) {
-            process.destroyForcibly().onExit().join();
+            if(registered){
+                gate.cancel();
+                // The launch caller cannot abandon its lane while this exact
+                // child still lives, even if console construction failed.
+                try{gate.termination().toCompletableFuture().join();}
+                catch(CompletionException retirement){failure.addSuppressed(retirement);}
+            }else{
+                gate.cancel();
+                try{process.destroyForcibly();}
+                catch(RuntimeException|Error force){failure.addSuppressed(force);}
+                awaitActualExit(process);
+                gate.noProcess();
+            }
             throw failure;
         }
     }
 
-    // The caller keeps the test world and logs for inspection. Never delete a supplied installation.
+    private static void awaitActualExit(Process process) {
+        boolean interrupted = false;
+        long nextReport=0;
+        try {
+            for (;;) {
+                try {
+                    process.waitFor();
+                    process.exitValue();
+                    if(!process.isAlive())return;
+                }catch(InterruptedException ignored){interrupted=true;}
+                catch(RuntimeException|Error unavailable){
+                    if(System.nanoTime()-nextReport>=0){
+                        System.err.println("Exact native process retirement pending: "+unavailable.getClass().getName());
+                        nextReport=System.nanoTime()+TimeUnit.SECONDS.toNanos(30);
+                    }
+                }
+                try{Thread.sleep(100);}catch(InterruptedException ignored){interrupted=true;}
+            }
+        } finally { if (interrupted) Thread.currentThread().interrupt(); }
+    }
+
+    // Keep launched worlds and logs for inspection. Never delete a supplied installation.
     @Override public void dispose() {}
 
     public static final class ConsoleHost implements Host {
         private final Process process;
-        private final CompletableFuture<Process> exited = new CompletableFuture<>();
+        private final ProcessLaunchGate owner;
         private final AtomicBoolean stopping = new AtomicBoolean();
         private final ArrayBlockingQueue<String> outbox = new ArrayBlockingQueue<>(32);
         private volatile boolean ready;
 
-        private ConsoleHost(Process process, Consumer<String> log, boolean consoleProbe) {
+        private ConsoleHost(Process process, Consumer<String> log, boolean consoleProbe,ProcessLaunchGate owner) {
             this.process = process;
-            // Process.onExit continuations may be dispatched by the JDK's small native
-            // process-reaper stack (observed overflowing in the real game client,
-            // leaving the execution lane permanently occupied). Publish termination
-            // from our own daemon with a normal stack, after the child actually exits.
-            Thread.ofPlatform().daemon(true).name("Oleland dedicated retirement").start(() -> {
-                for (;;) {
-                    try { process.waitFor(); break; }
-                    catch (InterruptedException ignored) { /* The child still owns its resources. */ }
-                }
-                exited.complete(process);
-            });
+            this.owner = owner;
+            // Native retirement is published by the already registered platform
+            // owner on a normal stack, never the JDK process-reaper continuation.
             Thread.ofVirtual().name("Oleland dedicated output").start(() -> readOutput(log, consoleProbe));
             Thread.ofVirtual().name("Oleland dedicated input").start(this::writeInput);
             if (consoleProbe) Thread.ofVirtual().name("Oleland dedicated startup deadline").start(() -> {
                 if (!waitFor(120) && !ready) requestStop();
             });
+            owner.attachStop(this::enqueueStop);
         }
 
         private void readOutput(Consumer<String> log, boolean consoleProbe) {
@@ -186,7 +234,7 @@ public final class DedicatedBackend implements ExecutionBackend<DedicatedBackend
                 while (process.isAlive()) {
                     String line = outbox.poll(1, TimeUnit.SECONDS);
                     if (line == null) continue;
-                    if (stopping.get()) line = "stop";
+                    if (stopping.get()||owner.cancelled()) line = "stop";
                     writer.write(line);
                     writer.newLine();
                     writer.flush();
@@ -209,17 +257,14 @@ public final class DedicatedBackend implements ExecutionBackend<DedicatedBackend
             }
         }
 
-        @Override public boolean readyForLogin() { return ready && !stopping.get() && process.isAlive(); }
-        @Override public CompletionStage<?> termination() { return exited.minimalCompletionStage(); }
+        @Override public boolean readyForLogin() { return ready && !stopping.get() && !owner.cancelled() && process.isAlive(); }
+        @Override public CompletionStage<?> termination() { return owner.termination(); }
 
-        @Override public void requestStop() {
-            if (!stopping.compareAndSet(false, true) || !process.isAlive()) return;
+        @Override public void requestStop() { owner.cancel(); }
+        private void enqueueStop() {
+            if (!stopping.compareAndSet(false,true)||!process.isAlive())return;
             outbox.clear();
             outbox.offer("stop");
-            Thread.ofVirtual().name("Oleland dedicated stop deadline").start(() -> {
-                if (!waitFor(15)) process.destroy();
-                if (!waitFor(5)) process.destroyForcibly();
-            });
         }
 
         public boolean queryGameTime() { return readyForLogin() && outbox.offer("time query gametime"); }

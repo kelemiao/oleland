@@ -42,6 +42,8 @@ public interface ExecutionBackend<H extends ExecutionBackend.Host> {
     Profile profile();
     void prepare() throws Exception;
     H launch() throws Exception;
+    /** Process implementations transfer an exact native launch gate; embedded hosts keep their existing path. */
+    default H launchOwned(ProcessLaunchGate gate) throws Exception { gate.check(); return launch(); }
     /** Runs once, including after partial preparation. No live host still uses these resources. */
     void dispose() throws Exception;
 }

@@ -192,9 +192,10 @@ public final class FabricProcessBackend implements ExecutionBackend<FabricProces
         listener.setSoTimeout(120000);
     }
 
-    @Override public Link launch() throws IOException {
+    @Override public Link launch() throws IOException { return launchOwned(new ProcessLaunchGate()); }
+    @Override public Link launchOwned(ProcessLaunchGate gate) throws IOException {
         int expectedPort = player == null ? 0 : process.configuredPort();
-        var child = process.launch(protocol.ticket(listener.getLocalPort()));
+        var child = process.launchOwned(protocol.ticket(listener.getLocalPort()),gate);
         try {
             link = new Link(child, listener, protocol, snapshots, initial, expectedPort, initialPlayer, signals,initialContext);
             initialPlayer = null;
@@ -204,7 +205,8 @@ public final class FabricProcessBackend implements ExecutionBackend<FabricProces
             return link;
         } catch (RuntimeException | Error failure) {
             child.requestStop();
-            child.termination().toCompletableFuture().join();
+            try{child.termination().toCompletableFuture().join();}
+            catch(CompletionException retirement){failure.addSuppressed(retirement);}
             throw failure;
         }
     }

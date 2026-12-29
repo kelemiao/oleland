@@ -90,6 +90,28 @@ if (selftest.isPresent) {
     sourceSets.main { java.srcDir(rootProject.file("selftest/java")) }
 }
 
+// Actual owned-process and cancellation lifecycle proof. Only synthetic JDK children,
+// no Minecraft world or network connection. Every run gets its own fresh directory.
+if (selftest.isPresent && sc.current.version == "1.21.11") {
+    val lifecycleProofId = providers.gradleProperty("oleland.lifecycleProofId")
+    tasks.register<JavaExec>("nativeLifecycleProof") {
+        group = "verification"
+        description = "Exercise actual owned JDK process retirement and physical preparation."
+        classpath = sourceSets.main.get().runtimeClasspath
+        mainClass.set("io.github.kelemiao.oleland.kernel.execution.LifecycleRetirementTest")
+        javaLauncher.set(javaToolchains.launcherFor { languageVersion.set(JavaLanguageVersion.of(21)) })
+        val proofDir = layout.buildDirectory.dir(lifecycleProofId.map { id ->
+            require(id.matches(Regex("[0-9a-f]{32}"))) { "oleland.lifecycleProofId must be 32 hex digits" }
+            "native-lifecycle-proof/$id"
+        })
+        workingDir(proofDir)
+        doFirst {
+            val dir = proofDir.get().asFile
+            require(!dir.exists() && dir.mkdirs()) { "Native lifecycle proof directory must be fresh" }
+        }
+        jvmArgs("-Xms128m", "-Xmx512m", "-XX:ActiveProcessorCount=2")
+    }
+}
 // Independent native snapshot component test. No client window or server connection.
 if (selftest.isPresent && sc.current.version == "1.21.11") {
     tasks.register<JavaExec>("nativeSnapshotProof") {
