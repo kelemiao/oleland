@@ -153,6 +153,43 @@ final class ServerWithoutTags {
      * in it changes once the sandbox is ready.
      */
     static void hasWhatTheVanillaWorldNeeds(SandboxServer server, SelfTestRun run, String name) {
+        if (name.endsWith("when-ready")) {
+            var oak = Items.OAK_PLANKS.builtInRegistryHolder();
+            var birch = Items.BIRCH_PLANKS.builtInRegistryHolder();
+            var original = List.of(birch, oak, birch, oak);
+            var unique = io.github.kelemiao.oleland.sandbox.NativeTagValues.canonical(ItemTags.PLANKS, BuiltInRegistries.ITEM, original);
+            run.check("native-private-tag-mapped-duplicate-first-order",
+                    unique.equals(List.of(birch, oak)) && original.equals(List.of(birch, oak, birch, oak)),
+                    "actual registered native holders, first-occurrence order, source input untouched");
+            boolean directRejected = false;
+            boolean wrongRegistryRejected = false;
+            boolean unboundRejected = false;
+            boolean aliasRejected = false;
+            try {
+                io.github.kelemiao.oleland.sandbox.NativeTagValues.canonical(ItemTags.PLANKS, BuiltInRegistries.ITEM,
+                        List.of(Holder.direct(Items.OAK_PLANKS)));
+            } catch (IllegalStateException expected) { directRejected = true; }
+            try {
+                io.github.kelemiao.oleland.sandbox.NativeTagValues.canonical(BlockTags.OVERWORLD_CARVER_REPLACEABLES, BuiltInRegistries.BLOCK,
+                        List.of(oak));
+            } catch (IllegalStateException expected) { wrongRegistryRejected = true; }
+            try {
+                io.github.kelemiao.oleland.sandbox.NativeTagValues.canonical(ItemTags.PLANKS, BuiltInRegistries.ITEM,
+                        List.of(Holder.Reference.createStandAlone(BuiltInRegistries.ITEM,
+                                ResourceKey.create(Registries.ITEM, Identifier.fromNamespaceAndPath("oleland_selftest", "unknown_plank")))));
+            } catch (IllegalStateException expected) { unboundRejected = true; }
+            var unregisteredAlias = new Holder.Reference<Item>(Holder.Reference.Type.STAND_ALONE,
+                    BuiltInRegistries.ITEM, oak.unwrapKey().orElseThrow(), Items.OAK_PLANKS) {};
+            try {
+                io.github.kelemiao.oleland.sandbox.NativeTagValues.canonical(ItemTags.PLANKS, BuiltInRegistries.ITEM,
+                        List.of(oak, unregisteredAlias));
+            } catch (IllegalStateException expected) { aliasRejected = true; }
+            run.check("native-private-tag-invalid-holder-rejected",
+                    directRejected && wrongRegistryRejected && unboundRejected
+                            && unregisteredAlias.isBound() && unregisteredAlias != oak && aliasRejected,
+                    "unkeyed direct, foreign registry, unknown unbound key, and bound non-owner alias all rejected");
+        }
+
         List<String> missing = new ArrayList<>();
         for (ResourceKey<ConfiguredWorldCarver<?>> carver : CARVERS) {
             if (server.registryAccess().lookupOrThrow(Registries.CONFIGURED_CARVER).get(carver).isEmpty()) {
@@ -187,14 +224,20 @@ final class ServerWithoutTags {
                 trouble.add("its ingredients hold " + String.join(", ", ingredients));
             }
         }
-        int everyPlank = (int) BuiltInRegistries.ITEM.registryKeySet().stream()
+        Set<ResourceKey<Item>> expectedPlankKeys = BuiltInRegistries.ITEM.registryKeySet().stream()
                 .filter(key -> key.identifier().getNamespace().equals(Identifier.DEFAULT_NAMESPACE)
                         && key.identifier().getPath().endsWith("planks"))
-                .count();
+                .collect(Collectors.toSet());
+        int everyPlank = expectedPlankKeys.size();
+        boolean exactKeys = planks >= 0 && planksOfTheCraftingTable(server).equals(expectedPlankKeys);
+        run.note("native crafting-table plank keys: expected=" + expectedPlankKeys.stream()
+                .map(key -> key.identifier().toString()).sorted().toList()
+                + ", actual=" + (planks < 0 ? "unread" : planksOfTheCraftingTable(server).stream()
+                .map(key -> key.identifier().toString()).sorted().toList()));
         for (String carver : missing) {
             trouble.add("the sandbox's world has no carver " + carver);
         }
-        run.check(name, missing.isEmpty() && planks == everyPlank && trouble.isEmpty(), (missing.isEmpty() ? "the sandbox's world has its four vanilla carvers"
+        run.check(name, missing.isEmpty() && planks == everyPlank && exactKeys && trouble.isEmpty(), (missing.isEmpty() ? "the sandbox's world has its four vanilla carvers"
                 : "carvers missing: " + missing) + "; the crafting table's recipe asks for planks of a tag the server has not got, and they are "
                 + (planks < 0 ? "not to be read" : planks) + ", of " + everyPlank + " there are" + (trouble.isEmpty() ? "" : "; " + String.join("; ", trouble)));
     }

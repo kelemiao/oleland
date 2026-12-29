@@ -88,7 +88,10 @@ public final class TagsApart {
                 if (!set.isBound()) {
                     List<? extends Holder<?>> values = known.isPresent() ? known.get().stream().toList()
                             : contents.getOrDefault(entry.getKey(),List.of());
-                    ((HolderSetNamedAccessor)set).oleland$bind((List<Holder<?>>)values);
+                    HolderLookup.RegistryLookup<?> origin = known.isPresent()
+                            ? (HolderLookup.RegistryLookup<?>) source.lookup((ResourceKey) entry.getKey().registry()).orElseThrow()
+                            : pending.lookup();
+                    ((HolderSetNamedAccessor)set).oleland$bind(NativeTagValues.canonical(entry.getKey(), origin, values));
                 }
                 if (known.isEmpty()) names.direct(set);
             }
