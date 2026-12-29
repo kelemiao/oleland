@@ -45,6 +45,28 @@ final class FieldUiTest implements SelfTestRun.Stage {
     }
     private float firstBack=-1, firstCoverBack=-1;
     private boolean earlyShot,lateShot;
+    private void compatibilityHelp(Minecraft mc, SelfTestRun run) {
+        var nativeSource=(net.fabricmc.fabric.api.client.command.v2.FabricClientCommandSource)mc.getConnection().getSuggestionsProvider();
+        var keys=new java.util.ArrayList<String>();
+        var forwarding=(net.fabricmc.fabric.api.client.command.v2.FabricClientCommandSource)java.lang.reflect.Proxy.newProxyInstance(
+                nativeSource.getClass().getClassLoader(),new Class<?>[]{net.fabricmc.fabric.api.client.command.v2.FabricClientCommandSource.class},(p,m,args)->{
+                    if(m.getName().equals("sendFeedback") && args!=null && args.length==1 &&
+                            args[0] instanceof net.minecraft.network.chat.Component c &&
+                            c.getContents() instanceof net.minecraft.network.chat.contents.TranslatableContents t) {
+                        keys.add(t.getKey());
+                        if(c.getString().isBlank() || c.getString().equals(t.getKey())) throw new AssertionError("missing compatibility translation: "+t.getKey());
+                    }
+                    return m.invoke(nativeSource,args);
+                });
+        var prev=mc.screen;
+        try {
+            int result=ClientCommandManager.getActiveDispatcher().execute("oleland compat",forwarding);
+            run.check("field-client-only-compatibility-help",result==1 && mc.screen==prev
+                    && io.github.kelemiao.oleland.kernel.CommandRoute.clientOnly("oleland compat")
+                    && keys.equals(java.util.List.of("oleland.compat.snapshot.title","oleland.compat.snapshot.translation","oleland.compat.snapshot.display")),
+                    "actual local client dispatcher; translated general help delivered; no world or UI action");
+        } catch(com.mojang.brigadier.exceptions.CommandSyntaxException ex){throw new AssertionError(ex);}
+    }
     private void toolsCommand(Minecraft mc) {
         try {
             ClientCommandManager.getActiveDispatcher().execute("oleland tools",
@@ -109,6 +131,7 @@ final class FieldUiTest implements SelfTestRun.Stage {
         var s=SandboxSession.current();
         if(step==3 && commandProbe>0) {
             if(commandProbe==1 && ticks>=11){
+                compatibilityHelp(mc,run);
                 run.check("field-command-tools",mc.screen instanceof ToolScreen,"actual /oleland tools dispatcher");
                 snapshot(mc,"motion-trace-0-menu");
                 key(mc,GLFW_KEY_1);

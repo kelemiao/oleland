@@ -1,4 +1,8 @@
 {
+  "oleland.compat.snapshot.title": "跨版本快照｜通用说明（未检测当前服务器）",
+  "oleland.compat.snapshot.translation": "沙盒只能复制客户端实际收到的实体类型与数据。若翻译端丢弃颜色或骑乘信息，就不能从原服务器还原它们。",
+  "oleland.compat.snapshot.display": "例如，坐垫若被翻译成普通文字展示，沙盒会把它当作文字展示，不会据此猜测颜色或让玩家骑乘。背包物品与已放置的实体是两条不同的数据。",
+  "oleland.compat.snapshot.link": "跨版本快照说明：/oleland compat",
   "oleland.kernel.phase.probe.none": "原服相位：当前无获准的权威观测。在明确启用的原服执行 /oleland phaseprobe。",
   "oleland.kernel.phase.probe.denied": "原服相位：%s；缺失区块 %s，未活动区块 %s；无精确原生队列摘要。",
   "oleland.kernel.phase.probe.observed": "原服相位：服务端 GT %s %s (%s,%s)，3×3 区块：方块计划刻 %s，流体计划刻 %s，待发事件 %s，SHA256 %s。只读队列证据，不是可恢复存档或随机数状态。",

@@ -85,3 +85,33 @@ server console independently records native item grants and original red NBT.
 Use --preflight-only to verify the original 666/667 raw controls and actual
 translator binaries without executing the candidate. --side client/server tests
 one specific arrangement, not the pair. No separate network proxy is claimed.
+
+### 0.3.105: tested translation and rendering boundaries
+
+The 1.21.11 (protocol 774) client and genuine 26.3 (777) server were tested
+with three different translator placements. These are not interchangeable:
+
+| Placement | What the old client actually received | What worked |
+|---|---|---|
+| Client ViaFabric + ViaBackwards | The red seat's supported translated state | Original red seat interaction, local red-item placement/use, and both mapped blocks' placement/pick/drop passed (44 checks). |
+| Server ViaFabric + ViaBackwards | Known white falling-carpet representation, not the original colour | White fallback interaction and both mapped blocks passed (44 checks); red source colour cannot be claimed on this path. |
+| Standalone ViaProxy 3.4.13 | An ordinary `minecraft:text_display` with the original entity UUID and position; no metadata packet for that entity carried a seat or colour during the observed connection | Connection, translated red inventory item and both mapped block items reached the client. The original already-placed seat was not reconstructed; the full seat case **failed**. Receipt of an inventory item alone does not prove placement or riding in this topology. |
+
+The standalone observation started before the game login packet and ran to
+disconnect. The server independently confirmed the original UUID, coordinate
+and red colour after login. The client's text-display packet is not evidence
+of a cushion: arbitrary text displays must not be recoloured, made rideable,
+or converted into items. No per-entity warning is claimed, since the old
+client cannot distinguish this representation from an ordinary text display.
+A known server configuration may document the limitation without guessing
+inside an unknown world.
+
+The no-Sodium native renderer also passed all eight finite-edge checks:
+nonempty visible GPU mesh, real block light 0 → 15 → 0, the sandbox's own
+orphan-light rejection, a separately labelled vanilla listener control with
+light but no terrain, fresh geometry after renderer reload, and an unchanged
+original marker confirmed independently by the source server after exit.
+An earlier fixture failure was preserved: the type registry's default value
+was a pig when the optional MCedia mod was absent. The test now looks up
+the exact key and reports “not installed” separately. A true installed media
+entity must still remain on the client and absent from the sandbox server.

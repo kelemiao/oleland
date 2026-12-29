@@ -51,7 +51,12 @@ public final class OlelandConfigScreen extends FieldScreen {
     @Override protected boolean blur() { return !OlelandConfig.matrix() && dialog==0; }
     @Override protected boolean reserveNotifications() { return true; }
     private String name(Option o) { return o==SOURCE?tr("内容来源","Source"):o.name; }
-    private String info(Option o) { return o==SOURCE?tr("投影模式需要启用 Litematica 放置。","Projection needs an enabled Litematica placement."):o.hint; }
+    private String info(Option o) {
+        if(o!=SOURCE)return o.hint;
+        return OlelandConfig.contentSource()==OlelandConfig.ContentSource.WORLD
+                ?Component.translatable("oleland.compat.snapshot.link").getString()
+                :tr("投影模式需要启用 Litematica 放置。","Projection needs an enabled Litematica placement.");
+    }
     private final PageTrack<Integer> pages=new PageTrack<>();
     private final PageTrack<Integer> groupRows=new PageTrack<>(), groupArt=new PageTrack<>();
     private float tabPosition;

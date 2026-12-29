@@ -88,6 +88,53 @@ final class ReleaseTest implements Stage {
     private final java.util.Map<Integer, DyeColor> viaSeats = new java.util.HashMap<>();
     private volatile String viaResult;
     private int proxySeat = -1;
+    private static final boolean LIMITED = "limited-proxy".equals(System.getProperty("oleland.selftest.viaSeat", ""));
+    private volatile String limitedCapture;
+    // Only set in the explicit three-process fixture, using the source UUID independently
+    // attested by the native backend. A real game's ordinary displays are never classified.
+    private static final String DISPLAY_MARK = "local display isolation fixture";
+    private int displayId;
+    private java.util.UUID displayUuid;
+    private Vec3 displayPos;
+    private net.minecraft.network.chat.Component displayText;
+    private byte displayOpacity, displayFlags;
+    private int displayWidth, displayBackground;
+    private volatile boolean displayEdited;
+    private boolean rememberSourceDisplay(Minecraft mc) {
+        var wanted = java.util.UUID.fromString(System.getProperty("oleland.selftest.traceProxyUuid"));
+        for (var e : mc.level.entitiesForRendering()) {
+            if (!wanted.equals(e.getUUID())) continue;
+            if (!(e instanceof net.minecraft.world.entity.Display.TextDisplay d)
+                    || d.getType()!=EntityType.TEXT_DISPLAY || ViaCushions.seat(d)) return false;
+            displayId=d.getId(); displayUuid=d.getUUID(); displayPos=d.position(); displayText=d.getText().copy();
+            displayOpacity=d.getTextOpacity(); displayWidth=d.getLineWidth(); displayBackground=d.getBackgroundColor(); displayFlags=d.getFlags();
+            return displayPos.distanceToSqr(2.5,-60,0.5)<0.01 && !DISPLAY_MARK.equals(displayText.getString());
+        }
+        return false;
+    }
+    private boolean matchingDisplay(Entity e, boolean edited) {
+        if (!(e instanceof net.minecraft.world.entity.Display.TextDisplay d) || displayUuid==null || d.getType()!=EntityType.TEXT_DISPLAY || ViaCushions.seat(d)) return false;
+        return d.getId()==displayId && d.getUUID().equals(displayUuid) && d.position().distanceToSqr(displayPos)<0.01
+                && d.getTextOpacity()==displayOpacity && d.getLineWidth()==displayWidth
+                && d.getBackgroundColor()==displayBackground && d.getFlags()==displayFlags
+                && (edited ? DISPLAY_MARK.equals(d.getText().getString()) : displayText.equals(d.getText()));
+    }
+    private void inspectLimitedCapture(SandboxServer local) {
+        var level = local.sandboxLevel();
+        var id = java.util.UUID.fromString(System.getProperty("oleland.selftest.traceProxyUuid"));
+        var byUuid = level.getEntity(id);
+        var sourceBox = new AABB(2.1, -60.25, 0.1, 2.9, -59.25, 0.9);
+        var nearby = level.getEntities((Entity)null, sourceBox, e -> true);
+        boolean loaded = level.hasChunk(0, 0);
+        boolean invented = (byUuid != null && ViaCushions.seat(byUuid)) || nearby.stream().anyMatch(ViaCushions::seat);
+        if (matchingDisplay(byUuid,false)) {
+            var d=(net.minecraft.world.entity.Display.TextDisplay)byUuid;
+            d.setText(net.minecraft.network.chat.Component.literal(DISPLAY_MARK));
+            displayEdited=matchingDisplay(d,true);
+        }
+        limitedCapture = "loaded=" + loaded + " fabricatedSeat=" + invented + " uuidType=" + (byUuid == null ? "absent" : BuiltInRegistries.ENTITY_TYPE.getKey(byUuid.getType()))
+                + " nearbyTypes=" + nearby.stream().map(e -> BuiltInRegistries.ENTITY_TYPE.getKey(e.getType()).toString()).toList();
+    }
     private final java.util.List<ItemStack> viaBlocks = new java.util.ArrayList<>();
     private volatile int viaBlocksPassed;
 
@@ -484,14 +531,17 @@ final class ReleaseTest implements Stage {
                         boolean seat = switch (requireVia) {
                             case "client" -> viaSeats.containsValue(DyeColor.RED);
                             case "server" -> viaSeats.isEmpty() && proxySeat != -1;
+                            case "limited-proxy" -> partTicks >= 120 && viaSeats.isEmpty() && proxySeat == -1 && rememberSourceDisplay(mc);
                             default -> throw new IllegalArgumentException("Unrecognised Via test side: " + requireVia);
                         };
                         boolean bothBlocks = viaBlocks.stream().map(ItemStack::getItem).distinct().count() == 2;
                         boolean complete = viaItem != null && bothBlocks && seat;
                         if (!complete && partTicks < 600) break;
-                        run.check("via-fixture-native-inputs", complete, "side=" + requireVia + " actual red item="
-                                + (viaItem != null) + ", mapped blocks=" + bothBlocks + ", correct native seat=" + seat);
+                        run.check(LIMITED ? "via-limited-native-inputs" : "via-fixture-native-inputs", complete, "side=" + requireVia + " actual red item="
+                                + (viaItem != null) + ", mapped blocks=" + bothBlocks + (LIMITED ? ", no recognized source seat=" : ", correct native seat=") + seat);
                     }
+                    if (LIMITED) run.check("via-limited-real-source-display-presentation", matchingDisplay(mc.level.getEntity(displayId),false),
+                            "exact native TEXT_DISPLAY uuid="+displayUuid+" textLength="+displayText.getString().length()+" opacity="+displayOpacity+" width="+displayWidth+" background="+displayBackground+" flags="+displayFlags);
                     realLevel = mc.level;
                     checkTweakerooStructureBlocks(mc, run);
                     ServerWithoutTags.make(run, true);
@@ -653,6 +703,7 @@ final class ReleaseTest implements Stage {
                     checkTweakerooRelatedCorners(mc, run);
                     SandboxServer local = SandboxSession.current().server();
                     local.execute(() -> {
+                        if (LIMITED) inspectLimitedCapture(local);
                         if (!viaBlocks.isEmpty()) tryViaBlocks(local);
                         tryCushion(local);
                     });
@@ -685,7 +736,13 @@ final class ReleaseTest implements Stage {
                     checkBoundary(mc, run, true);
                     if (!viaBlocks.isEmpty()) run.check("via-block-pick-drops", viaBlocksPassed == viaBlocks.size(),
                             viaBlocksPassed + "/" + viaBlocks.size());
-                    if (viaItem != null && proxySeat != -1 && viaSeats.isEmpty())
+                    if (LIMITED) {
+                        run.check("via-limited-sandbox-display-isolated-edit", displayEdited, "copied exact native fields; changed only the sandbox server text");
+                        run.check("via-limited-native-client-shows-edited-display", matchingDisplay(mc.level.getEntity(displayId),true),
+                                "actual sandbox client presentation received edited text; type, UUID, position, opacity, line width, background and flags conserved");
+                    }
+                    if (LIMITED) run.check("via-limited-source-seat-unavailable", limitedCapture != null && limitedCapture.startsWith("loaded=true fabricatedSeat=false ") && "no tracked red seat".equals(viaResult), String.valueOf(limitedCapture));
+                    else if (viaItem != null && proxySeat != -1 && viaSeats.isEmpty())
                         run.check("via-proxy-seat", "proxy-white".equals(viaResult), String.valueOf(viaResult));
                     else if (viaItem != null) run.check("via-real-seat", "ok".equals(viaResult), String.valueOf(viaResult));
                     run.check("via-cushion", "ok".equals(cushionResult), String.valueOf(cushionResult));
@@ -775,6 +832,8 @@ final class ReleaseTest implements Stage {
                 }
                 checkBoundary(mc, run, false);
                 if (nativeEdge != null) nativeEdge.returned(mc,run);
+                if (LIMITED) run.check("via-limited-native-source-display-restored",matchingDisplay(mc.level.getEntity(displayId),false),
+                        "actual source client after two returns: original text and native presentation restored; not a seat");
                 run.check("back-in-the-real-world", mc.level == realLevel && mc.player == realPlayer && mc.getConnection() == realListener
                         && mc.getSingleplayerServer() == null && mc.screen == null && !SandboxManager.isActive(), "level is the real one="
                         + (mc.level == realLevel) + ", player=" + (mc.player == realPlayer) + ", listener=" + (mc.getConnection() == realListener)

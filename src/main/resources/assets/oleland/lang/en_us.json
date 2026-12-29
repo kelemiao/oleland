@@ -1,4 +1,8 @@
 {
+  "oleland.compat.snapshot.title": "Cross-version snapshots | General limits (not a server diagnosis)",
+  "oleland.compat.snapshot.translation": "The sandbox copies the entity type and data your client receives. If a translator drops the original colour or riding information, it cannot be recovered from that data.",
+  "oleland.compat.snapshot.display": "For example, a cushion translated to an ordinary text display stays a text display. It is not recoloured or made rideable. Inventory items and already placed entities arrive separately.",
+  "oleland.compat.snapshot.link": "Translation limits: /oleland compat",
   "oleland.kernel.phase.probe.none": "Native source phase: no current approved observation. Run /oleland phaseprobe on an opted-in origin.",
   "oleland.kernel.phase.probe.denied": "Native source phase: %s; missing chunks %s, inactive %s; no exact native queue digest.",
   "oleland.kernel.phase.probe.observed": "Native source phase at server GT %s %s (%s,%s), 3x3: block ticks %s, fluid ticks %s, events %s, SHA256 %s. Read-only queue evidence, not a restorable frame or RNG.",

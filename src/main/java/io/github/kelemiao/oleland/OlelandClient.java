@@ -164,6 +164,12 @@ public final class OlelandClient implements ClientModInitializer {
                             Minecraft.getInstance().execute(OlelandClient::openSettings);
                             return 1;
                         })
+                        // Local documentation, not a claim to have detected a proxy, original type or colour.
+                        .then(ClientCommandManager.literal("compat").executes(context -> {
+                            for (String key : new String[]{"title","translation","display"})
+                                context.getSource().sendFeedback(Component.translatable("oleland.compat.snapshot."+key));
+                            return 1;
+                        }))
                         .then(ClientCommandManager.literal("dimension-snapshot").executes(context ->
                                 io.github.kelemiao.oleland.sandbox.SandboxManager.enterDimensionSnapshot()?1:0))
                         .then(ClientCommandManager.literal("independent")
