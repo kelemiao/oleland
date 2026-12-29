@@ -59,8 +59,17 @@ final class SavedAdmissionPeerTest implements SelfTestRun.Stage {
                 int[] xy=Arrays.stream(Files.readString(lab.resolve("saved-marker")).trim().split(" ")).mapToInt(Integer::parseInt).toArray();
                 marker=new BlockPos(xy[0],xy[1],xy[2]);
                 expected=readExpected(mc.getUser().getProfileId());
-                run=BackendRun.start(FabricProcessBackend.savedPlayerProbe(Path.of(System.getProperty("java.home"),"bin","java.exe"),
-                        dir,System.out::println,expected.id()),tasks,ExecutionBackend.Capability.PLAYER_ADMISSION);
+                var java=Path.of(System.getProperty("java.home"),"bin","java.exe");
+                var unreviewed=new DedicatedBackend(java,dir,System.out::println);
+                boolean refused=false;
+                try{unreviewed.prepare();}
+                catch(IOException rejected){refused=rejected.getMessage().contains("unused test directory without a world");}
+                r.check("saved-strict-unreviewed-existing-world-refused",refused,"normal raw backend still rejects an existing world; it was never launched");
+                var reviewed=SavedWorldFixture.strictStage(lab,java,expected.id());
+                new DedicatedBackend(reviewed,System.out::println).prepare();
+                r.check("saved-strict-reviewed-synthetic-stage",reviewed.savedWorld()&&reviewed.directory().equals(dir)&&reviewed.port()==port,
+                        "reviewed runtime and byte-verified saved-world manifest with explicit test-only offline settings; ordinary launch claim unchanged");
+                run=BackendRun.start(FabricProcessBackend.savedWorldProfile(reviewed,System.out::println,expected.id()),tasks,ExecutionBackend.Capability.PLAYER_ADMISSION);
                 step=Step.START;
             }
             case START->{
@@ -143,6 +152,11 @@ final class SavedAdmissionPeerTest implements SelfTestRun.Stage {
                 }
             }
             case DONE->{if(!run.isRetired()||mc.level!=null)break;tasks.shutdown();return null;}
-        }}catch(Exception e){if(run!=null)run.close();tasks.shutdown();throw new IllegalStateException(name(),e);}return this;
+        }}catch(Exception e){
+            if(run!=null)run.close();tasks.shutdown();
+            e.printStackTrace(System.err);
+            Throwable cause=e;while(cause.getCause()!=null&&cause.getCause()!=cause)cause=cause.getCause();
+            throw new IllegalStateException(name()+": "+cause,cause);
+        }return this;
     }
 }

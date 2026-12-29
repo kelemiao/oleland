@@ -67,25 +67,37 @@ if(!$PreparedLab){
 }
 Write-Output "LAB=$base"
 if($PrepareOnly){return}
+. (Join-Path $PSScriptRoot 'native-run-guards.ps1')
+Initialize-NativeGuards $base $Java
+$receiverPort=Read-GuardedPort (Join-Path $base 'receiver/server.properties')
+if($null-eq $receiverPort){throw 'Missing deliberate offline receiver endpoint'}
 $owned=@()
 try{
     foreach($role in $(if($SavedProof){'source'}else{'source','peer'})){
-        $dir=Join-Path $base $role
-        $owned+=Start-Process -FilePath (Resolve-Path -LiteralPath $Java) -ArgumentList '@client.args' -WorkingDirectory $dir -WindowStyle Hidden -RedirectStandardOutput (Join-Path $dir 'stdout.log') -RedirectStandardError (Join-Path $dir 'stderr.log') -PassThru
+        $owned+=@(Start-GuardedClient $role)
     }
-    Save (Join-Path $base 'client-pids.txt') (($owned|ForEach-Object Id) -join "`n")
+    # Each Start-GuardedClient immediately records its native handle and PID.
     $deadline=[DateTime]::UtcNow.AddSeconds(350)
     while([DateTime]::UtcNow -lt $deadline -and @($owned|Where-Object {!$_.HasExited}).Count){
         foreach($role in $(if($SavedProof){'source'}else{'source','peer'})){$r=Join-Path $base "$role-result.txt";if((Test-Path -LiteralPath $r) -and (Get-Content $r -First 1) -eq 'FAIL'){throw "$role native test failed, see $r"}}
-        Start-Sleep -Seconds 1
+        if($SavedProof){Observe-GuardedSavedSource}else{Observe-GuardedNative $receiverPort 'source'}
+        Start-Sleep -Milliseconds 500
     }
-    foreach($p in $owned){if(!$p.HasExited -or $p.ExitCode -ne 0){throw 'Native client failed or timed out'}}
+    foreach($p in $owned){Assert-GuardedExit $p 'native client' 1000}
+    if($SavedProof){Assert-GuardedNative (Get-GuardedSavedPort) 'production online source target'}
+    else{Assert-GuardedNative $receiverPort 'bounded independent target'}
     foreach($role in $(if($SavedProof){'source'}else{'source','peer'})){$r=Join-Path $base "$role-result.txt";if(!(Test-Path $r) -or (Get-Content $r -First 1) -ne 'PASS'){throw "Missing native $role PASS"};Get-Content $r}
     if($SavedAdmission){
         # Separate already-offline fixture owns its own strict bridge process from inside the real peer GUI.
         $world=Join-Path $base 'receiver/world';if(!(Test-Path -LiteralPath (Join-Path $world 'level.dat'))){throw 'Missing saved synthetic game data'}
-        $dir=Join-Path $base 'peer';$peer=Start-Process -FilePath (Resolve-Path -LiteralPath $Java) -ArgumentList '@client.args' -WorkingDirectory $dir -WindowStyle Hidden -RedirectStandardOutput (Join-Path $dir 'stdout.log') -RedirectStandardError (Join-Path $dir 'stderr.log') -PassThru
-        $owned+=@($peer);if(!$peer.WaitForExit(190000) -or $peer.ExitCode -ne 0){throw 'Strict saved admission fixture failed'}
+        $peer=Start-GuardedClient 'peer';$owned+=@($peer)
+        $limit=[DateTime]::UtcNow.AddSeconds(190)
+        while(!$peer.HasExited -and [DateTime]::UtcNow -lt $limit){
+            Observe-GuardedNative $receiverPort 'peer'
+            Start-Sleep -Milliseconds 500
+        }
+        Assert-GuardedExit $peer 'strict saved real client' 1000
+        Assert-GuardedNative $receiverPort 'strict saved independent receiver'
         $r=Join-Path $base 'peer-result.txt';if(!(Test-Path $r) -or (Get-Content $r -First 1) -ne 'PASS'){throw "Missing strict admission PASS: $r"};Get-Content $r
     }elseif($SavedProof){
         # Independent fixture; original online production stage is retired and its settings are NEVER edited.
@@ -95,27 +107,29 @@ try{
         $info.FileName=(Resolve-Path -LiteralPath $Java).Path;$info.WorkingDirectory=$serverDir;$info.Arguments='-Xms256M -Xmx1200M -XX:ActiveProcessorCount=3 -jar server.jar nogui'
         $info.UseShellExecute=$false;$info.CreateNoWindow=$true;$info.RedirectStandardInput=$true
         $info.RedirectStandardOutput=$true;$info.RedirectStandardError=$true
-        $serverProc=[Diagnostics.Process]::Start($info);$out=$serverProc.StandardOutput.ReadToEndAsync();$err=$serverProc.StandardError.ReadToEndAsync()
+        $serverProc=[Diagnostics.Process]::Start($info);$null=$serverProc.Handle;$out=$serverProc.StandardOutput.ReadToEndAsync();$err=$serverProc.StandardError.ReadToEndAsync()
         try{
             $log=Join-Path $serverDir 'logs/latest.log';$limit=[DateTime]::UtcNow.AddSeconds(80)
             while(!(Test-Path $log) -or !(Select-String -LiteralPath $log -Pattern 'Done \(' -Quiet)){
                 if($serverProc.HasExited -or [DateTime]::UtcNow -gt $limit){throw 'Saved offline fixture failed to start'}
                 Start-Sleep -Milliseconds 350
             }
+            Observe-GuardedNative $receiverPort 'offline-direct' $serverProc
             $port=(Get-Content (Join-Path $base 'port') -Raw).Trim();$mark=(Get-Content (Join-Path $base 'saved-marker') -Raw).Trim()
             Save (Join-Path $base 'join.txt') "$port $mark";Save (Join-Path $base 'edit') 'go';Save (Join-Path $base 'leave') 'go';Save (Join-Path $base 'saved-peer') 'separate offline data-only replay'
-            $dir=Join-Path $base 'peer'
-            $peer=Start-Process -FilePath (Resolve-Path -LiteralPath $Java) -ArgumentList '@client.args' -WorkingDirectory $dir -WindowStyle Hidden -RedirectStandardOutput (Join-Path $dir 'stdout.log') -RedirectStandardError (Join-Path $dir 'stderr.log') -PassThru
-            $owned+=@($peer)
-            if(!$peer.WaitForExit(150000) -or $peer.ExitCode -ne 0){throw 'Cold target native user login failed or timed out'}
+            $peer=Start-GuardedClient 'peer';$owned+=@($peer)
+            Assert-GuardedExit $peer 'cold native real client' 150000
             $r=Join-Path $base 'peer-result.txt';if(!(Test-Path $r) -or (Get-Content $r -First 1) -ne 'PASS'){throw "Missing real player replay PASS: $r"};Get-Content $r
         }finally{
             if(!$serverProc.HasExited){$serverProc.StandardInput.WriteLine('stop');$serverProc.StandardInput.Flush()
-                if(!$serverProc.WaitForExit(25000)){$serverProc.Kill();$serverProc.WaitForExit()}}
+                if(!$serverProc.WaitForExit(25000)){Guard-Note "FORCED CLEANUP NATIVE PID=$($serverProc.Id)";$serverProc.Kill();$serverProc.WaitForExit();throw 'Offline native fixture did not stop normally'}}
             Save (Join-Path $base 'offline-server.log') $out.GetAwaiter().GetResult()
             Save (Join-Path $base 'offline-server-errors.log') $err.GetAwaiter().GetResult()
+            Assert-GuardedExit $serverProc 'direct offline original server' 1000
+            Assert-GuardedNative $receiverPort 'offline replay receiver'
         }
     }
 }finally{
-    foreach($p in $owned){if(!$p.HasExited){$null=$p.CloseMainWindow();if(!$p.WaitForExit(12000)){$p.Kill()}}}
+    foreach($p in $owned){if(!$p.HasExited){$null=$p.CloseMainWindow();if(!$p.WaitForExit(12000)){Guard-Note "FORCED CLEANUP CLIENT PID=$($p.Id)";$p.Kill();$p.WaitForExit()}}}
+    Stop-GuardedChildren
 }
