@@ -199,9 +199,15 @@ public final class VanillaExperiment {
     public static void tick(Minecraft ignored){
         var f=active;if(f==null)return;
         try{f.advance();}catch(Exception e){
-            while(e.getCause() instanceof Exception nested)e=nested;
-            f.stop(e.toString());
+            f.stop(diagnosticFailure(e).toString());
         }
+    }
+    /** Peel only asynchronous transport wrappers, not a native domain failure
+     * whose cause explains why its operation was refused. */
+    private static Exception diagnosticFailure(Exception failure){
+        while((failure instanceof CompletionException||failure instanceof ExecutionException)
+                &&failure.getCause() instanceof Exception nested)failure=nested;
+        return failure;
     }
     private void prepareStage(NativeSavedWorld.Capture c){
         stage=CompletableFuture.supplyAsync(()->{
